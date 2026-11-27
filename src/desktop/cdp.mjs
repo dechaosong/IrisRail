@@ -19,22 +19,22 @@ export async function discovery({ portFile = defaultPortFile, fetcher = fetch } 
   const list = await read("/json/list");
   const targets = list.filter(item => mainTarget(item) && /^[\w-]+$/.test(item.id) &&
     localSocket(item.webSocketDebuggerUrl, port, `/devtools/page/${item.id}`));
-  return { port, targets };
+  return { port, targets, browserSocket: `ws://127.0.0.1:${port}${browser}` };
 }
 
-async function openPage(url, Socket) {
+async function openPage(url, Socket, onEvent = () => {}, onClose = () => {}) {
   const socket = new Socket(url);
   let next = 0;
   const pending = new Map();
-  const timeout = AbortSignal.timeout(5000);
   function failed() {
     for (const waiter of pending.values()) waiter.reject(new Error("主窗口调试连接已关闭"));
     pending.clear();
+    onClose();
   }
-  timeout.addEventListener("abort", () => { failed(); socket.close(); }, { once: true });
   socket.addEventListener("close", failed);
   socket.addEventListener("message", message => {
     const reply = JSON.parse(message.data);
+    if (reply.method) { onEvent(reply.method, reply.params ?? {}); return; }
     const waiter = pending.get(reply.id);
     if (!waiter) return;
     pending.delete(reply.id);
@@ -42,7 +42,8 @@ async function openPage(url, Socket) {
     else waiter.resolve(reply.result);
   });
   await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true });
+    const timer = setTimeout(() => { reject(new Error("主窗口连接超时")); socket.close(); }, 5000);
+    socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
     const lost = () => reject(new Error("主窗口调试连接不可用"));
     socket.addEventListener("error", lost, { once: true });
     socket.addEventListener("close", lost, { once: true });
@@ -51,7 +52,8 @@ async function openPage(url, Socket) {
     call(method, params = {}) {
       const id = ++next;
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error(`主窗口 ${method} 超时`)); }, 5000);
+        pending.set(id, { resolve(value) { clearTimeout(timer); resolve(value); }, reject(error) { clearTimeout(timer); reject(error); } });
         socket.send(JSON.stringify({ id, method, params }));
       });
     },
@@ -71,10 +73,108 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
     const expression = `(() => {
       if (!(${guard}) || !(${host})) return "detected";
       ${runtime ?? ""}
-      return document.querySelector('body > #irisrail-root[data-version="0.1.0"] .ir-hud') ? "hud-ready" : "window-found";
+      return document.querySelector('body > #irisrail-root[data-version="0.2.0"]') ? "hud-ready" : "window-found";
     })()`;
     const result = await client.call("Runtime.evaluate", { expression, returnByValue: true });
     if (result.exceptionDetails) throw new Error("IrisRail 运行时初始化失败");
     return result.result.value;
   } finally { client.close(); }
+}
+
+const world = "IrisRail.v2";
+const pageGuard = `window === window.top && !window.opener && !window.matchMedia?.("(display-mode: picture-in-picture)").matches && (${appUrl})(location.href)`;
+
+export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, Socket = WebSocket, closed = () => {} }) {
+  const id = target.id;
+  if (!mainTarget(target) || !localSocket(target.webSocketDebuggerUrl, port, `/devtools/page/${id}`)) throw new Error("窗口不符合主窗口策略");
+  let client, stopped = false, context = null, preloaded = false, epoch = 0, rotation, scheduled;
+  const scripts = [];
+  const guarded = code => `(() => { if (!(${pageGuard})) return; ${code}\n})()`;
+  const bootstrap = guarded(`globalThis[Symbol.for("irisrail.isolated.v2")] = true;\n${runtime}`);
+  function invalidate() { epoch++; context = null; preloaded = false; keys.revoke(id); }
+  function schedule() {
+    if (stopped || !client || scheduled) return;
+    scheduled = setTimeout(() => { scheduled = null; void authorize().catch(() => {}); }, 0);
+  }
+  function event(method, params) {
+    if ((method === "Page.frameNavigated" && !params.frame.parentId) || method === "Runtime.executionContextsCleared" ||
+        (method === "Runtime.executionContextDestroyed" && params.executionContextId === context)) { invalidate(); schedule(); }
+    if (method === "Runtime.executionContextCreated" && params.context?.name === world && !params.context.auxData?.isDefault) {
+      context = params.context.id;
+      preloaded = true;
+      schedule();
+    }
+    if (method === "Page.domContentEventFired" ||
+        (method === "Runtime.executionContextCreated" && params.context?.auxData?.isDefault)) schedule();
+  }
+  async function verify() {
+    const { targetInfo } = await client.call("Target.getTargetInfo");
+    if (!mainTarget(targetInfo) || targetInfo.targetId !== id) return false;
+    const result = await client.call("Runtime.evaluate", { expression: `!!(${pageGuard} && window.desktopBridge)`, returnByValue: true });
+    return result.result?.value === true;
+  }
+  let authorizing;
+  async function authorize() {
+    if (authorizing) return authorizing;
+    const version = epoch;
+    const run = async () => {
+      if (!await verify()) { keys.revoke(id); return; }
+      const { frameTree } = await client.call("Page.getFrameTree");
+      if (frameTree.frame.parentId || !appUrl(frameTree.frame.url)) return;
+      let initialized = context !== null;
+      if (!initialized) {
+        const { executionContextId } = await client.call("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: world });
+        if (version !== epoch || stopped) return;
+        context = executionContextId;
+      } else if (preloaded) {
+        preloaded = false;
+      }
+      const evaluate = expression => client.call("Runtime.evaluate", { expression, contextId: context, returnByValue: true });
+      if (!initialized) await evaluate(bootstrap);
+      if (version !== epoch || stopped) return;
+      const credential = keys.issue(id);
+      try {
+        const delivered = await evaluate(guarded(`return globalThis[Symbol.for("irisrail.desktop.v2")]?.(${JSON.stringify(endpoint)},${JSON.stringify(credential)}) === true;`));
+        if (delivered.result?.value !== true) { context = null; keys.revoke(id); }
+      } catch (error) { context = null; keys.revoke(id); throw error; }
+    };
+    authorizing = run().finally(() => { authorizing = null; if (version !== epoch) schedule(); });
+    return authorizing;
+  }
+  function end() {
+    if (stopped) return;
+    stopped = true; invalidate(); clearInterval(rotation); clearTimeout(scheduled); closed();
+  }
+  client = await openPage(`ws://127.0.0.1:${port}/devtools/page/${id}`, Socket, event, end);
+  try {
+    if (!await verify()) throw new Error("未找到已验证的桌面主窗口");
+    await client.call("Page.enable");
+    for (const params of [{ source: bootstrap, worldName: world }, ...(navigationBridge ? [{ source: guarded(navigationBridge) }] : [])]) {
+      const { identifier } = await client.call("Page.addScriptToEvaluateOnNewDocument", params);
+      scripts.push(identifier);
+    }
+    if (navigationBridge) await client.call("Runtime.evaluate", { expression: guarded(navigationBridge) });
+    await client.call("Runtime.enable");
+    await authorize();
+    rotation = setInterval(() => { void authorize().catch(() => keys.revoke(id)); }, 40000);
+    rotation.unref?.();
+    return { async close() {
+      end();
+      await Promise.allSettled(scripts.map(identifier => client.call("Page.removeScriptToEvaluateOnNewDocument", { identifier })));
+      client.close();
+    } };
+  } catch (error) { end(); client.close(); throw error; }
+}
+
+export async function watchTargets(found, changed, Socket = WebSocket) {
+  const address = new URL(found.browserSocket);
+  if (!/^\/devtools\/browser\/[\w-]+$/.test(address.pathname) || !localSocket(address.href, found.port, address.pathname)) {
+    throw new Error("浏览器发现地址不匹配");
+  }
+  const client = await openPage(address.href, Socket, (method, event) => {
+    if (method === "Target.targetDestroyed" || (["Target.targetCreated", "Target.targetInfoChanged"].includes(method) && mainTarget(event.targetInfo))) changed();
+  }, changed);
+  try { await client.call("Target.setDiscoverTargets", { discover: true, filter: [{ type: "page" }] }); }
+  catch (error) { client.close(); throw error; }
+  return client;
 }

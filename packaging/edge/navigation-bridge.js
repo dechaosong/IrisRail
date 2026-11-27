@@ -1,5 +1,8 @@
 (() => {
   if (self !== top || self.opener) return;
+  const key = Symbol.for("irisrail.navigation.v2");
+  if (globalThis[key]) return;
+  globalThis[key] = true;
   document.addEventListener("irisrail:navigate:v1", event => {
     if (!document.querySelector("body > #irisrail-root") || !self.__TSR_ROUTER__?.navigate) return;
     let ref;

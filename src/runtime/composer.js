@@ -1,162 +1,206 @@
-import { element, control, featureLabels } from "./controls.js";
+import { element, control, icon, iconButton, svgNode, shadowHost, boxOf } from "./controls.js";
 import { quotaWindows } from "../adapters/metrics.mjs";
+import { displayWindow, windowKind } from "../adapters/usage.mjs";
 
-function resetIn(value, now) {
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) return "";
-  const minutes = Math.max(0, Math.ceil((time - now) / 60000));
-  if (!minutes) return "待刷新";
-  if (minutes >= 1440) return `${Math.floor(minutes / 1440)}天${Math.floor(minutes % 1440 / 60)}时`;
-  return minutes >= 60 ? `${Math.floor(minutes / 60)}时${minutes % 60}分` : `${minutes}分`;
+const pct = value => `${Number(value.toFixed(1))}%`;
+const tokens = value => value.toLocaleString("zh-CN");
+const compact = value => value >= 1e9 ? `${Number((value / 1e9).toFixed(1))}B` : value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
+  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}K` : String(value);
+const windowText = item => item.percent == null ? compact(item.tokens) : pct(item.percent);
+function resetTime(at, now) {
+  const minutes = Math.ceil((Date.parse(at) - now) / 60000);
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes <= 0) return "等待重置";
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
+  return `${days ? `${days}天` : ""}${hours ? `${hours}时` : ""}${minutes % 60}分后重置`;
+}
+function ring(document, value) {
+  const svg = svgNode(document, "svg", { width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": true, class: "ir-ring" });
+  const circle = { cx: 7, cy: 7, r: 5.2, fill: "none", "stroke-width": 2 };
+  svg.append(svgNode(document, "circle", { ...circle, class: "ir-track" }), svgNode(document, "circle", { ...circle,
+    pathLength: 100, "stroke-dasharray": `${Math.max(0, Math.min(100, value))} 100`, transform: "rotate(-90 7 7)",
+    stroke: value >= 90 ? "#ef4444" : value >= 75 ? "#f59e0b" : "#3b82f6" }));
+  return svg;
 }
 
-const tokenText = value => value == null ? "—" : value.toLocaleString("zh-CN");
-const percentText = value => value == null ? "—" : `${Number(value.toFixed(1))}%`;
-const fiveHours = item => item.kind === "session" && (item.windowDurationMins === 300 || /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`));
-
-function countdown(document, value, now) {
-  const remaining = Date.parse(value) - now;
-  if (!Number.isFinite(remaining)) return null;
-  const time = element(document, "time", "ir-reset", resetIn(value, now));
-  time.dateTime = value;
-  time.title = `重置时间 ${value}`;
-  time.setAttribute("aria-label", time.title);
-  const minutes = Math.ceil(remaining / 60000);
-  if (minutes > 0) {
-    time.dataset.countdown = "";
-    time.style.setProperty("--ir-start", String(minutes));
-    time.style.animationDuration = `${minutes * 60}s`;
-    time.style.animationDelay = `${remaining - minutes * 60000}ms`;
-    time.style.animationTimingFunction = `steps(${minutes}, end)`;
+export function createComposer(document, actions) {
+  const page = document.defaultView, { host, shadow } = shadowHost(document, "hud");
+  const signal = new AbortController();
+  const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
+  summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
+  const probe = element(document, "div", "ir-hud ir-probe"); probe.setAttribute("aria-hidden", "true"); probe.inert = true;
+  const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
+  panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
+  const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
+  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
+  heading.append(element(document, "strong", "", "用量明细"), gear); panel.append(heading, content);
+  shadow.append(summary, probe, panel);
+  let footer, group, controls, model = {}, parts = [], signature, displayed, timer;
+  const watched = new Set();
+  const resize = new page.ResizeObserver(() => layout());
+  function watch(nodes) {
+    for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
+    for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
   }
-  return time;
-}
-
-export function createComposer(document, root, actions) {
-  const bar = element(document, "section", "ir-hud");
-  bar.setAttribute("aria-label", "IrisRail 输入框仪表条");
-  const summary = control(document, "", "打开用量明细", () => expand(panel.hidden));
-  const tube = element(document, "span", "ir-tube"), fill = element(document, "i");
-  tube.append(fill);
-  const context = element(document, "span"), quota = element(document, "span"), rate = element(document, "span");
-  summary.append(tube, context, quota, rate);
-  const gear = control(document, "⚙", "IrisRail 设置", () => expand(panel.hidden));
-  const panel = element(document, "section", "ir-panel");
-  panel.setAttribute("aria-label", "用量明细与设置");
-  panel.hidden = true;
-  function expand(open) {
-    panel.hidden = !open;
-    gear.setAttribute("aria-expanded", String(open));
-    summary.setAttribute("aria-expanded", String(open));
-    if (open) actions.refresh();
+  function positionPanel() {
+    if (!panel.matches(":popover-open")) return;
+    const box = summary.getBoundingClientRect(), area = panel.getBoundingClientRect();
+    panel.style.left = `${Math.max(8, Math.min(page.innerWidth - area.width - 8, box.right - area.width))}px`;
+    const above = box.top - area.height - 6;
+    panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
   }
-  const heading = element(document, "header");
-  heading.append(element(document, "strong", "", "IrisRail"), control(document, "×", "关闭设置", () => expand(false)));
-  const details = element(document, "div", "ir-details");
-  const settings = element(document, "fieldset");
-  settings.append(element(document, "legend", "", "显示与操作"));
-  const checkboxes = new Map();
-  for (const [key, label] of Object.entries(featureLabels)) {
-    const text = element(document, "label");
-    const input = element(document, "input");
-    input.type = "checkbox";
-    input.addEventListener("change", () => actions.set(key, input.checked));
-    text.append(input, document.createTextNode(label));
-    settings.append(text);
-    checkboxes.set(key, input);
+  function open(yes) {
+    if (yes && host.isConnected) {
+      if (!panel.matches(":popover-open")) panel.showPopover();
+      detail(); positionPanel(); actions.refresh(); gear.focus({ preventScroll: true });
+      clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
+    } else {
+      if (panel.matches(":popover-open")) panel.hidePopover();
+      clearInterval(timer);
+    }
+    summary.setAttribute("aria-expanded", String(yes));
   }
-  const pairing = element(document, "details", "ir-pair");
-  pairing.append(element(document, "summary", "", "环境配对"));
-  const form = element(document, "form");
-  const environment = element(document, "output");
-  const origin = element(document, "input"), code = element(document, "input");
-  origin.type = "url"; origin.required = true; origin.placeholder = "https://example.com";
-  code.type = "password"; code.required = true; code.autocomplete = "off";
-  const originLabel = element(document, "label", "", "T3 服务地址"), codeLabel = element(document, "label", "", "IrisRail 专用配对码");
-  originLabel.append(origin);
-  codeLabel.append(code);
-  const submit = element(document, "button", "ir-button", "连接当前环境");
-  submit.type = "submit";
-  const disconnect = control(document, "断开配对", "断开当前环境的 IrisRail 连接", actions.disconnect);
-  form.append(environment, originLabel, codeLabel, submit, disconnect);
-  pairing.append(form);
-  let selectedEnvironment, quotaSignature, connecting = false;
-  form.addEventListener("submit", async event => {
-    event.preventDefault();
-    const secret = code.value;
-    code.value = "";
-    connecting = submit.disabled = true;
-    try { await actions.pair(origin.value, secret, selectedEnvironment); }
-    catch (error) { actions.notify(error.message); }
-    finally { connecting = false; submit.disabled = !selectedEnvironment; }
+  document.addEventListener("pointerdown", event => {
+    if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
+        event.composedPath().some(node => node.dataset?.irisrailHost === "modal")) return;
+    open(false);
+  }, { capture: true, signal: signal.signal });
+  shadow.addEventListener("keydown", event => {
+    if (event.key === "Escape" && panel.matches(":popover-open")) { event.preventDefault(); open(false); summary.focus(); }
   });
-  panel.append(heading, details, settings, pairing);
-  bar.append(summary, gear, panel);
-  root.append(bar);
-  return {
-    render(frame, thread, tpm, flags, now, isPaired) {
-      const detail = frame?.detail, value = detail?.context;
-      const provider = detail?.providerInstanceId ?? thread?.providerInstanceId;
-      const windows = quotaWindows(frame?.config, provider, detail?.model ?? thread?.model);
-      const windowLabel = item => {
-        if (fiveHours(item)) return "5h";
-        return item.kind === "weekly" ? "Weekly" : item.label;
-      };
-      const windowText = item => `${windowLabel(item)} ${percentText(item.usedPercent)}${item.resetsAt ? ` · ${resetIn(item.resetsAt, now)}` : ""}`;
-      const short = [windows.find(fiveHours) ?? windows.find(item => item.kind === "session"), windows.find(item => item.kind === "weekly")].filter(Boolean);
-      const source = frame?.detailSource ?? frame?.shellSource;
-      context.textContent = `上下文 ${percentText(value?.usedPercent)}`;
-      tube.dataset.known = String(value?.usedPercent != null);
-      fill.style.width = `${value?.usedPercent ?? 0}%`;
-      const signature = JSON.stringify(short);
-      if (quotaSignature !== signature) {
-        quotaSignature = signature;
-        quota.replaceChildren();
-        if (!short.length) quota.textContent = "额度 —";
-        short.forEach((item, index) => {
-          quota.append(`${index ? "  /  " : ""}${windowLabel(item)} ${percentText(item.usedPercent)}`);
-          const time = countdown(document, item.resetsAt, now);
-          if (time) quota.append(" · ", time);
-        });
+  function part(key, label, text, value) {
+    const node = element(document, "span", "ir-part"); node.dataset.part = key;
+    node.append(key === "context" ? ring(document, value) : element(document, "span", "ir-label", label), element(document, "b", "", text));
+    return node;
+  }
+  function fill(target, nodes) {
+    target.replaceChildren();
+    nodes.forEach((node, index) => {
+      if (index) target.append(element(document, "span", "ir-dot-sep", "·"));
+      target.append(node.cloneNode(true));
+    });
+  }
+  function detail() {
+    const { frame, context, breakdown, windows = [], five, week, tpm, flags = {} } = model;
+    content.replaceChildren();
+    function section(label, source) {
+      const group = element(document, "section", "ir-metric-section");
+      const title = element(document, "div", "ir-metric-title"); title.append(element(document, "strong", "", label));
+      if (source) title.append(element(document, "small", "ir-source", source));
+      group.append(title); content.append(group); return group;
+    }
+    function bars(group, label, segments) {
+      const track = element(document, "div", "ir-bar");
+      track.setAttribute("role", "img"); track.setAttribute("aria-label", label);
+      for (const [name, width] of segments) {
+        if (!(width > 0)) continue;
+        const fill = element(document, "i"); fill.dataset.tone = name; fill.style.width = `${Math.min(100, width)}%`; track.append(fill);
       }
-      rate.textContent = tpm ? `${tpm.estimated ? "≈" : ""}${Math.round(tpm.value).toLocaleString()} TPM` : "TPM —";
-      tube.hidden = context.hidden = !flags.context;
-      quota.hidden = !flags.quota;
-      rate.hidden = !flags.tpm;
-      summary.hidden = !flags.hud || !(flags.context || flags.quota || flags.tpm);
-      bar.dataset.source = source ?? "unavailable";
-      summary.title = source === "cached" ? "缓存快照，点开查看明细" : "查看用量明细";
-      const lines = [provider ? `Provider  ${provider}` : "尚无当前会话的 Provider",
-        `会话数据  ${source === "cached" ? "缓存（cached）" : source === "live" ? "已同步" : "等待快照"}`];
-      if (flags.context) lines.push(`上下文  ${tokenText(value?.usedTokens)} / ${tokenText(value?.maxTokens)} tokens${value?.compacted ? "（压缩后）" : ""}`,
-        `缓存输入  ${tokenText(value?.cachedInputTokens)} tokens`);
-      if (flags.quota) lines.push(...windows.map(item => `${item.account ? item.account + " · " : ""}${windowText(item)}${item.resetsAt ? `  ${item.resetsAt}` : ""}`));
-      if (flags.tpm && tpm) lines.push(`${tpm.estimated ? "流式估算" : "本轮主 Agent 平均输出"}  ${rate.textContent}`);
-      if (frame?.error) lines.push(frame.error);
-      details.textContent = lines.join("\n");
-      for (const [key, checkbox] of checkboxes) checkbox.checked = flags[key];
-      const environmentId = frame?.ref.environmentId;
-      if (selectedEnvironment !== environmentId) { origin.value = ""; code.value = ""; }
-      selectedEnvironment = environmentId;
-      environment.textContent = environmentId ? `环境 ${environmentId}${isPaired ? "（已配对）" : ""}` : "请先打开目标环境的会话";
-      submit.disabled = connecting || !environmentId;
-      disconnect.hidden = !isPaired;
-    },
-    position(box, fallback, page) {
-      const anchor = box ?? fallback;
-      bar.hidden = !anchor;
-      if (!anchor) return;
-      bar.style.right = `${Math.max(6, page.innerWidth - Math.min(page.innerWidth, anchor.right) + 6)}px`;
-      bar.style.maxWidth = `${Math.max(40, Math.min(anchor.width - 12, page.innerWidth - 16))}px`;
-      if (box && box.top > 42) {
-        bar.style.top = "auto";
-        bar.style.bottom = `${Math.max(0, page.innerHeight - box.top + 3)}px`;
-        panel.dataset.side = "above";
-      } else {
-        bar.style.bottom = "auto";
-        bar.style.top = `${Math.max(4, Math.min(page.innerHeight - 36, anchor.bottom + 2))}px`;
-        panel.dataset.side = "below";
+      group.append(track);
+    }
+    if (context || breakdown) {
+      const group = section("上下文", frame?.detailSource === "cached" ? "缓存快照" : "会话快照");
+      if (context) {
+        group.append(element(document, "div", "ir-metric-value", `${tokens(context.usedTokens)}${context.maxTokens ? ` / ${tokens(context.maxTokens)}` : ""} tokens`));
+        if (context.usedPercent != null) {
+          const cached = Math.min(context.usedTokens, context.cachedInputTokens ?? 0) * 100 / context.maxTokens;
+          bars(group, `上下文已用 ${pct(context.usedPercent)}`, [["input", context.usedPercent - cached], ["cached", cached]]);
+        }
+      }
+      if (breakdown) {
+        const grid = element(document, "dl", "ir-token-grid");
+        for (const [name, value] of [[breakdown.uncached == null ? "总输入" : "未缓存输入", breakdown.uncached ?? breakdown.input],
+          ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
+          if (value != null) grid.append(element(document, "dt", "", name), element(document, "dd", "", tokens(value)));
+        }
+        group.append(grid);
       }
     }
-  };
+    const mode = flags.quotaMode === "used" ? "已用" : "剩余";
+    function quotaDetail(item, name) {
+      const group = section(name, [item.source, item.account].filter(Boolean).join(" · "));
+      if (item.percent != null) {
+        group.append(element(document, "div", "ir-metric-value", `${mode} ${pct(item.percent)}`));
+        bars(group, `${mode} ${pct(item.percent)}`, [["quota", item.percent]]);
+      }
+      if (item.tokens != null) group.append(element(document, "div", "ir-metric-value",
+        `${tokens(item.tokens)}${item.budget ? ` / ${tokens(item.budget)}` : ""} tokens`));
+      const notes = [resetTime(item.resetsAt, Date.now())];
+      if (item.sample) notes.push(`当前环境 · ${item.sample.driver}`, item.sample.state === "cached" ? "缓存，正在更新" : "",
+        item.sample.readAt ? `读取于 ${new Date(item.sample.readAt).toLocaleString()}` : "");
+      if (notes.some(Boolean)) group.append(element(document, "small", "ir-note", notes.filter(Boolean).join(" · ")));
+    }
+    for (const [name, item] of [["5h", five], ["滚动 7d", week]]) if (item) quotaDetail(item, name);
+    for (const item of windows) {
+      const primary = windowKind(item) === "week" ? week : windowKind(item) === "five" ? five : null;
+      if (primary && primary.id === item.id && primary.sourceId === item.sourceId && primary.accountId === item.accountId) continue;
+      quotaDetail({ ...item, percent: flags.quotaMode === "used" ? item.usedPercent : 100 - item.usedPercent }, item.label);
+    }
+    for (const [key, sample] of Object.entries(frame?.local ?? {})) {
+      const label = { partial: "部分覆盖", missing: "缺少用量记录", failed: "读取失败" }[sample.state];
+      if (label) section(key === "week" ? "滚动 7d" : "5h", label);
+    }
+    if (flags.tpm && tpm) section("输出 TPM", `${tpm.estimated ? "≈" : ""}${Math.round(tpm.value).toLocaleString()}`);
+    if (!content.childElementCount) section("用量", frame?.error ?? "等待数据");
+  }
+  function mount() {
+    const match = [...document.querySelectorAll('[data-chat-composer-footer="true"]')].find(node => boxOf(node) && !node.closest("[inert]"));
+    group = match?.querySelector('[data-chat-composer-actions="right"]');
+    controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
+    footer = match;
+    if (!controls) { open(false); host.remove(); watch([]); return; }
+    if (controls.nextElementSibling !== host) controls.after(host);
+    watch([group, controls, ...[...group.children].filter(node => node !== host && node !== controls), ...controls.children]);
+    layout();
+  }
+  function layout() {
+    if (!host.isConnected || !controls || !group) return;
+    const style = page.getComputedStyle(group), native = page.getComputedStyle(controls);
+    const widths = nodes => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0);
+    const shown = nodes => [...nodes].filter(node => node !== host && node !== controls && boxOf(node) && !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
+    const others = shown(group.children), items = shown(controls.children);
+    const px = value => parseFloat(value) || 0;
+    const reserved = Math.max(44, widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight));
+    const available = group.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - widths(others) -
+      (others.length + 1) * px(style.columnGap) - reserved;
+    const hidden = native.display === "none" || !boxOf(footer) || page.matchMedia("(max-width: 479px)").matches;
+    const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
+    const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
+    const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
+    const condensed = parts.filter(node => node.dataset.part !== "cache"), one = parts.filter(node => node.dataset.part === "context").slice(0, 1);
+    if (!one.length && condensed.length) one.push(condensed[0]);
+    const selected = hidden ? [] : [parts, condensed, one].find(list => list.length && fits(list)) ?? [];
+    const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
+    if (displayed !== key) { displayed = key; fill(summary, selected); }
+    host.dataset.collapsed = String(!selected.length);
+    summary.hidden = !selected.length;
+    if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
+  }
+  function render(frame, thread, tpm, flags) {
+    const context = frame?.detail?.context, provider = frame?.detail?.providerInstanceId ?? thread?.providerInstanceId;
+    const windows = quotaWindows(frame?.config, provider, frame?.detail?.model ?? thread?.model, frame?.custom);
+    const five = displayWindow("five", windows, frame?.local, flags), week = displayWindow("week", windows, frame?.local, flags);
+    const breakdown = frame?.detail?.breakdown ?? week?.sample?.totals ?? five?.sample?.totals;
+    model = { frame, context, windows, five, week, breakdown, tpm, flags };
+    const quota = flags.quota && (week ?? five), cache = flags.cache && breakdown?.cacheRate != null;
+    const percent = flags.context ? context?.usedPercent : null;
+    const next = JSON.stringify([flags.hud, quota?.label, quota && windowText(quota), cache && pct(breakdown.cacheRate), percent, flags.quotaMode]);
+    if (signature !== next) {
+      signature = next; parts = [];
+      if (flags.hud) {
+        if (quota) parts.push(part("quota", quota.label, windowText(quota)));
+        if (cache) parts.push(part("cache", "缓存", pct(breakdown.cacheRate)));
+        if (percent != null) parts.push(part("context", "", pct(percent), percent));
+      } else {
+        const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
+        compact.append(icon(document, "gear")); parts.push(compact);
+      }
+      fill(probe, parts);
+      summary.setAttribute("aria-label", ["打开用量明细", flags.hud && quota ? `${quota.source} ${quota.label} ${quota.percent == null ? "" : flags.quotaMode === "used" ? "已用" : "剩余"} ${windowText(quota)}` : "",
+        flags.hud && cache ? `缓存 ${pct(breakdown.cacheRate)}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
+    }
+    if (panel.matches(":popover-open")) detail();
+    layout();
+  }
+  return { mount, render, layout, dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
 }

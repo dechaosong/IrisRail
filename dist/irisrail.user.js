@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IrisRail
 // @namespace    io.github.dechaosong.irisrail
-// @version      0.1.0
+// @version      0.2.0
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -122,7 +122,129 @@ function openProjectDraft(ref, projectId, page = window, project) {
 
 return { routeRef, sameRef, navigateThread, projectDraftButton, openProjectDraft };
 })();
+modules["src/adapters/usage.mjs"] = (() => {
+const hour = 3600000;
+const day = 24 * hour;
+const iso = instant => new Date(instant).toISOString();
+const date = instant => iso(instant).slice(0, 10);
+const count = value => Number.isSafeInteger(value) && value >= 0;
+
+function rollingQueries(hours, end) {
+  const start = end - hours * hour;
+  const hourly = (from, to) => ({
+    sinceDay: date(from), untilDay: date(to - 1), timeZone: "UTC", resolution: "hour",
+    sinceTime: iso(from), untilTime: iso(to), provisional: true
+  });
+  if (hours === 5) return [hourly(start, end)];
+  if (hours !== 168) throw new RangeError("仅支持 5h 和 168h 窗口");
+  const first = Math.ceil(start / day) * day, last = Math.floor(end / day) * day;
+  const queries = [];
+  if (start < first) queries.push(hourly(start, first));
+  queries.push({ sinceDay: date(first), untilDay: date(last - 1), timeZone: "UTC", resolution: "day", provisional: true });
+  if (last < end) queries.push(hourly(last, end));
+  return queries;
+}
+
+function tokenBreakdown(values) {
+  if (!values.length) return null;
+  let input = 0, cached = 0, written = 0, uncached = 0, output = 0;
+  let knowWrites = true, knowUncached = true, knowOutput = true;
+  for (const value of values) {
+    if (!count(value?.cachedInputTokens)) return null;
+    const parts = count(value.uncachedInputTokens) && count(value.cacheCreationTokens);
+    const denominator = parts ? value.uncachedInputTokens + value.cachedInputTokens + value.cacheCreationTokens : value.inputTokens;
+    if (!count(denominator) || value.cachedInputTokens > denominator) return null;
+    input += denominator;
+    cached += value.cachedInputTokens;
+    knowWrites &&= count(value.cacheCreationTokens);
+    knowUncached &&= parts;
+    knowOutput &&= count(value.outputTokens);
+    if (knowWrites) written += value.cacheCreationTokens;
+    if (knowUncached) uncached += value.uncachedInputTokens;
+    if (knowOutput) output += value.outputTokens;
+  }
+  return { input, cached, written: knowWrites ? written : null, uncached: knowUncached ? uncached : null,
+    output: knowOutput ? output : null, total: knowOutput ? input + output : null, cacheRate: input ? 100 * cached / input : null };
+}
+
+const zeroTotals = { uncachedInputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0 };
+
+function summarizeUsage(responses, driver) {
+  if (!responses.length || responses.some(value => !Array.isArray(value?.sources) || !Array.isArray(value.buckets))) {
+    return { state: "failed" };
+  }
+  const sources = responses.flatMap(value => value.sources.filter(source => source.fingerprint?.provider === driver));
+  if (!sources.length || sources.every(source => source.status === "missing")) return { state: "missing" };
+  if (sources.every(source => source.status === "failed")) return { state: "failed" };
+  const complete = responses.every(value => {
+    const matches = value.sources.filter(source => source.fingerprint?.provider === driver);
+    return matches.some(source => source.status === "ok") && !matches.some(source => ["partial", "failed"].includes(source.status));
+  });
+  const buckets = responses.flatMap(value => value.buckets.filter(bucket => bucket.provider === driver).map(bucket => bucket.totals));
+  const totals = tokenBreakdown(buckets.length ? buckets : [zeroTotals]);
+  if (totals?.total == null) return { state: "partial" };
+  return { state: complete ? (sources.some(source => source.refreshing) ? "cached" : "ok") : "partial",
+    totals, driver, readAt: responses.map(value => value.readAt).filter(Boolean).sort()[0] };
+}
+
+function createUsageReader(query, changed = () => {}, now = Date.now) {
+  const cache = new Map();
+  return async (driver, keys = ["five", "week"]) => {
+    const end = now();
+    async function load(key) {
+      const id = `${driver}:${key}`;
+      const current = cache.get(id);
+      if (current && (current.pending || end - current.end < 60000)) return current.pending ?? current.value;
+      const entry = { end };
+      cache.set(id, entry);
+      const queries = rollingQueries(key === "week" ? 168 : 5, end);
+      const read = async exact => {
+        const replies = await Promise.all(queries.map(input => query(exact ? { ...input, provisional: false, awaitRefresh: true } : input)));
+        return { ...summarizeUsage(replies, driver), end: iso(end) };
+      };
+      entry.pending = read(false).catch(() => ({ state: "failed" })).then(value => {
+        entry.value = value;
+        entry.pending = null;
+        if (value.state === "cached") {
+          void read(true).then(fresh => { entry.value = fresh; changed(); }, () => {});
+        }
+        return value;
+      });
+      return entry.pending;
+    }
+    return Object.fromEntries(await Promise.all(keys.map(async key => [key, await load(key)])));
+  };
+}
+
+function windowKind(item) {
+  if (item.kind === "weekly" || item.windowDurationMins === 10080) return "week";
+  if (item.windowDurationMins === 300 || (item.kind === "session" && /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`))) return "five";
+  return null;
+}
+
+function missingWindows(provider, windows) {
+  if (!provider?.driver || (provider.usageLimits?.unavailable && provider.usageLimits.unavailable.reason !== "unsupported")) return [];
+  return ["five", "week"].filter(key => !windows.some(item => windowKind(item) === key));
+}
+
+function displayWindow(key, windows, local, flags) {
+  const limit = windows.find(item => windowKind(item) === key);
+  const label = key === "week" ? "周" : "5h";
+  const percent = used => flags.quotaMode === "used" ? used : Math.max(0, 100 - used);
+  if (limit) return { ...limit, label, percent: percent(limit.usedPercent) };
+  const sample = local?.[key];
+  if (!["ok", "cached"].includes(sample?.state)) return null;
+  const used = sample.totals.total, budget = key === "week" ? flags.weekBudget : flags.fiveBudget;
+  if (!budget) return { label: key === "week" ? "7d" : "5h", tokens: used, source: "本地用量", sample };
+  const usedPercent = used * 100 / budget;
+  return { label, usedPercent, percent: percent(usedPercent), tokens: used, budget, source: "本地预算", sample };
+}
+
+return { rollingQueries, tokenBreakdown, summarizeUsage, createUsageReader, windowKind, missingWindows, displayWindow };
+})();
 modules["src/adapters/metrics.mjs"] = (() => {
+const { tokenBreakdown } = modules["src/adapters/usage.mjs"];
+
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 function timeMs(value) {
@@ -169,7 +291,10 @@ function projectionMetrics(projection) {
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
     streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt
   };
-  return { context, turn };
+  const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
+    item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
+  const breakdown = tokenBreakdown(reports) ?? (!compacted && usage ? tokenBreakdown([usage]) : null);
+  return { context, turn, breakdown };
 }
 
 function createTpmMeter() {
@@ -203,14 +328,23 @@ function createTpmMeter() {
   };
 }
 
-function quotaWindows(config, providerInstanceId, model) {
+function quotaWindows(config, providerInstanceId, model, custom = []) {
   if (!providerInstanceId) return [];
   const provider = config?.providers?.find(item => item.instanceId === providerInstanceId);
-  const local = (provider?.usageLimits?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
-  const external = (config?.usageLimitSources ?? []).flatMap(source => (source.quotaAccounts ?? [])
+  const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId }));
+  const external = [...(config?.usageLimitSources ?? []), ...custom].flatMap(source => (source.quotaAccounts ?? [])
     .filter(account => account.providerInstanceId === providerInstanceId)
-    .flatMap(account => account.windows.map(item => ({ ...item, account: account.label }))));
-  return [...local, ...external].filter(item => Number.isFinite(item.usedPercent) && item.usedPercent >= 0 && item.usedPercent <= 100);
+    .flatMap(account => account.windows.map(item => ({ ...item, source: source.label ?? "外部额度", sourceId: source.id,
+      account: account.label, accountId: account.id }))));
+  const seen = new Set();
+  return [...local, ...external].filter(item => {
+    if ((!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) ||
+        (item.modelIds?.length && !item.modelIds.includes(model))) return false;
+    const identity = JSON.stringify([item.sourceId, item.accountId, item.id ?? item.label]);
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
 }
 
 return { timeMs, projectionMetrics, createTpmMeter, quotaWindows };
@@ -249,7 +383,7 @@ async function archiveInPalette(page, binding, stillCurrent) {
   const doc = page.document;
   if (doc.querySelector(slots.palette)) return "cancelled";
   const mac = /Mac|iPhone|iPad/.test(page.navigator.platform);
-  doc.activeElement.dispatchEvent(new page.KeyboardEvent("keydown", {
+  doc.body.dispatchEvent(new page.KeyboardEvent("keydown", {
     bubbles: true, cancelable: true, key: binding.key, code: "KeyK",
     metaKey: binding.metaKey || (binding.modKey && mac), ctrlKey: binding.ctrlKey || (binding.modKey && !mac)
   }));
@@ -314,11 +448,15 @@ function configData(config) {
   return {
     paletteBinding: paletteBinding(config?.keybindings),
     providers: (config?.providers ?? []).map(provider => ({
-      instanceId: provider.instanceId, usageLimits: { windows: windows(provider.usageLimits?.windows) }
+      instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
+      usageLimits: { windows: windows(provider.usageLimits?.windows),
+        ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
+        ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
     })),
     usageLimitSources: (config?.usageLimitSources ?? []).map(source => ({
+      id: source.id, label: source.label, checkedAt: source.checkedAt,
       quotaAccounts: (source.quotaAccounts ?? []).map(account => ({
-        providerInstanceId: account.providerInstanceId, label: account.label, windows: windows(account.windows)
+        id: account.id, providerInstanceId: account.providerInstanceId, label: account.label, windows: windows(account.windows)
       }))
     }))
   };
@@ -415,6 +553,18 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
     try {
       const connection = await connectionFor(ref.environmentId, signal);
       if (signal.aborted || !connection || connection.environmentId !== ref.environmentId) return;
+      if (connection.view) {
+        const frame = await connection.view(ref, signal);
+        if (signal.aborted) return;
+        if (frame.shell) { state.shell = frame.shell; state.shellSource = "live"; }
+        if (frame.detail) { state.detail = frame.detail; state.detailSource = "live"; }
+        if (frame.config) state.config = frame.config;
+        state.local = frame.local;
+        state.custom = frame.custom;
+        state.error = frame.error ?? null;
+        emit();
+        return;
+      }
       async function shellTask() {
         const query = new URLSearchParams();
         const origin = cached.origin;
@@ -497,12 +647,154 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
         if (!signal.aborted) { state.config = configData(config); emit(); }
       }));
       await Promise.all(tasks.map(task => task.catch(fail)));
+      if (!signal.aborted && connection.limits) {
+        const limits = await connection.limits(state.detail, state.config);
+        if (!signal.aborted) { Object.assign(state, limits); emit(); }
+      }
     } catch (error) { fail(error); }
   }
   return { select, stop };
 }
 
-return { databaseName, protocolHeader, configData, readCache, httpReader, createSnapshotTracker };
+return { databaseName, protocolHeader, shellData, threadData, configData, readCache, httpReader, createSnapshotTracker };
+})();
+modules["src/adapters/rpc.mjs"] = (() => {
+const { configData, protocolHeader } = modules["src/adapters/snapshots.mjs"];
+const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
+
+function applyConfig(current, event) {
+  if (event.type === "snapshot") {
+    const next = configData(event.config);
+    if (current && !event.config.usageLimitSources) next.usageLimitSources = current.usageLimitSources;
+    return next;
+  }
+  if (!current) return current;
+  if (event.type === "usageLimitSourcesUpdated") {
+    return { ...current, usageLimitSources: configData({ usageLimitSources: event.payload.sources }).usageLimitSources };
+  }
+  if (event.type === "providerStatuses") return { ...current, providers: configData(event.payload).providers };
+  if (event.type === "providerStatusDeltas") {
+    const updates = new Map(configData(event.payload).providers.map(provider => [provider.instanceId, provider]));
+    return { ...current, providers: current.providers.map(provider => updates.get(provider.instanceId) ?? provider)
+      .concat([...updates.values()].filter(update => !current.providers.some(provider => provider.instanceId === update.instanceId))) };
+  }
+  if (event.type === "keybindingsUpdated") return { ...current, paletteBinding: paletteBinding(event.payload.keybindings) };
+  return current;
+}
+
+function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers = {}, credentials = "omit", disconnected = () => {} }) {
+  let socket, opening, closed = false, sequence = 0;
+  const pending = new Map();
+  async function open() {
+    const reply = await fetcher(new URL("/api/auth/websocket-ticket", origin), { method: "POST",
+      headers: { ...protocolHeader, ...headers }, credentials, redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5000) });
+    if (!reply.ok) throw Object.assign(new Error(`连接票据 HTTP ${reply.status}`), { status: reply.status });
+    const { ticket } = await reply.json();
+    if (!ticket || closed) throw new Error("独立连接不可用");
+    const url = new URL("/ws", origin);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.search = new URLSearchParams({ wsTicket: ticket, orchestrationProtocol: "2" });
+    const peer = new Socket(url.href);
+    peer.binaryType = "arraybuffer";
+    socket = peer;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { reject(new Error("连接 T3 超时")); peer.close(); }, 5000);
+      peer.onopen = () => { clearTimeout(timeout); resolve(peer); };
+      peer.onerror = () => { clearTimeout(timeout); reject(new Error("连接 T3 失败")); };
+      peer.onclose = () => {
+        clearTimeout(timeout);
+        const error = new Error("T3 连接已关闭");
+        reject(error);
+        if (socket !== peer) return;
+        socket = null;
+        for (const item of pending.values()) item.finish(error);
+        if (!closed) disconnected(error);
+      };
+      peer.onmessage = message => {
+        try {
+          const payload = JSON.parse(typeof message.data === "string" ? message.data : new TextDecoder().decode(message.data));
+          for (const frame of Array.isArray(payload) ? payload : [payload]) {
+            const request = pending.get(String(frame.requestId));
+            if (!request) continue;
+            if (frame._tag === "Chunk" && request.chunk) {
+              clearTimeout(request.timeout);
+              for (const value of frame.values) request.chunk(value);
+              peer.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+            }
+            if (frame._tag === "Exit") request.finish(frame.exit?._tag === "Success" ? null : new Error("T3 请求被拒绝"), frame.exit?.value);
+          }
+        } catch { peer.close(); }
+      };
+    });
+  }
+  async function ready() {
+    if (closed) throw new Error("连接已结束");
+    if (!opening && socket?.readyState !== 1) opening = open().finally(() => { opening = null; });
+    return opening ?? socket;
+  }
+  async function request(tag, payload, chunk) {
+    const peer = await ready();
+    const id = String(++sequence);
+    return new Promise((resolve, reject) => {
+      const item = { chunk, finish(error, value) {
+        pending.delete(id);
+        clearTimeout(item.timeout);
+        if (error) reject(error); else resolve(value);
+      } };
+      item.timeout = setTimeout(() => {
+        item.finish(new Error("等待 T3 响应超时"));
+        if (peer.readyState === 1) peer.send(JSON.stringify({ _tag: "Interrupt", requestId: id, interruptors: [] }));
+      }, tag === "server.getUsageSummary" ? 90000 : 15000);
+      pending.set(id, item);
+      try { peer.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); }
+      catch (error) { item.finish(error); }
+    });
+  }
+  return { ready, request, close() { closed = true; socket?.close(); } };
+}
+
+return { applyConfig, createRpc };
+})();
+modules["src/adapters/connections.mjs"] = (() => {
+const { httpReader } = modules["src/adapters/snapshots.mjs"];
+const { applyConfig, createRpc } = modules["src/adapters/rpc.mjs"];
+const { createUsageReader, missingWindows } = modules["src/adapters/usage.mjs"];
+const { quotaWindows } = modules["src/adapters/metrics.mjs"];
+
+function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
+  let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
+  const usage = createUsageReader(input => rpc.request("server.getUsageSummary", input), changed);
+  function subscribe() {
+    if (!changed || closed || stream || Date.now() - lastAttempt < 10000) return;
+    lastAttempt = Date.now();
+    rpc ??= createRpc({ origin: page.location.origin, fetcher, Socket: page.WebSocket, credentials: "same-origin" });
+    stream = rpc.request("subscribeServerConfig", { usageLimitSources: true }, event => {
+      const next = applyConfig(live, event);
+      if (next !== live) { live = next; changed(); }
+    }).catch(() => {}).finally(() => { stream = null; });
+  }
+  const resolve = async (environmentId, signal) => {
+    if (!["https:", "http:"].includes(page.location.protocol)) return null;
+    const reader = httpReader(page.location.origin, fetcher);
+    if (identity === undefined) {
+      const descriptor = await reader.descriptor(signal);
+      if (signal.aborted) return null;
+      identity = descriptor.orchestrationProtocolVersion === 2 ? descriptor.environmentId : null;
+    }
+    if (identity !== environmentId) return null;
+    subscribe();
+    return { ...reader, environmentId, async limits(detail, cached) {
+      const config = live ?? cached;
+      const provider = config?.providers?.find(item => item.instanceId === detail?.providerInstanceId);
+      const missing = missingWindows(provider, quotaWindows(config, provider?.instanceId, detail?.model));
+      return { config, local: missing.length && rpc ? await usage(provider.driver, missing) : {} };
+    } };
+  };
+  resolve.close = () => { closed = true; rpc?.close(); };
+  return resolve;
+}
+
+return { sameOriginConnection };
 })();
 modules["src/adapters/order.mjs"] = (() => {
 const { timeMs } = modules["src/adapters/metrics.mjs"];
@@ -625,130 +917,92 @@ async function archiveThread(ref, options) {
 
 return { isRunning, buildCommand, actionClient, archiveThread };
 })();
-modules["src/adapters/connections.mjs"] = (() => {
-const { httpReader, protocolHeader } = modules["src/adapters/snapshots.mjs"];
-const { buildCommand } = modules["src/adapters/native-actions.mjs"];
-
-const scopes = ["orchestration:read", "orchestration:operate"];
-
-function pairOrigin(value) {
-  const url = new URL(value);
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) ||
-      url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("请输入环境的 HTTPS 源地址；本机回环地址也支持 HTTP");
-  }
-  return url.origin;
+modules["src/runtime/controls.js"] = (() => {
+function element(document, tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
 }
 
-function sameOriginConnection(page, fetcher = page.fetch.bind(page)) {
-  let identity;
-  return async (environmentId, signal) => {
-    if (!["https:", "http:"].includes(page.location.protocol)) return null;
-    const reader = httpReader(page.location.origin, fetcher);
-    if (identity === undefined) {
-      const descriptor = await reader.descriptor(signal);
-      if (signal.aborted) return null;
-      identity = descriptor.environmentId ?? null;
-      if (descriptor.orchestrationProtocolVersion !== 2) identity = null;
-    }
-    return identity === environmentId ? { ...reader, environmentId } : null;
-  };
+function control(document, text, label, run) {
+  const button = element(document, "button", "ir-button", text);
+  button.type = "button";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.addEventListener("click", run);
+  return button;
 }
 
-async function pairConnection({ origin: input, environmentId, code, fetcher = fetch, Socket = WebSocket }) {
-  const origin = pairOrigin(input);
-  const descriptor = await httpReader(origin, fetcher, { credentials: "omit" }).descriptor();
-  if (!environmentId || descriptor.environmentId !== environmentId || descriptor.orchestrationProtocolVersion !== 2) {
-    throw new Error("环境标识或协议版本不匹配");
+const sheets = new WeakMap();
+function shadowHost(document, kind) {
+  const host = element(document, "div");
+  host.dataset.irisrailHost = kind;
+  const shadow = host.attachShadow({ mode: "open" });
+  if (!sheets.has(document)) {
+    const sheet = new document.defaultView.CSSStyleSheet();
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: var(--border); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-accent: var(--primary); --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:hover, .ir-icon[aria-pressed=true] { color: var(--foreground); }\n.ir-icon[aria-pressed=true] svg { fill: currentColor; }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 6px; white-space: nowrap; font-size: 12px; line-height: 1; }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n.ir-dot-sep { margin-inline: 2px; opacity: .32; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: 0 10px 36px var(--ir-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(332px, calc(100vw - 16px)); max-height: min(70vh, 560px); padding: 14px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-detail-head { font-size: 15px; }\n.ir-metric-section { padding: 10px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 8px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; }\n.ir-metric-value { margin-top: 5px; font-weight: 600; font-variant-numeric: tabular-nums; }\n.ir-bar { display: flex; height: 5px; overflow: hidden; background: var(--ir-soft); border-radius: 5px; margin: 6px 0; }\n.ir-bar i { display: block; background: var(--primary); }\n.ir-bar [data-tone=cached] { background: color-mix(in srgb, var(--primary) 45%, var(--background)); }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 3px 6px; margin: 8px 0 0; font-size: 11px; }\n.ir-token-grid dt { color: var(--ir-dim); }\n.ir-token-grid dd { text-align: end; margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--border); border-radius: 14px; background: var(--background); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 12px; }\n.ir-settings-head[aria-expanded=false] > svg:last-child, .ir-rail-toggle[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-radius: 9px; }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform .15s; }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-budget { display: grid; justify-items: end; gap: 4px; }\n.ir-setting-row input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-budget input { width: 12ch; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: var(--primary); opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(550px, calc(100vw - 24px)); max-height: min(80dvh, 680px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n:host([data-irisrail-host=rail]) { display: block; flex: 0 0 auto; min-height: 0; max-height: 35%; overflow: auto; }\n.ir-rail { margin: 0 8px 4px; padding-block: 2px; border-bottom: 1px solid var(--border); }\n.ir-rail-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px; }\n.ir-rail-toggle small { color: var(--ir-dim); font-variant-numeric: tabular-nums; }\n.ir-rail-toggle > :last-child { margin-inline-start: auto; color: var(--ir-dim); }\n.ir-stars { margin: 0; padding: 0; list-style: none; }\n.ir-star, .ir-star > :first-child { display: flex; align-items: center; gap: 5px; min-width: 0; }\n.ir-star > :first-child { flex: 1; padding: 4px 6px; text-align: start; }\n.ir-star > .ir-icon { display: none; }\n.ir-star:is(:hover,:focus-within) > .ir-icon { display: inline-grid; }\n.ir-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-time, .ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n.ir-time { margin-inline-start: auto; }\n.ir-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ir-state,var(--muted-foreground)); }\n:host([data-irisrail-host=row]) { display: inline-flex; align-items: center; flex: 0 0 auto; }\n.ir-row-actions { display: none; align-items: center; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions { display: inline-flex; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-elapsed { display: none; }\n.ir-row-actions [aria-label=\"更多会话操作\"] { display: none; }\n.ir-row-menu { padding: 3px; border-radius: 7px; }\n.ir-row-menu:popover-open { display: flex; }\n@container irisrail-row (max-width: 245px) {\n  .ir-row-actions :is([data-action=up],[data-action=down]) { display: none; }\n  .ir-row-actions:has(:is([data-action=up],[data-action=down]):not([hidden])) [aria-label=\"更多会话操作\"] { display: inline-grid; }\n  .ir-row-menu :is([data-action=star],[data-action=archive]) { display: none; }\n}\n@container irisrail-row (max-width: 170px) {\n  .ir-row-actions [data-action] { display: none; }\n  .ir-row-actions [aria-label=\"更多会话操作\"], .ir-row-menu :is([data-action=star],[data-action=archive]) { display: inline-grid; }\n}\n.ir-notice { position: fixed; z-index: 901; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--popover); box-shadow: 0 3px 12px var(--ir-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheets.set(document, sheet);
   }
-  const exchange = await fetcher(`${origin}/oauth/token`, {
-    method: "POST", credentials: "omit", redirect: "error", cache: "no-store",
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-      subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
-      requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-      subject_token: code, scope: scopes.join(" "), client_label: "IrisRail"
-    })
-  });
-  if (!exchange.ok) throw new Error(`配对失败（HTTP ${exchange.status}）`);
-  const grant = await exchange.json();
-  const granted = new Set(grant.scope?.split(/\s+/));
-  if (grant.token_type !== "Bearer" || !grant.access_token || granted.size !== scopes.length || !scopes.every(scope => granted.has(scope))) {
-    throw new Error("配对返回的凭据类型或权限与请求不符");
-  }
-  const headers = { ...protocolHeader, Authorization: `Bearer ${grant.access_token}` };
-  const reader = httpReader(origin, fetcher, { headers, credentials: "omit" });
-
-  async function rpc(tag, payload, signal, onChunk) {
-    const response = await fetcher(`${origin}/api/auth/websocket-ticket`, {
-      method: "POST", headers, credentials: "omit", redirect: "error", cache: "no-store", signal
-    });
-    if (!response.ok) throw new Error(`请求独立连接失败（HTTP ${response.status}）`);
-    const { ticket } = await response.json();
-    if (!ticket) throw new Error("环境未返回连接票据");
-    signal?.throwIfAborted();
-    const address = new URL("/ws", origin);
-    address.protocol = address.protocol === "https:" ? "wss:" : "ws:";
-    address.search = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: ticket });
-    return new Promise((resolve, reject) => {
-      const socket = new Socket(address.href);
-      socket.binaryType = "arraybuffer";
-      const abort = () => finish(signal.reason ?? new Error("连接已取消"));
-      let done = false;
-      const deadline = setTimeout(() => finish(new Error("等待 T3 响应超时，请先核对会话状态")), 15000);
-      function finish(error, value) {
-        if (done) return;
-        done = true;
-        clearTimeout(deadline);
-        signal?.removeEventListener("abort", abort);
-        if (socket.readyState < 2) socket.close();
-        if (error) reject(error);
-        else resolve(value);
-      }
-      signal?.addEventListener("abort", abort, { once: true });
-      socket.onopen = () => socket.send(JSON.stringify({ _tag: "Request", id: 1, tag, payload, headers: [] }));
-      socket.onerror = () => finish(new Error("独立连接失败"));
-      socket.onclose = () => finish(new Error("连接已关闭，请核对会话状态"));
-      socket.onmessage = message => {
-        try {
-          const frame = JSON.parse(typeof message.data === "string" ? message.data : new TextDecoder().decode(message.data));
-          for (const item of Array.isArray(frame) ? frame : [frame]) {
-            if (Number(item.requestId) !== 1) continue;
-            if (item._tag === "Exit") {
-              if (item.exit?._tag !== "Success") finish(new Error("T3 拒绝了请求，请核对权限和当前会话状态"));
-              else finish(null, item.exit.value);
-            }
-            if (item._tag === "Chunk" && onChunk) {
-              clearTimeout(deadline);
-              for (const value of item.values) onChunk(value);
-              if (!done) socket.send(JSON.stringify({ _tag: "Ack", requestId: 1 }));
-            }
-          }
-        } catch { finish(new Error("无法解析 T3 RPC 响应")); }
-      };
-    });
-  }
-  return {
-    ...reader, environmentId, version: descriptor.serverVersion, migration: descriptor.databaseMigration ?? null,
-    config: signal => rpc("server.getConfig", {}, signal),
-    dispatch: command => rpc("orchestration.dispatchCommand", buildCommand(command.type, command.threadId, command.orderKey, command.commandId)),
-    subscribe(sequence, receive, fail, signal, omissions) {
-      const stop = new AbortController();
-      const combined = AbortSignal.any([signal, stop.signal]);
-      void rpc("orchestration.subscribeShell", { afterSequence: sequence, httpSnapshotFallback: true, ...omissions }, combined, receive)
-        .catch(error => { if (!combined.aborted) fail(error); });
-      return () => stop.abort();
-    }
-  };
+  shadow.adoptedStyleSheets = [sheets.get(document)];
+  return { host, shadow };
 }
 
-return { pairOrigin, sameOriginConnection, pairConnection };
+const paths = {
+  archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
+  star: "m12 2.8 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9z",
+  up: "m6 11 6-6 6 6 M12 5v14", down: "m6 13 6 6 6-6 M12 19V5",
+  close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
+  gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
+  more: "M4 12h1 M11.5 12h1 M19 12h1", bolt: "m13 2-9 12h7l-1 8 10-13h-7z",
+  prism: "m3 17 8-14 4 7-4 7z M5 21h10l6-10h-6"
+};
+function svgNode(document, tag, attrs) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+  return node;
+}
+function icon(document, name) {
+  const svg = svgNode(document, "svg", { viewBox: "0 0 24 24", width: 14, height: 14, fill: "none", stroke: "currentColor",
+    "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": true });
+  svg.append(svgNode(document, "path", { d: paths[name] }));
+  if (name === "prism") svg.append(svgNode(document, "path", { d: "m11 17 4-7 6 1-6 10H5", class: "ir-prism-edge" }));
+  return svg;
+}
+function iconButton(document, name, label, run) {
+  const button = control(document, "", label, run);
+  button.classList.add("ir-icon");
+  button.append(icon(document, name));
+  return button;
+}
+
+function loadValue(storage, key, fallback) {
+  try { return JSON.parse(storage.getItem(key)) ?? fallback; } catch { return fallback; }
+}
+
+function boxOf(node) {
+  if (!node?.isConnected) return null;
+  const box = node.getBoundingClientRect();
+  return box.width > 0 && box.height > 0 ? box : null;
+}
+
+const featureLabels = {
+  status: "侧栏状态色", duration: "会话耗时", actions: "行内操作", order: "原生分区排序",
+  rail: "收藏导轨", hud: "底栏仪表", context: "上下文占用", quota: "额度窗口", cache: "缓存命中率", tpm: "输出 TPM"
+};
+
+const statusLabels = {
+  "waiting-approval": "等待审批", "waiting-input": "等待输入", running: "运行中",
+  failed: "失败", "completed-unread": "完成未读", idle: "空闲"
+};
+
+return { element, control, shadowHost, svgNode, icon, iconButton, loadValue, boxOf, featureLabels, statusLabels };
 })();
 modules["src/runtime/rows.js"] = (() => {
-const { realRows } = modules["src/adapters/selectors.js"];
+const { realRows, slots } = modules["src/adapters/selectors.js"];
 const { isRunning } = modules["src/adapters/native-actions.mjs"];
 const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { shadowHost, element, iconButton } = modules["src/runtime/controls.js"];
 
 const approvals = new Set(["command", "file-read", "file-change", "permission", "mcp-elicitation", "dynamic_tool_call"]);
 
@@ -787,7 +1041,7 @@ function setRowAttribute(row, name, value) {
 function decorateRows(sidebar, threads, flags, now = Date.now()) {
   for (const row of realRows(sidebar)) {
     const thread = threads.get(row.dataset.threadItem);
-    setRowAttribute(row, "data-irisrail-status", flags.status && thread && rowStatus(thread));
+    setRowAttribute(row, "data-irisrail-state", flags.status && thread && rowStatus(thread));
     setRowAttribute(row, "data-irisrail-duration", flags.duration && duration(thread, now));
   }
 }
@@ -800,51 +1054,72 @@ function sharedClock(tick, timers = globalThis) {
   };
 }
 
-return { rowStatus, duration, decorateRows, sharedClock };
-})();
-modules["src/runtime/controls.js"] = (() => {
-function element(document, tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
+function rowTools(document, act) {
+  const entries = new Map();
+  function make(row) {
+    const { host, shadow } = shadowHost(document, "row");
+    const elapsed = element(document, "span", "ir-elapsed"), tools = element(document, "div", "ir-row-actions");
+    tools.setAttribute("role", "toolbar"); tools.setAttribute("aria-label", "会话操作");
+    const overflow = element(document, "div", "ir-row-menu"); overflow.popover = "auto"; overflow.setAttribute("role", "group");
+    const more = iconButton(document, "more", "更多会话操作", () => {
+      if (overflow.matches(":popover-open")) { overflow.hidePopover(); return; }
+      overflow.showPopover();
+      const box = more.getBoundingClientRect();
+      overflow.style.left = `${Math.max(4, box.right - overflow.offsetWidth)}px`; overflow.style.top = `${box.bottom + 2}px`;
+      overflow.querySelector("button:not([hidden]):not(:disabled)")?.focus();
+    });
+    more.setAttribute("aria-haspopup", "true");
+    overflow.addEventListener("toggle", () => more.setAttribute("aria-expanded", String(overflow.matches(":popover-open"))));
+    const buttons = new Map();
+    for (const [name, label] of [["archive", "归档会话"], ["star", "收藏到导轨"], ["up", "原生分区上移"], ["down", "原生分区下移"]]) {
+      const makeButton = () => iconButton(document, name, label, () => {
+        if (overflow.matches(":popover-open")) overflow.hidePopover();
+        void act(name, row);
+      });
+      const button = makeButton(), compact = makeButton();
+      button.dataset.action = compact.dataset.action = name;
+      tools.append(button); overflow.append(compact); buttons.set(name, [button, compact]);
+    }
+    for (const type of ["click", "dblclick", "pointerdown", "keydown", "contextmenu"]) host.addEventListener(type, event => event.stopPropagation());
+    tools.append(more);
+    shadow.append(elapsed, tools, overflow);
+    return { host, elapsed, tools, more, buttons };
+  }
+  return {
+    render(sidebar, threads, flags, options, now) {
+      const rows = realRows(sidebar), visible = new Set(rows);
+      for (const [row, entry] of entries) if (!visible.has(row)) { entry.host.remove(); entries.delete(row); }
+      for (const row of rows) {
+        const button = row.querySelector(slots.button);
+        const card = button?.dataset.testid === "sidebar-row-card";
+        const slot = button?.querySelector(card ? '[class~="group/sidebar-status-slot"]' : 'span.ml-auto.shrink-0');
+        const entry = entries.get(row);
+        if (!slot || (!flags.duration && !flags.actions)) { entry?.host.remove(); continue; }
+        const ui = entry ?? make(row);
+        if (!entry) entries.set(row, ui);
+        if (slot.previousElementSibling !== ui.host) slot.before(ui.host);
+        const key = row.dataset.threadItem, thread = threads.get(key);
+        ui.elapsed.textContent = flags.duration ? duration(thread, now) : "";
+        ui.host.dataset.actions = String(!!flags.actions);
+        const settings = options(row, thread);
+        for (const [name, pair] of ui.buttons) for (const item of pair) {
+          item.hidden = name === "star" ? !flags.rail : ["up", "down"].includes(name) ? !settings.order : false;
+          item.disabled = name === "archive" ? !thread || isRunning(thread) || settings.busy :
+            ["up", "down"].includes(name) ? !settings.canMove(name) : false;
+          if (name === "star") item.setAttribute("aria-pressed", String(settings.starred));
+        }
+      }
+    },
+    dispose() { for (const entry of entries.values()) entry.host.remove(); entries.clear(); }
+  };
 }
 
-function control(document, text, label, run) {
-  const button = element(document, "button", "ir-button", text);
-  button.type = "button";
-  button.title = label;
-  button.setAttribute("aria-label", label);
-  button.addEventListener("click", run);
-  return button;
-}
-
-function loadValue(storage, key, fallback) {
-  try { return JSON.parse(storage.getItem(key)) ?? fallback; } catch { return fallback; }
-}
-
-function boxOf(node) {
-  if (!node?.isConnected) return null;
-  const box = node.getBoundingClientRect();
-  return box.width > 0 && box.height > 0 ? box : null;
-}
-
-const featureLabels = {
-  status: "侧栏状态色", duration: "会话耗时", actions: "行内操作", order: "原生分区排序",
-  rail: "收藏导轨", hud: "输入框仪表条", context: "上下文占用", quota: "额度窗口", tpm: "输出 TPM"
-};
-
-const statusLabels = {
-  "waiting-approval": "等待审批", "waiting-input": "等待输入", running: "运行中",
-  failed: "失败", "completed-unread": "完成未读", idle: "空闲"
-};
-
-return { element, control, loadValue, boxOf, featureLabels, statusLabels };
+return { rowStatus, duration, decorateRows, sharedClock, rowTools };
 })();
 modules["src/runtime/rail.js"] = (() => {
 const { splitKey } = modules["src/adapters/selectors.js"];
 const { duration, rowStatus } = modules["src/runtime/rows.js"];
-const { element, control, loadValue, statusLabels } = modules["src/runtime/controls.js"];
+const { element, control, icon, iconButton, shadowHost, loadValue, statusLabels } = modules["src/runtime/controls.js"];
 
 const starredKey = "irisrail.starred.v1";
 
@@ -871,36 +1146,43 @@ function starStore(storage) {
   };
 }
 
-function createRail(document, root, { storage, store, jump, update }) {
+function createRail(document, { storage, store, jump, update }) {
+  const { host, shadow } = shadowHost(document, "rail");
+  host.className = "shrink-0";
   const panel = element(document, "section", "ir-rail");
   panel.setAttribute("aria-label", "收藏导轨");
-  let expanded = loadValue(storage, "irisrail.rail.open.v1", false) === true;
+  let expanded;
   const toggle = control(document, "", "展开或折叠收藏导轨", () => {
     expanded = !expanded;
     storage.setItem("irisrail.rail.open.v1", JSON.stringify(expanded));
     update();
   });
+  const label = element(document, "strong"), count = element(document, "small");
+  toggle.classList.add("ir-rail-toggle");
+  toggle.append(icon(document, "star"), label, count, icon(document, "chevron"));
+  label.textContent = "收藏";
   const list = element(document, "ol", "ir-stars");
   panel.append(toggle, list);
-  root.append(panel);
+  shadow.append(panel);
   let signature, dragged;
   const entries = new Map();
   function reorder(key, to) { store.move(key, to); update(); }
   function render(threads, flags, now) {
-    if (!flags.rail) { panel.hidden = true; return; }
     const stars = store.read();
-    toggle.textContent = `${expanded ? "▾" : "▸"}  ★  收藏  ${stars.length}`;
+    host.hidden = !flags.rail || !stars.length;
+    if (host.hidden) return;
+    expanded = loadValue(storage, "irisrail.rail.open.v1", false) === true;
+    count.textContent = String(stars.length);
     toggle.setAttribute("aria-expanded", String(expanded));
     list.hidden = !expanded;
     const next = JSON.stringify(stars.map(star => star.key));
     if (next !== signature) {
       signature = next;
-      const focus = document.activeElement;
+      const focus = shadow.activeElement;
       const focusKey = focus?.closest?.("[data-star]")?.dataset.star;
       const focusIndex = focusKey ? Array.from(focus.parentElement.children).indexOf(focus) : -1;
       list.replaceChildren();
       entries.clear();
-      if (!stars.length) list.append(element(document, "li", "ir-empty", "在会话行上点 ★ 即可收藏"));
       stars.forEach((star, index) => {
         const item = element(document, "li", "ir-star");
         item.dataset.star = star.key;
@@ -909,11 +1191,11 @@ function createRail(document, root, { storage, store, jump, update }) {
         const dot = element(document, "span", "ir-dot"), title = element(document, "span", "ir-title");
         const elapsed = element(document, "small", "ir-time");
         open.append(dot, title, elapsed);
-        const up = control(document, "↑", "收藏上移", () => reorder(star.key, index - 1));
-        const down = control(document, "↓", "收藏下移", () => reorder(star.key, index + 1));
+        const up = iconButton(document, "up", "收藏上移", () => reorder(star.key, index - 1));
+        const down = iconButton(document, "down", "收藏下移", () => reorder(star.key, index + 1));
         up.disabled = index === 0;
         down.disabled = index === stars.length - 1;
-        const remove = control(document, "×", "移出收藏", () => { store.toggle(star.key, star.title); update(); });
+        const remove = iconButton(document, "close", "移出收藏", () => { store.toggle(star.key, star.title); update(); });
         item.append(open, up, down, remove);
         item.addEventListener("dragstart", event => {
           dragged = star.key;
@@ -945,219 +1227,503 @@ function createRail(document, root, { storage, store, jump, update }) {
   }
   return {
     render,
-    position(box, enabled, page) {
-      panel.hidden = !box || !enabled || box.right <= 0 || box.left >= page.innerWidth;
-      if (panel.hidden) return;
-      panel.style.left = `${Math.max(0, box.left) + 8}px`;
-      panel.style.width = `${Math.max(0, Math.min(box.width, page.innerWidth) - 16)}px`;
-      panel.style.bottom = `${Math.max(0, page.innerHeight - box.bottom) + 6}px`;
-    }
+    mount(sidebar) {
+      const content = sidebar?.querySelector('[data-slot="sidebar-content"]');
+      const viewport = content?.closest('[data-slot="scroll-area-viewport"]') ?? content?.querySelector('[data-slot="scroll-area-viewport"]');
+      const area = viewport?.parentElement;
+      if (!area) { host.remove(); return; }
+      if (area.previousElementSibling !== host) area.before(host);
+    }, dispose: () => host.remove()
   };
 }
 
 return { starredKey, starStore, createRail };
 })();
 modules["src/runtime/composer.js"] = (() => {
-const { element, control, featureLabels } = modules["src/runtime/controls.js"];
+const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { quotaWindows } = modules["src/adapters/metrics.mjs"];
+const { displayWindow, windowKind } = modules["src/adapters/usage.mjs"];
 
-function resetIn(value, now) {
-  const time = Date.parse(value);
-  if (!Number.isFinite(time)) return "";
-  const minutes = Math.max(0, Math.ceil((time - now) / 60000));
-  if (!minutes) return "待刷新";
-  if (minutes >= 1440) return `${Math.floor(minutes / 1440)}天${Math.floor(minutes % 1440 / 60)}时`;
-  return minutes >= 60 ? `${Math.floor(minutes / 60)}时${minutes % 60}分` : `${minutes}分`;
+const pct = value => `${Number(value.toFixed(1))}%`;
+const tokens = value => value.toLocaleString("zh-CN");
+const compact = value => value >= 1e9 ? `${Number((value / 1e9).toFixed(1))}B` : value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
+  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}K` : String(value);
+const windowText = item => item.percent == null ? compact(item.tokens) : pct(item.percent);
+function resetTime(at, now) {
+  const minutes = Math.ceil((Date.parse(at) - now) / 60000);
+  if (!Number.isFinite(minutes)) return "";
+  if (minutes <= 0) return "等待重置";
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
+  return `${days ? `${days}天` : ""}${hours ? `${hours}时` : ""}${minutes % 60}分后重置`;
+}
+function ring(document, value) {
+  const svg = svgNode(document, "svg", { width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": true, class: "ir-ring" });
+  const circle = { cx: 7, cy: 7, r: 5.2, fill: "none", "stroke-width": 2 };
+  svg.append(svgNode(document, "circle", { ...circle, class: "ir-track" }), svgNode(document, "circle", { ...circle,
+    pathLength: 100, "stroke-dasharray": `${Math.max(0, Math.min(100, value))} 100`, transform: "rotate(-90 7 7)",
+    stroke: value >= 90 ? "#ef4444" : value >= 75 ? "#f59e0b" : "#3b82f6" }));
+  return svg;
 }
 
-const tokenText = value => value == null ? "—" : value.toLocaleString("zh-CN");
-const percentText = value => value == null ? "—" : `${Number(value.toFixed(1))}%`;
-const fiveHours = item => item.kind === "session" && (item.windowDurationMins === 300 || /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`));
-
-function countdown(document, value, now) {
-  const remaining = Date.parse(value) - now;
-  if (!Number.isFinite(remaining)) return null;
-  const time = element(document, "time", "ir-reset", resetIn(value, now));
-  time.dateTime = value;
-  time.title = `重置时间 ${value}`;
-  time.setAttribute("aria-label", time.title);
-  const minutes = Math.ceil(remaining / 60000);
-  if (minutes > 0) {
-    time.dataset.countdown = "";
-    time.style.setProperty("--ir-start", String(minutes));
-    time.style.animationDuration = `${minutes * 60}s`;
-    time.style.animationDelay = `${remaining - minutes * 60000}ms`;
-    time.style.animationTimingFunction = `steps(${minutes}, end)`;
+function createComposer(document, actions) {
+  const page = document.defaultView, { host, shadow } = shadowHost(document, "hud");
+  const signal = new AbortController();
+  const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
+  summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
+  const probe = element(document, "div", "ir-hud ir-probe"); probe.setAttribute("aria-hidden", "true"); probe.inert = true;
+  const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
+  panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
+  const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
+  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
+  heading.append(element(document, "strong", "", "用量明细"), gear); panel.append(heading, content);
+  shadow.append(summary, probe, panel);
+  let footer, group, controls, model = {}, parts = [], signature, displayed, timer;
+  const watched = new Set();
+  const resize = new page.ResizeObserver(() => layout());
+  function watch(nodes) {
+    for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
+    for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
   }
-  return time;
-}
-
-function createComposer(document, root, actions) {
-  const bar = element(document, "section", "ir-hud");
-  bar.setAttribute("aria-label", "IrisRail 输入框仪表条");
-  const summary = control(document, "", "打开用量明细", () => expand(panel.hidden));
-  const tube = element(document, "span", "ir-tube"), fill = element(document, "i");
-  tube.append(fill);
-  const context = element(document, "span"), quota = element(document, "span"), rate = element(document, "span");
-  summary.append(tube, context, quota, rate);
-  const gear = control(document, "⚙", "IrisRail 设置", () => expand(panel.hidden));
-  const panel = element(document, "section", "ir-panel");
-  panel.setAttribute("aria-label", "用量明细与设置");
-  panel.hidden = true;
-  function expand(open) {
-    panel.hidden = !open;
-    gear.setAttribute("aria-expanded", String(open));
-    summary.setAttribute("aria-expanded", String(open));
-    if (open) actions.refresh();
+  function positionPanel() {
+    if (!panel.matches(":popover-open")) return;
+    const box = summary.getBoundingClientRect(), area = panel.getBoundingClientRect();
+    panel.style.left = `${Math.max(8, Math.min(page.innerWidth - area.width - 8, box.right - area.width))}px`;
+    const above = box.top - area.height - 6;
+    panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
   }
-  const heading = element(document, "header");
-  heading.append(element(document, "strong", "", "IrisRail"), control(document, "×", "关闭设置", () => expand(false)));
-  const details = element(document, "div", "ir-details");
-  const settings = element(document, "fieldset");
-  settings.append(element(document, "legend", "", "显示与操作"));
-  const checkboxes = new Map();
-  for (const [key, label] of Object.entries(featureLabels)) {
-    const text = element(document, "label");
-    const input = element(document, "input");
-    input.type = "checkbox";
-    input.addEventListener("change", () => actions.set(key, input.checked));
-    text.append(input, document.createTextNode(label));
-    settings.append(text);
-    checkboxes.set(key, input);
+  function open(yes) {
+    if (yes && host.isConnected) {
+      if (!panel.matches(":popover-open")) panel.showPopover();
+      detail(); positionPanel(); actions.refresh(); gear.focus({ preventScroll: true });
+      clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
+    } else {
+      if (panel.matches(":popover-open")) panel.hidePopover();
+      clearInterval(timer);
+    }
+    summary.setAttribute("aria-expanded", String(yes));
   }
-  const pairing = element(document, "details", "ir-pair");
-  pairing.append(element(document, "summary", "", "环境配对"));
-  const form = element(document, "form");
-  const environment = element(document, "output");
-  const origin = element(document, "input"), code = element(document, "input");
-  origin.type = "url"; origin.required = true; origin.placeholder = "https://example.com";
-  code.type = "password"; code.required = true; code.autocomplete = "off";
-  const originLabel = element(document, "label", "", "T3 服务地址"), codeLabel = element(document, "label", "", "IrisRail 专用配对码");
-  originLabel.append(origin);
-  codeLabel.append(code);
-  const submit = element(document, "button", "ir-button", "连接当前环境");
-  submit.type = "submit";
-  const disconnect = control(document, "断开配对", "断开当前环境的 IrisRail 连接", actions.disconnect);
-  form.append(environment, originLabel, codeLabel, submit, disconnect);
-  pairing.append(form);
-  let selectedEnvironment, quotaSignature, connecting = false;
-  form.addEventListener("submit", async event => {
-    event.preventDefault();
-    const secret = code.value;
-    code.value = "";
-    connecting = submit.disabled = true;
-    try { await actions.pair(origin.value, secret, selectedEnvironment); }
-    catch (error) { actions.notify(error.message); }
-    finally { connecting = false; submit.disabled = !selectedEnvironment; }
+  document.addEventListener("pointerdown", event => {
+    if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
+        event.composedPath().some(node => node.dataset?.irisrailHost === "modal")) return;
+    open(false);
+  }, { capture: true, signal: signal.signal });
+  shadow.addEventListener("keydown", event => {
+    if (event.key === "Escape" && panel.matches(":popover-open")) { event.preventDefault(); open(false); summary.focus(); }
   });
-  panel.append(heading, details, settings, pairing);
-  bar.append(summary, gear, panel);
-  root.append(bar);
-  return {
-    render(frame, thread, tpm, flags, now, isPaired) {
-      const detail = frame?.detail, value = detail?.context;
-      const provider = detail?.providerInstanceId ?? thread?.providerInstanceId;
-      const windows = quotaWindows(frame?.config, provider, detail?.model ?? thread?.model);
-      const windowLabel = item => {
-        if (fiveHours(item)) return "5h";
-        return item.kind === "weekly" ? "Weekly" : item.label;
-      };
-      const windowText = item => `${windowLabel(item)} ${percentText(item.usedPercent)}${item.resetsAt ? ` · ${resetIn(item.resetsAt, now)}` : ""}`;
-      const short = [windows.find(fiveHours) ?? windows.find(item => item.kind === "session"), windows.find(item => item.kind === "weekly")].filter(Boolean);
-      const source = frame?.detailSource ?? frame?.shellSource;
-      context.textContent = `上下文 ${percentText(value?.usedPercent)}`;
-      tube.dataset.known = String(value?.usedPercent != null);
-      fill.style.width = `${value?.usedPercent ?? 0}%`;
-      const signature = JSON.stringify(short);
-      if (quotaSignature !== signature) {
-        quotaSignature = signature;
-        quota.replaceChildren();
-        if (!short.length) quota.textContent = "额度 —";
-        short.forEach((item, index) => {
-          quota.append(`${index ? "  /  " : ""}${windowLabel(item)} ${percentText(item.usedPercent)}`);
-          const time = countdown(document, item.resetsAt, now);
-          if (time) quota.append(" · ", time);
-        });
+  function part(key, label, text, value) {
+    const node = element(document, "span", "ir-part"); node.dataset.part = key;
+    node.append(key === "context" ? ring(document, value) : element(document, "span", "ir-label", label), element(document, "b", "", text));
+    return node;
+  }
+  function fill(target, nodes) {
+    target.replaceChildren();
+    nodes.forEach((node, index) => {
+      if (index) target.append(element(document, "span", "ir-dot-sep", "·"));
+      target.append(node.cloneNode(true));
+    });
+  }
+  function detail() {
+    const { frame, context, breakdown, windows = [], five, week, tpm, flags = {} } = model;
+    content.replaceChildren();
+    function section(label, source) {
+      const group = element(document, "section", "ir-metric-section");
+      const title = element(document, "div", "ir-metric-title"); title.append(element(document, "strong", "", label));
+      if (source) title.append(element(document, "small", "ir-source", source));
+      group.append(title); content.append(group); return group;
+    }
+    function bars(group, label, segments) {
+      const track = element(document, "div", "ir-bar");
+      track.setAttribute("role", "img"); track.setAttribute("aria-label", label);
+      for (const [name, width] of segments) {
+        if (!(width > 0)) continue;
+        const fill = element(document, "i"); fill.dataset.tone = name; fill.style.width = `${Math.min(100, width)}%`; track.append(fill);
       }
-      rate.textContent = tpm ? `${tpm.estimated ? "≈" : ""}${Math.round(tpm.value).toLocaleString()} TPM` : "TPM —";
-      tube.hidden = context.hidden = !flags.context;
-      quota.hidden = !flags.quota;
-      rate.hidden = !flags.tpm;
-      summary.hidden = !flags.hud || !(flags.context || flags.quota || flags.tpm);
-      bar.dataset.source = source ?? "unavailable";
-      summary.title = source === "cached" ? "缓存快照，点开查看明细" : "查看用量明细";
-      const lines = [provider ? `Provider  ${provider}` : "尚无当前会话的 Provider",
-        `会话数据  ${source === "cached" ? "缓存（cached）" : source === "live" ? "已同步" : "等待快照"}`];
-      if (flags.context) lines.push(`上下文  ${tokenText(value?.usedTokens)} / ${tokenText(value?.maxTokens)} tokens${value?.compacted ? "（压缩后）" : ""}`,
-        `缓存输入  ${tokenText(value?.cachedInputTokens)} tokens`);
-      if (flags.quota) lines.push(...windows.map(item => `${item.account ? item.account + " · " : ""}${windowText(item)}${item.resetsAt ? `  ${item.resetsAt}` : ""}`));
-      if (flags.tpm && tpm) lines.push(`${tpm.estimated ? "流式估算" : "本轮主 Agent 平均输出"}  ${rate.textContent}`);
-      if (frame?.error) lines.push(frame.error);
-      details.textContent = lines.join("\n");
-      for (const [key, checkbox] of checkboxes) checkbox.checked = flags[key];
-      const environmentId = frame?.ref.environmentId;
-      if (selectedEnvironment !== environmentId) { origin.value = ""; code.value = ""; }
-      selectedEnvironment = environmentId;
-      environment.textContent = environmentId ? `环境 ${environmentId}${isPaired ? "（已配对）" : ""}` : "请先打开目标环境的会话";
-      submit.disabled = connecting || !environmentId;
-      disconnect.hidden = !isPaired;
-    },
-    position(box, fallback, page) {
-      const anchor = box ?? fallback;
-      bar.hidden = !anchor;
-      if (!anchor) return;
-      bar.style.right = `${Math.max(6, page.innerWidth - Math.min(page.innerWidth, anchor.right) + 6)}px`;
-      bar.style.maxWidth = `${Math.max(40, Math.min(anchor.width - 12, page.innerWidth - 16))}px`;
-      if (box && box.top > 42) {
-        bar.style.top = "auto";
-        bar.style.bottom = `${Math.max(0, page.innerHeight - box.top + 3)}px`;
-        panel.dataset.side = "above";
+      group.append(track);
+    }
+    if (context || breakdown) {
+      const group = section("上下文", frame?.detailSource === "cached" ? "缓存快照" : "会话快照");
+      if (context) {
+        group.append(element(document, "div", "ir-metric-value", `${tokens(context.usedTokens)}${context.maxTokens ? ` / ${tokens(context.maxTokens)}` : ""} tokens`));
+        if (context.usedPercent != null) {
+          const cached = Math.min(context.usedTokens, context.cachedInputTokens ?? 0) * 100 / context.maxTokens;
+          bars(group, `上下文已用 ${pct(context.usedPercent)}`, [["input", context.usedPercent - cached], ["cached", cached]]);
+        }
+      }
+      if (breakdown) {
+        const grid = element(document, "dl", "ir-token-grid");
+        for (const [name, value] of [[breakdown.uncached == null ? "总输入" : "未缓存输入", breakdown.uncached ?? breakdown.input],
+          ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
+          if (value != null) grid.append(element(document, "dt", "", name), element(document, "dd", "", tokens(value)));
+        }
+        group.append(grid);
+      }
+    }
+    const mode = flags.quotaMode === "used" ? "已用" : "剩余";
+    function quotaDetail(item, name) {
+      const group = section(name, [item.source, item.account].filter(Boolean).join(" · "));
+      if (item.percent != null) {
+        group.append(element(document, "div", "ir-metric-value", `${mode} ${pct(item.percent)}`));
+        bars(group, `${mode} ${pct(item.percent)}`, [["quota", item.percent]]);
+      }
+      if (item.tokens != null) group.append(element(document, "div", "ir-metric-value",
+        `${tokens(item.tokens)}${item.budget ? ` / ${tokens(item.budget)}` : ""} tokens`));
+      const notes = [resetTime(item.resetsAt, Date.now())];
+      if (item.sample) notes.push(`当前环境 · ${item.sample.driver}`, item.sample.state === "cached" ? "缓存，正在更新" : "",
+        item.sample.readAt ? `读取于 ${new Date(item.sample.readAt).toLocaleString()}` : "");
+      if (notes.some(Boolean)) group.append(element(document, "small", "ir-note", notes.filter(Boolean).join(" · ")));
+    }
+    for (const [name, item] of [["5h", five], ["滚动 7d", week]]) if (item) quotaDetail(item, name);
+    for (const item of windows) {
+      const primary = windowKind(item) === "week" ? week : windowKind(item) === "five" ? five : null;
+      if (primary && primary.id === item.id && primary.sourceId === item.sourceId && primary.accountId === item.accountId) continue;
+      quotaDetail({ ...item, percent: flags.quotaMode === "used" ? item.usedPercent : 100 - item.usedPercent }, item.label);
+    }
+    for (const [key, sample] of Object.entries(frame?.local ?? {})) {
+      const label = { partial: "部分覆盖", missing: "缺少用量记录", failed: "读取失败" }[sample.state];
+      if (label) section(key === "week" ? "滚动 7d" : "5h", label);
+    }
+    if (flags.tpm && tpm) section("输出 TPM", `${tpm.estimated ? "≈" : ""}${Math.round(tpm.value).toLocaleString()}`);
+    if (!content.childElementCount) section("用量", frame?.error ?? "等待数据");
+  }
+  function mount() {
+    const match = [...document.querySelectorAll('[data-chat-composer-footer="true"]')].find(node => boxOf(node) && !node.closest("[inert]"));
+    group = match?.querySelector('[data-chat-composer-actions="right"]');
+    controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
+    footer = match;
+    if (!controls) { open(false); host.remove(); watch([]); return; }
+    if (controls.nextElementSibling !== host) controls.after(host);
+    watch([group, controls, ...[...group.children].filter(node => node !== host && node !== controls), ...controls.children]);
+    layout();
+  }
+  function layout() {
+    if (!host.isConnected || !controls || !group) return;
+    const style = page.getComputedStyle(group), native = page.getComputedStyle(controls);
+    const widths = nodes => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0);
+    const shown = nodes => [...nodes].filter(node => node !== host && node !== controls && boxOf(node) && !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
+    const others = shown(group.children), items = shown(controls.children);
+    const px = value => parseFloat(value) || 0;
+    const reserved = Math.max(44, widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight));
+    const available = group.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - widths(others) -
+      (others.length + 1) * px(style.columnGap) - reserved;
+    const hidden = native.display === "none" || !boxOf(footer) || page.matchMedia("(max-width: 479px)").matches;
+    const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
+    const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
+    const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
+    const condensed = parts.filter(node => node.dataset.part !== "cache"), one = parts.filter(node => node.dataset.part === "context").slice(0, 1);
+    if (!one.length && condensed.length) one.push(condensed[0]);
+    const selected = hidden ? [] : [parts, condensed, one].find(list => list.length && fits(list)) ?? [];
+    const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
+    if (displayed !== key) { displayed = key; fill(summary, selected); }
+    host.dataset.collapsed = String(!selected.length);
+    summary.hidden = !selected.length;
+    if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
+  }
+  function render(frame, thread, tpm, flags) {
+    const context = frame?.detail?.context, provider = frame?.detail?.providerInstanceId ?? thread?.providerInstanceId;
+    const windows = quotaWindows(frame?.config, provider, frame?.detail?.model ?? thread?.model, frame?.custom);
+    const five = displayWindow("five", windows, frame?.local, flags), week = displayWindow("week", windows, frame?.local, flags);
+    const breakdown = frame?.detail?.breakdown ?? week?.sample?.totals ?? five?.sample?.totals;
+    model = { frame, context, windows, five, week, breakdown, tpm, flags };
+    const quota = flags.quota && (week ?? five), cache = flags.cache && breakdown?.cacheRate != null;
+    const percent = flags.context ? context?.usedPercent : null;
+    const next = JSON.stringify([flags.hud, quota?.label, quota && windowText(quota), cache && pct(breakdown.cacheRate), percent, flags.quotaMode]);
+    if (signature !== next) {
+      signature = next; parts = [];
+      if (flags.hud) {
+        if (quota) parts.push(part("quota", quota.label, windowText(quota)));
+        if (cache) parts.push(part("cache", "缓存", pct(breakdown.cacheRate)));
+        if (percent != null) parts.push(part("context", "", pct(percent), percent));
       } else {
-        bar.style.bottom = "auto";
-        bar.style.top = `${Math.max(4, Math.min(page.innerHeight - 36, anchor.bottom + 2))}px`;
-        panel.dataset.side = "below";
+        const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
+        compact.append(icon(document, "gear")); parts.push(compact);
       }
+      fill(probe, parts);
+      summary.setAttribute("aria-label", ["打开用量明细", flags.hud && quota ? `${quota.source} ${quota.label} ${quota.percent == null ? "" : flags.quotaMode === "used" ? "已用" : "剩余"} ${windowText(quota)}` : "",
+        flags.hud && cache ? `缓存 ${pct(breakdown.cacheRate)}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
+    }
+    if (panel.matches(":popover-open")) detail();
+    layout();
+  }
+  return { mount, render, layout, dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
+}
+
+return { createComposer };
+})();
+modules["src/runtime/settings.js"] = (() => {
+const { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } = modules["src/runtime/controls.js"];
+
+const storageKey = "irisrail.settings.v1";
+const basic = Object.fromEntries(Object.keys(featureLabels).map(key => [key, key !== "tpm"]));
+const presets = {
+  "完整增强": { ...basic, powerSave: false },
+  "专注极简": { ...basic, actions: false, order: false, duration: false, cache: false, powerSave: false },
+  "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), rail: true, powerSave: true }
+};
+const defaults = { ...presets["完整增强"], quotaMode: "remaining", fiveBudget: 0, weekBudget: 0 };
+function settingsStore(storage) {
+  const read = () => ({ ...defaults, ...loadValue(storage, storageKey, {}) });
+  let value = read();
+  const listeners = new Set();
+  function publish(next) { value = next; for (const callback of listeners) callback(value); }
+  function set(patch) { const next = { ...read(), ...patch }; storage.setItem(storageKey, JSON.stringify(next)); publish(next); }
+  return { get: () => value, set, reload: () => publish(read()), listen: callback => listeners.add(callback),
+    preset(name) { set({ ...presets[name], preset: name }); },
+    label() {
+      if (value.preset === "自定义") return value.preset;
+      return Object.keys(presets).find(name => Object.entries(presets[name]).every(([key, flag]) => value[key] === flag)) ?? "自定义";
     }
   };
 }
 
-return { createComposer };
+function choiceGroup(document, label, options, choose, role = "radiogroup") {
+  const group = element(document, "div", role === "tablist" ? "ir-tabs" : "ir-pills");
+  group.setAttribute("role", role); group.setAttribute("aria-label", label);
+  const buttons = options.map(([value, text], index) => {
+    const button = control(document, text, text, () => choose(value));
+    button.setAttribute("role", role === "tablist" ? "tab" : "radio");
+    button.addEventListener("keydown", event => {
+      const next = { ArrowLeft: (index + options.length - 1) % options.length, ArrowRight: (index + 1) % options.length,
+        Home: 0, End: options.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault(); event.stopPropagation(); buttons[next].focus(); choose(options[next][0]);
+    });
+    group.append(button);
+    return button;
+  });
+  return { group, buttons, sync(value) {
+    const selected = options.findIndex(([id]) => id === value);
+    buttons.forEach((button, index) => {
+      button.setAttribute(role === "tablist" ? "aria-selected" : "aria-checked", String(index === selected));
+      button.tabIndex = index === (selected < 0 ? 0 : selected) ? 0 : -1;
+    });
+  } };
+}
+const tabs = ["底栏仪表", "侧栏与排序", "额度与预算", "服务与连接"];
+const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
+  disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
+  configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示" };
+
+function settingsCard(document, store, actions, prefix) {
+  const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
+  const head = control(document, "", "展开或折叠 IrisRail 设置", () => { body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden)); });
+  head.className = "ir-settings-head";
+  const summary = element(document, "span", "ir-preset-name");
+  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", "v0.2.0"), summary, icon(document, "chevron"));
+  head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
+  const names = Object.keys(presets);
+  const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
+  preset.group.classList.add("ir-presets");
+  const use = (key, value) => store.set({ [key]: value, preset: "自定义" });
+  const panels = tabs.map((tab, index) => {
+    const panel = element(document, "div", "ir-group");
+    panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
+    return panel;
+  });
+  const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
+  tabBar.buttons.forEach((button, index) => { button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id); });
+  function select(index) { tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; }); }
+  select(0);
+  const syncers = [];
+  function row(index, label, widget) {
+    const line = element(document, "div", "ir-setting-row");
+    line.append(element(document, "span", "ir-setting-label", label), widget); panels[index].append(line);
+  }
+  for (const key of ["hud", "context", "cache", "quota", "tpm", "status", "duration", "rail", "actions", "order"]) {
+    const label = featureLabels[key];
+    const toggle = control(document, "", label, () => use(key, !store.get()[key]));
+    toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
+    toggle.append(element(document, "span")); row(["hud", "context", "cache", "quota", "tpm"].includes(key) ? 0 : 1, label, toggle);
+    syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
+  }
+  const mode = choiceGroup(document, "额度口径", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
+  row(2, "额度口径", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
+  for (const [key, label] of [["fiveBudget", "5h 预算"], ["weekBudget", "周预算"]]) {
+    const box = element(document, "div", "ir-budget"), input = element(document, "input");
+    input.type = "number"; input.min = "1"; input.step = "1"; input.placeholder = "tokens"; input.setAttribute("aria-label", `${label}自定义 tokens`);
+    const choices = [[0, "关闭"], [20000000, "20M"], [100000000, "100M"], [500000000, "500M"], [1000000000, "1B"], ["custom", "自定义"]];
+    let editing = false;
+    const group = choiceGroup(document, label, choices, value => {
+      editing = value === "custom";
+      if (!editing) { use(key, value); return; }
+      input.hidden = false; group.sync("custom"); input.focus();
+    });
+    function commit() {
+      if (!input.value) return;
+      const value = input.valueAsNumber;
+      if (!Number.isSafeInteger(value) || value <= 0) { input.reportValidity(); return; }
+      editing = false; use(key, value);
+    }
+    input.addEventListener("change", commit);
+    input.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); commit(); } });
+    box.append(group.group, input); row(2, label, box);
+    syncers.push(flags => {
+      const custom = editing || !choices.some(([value]) => value === flags[key]);
+      group.sync(custom ? "custom" : flags[key]); input.hidden = !custom;
+      if (!editing) input.value = custom ? String(flags[key]) : "";
+    });
+  }
+  const url = element(document, "input");
+  url.type = "url"; url.placeholder = "https://…"; url.setAttribute("aria-label", "自定义 HTTP 配额源 URL");
+  const form = element(document, "form", "ir-source-form");
+  const save = element(document, "button", "ir-button", "保存"); save.type = "submit";
+  form.append(url, save); row(2, "HTTP 配额源", form);
+  const result = element(document, "output", "ir-feedback"); result.setAttribute("aria-live", "polite");
+  panels[2].append(result);
+  form.addEventListener("submit", async event => {
+    event.preventDefault(); save.disabled = true;
+    try { await actions.source(url.value.trim()); url.value = ""; result.textContent = "已保存"; }
+    catch (error) { result.textContent = error.message; } finally { save.disabled = false; }
+  });
+  const statusNodes = ["后台守护", "T3 主窗口", "环境连接", "配额源"].map(label => {
+    const text = element(document, "span", "ir-service-state"); row(3, label, text); return text;
+  });
+  const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");
+  let pairing = false;
+  const pair = control(document, "一键连接本机 T3 环境", "一键连接本机 T3 环境", async () => {
+    pairing = pair.disabled = true;
+    try { await actions.pair(); message.textContent = "已完成本机配对"; } catch (error) { message.textContent = error.message; }
+    finally { pairing = false; sync(); }
+  });
+  pair.prepend(icon(document, "bolt")); pair.classList.add("ir-connect"); panels[3].append(pair, message);
+  body.append(preset.group, tabBar.group, ...panels); card.append(head, body);
+  function sync() {
+    const flags = store.get(), status = actions.status();
+    summary.textContent = store.label(); preset.sync(store.label());
+    for (const callback of syncers) callback(flags);
+    const states = [status.daemon, status.desktop, status.connection, status.source?.state ?? "disabled"];
+    states.forEach((value, index) => { statusNodes[index].textContent = stateText[value] ?? "等待数据"; statusNodes[index].dataset.state = value; });
+    if (status.source?.origin) statusNodes[3].textContent += ` · ${status.source.origin}`;
+    pair.disabled = pairing || status.daemon !== "ready";
+    save.disabled = status.daemon !== "ready";
+  }
+  sync();
+  return { card, sync };
+}
+
+function createSettings(document, store, actions) {
+  const embed = shadowHost(document, "settings"), overlay = shadowHost(document, "modal");
+  const inline = settingsCard(document, store, actions, "ir-inline");
+  embed.shadow.append(inline.card);
+  const dialog = element(document, "dialog", "ir-modal");
+  dialog.setAttribute("aria-label", "IrisRail 设置");
+  const modal = settingsCard(document, store, actions, "ir-modal");
+  const close = iconButton(document, "close", "关闭设置", () => dialog.close());
+  dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);
+  let trigger;
+  dialog.addEventListener("click", event => {
+    if (event.target !== dialog) return;
+    const box = dialog.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom) dialog.close();
+  });
+  dialog.addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dialog.close(); }
+  });
+  dialog.addEventListener("close", () => { if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
+  function sync() { inline.sync(); modal.sync(); }
+  return { sync, mount(page) {
+    const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
+    const column = /^\/settings\/appearance\/?$/.test(route) && document.querySelector("[data-settings-page-scroll] #appearance-interface")?.parentElement;
+    if (column && column.lastElementChild !== embed.host) column.append(embed.host);
+    else if (!column && embed.host.isConnected) embed.host.remove();
+  }, open(button) { trigger = button; sync(); if (!dialog.open) dialog.showModal(); close.focus(); },
+  dispose() { if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
+}
+
+return { settingsStore, createSettings };
+})();
+modules["src/runtime/desktop-client.js"] = (() => {
+function desktopClient(page, changed) {
+  let key, endpoint, polling, stopped = false;
+  let state = { daemon: "offline", desktop: "waiting", connection: "disconnected" };
+  const abort = new AbortController();
+  async function request(path, body, signal) {
+    if (!key) throw new Error("请先启用 IrisRail 本机守护");
+    const reply = await page.fetch(endpoint + "/v1/" + path, { method: body === undefined ? "GET" : "POST",
+      credentials: "omit", cache: "no-store", redirect: "error", signal: signal ? AbortSignal.any([abort.signal, signal]) : abort.signal,
+      headers: { "x-irisrail-window": key, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    if (!reply.ok) throw new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" : "守护请求未完成，请检查本机连接或配额源");
+    return reply.json();
+  }
+  async function poll() {
+    while (!stopped) {
+      try {
+        const next = await request(state.daemon === "ready" ? `changes?after=${state.revision}` : "status");
+        const update = state.daemon !== next.daemon || state.revision !== next.revision;
+        state = next;
+        if (update) changed();
+      } catch {
+        if (stopped) return;
+        if (state.daemon !== "offline") { state = { ...state, daemon: "offline", connection: "disconnected" }; changed(); }
+        await new Promise(resolve => page.setTimeout(resolve, 1500));
+      }
+    }
+  }
+  const receive = (address, credential) => {
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(address) || typeof credential !== "string") return false;
+    endpoint = address; key = credential;
+    polling ??= poll();
+    return true;
+  };
+  const symbol = Symbol.for("irisrail.desktop.v2");
+  if (page.location.protocol === "t3code:") page[symbol] = receive;
+  return {
+    status: () => state, request,
+    connection(environmentId) {
+      if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
+      return { environmentId, view: (ref, signal) => request("view", ref, signal),
+        dispatch: command => request("command", { environmentId, command }) };
+    },
+    close() { stopped = true; key = null; abort.abort(); if (page[symbol] === receive) delete page[symbol]; }
+  };
+}
+
+return { desktopClient };
 })();
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, realRow, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
 const { routeRef, sameRef, navigateThread, openProjectDraft, projectDraftButton } = modules["src/adapters/navigation.js"];
 const { createSnapshotTracker } = modules["src/adapters/snapshots.mjs"];
-const { pairConnection, sameOriginConnection } = modules["src/adapters/connections.mjs"];
+const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
 const { activeOrderKey, manualSection, planMove } = modules["src/adapters/order.mjs"];
 const { isRunning, actionClient, archiveThread } = modules["src/adapters/native-actions.mjs"];
 const { archiveInPalette, archiveLabel } = modules["src/adapters/native-menu.mjs"];
 const { createTpmMeter } = modules["src/adapters/metrics.mjs"];
-const { decorateRows, sharedClock } = modules["src/runtime/rows.js"];
-const { element, control, boxOf, featureLabels, loadValue } = modules["src/runtime/controls.js"];
+const { decorateRows, rowTools, sharedClock } = modules["src/runtime/rows.js"];
+const { element, control, shadowHost } = modules["src/runtime/controls.js"];
 const { createRail, starStore } = modules["src/runtime/rail.js"];
 const { createComposer } = modules["src/runtime/composer.js"];
+const { createSettings, settingsStore } = modules["src/runtime/settings.js"];
+const { desktopClient } = modules["src/runtime/desktop-client.js"];
 
-const css = "#irisrail-root {\n  --ir-ink: var(--foreground, #243245);\n  --ir-paper: var(--popover, #f8fbfd);\n  --ir-line: color-mix(in srgb, var(--ir-ink) 18%, transparent);\n  --ir-accent: var(--primary, #337796);\n  position: fixed; inset: 0; z-index: 850; pointer-events: none;\n  color: var(--ir-ink); font: 12px/1.45 var(--font-sans, system-ui, sans-serif);\n}\n#irisrail-root *, #irisrail-root *::before, #irisrail-root *::after { box-sizing: border-box; }\n#irisrail-root [hidden] { display: none !important; }\n#irisrail-root :is(.ir-hud, .ir-rail, .ir-capsule, .ir-notice) {\n  position: fixed; pointer-events: auto; background: var(--ir-paper); color: var(--ir-ink);\n  border: 1px solid var(--ir-line); box-shadow: 0 2px 8px #1a34531a;\n}\n#irisrail-root .ir-button {\n  font: inherit; line-height: 1.4; color: inherit; background: transparent; border: 0;\n  padding: 3px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap;\n}\n#irisrail-root .ir-button:hover:not(:disabled) { background: color-mix(in srgb, var(--ir-accent) 13%, transparent); }\n#irisrail-root :is(button, input, summary):focus-visible { outline: 2px solid var(--ir-accent); outline-offset: 1px; }\n#irisrail-root button:disabled { opacity: .38; cursor: default; }\n#irisrail-root .ir-capsule, #irisrail-root .ir-hud { display: flex; align-items: center; padding: 2px; border-radius: 8px; }\n#irisrail-root .ir-capsule { z-index: 2; }\n#irisrail-root .ir-hud { font-variant-numeric: tabular-nums; }\n#irisrail-root .ir-hud > button:first-child { display: flex; align-items: center; gap: 7px; overflow: hidden; }\n#irisrail-root .ir-hud > button:first-child > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n#irisrail-root .ir-hud[data-source=\"cached\"] .ir-tube { border-style: dashed; }\n#irisrail-root .ir-tube { display: inline-flex; width: 34px; height: 9px; flex-shrink: 0; border: 1px solid var(--ir-accent); border-radius: 5px; padding: 1px; }\n#irisrail-root .ir-tube > i { display: block; height: 100%; border-radius: 4px; background: var(--ir-accent); }\n@property --irisrail-minutes { syntax: \"<integer>\"; inherits: true; initial-value: 0; }\n@keyframes irisrail-reset { from { --irisrail-minutes: var(--ir-start); } to { --irisrail-minutes: 0; } }\n@supports (width: round(down, 5px, 2px)) {\n  #irisrail-root .ir-reset[data-countdown] { font-size: 0; animation-name: irisrail-reset; animation-fill-mode: both; }\n  #irisrail-root .ir-reset[data-countdown]::after {\n    counter-reset: ir-hour max(0, round(down, calc(var(--irisrail-minutes) / 60), 1)) ir-minute mod(var(--irisrail-minutes), 60);\n    font-size: 12px; content: counter(ir-hour) \"h \" counter(ir-minute) \"m\";\n  }\n}\n#irisrail-root .ir-panel {\n  position: absolute; right: 0; width: min(320px, calc(100vw - 20px)); max-height: min(52vh, 470px);\n  overflow: auto; padding: 12px; background: var(--ir-paper); border: 1px solid var(--ir-line); border-radius: 9px;\n}\n#irisrail-root .ir-panel[data-side=\"above\"] { bottom: calc(100% + 4px); }\n#irisrail-root .ir-panel[data-side=\"below\"] { top: calc(100% + 4px); }\n#irisrail-root .ir-panel header { display: flex; align-items: center; justify-content: space-between; }\n#irisrail-root .ir-details { white-space: pre-line; margin: 8px 0; overflow-wrap: anywhere; }\n#irisrail-root fieldset { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 0; border: 0; border-top: 1px solid var(--ir-line); padding: 6px 0; }\n#irisrail-root legend { font-weight: 600; padding: 0 6px 0 0; }\n#irisrail-root label { display: flex; gap: 5px; align-items: center; }\n#irisrail-root input[type=\"checkbox\"] { accent-color: var(--ir-accent); }\n#irisrail-root .ir-pair summary { cursor: pointer; }\n#irisrail-root .ir-pair form { display: grid; gap: 6px; margin-top: 6px; }\n#irisrail-root .ir-pair label { display: grid; }\n#irisrail-root .ir-pair input { font: inherit; background: transparent; color: inherit; padding: 4px; border: 1px solid var(--ir-line); border-radius: 4px; }\n#irisrail-root .ir-rail { padding: 3px 5px; border-radius: 7px; }\n#irisrail-root .ir-stars { margin: 2px 0; padding: 0; max-height: 30vh; overflow: auto; list-style: none; }\n#irisrail-root .ir-star { display: flex; gap: 1px; align-items: center; }\n#irisrail-root .ir-star > :first-child { display: flex; gap: 5px; align-items: center; min-width: 0; flex: 1; }\n#irisrail-root .ir-title { overflow: hidden; text-overflow: ellipsis; }\n#irisrail-root .ir-time { margin-left: auto; font-variant-numeric: tabular-nums; }\n#irisrail-root .ir-empty { padding: 8px 5px; opacity: .75; }\n#irisrail-root .ir-notice { bottom: 16px; left: 50%; transform: translateX(-50%); max-width: 90vw; border-radius: 6px; padding: 5px 8px; z-index: 3; }\n:is(li[data-irisrail-status=\"waiting-approval\"], #irisrail-root [data-status=\"waiting-approval\"]) { --ir-state: #c68113; }\n:is(li[data-irisrail-status=\"waiting-input\"], #irisrail-root [data-status=\"waiting-input\"]) { --ir-state: #9a6ace; }\n:is(li[data-irisrail-status=\"running\"], #irisrail-root [data-status=\"running\"]) { --ir-state: #2496ad; }\n:is(li[data-irisrail-status=\"failed\"], #irisrail-root [data-status=\"failed\"]) { --ir-state: #cd575b; }\n:is(li[data-irisrail-status=\"completed-unread\"], #irisrail-root [data-status=\"completed-unread\"]) { --ir-state: #398967; }\n#irisrail-root .ir-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--ir-state, #87939e); }\nli[data-thread-item]:not([inert]):not([inert] *):is([data-irisrail-status], [data-irisrail-duration]) { position: relative; }\nli[data-thread-item]:not([inert]):not([inert] *)[data-irisrail-status]:not([data-irisrail-status=\"idle\"]) {\n  background: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 11%, transparent), transparent 72%);\n}\nli[data-thread-item]:not([inert]):not([inert] *)[data-irisrail-status]:not([data-irisrail-status=\"idle\"])::before {\n  content: \"\"; position: absolute; inset: 18% auto 18% 1px; width: 3px; border-radius: 3px; z-index: 12;\n  background: var(--ir-state); pointer-events: none;\n}\nli[data-thread-item]:not([inert]):not([inert] *)[data-irisrail-duration]::after {\n  content: attr(data-irisrail-duration); position: absolute; bottom: 2px; right: 6px; z-index: 12; pointer-events: none;\n  color: var(--sidebar-foreground, currentColor); background: var(--sidebar, Canvas);\n  border-radius: 3px; padding: 0 3px; font: 10px/1.2 ui-monospace, monospace; font-variant-numeric: tabular-nums;\n}\n";
-const flagsKey = "irisrail.settings.v1";
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) { position: relative; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 8%, transparent), transparent 70%);\n}\nli[data-irisrail-state]:not([inert]):not([inert] *)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli[data-irisrail-state=\"idle\"]::before { opacity: .25; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
+const version = "0.2.0";
 
-function install(page = window) {
+let activeRoot = null;
+
+function install(page = window, desktop) {
   const document = page.document;
   if (page.top !== page || page.opener || !document.body) return false;
-  if (document.getElementById("irisrail-root")) return true;
-  if (!document.querySelector("#root") || !document.querySelector(`${slots.sidebar} ${slots.button},${slots.composer},${slots.header}`)) return false;
+  const existing = document.getElementById("irisrail-root");
+  if (existing && existing === activeRoot && existing.dataset.version === version && (!desktop || existing.dataset.channel === "daemon")) return true;
+  if (!document.querySelector("#root") || !document.querySelector(`${slots.sidebar},${slots.composer},${slots.header},[data-settings-page-scroll]`)) return false;
+  if (existing) { existing.dispatchEvent(new page.Event("irisrail:dispose")); existing.remove(); }
   const storage = page.localStorage;
   const root = element(document, "div");
+  activeRoot = root;
   root.id = "irisrail-root";
-  root.dataset.version = "0.1.0";
-  root.append(element(document, "style", "", css));
+  root.dataset.version = version;
+  root.dataset.channel = desktop ? "daemon" : "web";
+  root.append(element(document, "style", "", rowCss));
   document.body.append(root);
-  const paired = new Map(), frames = new Map(), watches = new Map();
-  const sameOrigin = sameOriginConnection(page), meter = createTpmMeter();
+  const frames = new Map(), watches = new Map();
+  const connection = id => desktop?.connection(id);
+  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpmMeter();
   const store = starStore(storage), busy = new Set();
-  const defaults = Object.fromEntries(Object.keys(featureLabels).map(key => [key, key !== "tpm"]));
-  let flags = { ...defaults, ...loadValue(storage, flagsKey, {}) };
+  const settings = settingsStore(storage);
+  let flags = settings.get();
   let threads = new Map(), hovered, lastHref, previousKey, tpm, lastRefresh = -Infinity;
-  let pendingFrame = 0, motionUntil = 0, queuedRefresh = null, disposed = false, routeRevision = 0;
+  let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences, page.location.protocol === "t3code:");
   const subscriptions = new AbortController();
@@ -1165,10 +1731,11 @@ function install(page = window) {
     render();
     refresh(false);
   }, page);
+  const notices = shadowHost(document, "notices");
   const notice = element(document, "div", "ir-notice");
   notice.setAttribute("role", "status");
   notice.hidden = true;
-  root.append(notice);
+  notices.shadow.append(notice); root.append(notices.host);
   let undoAction = null;
   function notify(message, undo) {
     if (undo) undoAction = undo;
@@ -1184,36 +1751,18 @@ function install(page = window) {
   }
   const sidebar = () => document.querySelector(slots.sidebar);
   const current = () => routeRef(page.location.href);
-  const dispatch = actionClient(id => paired.get(id));
-  const rail = createRail(document, root, {
+  const dispatch = actionClient(connection);
+  const rail = createRail(document, {
     storage, store, update: render,
     jump: key => navigateThread(key, page).catch(error => notify(error.message))
   });
-  const hud = createComposer(document, root, {
-    notify, refresh: () => refresh(true),
-    set(key, value) { flags[key] = value; storage.setItem(flagsKey, JSON.stringify(flags)); render(); },
-    async pair(origin, code, environmentId) {
-      const connection = await pairConnection({ origin, code, environmentId });
-      paired.set(environmentId, connection);
-      notify(`已配对环境 ${environmentId}`);
-      refresh(true);
-    },
-    disconnect() {
-      const ref = current();
-      if (ref) paired.delete(ref.environmentId);
-      refresh(true);
-      notify("本窗口的配对连接已断开");
-    }
+  const center = createSettings(document, settings, {
+    status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
+    pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    source: url => desktop.request("source", { url })
   });
-  const capsule = element(document, "div", "ir-capsule");
-  capsule.setAttribute("role", "toolbar");
-  capsule.setAttribute("aria-label", "会话操作");
-  root.append(capsule);
-  const archive = control(document, "归档", "归档会话", () => act("archive"));
-  const star = control(document, "☆", "收藏到导轨", () => act("star"));
-  const up = control(document, "↑", "原生分区上移", () => act("up"));
-  const down = control(document, "↓", "原生分区下移", () => act("down"));
-  capsule.append(archive, star, up, down);
+  const hud = createComposer(document, { refresh: () => refresh(true), settings: button => center.open(button) });
+  const tools = rowTools(document, act);
 
   function layout() {
     const prefs = preferences(), side = sidebar();
@@ -1250,8 +1799,7 @@ function install(page = window) {
       }
     });
   }
-  async function act(action) {
-    const row = hovered;
+  async function act(action, row) {
     if (!row?.isConnected || row.closest("[inert]")) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
@@ -1275,7 +1823,7 @@ function install(page = window) {
           if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
           return;
         }
-        if (!paired.has(ref.environmentId)) { nativeArchive(row); return; }
+        if (!connection(ref.environmentId)) { nativeArchive(row); return; }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
           confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
@@ -1284,36 +1832,14 @@ function install(page = window) {
         });
       } else {
         const changes = movePlan(row, action === "up" ? -1 : 1);
-        if (changes.some(change => !paired.has(splitKey(change.id).environmentId))) throw new Error("请先配对本次排序涉及的环境");
+        if (changes.some(change => !connection(splitKey(change.id).environmentId))) throw new Error("请先配对本次排序涉及的环境");
         for (const change of changes) await dispatch(splitKey(change.id), change.type, change.orderKey);
       }
     } catch (error) { notify(error.message); }
     finally { busy.delete(key); refresh(true); render(); }
   }
 
-  function position() {
-    const sideBox = boxOf(sidebar());
-    rail.position(sideBox, flags.rail, page);
-    const host = document.querySelector(slots.composer);
-    hud.position(boxOf(host?.querySelector(slots.surface)) ?? boxOf(host), boxOf(document.querySelector(slots.header)), page);
-    const rect = boxOf(hovered);
-    capsule.hidden = !flags.actions || !sideBox || !rect || hovered.closest("[inert]") ||
-      rect.bottom <= sideBox.top || rect.top >= sideBox.bottom || rect.right <= 0;
-    if (!capsule.hidden) {
-      capsule.style.top = `${Math.max(sideBox.top, rect.top + 2)}px`;
-      capsule.style.left = `${Math.max(0, sideBox.left, rect.right - capsule.offsetWidth - 5)}px`;
-    }
-  }
-  function follow() {
-    pendingFrame = 0;
-    if (disposed) return;
-    position();
-    if (page.performance.now() < motionUntil) pendingFrame = page.requestAnimationFrame(follow);
-  }
-  function schedulePosition(motion = false) {
-    if (motion) motionUntil = page.performance.now() + 450;
-    if (!pendingFrame) pendingFrame = page.requestAnimationFrame(follow);
-  }
+  function mount() { rail.mount(sidebar()); hud.mount(); center.mount(page); }
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
@@ -1323,23 +1849,14 @@ function install(page = window) {
     const now = Date.now(), side = sidebar();
     decorateRows(side, threads, flags, now);
     rail.render(threads, flags, now);
-    hud.render(visible, threads.get(key), tpm, flags, now, ref && paired.has(ref.environmentId));
-    if (hovered?.isConnected && !hovered.closest("[inert]")) {
-      const id = hovered.dataset.threadItem, thread = threads.get(id);
-      archive.disabled = !thread || isRunning(thread) || busy.has(id);
-      const hasPair = paired.has(splitKey(id)?.environmentId);
-      archive.title = !hasPair ? "通过 T3 原生菜单归档" : "归档会话";
-      const starred = store.read().some(item => item.key === id);
-      star.textContent = starred ? "★" : "☆";
-      star.setAttribute("aria-pressed", String(starred));
-      star.hidden = !flags.rail;
-      for (const [button, direction] of [[up, -1], [down, 1]]) {
-        button.hidden = !flags.order || !section(hovered, layout());
-        if (!button.hidden) button.disabled = !hasPair || busy.has(id) || !movePlan(hovered, direction).length;
-      }
-    }
-    clock(!document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud || flags.status || flags.actions));
-    position();
+    hud.render(visible, threads.get(key), tpm, flags);
+    const starred = new Set(store.read().map(item => item.key)), prefs = layout();
+    tools.render(side, threads, flags, row => {
+      const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
+      return { starred: starred.has(id), busy: busy.has(id), order: flags.order && section(row, prefs),
+        canMove: direction => row === hovered && paired && !busy.has(id) && movePlan(row, direction === "up" ? -1 : 1).length > 0 };
+    }, now);
+    clock(!flags.powerSave && !document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud));
   }
   function accept(frame) {
     if (disposed) return;
@@ -1371,7 +1888,7 @@ function install(page = window) {
     }
     for (const id of environments) {
       if (!watches.has(id)) watches.set(id, {
-        tracker: createSnapshotTracker({ connectionFor: (env, signal) => paired.get(env) ?? sameOrigin(env, signal), publish: accept })
+        tracker: createSnapshotTracker({ connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
       });
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
@@ -1383,64 +1900,65 @@ function install(page = window) {
     }
   }
   function hostChanged(mutations) {
-    if (mutations.every(mutation => root.contains(mutation.target))) return;
-    visibleSettings(document, observedPreferences);
-    anchors();
-    if (page.location.href !== lastHref) refresh(true);
-    render();
-    schedulePosition(true);
-    if (!queuedRefresh) queuedRefresh = page.setTimeout(() => {
-      queuedRefresh = null; refresh(false);
-    }, Math.max(100, 5000 - (Date.now() - lastRefresh)));
+    if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host]") || (record.type === "childList" &&
+      [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;
+    pendingFrame = page.requestAnimationFrame(() => {
+      pendingFrame = 0;
+      if (disposed) return;
+      visibleSettings(document, observedPreferences); mount(); render();
+      if (page.location.href !== lastHref) refresh(true);
+    });
   }
   const observer = new page.MutationObserver(hostChanged);
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["inert", "data-thread-item", "data-sidebar-row", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["class", "inert", "data-thread-item", "data-sidebar-row", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
-  const resize = new page.ResizeObserver(() => schedulePosition(true));
-  const observed = new Set();
-  function anchors() {
-    const next = new Set([document.body, sidebar(), document.querySelector(slots.composer), hovered].filter(Boolean));
-    for (const node of observed) if (!next.has(node)) { resize.unobserve(node); observed.delete(node); }
-    for (const node of next) if (!observed.has(node)) { observed.add(node); resize.observe(node); }
-  }
   function target(event) {
-    if (capsule.contains(event.target)) return;
     const row = realRow(event.target);
     const next = row && sidebar()?.contains(row) ? row : null;
-    if (hovered !== next) { hovered = next; anchors(); render(); }
+    if (hovered !== next) { hovered = next; render(); }
   }
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "pointerover", target);
   on(document, "focusin", target);
   on(document, "pointerout", event => { if (!event.relatedTarget) { hovered = null; render(); } });
-  on(document, "scroll", () => schedulePosition(), true);
-  for (const type of ["transitionrun", "transitionend", "animationstart", "animationend"]) on(document, type, () => schedulePosition(true), true);
-  on(page, "resize", () => schedulePosition(true));
-  on(page, "storage", () => { flags = { ...defaults, ...loadValue(storage, flagsKey, {}) }; render(); });
-  for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { anchors(); refresh(true); });
-  if (page.navigation) on(page.navigation, "currententrychange", () => refresh(true));
+  on(document, "scroll", hud.layout, true);
+  on(page, "resize", () => { mount(); hud.layout(); });
+  settings.listen(next => { flags = next; center.sync(); render(); if (!flags.powerSave) refresh(false); });
+  on(page, "storage", () => settings.reload());
+  for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
+  if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
-  on(page, "pagehide", event => {
-    if (event.persisted) { clock(false); return; }
-    disposed = true; clock(false); observer.disconnect(); resize.disconnect(); subscriptions.abort();
-    page.cancelAnimationFrame(pendingFrame); page.clearTimeout(queuedRefresh);
+  const poll = page.setInterval(() => { if (!flags.powerSave) refresh(false); }, 15000);
+  function dispose() {
+    if (activeRoot === root) activeRoot = null;
+    disposed = true; clock(false); observer.disconnect(); subscriptions.abort();
+    page.cancelAnimationFrame(pendingFrame); page.clearInterval(poll);
     for (const watch of watches.values()) watch.tracker.stop();
-    paired.clear();
+    desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
-    root.remove();
-  });
+    tools.dispose(); rail.dispose(); hud.dispose(); center.dispose(); root.remove();
+  }
+  on(root, "irisrail:dispose", dispose);
+  on(root, "irisrail:state", () => { center.sync(); if (!flags.powerSave) refresh(true); else render(); });
+  on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  anchors(); render(); refresh(true);
+  mount(); render(); refresh(true);
   return true;
 }
 
 function boot(page = window) {
-  if (page.top !== page || page.opener || install(page)) return;
-  const observer = new page.MutationObserver(() => { if (install(page)) observer.disconnect(); });
-  observer.observe(page.document.documentElement, { childList: true, subtree: true });
+  if (page.top !== page || page.opener) return;
+  const key = Symbol.for("irisrail.boot.v2");
+  if (page[key]) return;
+  page[key] = true;
+  const desktop = page[Symbol.for("irisrail.isolated.v2")] && desktopClient(page, () =>
+    page.document.getElementById("irisrail-root")?.dispatchEvent(new page.Event("irisrail:state")));
+  if (install(page, desktop)) return;
+  const observer = new page.MutationObserver(() => { if (install(page, desktop)) observer.disconnect(); });
+  observer.observe(page.document, { childList: true, subtree: true });
   page.addEventListener("pagehide", () => observer.disconnect(), { once: true });
 }
 

@@ -1,0 +1,114 @@
+import { spawn } from "node:child_process";
+import { access } from "node:fs/promises";
+import { constants } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { temporary } from "./fixtures.mjs";
+
+export async function servePage(t, handler) {
+  const server = createServer(handler);
+  await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+export async function withEdge(t, url, run) {
+  const dir = await temporary(t);
+  const edge = process.env.IRISRAIL_TEST_EDGE ?? "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
+  await access(edge, constants.X_OK).catch(() => { throw new Error("需要 Microsoft Edge 可执行文件，可用 IRISRAIL_TEST_EDGE 指定路径"); });
+  const child = spawn(edge, ["--headless=new", "--remote-debugging-pipe", "--disable-gpu", "--disable-background-networking",
+    "--disable-sync", "--disable-extensions", "--disable-component-update", "--no-first-run", "--no-default-browser-check",
+    "--disable-breakpad", "--use-mock-keychain", `--user-data-dir=${join(dir, "profile")}`, "about:blank"],
+  { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+  const pending = new Map();
+  let sequence = 0, buffer = "", failure;
+  function fail(error) {
+    failure = error;
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+  }
+  const closed = new Promise(resolve => child.once("close", (code, signal) => {
+    fail(new Error(`测试 Edge 已退出 (${signal ?? code})`)); resolve();
+  }));
+  child.once("error", fail);
+  const input = child.stdio[3], output = child.stdio[4];
+  input.on("error", fail);
+  output.setEncoding("utf8");
+  output.on("data", chunk => {
+    const messages = (buffer + chunk).split("\0");
+    buffer = messages.pop();
+    for (const text of messages) {
+      const message = JSON.parse(text), request = pending.get(message.id);
+      if (!request) continue;
+      pending.delete(message.id);
+      if (message.error) request.reject(new Error(message.error.message));
+      else request.resolve(message.result);
+    }
+  });
+  function call(method, params = {}, sessionId) {
+    if (failure) return Promise.reject(failure);
+    const id = ++sequence, request = Promise.withResolvers();
+    pending.set(id, request);
+    input.write(JSON.stringify({ id, method, params, sessionId }) + "\0");
+    return request.promise;
+  }
+  const stop = () => child.kill("SIGTERM");
+  t.signal.addEventListener("abort", stop, { once: true });
+  try {
+    const { targetId } = await call("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true });
+    const send = (method, params) => call(method, params, sessionId);
+    async function evaluate(fn, ...args) {
+      const reply = await send("Runtime.evaluate", {
+        expression: `(${fn})(...${JSON.stringify(args)})`, awaitPromise: true, returnByValue: true
+      });
+      if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+      return reply.result.value;
+    }
+    async function waitFor(label, fn, ...args) {
+      const until = Date.now() + 5000;
+      do {
+        if (await evaluate(fn, ...args)) return;
+        await delay(20);
+      } while (Date.now() < until);
+      throw new Error(`等待 ${label} 超时`);
+    }
+    async function pointer(selector, host, click, offset) {
+      const point = await evaluate((selector, host, offset) => {
+        const scope = host ? document.querySelector(`[data-irisrail-host="${host}"]`)?.shadowRoot : document;
+        const node = scope?.querySelector(selector);
+        node?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const rect = node?.getBoundingClientRect();
+        if (!rect?.width || !rect.height) throw new Error(`目标不可见 ${host ?? "document"} ${selector}`);
+        return { x: rect.left + (offset?.x ?? rect.width / 2), y: rect.top + (offset?.y ?? rect.height / 2) };
+      }, selector, host, offset);
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      if (click) {
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await send("Input.dispatchMouseEvent", { type, button: "left", clickCount: 1, ...point });
+        }
+      }
+    }
+    const resize = width => send("Emulation.setDeviceMetricsOverride", { width, height: 720, deviceScaleFactor: 1, mobile: false });
+    await resize(1000);
+    const navigation = await send("Page.navigate", { url });
+    if (navigation.errorText) throw new Error(navigation.errorText);
+    await waitFor("合成页面加载", url => location.href === url && document.readyState === "complete", url);
+    await run({ evaluate, waitFor, resize, hover: (selector, host) => pointer(selector, host, false),
+      click: (selector, host, offset) => pointer(selector, host, true, offset),
+      async press(key) {
+        const codes = { " ": 32, Enter: 13, Escape: 27, ArrowRight: 39, ArrowLeft: 37, Home: 36, End: 35, Tab: 9 };
+        for (const type of ["rawKeyDown", "keyUp"]) await send("Input.dispatchKeyEvent", {
+          type, key, code: key === " " ? "Space" : key, windowsVirtualKeyCode: codes[key]
+        });
+      } });
+  } finally {
+    t.signal.removeEventListener("abort", stop);
+    stop();
+    await closed;
+  }
+}

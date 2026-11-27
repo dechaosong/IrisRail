@@ -31,7 +31,7 @@ export async function archiveInPalette(page, binding, stillCurrent) {
   const doc = page.document;
   if (doc.querySelector(slots.palette)) return "cancelled";
   const mac = /Mac|iPhone|iPad/.test(page.navigator.platform);
-  doc.activeElement.dispatchEvent(new page.KeyboardEvent("keydown", {
+  doc.body.dispatchEvent(new page.KeyboardEvent("keydown", {
     bubbles: true, cancelable: true, key: binding.key, code: "KeyK",
     metaKey: binding.metaKey || (binding.modKey && mac), ctrlKey: binding.ctrlKey || (binding.modKey && !mac)
   }));

@@ -1,3 +1,0 @@
-[data-chat-header] { border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
-[data-chat-composer-main-surface="true"] { outline: 1px solid color-mix(in srgb, var(--primary) 28%, transparent); }
-[data-slot="sidebar-inner"] [data-sidebar-row][aria-current="page"] { box-shadow: inset 2px 0 0 var(--primary); }

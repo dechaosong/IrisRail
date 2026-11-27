@@ -14,13 +14,13 @@ function rowData(thread) {
   };
 }
 
-function shellData(snapshot) {
+export function shellData(snapshot) {
   if (!Array.isArray(snapshot?.threads) || !Number.isSafeInteger(snapshot.snapshotSequence)) return null;
   return { sequence: snapshot.snapshotSequence, threads: snapshot.threads.filter(row => row?.id).map(rowData),
     projects: (snapshot.projects ?? []).map(({ id, workspaceRoot }) => ({ id, workspaceRoot })) };
 }
 
-function threadData(snapshot, threadId) {
+export function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
   const thread = snapshot.projection.thread;
   return {
@@ -35,11 +35,15 @@ export function configData(config) {
   return {
     paletteBinding: paletteBinding(config?.keybindings),
     providers: (config?.providers ?? []).map(provider => ({
-      instanceId: provider.instanceId, usageLimits: { windows: windows(provider.usageLimits?.windows) }
+      instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
+      usageLimits: { windows: windows(provider.usageLimits?.windows),
+        ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
+        ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
     })),
     usageLimitSources: (config?.usageLimitSources ?? []).map(source => ({
+      id: source.id, label: source.label, checkedAt: source.checkedAt,
       quotaAccounts: (source.quotaAccounts ?? []).map(account => ({
-        providerInstanceId: account.providerInstanceId, label: account.label, windows: windows(account.windows)
+        id: account.id, providerInstanceId: account.providerInstanceId, label: account.label, windows: windows(account.windows)
       }))
     }))
   };
@@ -136,6 +140,18 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
     try {
       const connection = await connectionFor(ref.environmentId, signal);
       if (signal.aborted || !connection || connection.environmentId !== ref.environmentId) return;
+      if (connection.view) {
+        const frame = await connection.view(ref, signal);
+        if (signal.aborted) return;
+        if (frame.shell) { state.shell = frame.shell; state.shellSource = "live"; }
+        if (frame.detail) { state.detail = frame.detail; state.detailSource = "live"; }
+        if (frame.config) state.config = frame.config;
+        state.local = frame.local;
+        state.custom = frame.custom;
+        state.error = frame.error ?? null;
+        emit();
+        return;
+      }
       async function shellTask() {
         const query = new URLSearchParams();
         const origin = cached.origin;
@@ -218,6 +234,10 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
         if (!signal.aborted) { state.config = configData(config); emit(); }
       }));
       await Promise.all(tasks.map(task => task.catch(fail)));
+      if (!signal.aborted && connection.limits) {
+        const limits = await connection.limits(state.detail, state.config);
+        if (!signal.aborted) { Object.assign(state, limits); emit(); }
+      }
     } catch (error) { fail(error); }
   }
   return { select, stop };

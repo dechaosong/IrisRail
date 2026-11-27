@@ -1,37 +1,46 @@
 import { slots, realRows, realRow, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
 import { routeRef, sameRef, navigateThread, openProjectDraft, projectDraftButton } from "../adapters/navigation.js";
 import { createSnapshotTracker } from "../adapters/snapshots.mjs";
-import { pairConnection, sameOriginConnection } from "../adapters/connections.mjs";
+import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, manualSection, planMove } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel } from "../adapters/native-menu.mjs";
 import { createTpmMeter } from "../adapters/metrics.mjs";
-import { decorateRows, sharedClock } from "./rows.js";
-import { element, control, boxOf, featureLabels, loadValue } from "./controls.js";
+import { decorateRows, rowTools, sharedClock } from "./rows.js";
+import { element, control, shadowHost } from "./controls.js";
 import { createRail, starStore } from "./rail.js";
 import { createComposer } from "./composer.js";
+import { createSettings, settingsStore } from "./settings.js";
+import { desktopClient } from "./desktop-client.js";
 
-const css = "__IRISRAIL_CSS__";
-const flagsKey = "irisrail.settings.v1";
+const rowCss = "__IRISRAIL_ROWS_CSS__";
+const version = "0.2.0";
 
-export function install(page = window) {
+let activeRoot = null;
+
+export function install(page = window, desktop) {
   const document = page.document;
   if (page.top !== page || page.opener || !document.body) return false;
-  if (document.getElementById("irisrail-root")) return true;
-  if (!document.querySelector("#root") || !document.querySelector(`${slots.sidebar} ${slots.button},${slots.composer},${slots.header}`)) return false;
+  const existing = document.getElementById("irisrail-root");
+  if (existing && existing === activeRoot && existing.dataset.version === version && (!desktop || existing.dataset.channel === "daemon")) return true;
+  if (!document.querySelector("#root") || !document.querySelector(`${slots.sidebar},${slots.composer},${slots.header},[data-settings-page-scroll]`)) return false;
+  if (existing) { existing.dispatchEvent(new page.Event("irisrail:dispose")); existing.remove(); }
   const storage = page.localStorage;
   const root = element(document, "div");
+  activeRoot = root;
   root.id = "irisrail-root";
-  root.dataset.version = "0.1.0";
-  root.append(element(document, "style", "", css));
+  root.dataset.version = version;
+  root.dataset.channel = desktop ? "daemon" : "web";
+  root.append(element(document, "style", "", rowCss));
   document.body.append(root);
-  const paired = new Map(), frames = new Map(), watches = new Map();
-  const sameOrigin = sameOriginConnection(page), meter = createTpmMeter();
+  const frames = new Map(), watches = new Map();
+  const connection = id => desktop?.connection(id);
+  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpmMeter();
   const store = starStore(storage), busy = new Set();
-  const defaults = Object.fromEntries(Object.keys(featureLabels).map(key => [key, key !== "tpm"]));
-  let flags = { ...defaults, ...loadValue(storage, flagsKey, {}) };
+  const settings = settingsStore(storage);
+  let flags = settings.get();
   let threads = new Map(), hovered, lastHref, previousKey, tpm, lastRefresh = -Infinity;
-  let pendingFrame = 0, motionUntil = 0, queuedRefresh = null, disposed = false, routeRevision = 0;
+  let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences, page.location.protocol === "t3code:");
   const subscriptions = new AbortController();
@@ -39,10 +48,11 @@ export function install(page = window) {
     render();
     refresh(false);
   }, page);
+  const notices = shadowHost(document, "notices");
   const notice = element(document, "div", "ir-notice");
   notice.setAttribute("role", "status");
   notice.hidden = true;
-  root.append(notice);
+  notices.shadow.append(notice); root.append(notices.host);
   let undoAction = null;
   function notify(message, undo) {
     if (undo) undoAction = undo;
@@ -58,36 +68,18 @@ export function install(page = window) {
   }
   const sidebar = () => document.querySelector(slots.sidebar);
   const current = () => routeRef(page.location.href);
-  const dispatch = actionClient(id => paired.get(id));
-  const rail = createRail(document, root, {
+  const dispatch = actionClient(connection);
+  const rail = createRail(document, {
     storage, store, update: render,
     jump: key => navigateThread(key, page).catch(error => notify(error.message))
   });
-  const hud = createComposer(document, root, {
-    notify, refresh: () => refresh(true),
-    set(key, value) { flags[key] = value; storage.setItem(flagsKey, JSON.stringify(flags)); render(); },
-    async pair(origin, code, environmentId) {
-      const connection = await pairConnection({ origin, code, environmentId });
-      paired.set(environmentId, connection);
-      notify(`已配对环境 ${environmentId}`);
-      refresh(true);
-    },
-    disconnect() {
-      const ref = current();
-      if (ref) paired.delete(ref.environmentId);
-      refresh(true);
-      notify("本窗口的配对连接已断开");
-    }
+  const center = createSettings(document, settings, {
+    status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
+    pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    source: url => desktop.request("source", { url })
   });
-  const capsule = element(document, "div", "ir-capsule");
-  capsule.setAttribute("role", "toolbar");
-  capsule.setAttribute("aria-label", "会话操作");
-  root.append(capsule);
-  const archive = control(document, "归档", "归档会话", () => act("archive"));
-  const star = control(document, "☆", "收藏到导轨", () => act("star"));
-  const up = control(document, "↑", "原生分区上移", () => act("up"));
-  const down = control(document, "↓", "原生分区下移", () => act("down"));
-  capsule.append(archive, star, up, down);
+  const hud = createComposer(document, { refresh: () => refresh(true), settings: button => center.open(button) });
+  const tools = rowTools(document, act);
 
   function layout() {
     const prefs = preferences(), side = sidebar();
@@ -124,8 +116,7 @@ export function install(page = window) {
       }
     });
   }
-  async function act(action) {
-    const row = hovered;
+  async function act(action, row) {
     if (!row?.isConnected || row.closest("[inert]")) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
@@ -149,7 +140,7 @@ export function install(page = window) {
           if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
           return;
         }
-        if (!paired.has(ref.environmentId)) { nativeArchive(row); return; }
+        if (!connection(ref.environmentId)) { nativeArchive(row); return; }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
           confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
@@ -158,36 +149,14 @@ export function install(page = window) {
         });
       } else {
         const changes = movePlan(row, action === "up" ? -1 : 1);
-        if (changes.some(change => !paired.has(splitKey(change.id).environmentId))) throw new Error("请先配对本次排序涉及的环境");
+        if (changes.some(change => !connection(splitKey(change.id).environmentId))) throw new Error("请先配对本次排序涉及的环境");
         for (const change of changes) await dispatch(splitKey(change.id), change.type, change.orderKey);
       }
     } catch (error) { notify(error.message); }
     finally { busy.delete(key); refresh(true); render(); }
   }
 
-  function position() {
-    const sideBox = boxOf(sidebar());
-    rail.position(sideBox, flags.rail, page);
-    const host = document.querySelector(slots.composer);
-    hud.position(boxOf(host?.querySelector(slots.surface)) ?? boxOf(host), boxOf(document.querySelector(slots.header)), page);
-    const rect = boxOf(hovered);
-    capsule.hidden = !flags.actions || !sideBox || !rect || hovered.closest("[inert]") ||
-      rect.bottom <= sideBox.top || rect.top >= sideBox.bottom || rect.right <= 0;
-    if (!capsule.hidden) {
-      capsule.style.top = `${Math.max(sideBox.top, rect.top + 2)}px`;
-      capsule.style.left = `${Math.max(0, sideBox.left, rect.right - capsule.offsetWidth - 5)}px`;
-    }
-  }
-  function follow() {
-    pendingFrame = 0;
-    if (disposed) return;
-    position();
-    if (page.performance.now() < motionUntil) pendingFrame = page.requestAnimationFrame(follow);
-  }
-  function schedulePosition(motion = false) {
-    if (motion) motionUntil = page.performance.now() + 450;
-    if (!pendingFrame) pendingFrame = page.requestAnimationFrame(follow);
-  }
+  function mount() { rail.mount(sidebar()); hud.mount(); center.mount(page); }
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
@@ -197,23 +166,14 @@ export function install(page = window) {
     const now = Date.now(), side = sidebar();
     decorateRows(side, threads, flags, now);
     rail.render(threads, flags, now);
-    hud.render(visible, threads.get(key), tpm, flags, now, ref && paired.has(ref.environmentId));
-    if (hovered?.isConnected && !hovered.closest("[inert]")) {
-      const id = hovered.dataset.threadItem, thread = threads.get(id);
-      archive.disabled = !thread || isRunning(thread) || busy.has(id);
-      const hasPair = paired.has(splitKey(id)?.environmentId);
-      archive.title = !hasPair ? "通过 T3 原生菜单归档" : "归档会话";
-      const starred = store.read().some(item => item.key === id);
-      star.textContent = starred ? "★" : "☆";
-      star.setAttribute("aria-pressed", String(starred));
-      star.hidden = !flags.rail;
-      for (const [button, direction] of [[up, -1], [down, 1]]) {
-        button.hidden = !flags.order || !section(hovered, layout());
-        if (!button.hidden) button.disabled = !hasPair || busy.has(id) || !movePlan(hovered, direction).length;
-      }
-    }
-    clock(!document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud || flags.status || flags.actions));
-    position();
+    hud.render(visible, threads.get(key), tpm, flags);
+    const starred = new Set(store.read().map(item => item.key)), prefs = layout();
+    tools.render(side, threads, flags, row => {
+      const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
+      return { starred: starred.has(id), busy: busy.has(id), order: flags.order && section(row, prefs),
+        canMove: direction => row === hovered && paired && !busy.has(id) && movePlan(row, direction === "up" ? -1 : 1).length > 0 };
+    }, now);
+    clock(!flags.powerSave && !document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud));
   }
   function accept(frame) {
     if (disposed) return;
@@ -245,7 +205,7 @@ export function install(page = window) {
     }
     for (const id of environments) {
       if (!watches.has(id)) watches.set(id, {
-        tracker: createSnapshotTracker({ connectionFor: (env, signal) => paired.get(env) ?? sameOrigin(env, signal), publish: accept })
+        tracker: createSnapshotTracker({ connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
       });
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
@@ -257,63 +217,64 @@ export function install(page = window) {
     }
   }
   function hostChanged(mutations) {
-    if (mutations.every(mutation => root.contains(mutation.target))) return;
-    visibleSettings(document, observedPreferences);
-    anchors();
-    if (page.location.href !== lastHref) refresh(true);
-    render();
-    schedulePosition(true);
-    if (!queuedRefresh) queuedRefresh = page.setTimeout(() => {
-      queuedRefresh = null; refresh(false);
-    }, Math.max(100, 5000 - (Date.now() - lastRefresh)));
+    if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host]") || (record.type === "childList" &&
+      [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;
+    pendingFrame = page.requestAnimationFrame(() => {
+      pendingFrame = 0;
+      if (disposed) return;
+      visibleSettings(document, observedPreferences); mount(); render();
+      if (page.location.href !== lastHref) refresh(true);
+    });
   }
   const observer = new page.MutationObserver(hostChanged);
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["inert", "data-thread-item", "data-sidebar-row", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["class", "inert", "data-thread-item", "data-sidebar-row", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
-  const resize = new page.ResizeObserver(() => schedulePosition(true));
-  const observed = new Set();
-  function anchors() {
-    const next = new Set([document.body, sidebar(), document.querySelector(slots.composer), hovered].filter(Boolean));
-    for (const node of observed) if (!next.has(node)) { resize.unobserve(node); observed.delete(node); }
-    for (const node of next) if (!observed.has(node)) { observed.add(node); resize.observe(node); }
-  }
   function target(event) {
-    if (capsule.contains(event.target)) return;
     const row = realRow(event.target);
     const next = row && sidebar()?.contains(row) ? row : null;
-    if (hovered !== next) { hovered = next; anchors(); render(); }
+    if (hovered !== next) { hovered = next; render(); }
   }
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "pointerover", target);
   on(document, "focusin", target);
   on(document, "pointerout", event => { if (!event.relatedTarget) { hovered = null; render(); } });
-  on(document, "scroll", () => schedulePosition(), true);
-  for (const type of ["transitionrun", "transitionend", "animationstart", "animationend"]) on(document, type, () => schedulePosition(true), true);
-  on(page, "resize", () => schedulePosition(true));
-  on(page, "storage", () => { flags = { ...defaults, ...loadValue(storage, flagsKey, {}) }; render(); });
-  for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { anchors(); refresh(true); });
-  if (page.navigation) on(page.navigation, "currententrychange", () => refresh(true));
+  on(document, "scroll", hud.layout, true);
+  on(page, "resize", () => { mount(); hud.layout(); });
+  settings.listen(next => { flags = next; center.sync(); render(); if (!flags.powerSave) refresh(false); });
+  on(page, "storage", () => settings.reload());
+  for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
+  if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
-  on(page, "pagehide", event => {
-    if (event.persisted) { clock(false); return; }
-    disposed = true; clock(false); observer.disconnect(); resize.disconnect(); subscriptions.abort();
-    page.cancelAnimationFrame(pendingFrame); page.clearTimeout(queuedRefresh);
+  const poll = page.setInterval(() => { if (!flags.powerSave) refresh(false); }, 15000);
+  function dispose() {
+    if (activeRoot === root) activeRoot = null;
+    disposed = true; clock(false); observer.disconnect(); subscriptions.abort();
+    page.cancelAnimationFrame(pendingFrame); page.clearInterval(poll);
     for (const watch of watches.values()) watch.tracker.stop();
-    paired.clear();
+    desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
-    root.remove();
-  });
+    tools.dispose(); rail.dispose(); hud.dispose(); center.dispose(); root.remove();
+  }
+  on(root, "irisrail:dispose", dispose);
+  on(root, "irisrail:state", () => { center.sync(); if (!flags.powerSave) refresh(true); else render(); });
+  on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  anchors(); render(); refresh(true);
+  mount(); render(); refresh(true);
   return true;
 }
 
 export function boot(page = window) {
-  if (page.top !== page || page.opener || install(page)) return;
-  const observer = new page.MutationObserver(() => { if (install(page)) observer.disconnect(); });
-  observer.observe(page.document.documentElement, { childList: true, subtree: true });
+  if (page.top !== page || page.opener) return;
+  const key = Symbol.for("irisrail.boot.v2");
+  if (page[key]) return;
+  page[key] = true;
+  const desktop = page[Symbol.for("irisrail.isolated.v2")] && desktopClient(page, () =>
+    page.document.getElementById("irisrail-root")?.dispatchEvent(new page.Event("irisrail:state")));
+  if (install(page, desktop)) return;
+  const observer = new page.MutationObserver(() => { if (install(page, desktop)) observer.disconnect(); });
+  observer.observe(page.document, { childList: true, subtree: true });
   page.addEventListener("pagehide", () => observer.disconnect(), { once: true });
 }

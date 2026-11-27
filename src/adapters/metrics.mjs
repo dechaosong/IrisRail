@@ -1,3 +1,5 @@
+import { tokenBreakdown } from "./usage.mjs";
+
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 export function timeMs(value) {
@@ -44,7 +46,10 @@ export function projectionMetrics(projection) {
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
     streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt
   };
-  return { context, turn };
+  const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
+    item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
+  const breakdown = tokenBreakdown(reports) ?? (!compacted && usage ? tokenBreakdown([usage]) : null);
+  return { context, turn, breakdown };
 }
 
 export function createTpmMeter() {
@@ -78,12 +83,21 @@ export function createTpmMeter() {
   };
 }
 
-export function quotaWindows(config, providerInstanceId, model) {
+export function quotaWindows(config, providerInstanceId, model, custom = []) {
   if (!providerInstanceId) return [];
   const provider = config?.providers?.find(item => item.instanceId === providerInstanceId);
-  const local = (provider?.usageLimits?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
-  const external = (config?.usageLimitSources ?? []).flatMap(source => (source.quotaAccounts ?? [])
+  const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId }));
+  const external = [...(config?.usageLimitSources ?? []), ...custom].flatMap(source => (source.quotaAccounts ?? [])
     .filter(account => account.providerInstanceId === providerInstanceId)
-    .flatMap(account => account.windows.map(item => ({ ...item, account: account.label }))));
-  return [...local, ...external].filter(item => Number.isFinite(item.usedPercent) && item.usedPercent >= 0 && item.usedPercent <= 100);
+    .flatMap(account => account.windows.map(item => ({ ...item, source: source.label ?? "外部额度", sourceId: source.id,
+      account: account.label, accountId: account.id }))));
+  const seen = new Set();
+  return [...local, ...external].filter(item => {
+    if ((!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) ||
+        (item.modelIds?.length && !item.modelIds.includes(model))) return false;
+    const identity = JSON.stringify([item.sourceId, item.accountId, item.id ?? item.label]);
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
 }

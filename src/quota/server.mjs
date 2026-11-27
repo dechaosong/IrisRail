@@ -26,8 +26,8 @@ async function localJson(path) {
   } finally { await handle.close(); }
 }
 
-export async function fetchQuotaJson(url, options = {}) {
-  const response = await fetch(url, { ...options, redirect: "error" });
+export async function fetchQuotaJson(url, options = {}, fetcher = fetch) {
+  const response = await fetcher(url, { ...options, redirect: "error" });
   if (!response.ok) { await response.body?.cancel(); throw new Error(`配额来源 HTTP ${response.status}`); }
   const chunks = [];
   let total = 0;
@@ -61,10 +61,10 @@ export function fileSource(config) {
 
 const digest = value => createHash("sha256").update(value).digest();
 
-export function createQuotaServer({ source = fileSource(), managementKey } = {}) {
+export function createQuotaServer({ source = fileSource(), managementKey, controller } = {}) {
   if (managementKey !== undefined && (typeof managementKey !== "string" || !managementKey.trim())) throw new Error("management key 不能为空");
   const expected = managementKey === undefined ? null : digest(`Bearer ${managementKey}`);
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     function send(status, body, extra = {}) {
       response.writeHead(status, {
         "content-type": "application/json; charset=utf-8", "cache-control": "no-store",
@@ -72,7 +72,12 @@ export function createQuotaServer({ source = fileSource(), managementKey } = {})
       });
       response.end(body);
     }
-    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(request.headers.host ?? "")) return send(403, '{"error":"host"}');
+    if (request.headers.host !== `127.0.0.1:${server.address()?.port}`) return send(403, '{"error":"host"}');
+    if (controller && request.url?.startsWith("/v1/")) {
+      try { await controller(request, response, send); }
+      catch { if (!response.headersSent && !response.destroyed) send(503, '{"error":"operation_unavailable"}'); }
+      return;
+    }
     if (!["/quota.json", "/healthz"].includes(request.url)) return send(404, '{"error":"not_found"}');
     if (request.method !== "GET") return send(405, '{"error":"method"}', { allow: "GET" });
     if (expected && !timingSafeEqual(expected, digest(request.headers.authorization ?? ""))) {
@@ -87,10 +92,11 @@ export function createQuotaServer({ source = fileSource(), managementKey } = {})
       send(503, '{"error":"invalid_or_unavailable_quota_source"}');
     }
   });
+  return server;
 }
 
-export async function listenQuota({ port = 47331, config, managementKey, source = fileSource(config) } = {}) {
-  const server = createQuotaServer({ source, managementKey });
+export async function listenQuota({ port = 47331, config, managementKey, source = fileSource(config), controller } = {}) {
+  const server = createQuotaServer({ source, managementKey, controller });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => { server.removeListener("error", reject); resolve(); });

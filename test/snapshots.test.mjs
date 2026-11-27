@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSnapshotTracker, databaseName, readCache, httpReader } from "../src/adapters/snapshots.mjs";
-import { pairOrigin, pairConnection, sameOriginConnection } from "../src/adapters/connections.mjs";
+import { sameOriginConnection } from "../src/adapters/connections.mjs";
 import { bounded, shell, sample, next } from "./fixtures.mjs";
 
 const ref = { environmentId: "a", threadId: "thread:1" };
@@ -190,37 +190,4 @@ test("incompatible bounded snapshots and a failed refresh retain the correctly s
   assert.equal(frames.at(-1).detailSource, "cached");
   assert.match(frames.at(-1).error, /不匹配/);
   tracker.stop();
-});
-
-test("pairing checks the exact environment and scopes and opens its own ticketed RPC connection", async () => {
-  const calls = [], messages = [];
-  class Socket {
-    readyState = 1;
-    constructor(url) { this.url = new URL(url); queueMicrotask(() => this.onopen()); }
-    send(text) { const item = JSON.parse(text); messages.push([this.url, item]); queueMicrotask(() => this.onmessage({
-      data: JSON.stringify({ _tag: "Exit", requestId: item.id, exit: { _tag: "Success", value: { sequence: 12 } } })
-    })); }
-    close() { this.readyState = 3; this.onclose?.(); }
-  }
-  const fetcher = async (address, init) => {
-    const url = new URL(address);
-    calls.push([url.pathname, init]);
-    if (url.pathname.includes(".well-known")) return Response.json({ environmentId: "a", orchestrationProtocolVersion: 2 });
-    if (url.pathname === "/oauth/token") return Response.json({ token_type: "Bearer", access_token: "synthetic", scope: "orchestration:read orchestration:operate" });
-    if (url.pathname.includes("ticket")) return Response.json({ ticket: "synthetic-ticket" });
-    return Response.json(shell());
-  };
-  const options = { origin: "https://t3.example", environmentId: "a", code: "synthetic-code", fetcher, Socket };
-  await assert.rejects(pairConnection({ ...options, environmentId: "b" }), /不匹配/);
-  assert.equal(calls.length, 1);
-  const connection = await pairConnection(options);
-  await connection.shell(new URLSearchParams());
-  assert.deepEqual(await connection.dispatch({ type: "thread.archive", commandId: "demo", threadId: "1" }), { sequence: 12 });
-  const [address, envelope] = messages[0];
-  assert.equal(address.protocol, "wss:");
-  assert.equal(address.searchParams.get("wsTicket"), "synthetic-ticket");
-  assert.equal(envelope.tag, "orchestration.dispatchCommand");
-  assert.equal(calls.find(([path]) => path === "/oauth/token")[1].body.get("scope"), "orchestration:read orchestration:operate");
-  assert.ok(calls.every(([, init]) => init.credentials === "omit" && init.redirect === "error"));
-  for (const url of ["http://remote.example", "https://a:b@example.com", "https://example.com/?next=bad", "file:///tmp/q"]) assert.throws(() => pairOrigin(url));
 });

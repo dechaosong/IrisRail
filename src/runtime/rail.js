@@ -1,6 +1,6 @@
 import { splitKey } from "../adapters/selectors.js";
 import { duration, rowStatus } from "./rows.js";
-import { element, control, loadValue, statusLabels } from "./controls.js";
+import { element, control, icon, iconButton, shadowHost, loadValue, statusLabels } from "./controls.js";
 
 export const starredKey = "irisrail.starred.v1";
 
@@ -27,36 +27,43 @@ export function starStore(storage) {
   };
 }
 
-export function createRail(document, root, { storage, store, jump, update }) {
+export function createRail(document, { storage, store, jump, update }) {
+  const { host, shadow } = shadowHost(document, "rail");
+  host.className = "shrink-0";
   const panel = element(document, "section", "ir-rail");
   panel.setAttribute("aria-label", "收藏导轨");
-  let expanded = loadValue(storage, "irisrail.rail.open.v1", false) === true;
+  let expanded;
   const toggle = control(document, "", "展开或折叠收藏导轨", () => {
     expanded = !expanded;
     storage.setItem("irisrail.rail.open.v1", JSON.stringify(expanded));
     update();
   });
+  const label = element(document, "strong"), count = element(document, "small");
+  toggle.classList.add("ir-rail-toggle");
+  toggle.append(icon(document, "star"), label, count, icon(document, "chevron"));
+  label.textContent = "收藏";
   const list = element(document, "ol", "ir-stars");
   panel.append(toggle, list);
-  root.append(panel);
+  shadow.append(panel);
   let signature, dragged;
   const entries = new Map();
   function reorder(key, to) { store.move(key, to); update(); }
   function render(threads, flags, now) {
-    if (!flags.rail) { panel.hidden = true; return; }
     const stars = store.read();
-    toggle.textContent = `${expanded ? "▾" : "▸"}  ★  收藏  ${stars.length}`;
+    host.hidden = !flags.rail || !stars.length;
+    if (host.hidden) return;
+    expanded = loadValue(storage, "irisrail.rail.open.v1", false) === true;
+    count.textContent = String(stars.length);
     toggle.setAttribute("aria-expanded", String(expanded));
     list.hidden = !expanded;
     const next = JSON.stringify(stars.map(star => star.key));
     if (next !== signature) {
       signature = next;
-      const focus = document.activeElement;
+      const focus = shadow.activeElement;
       const focusKey = focus?.closest?.("[data-star]")?.dataset.star;
       const focusIndex = focusKey ? Array.from(focus.parentElement.children).indexOf(focus) : -1;
       list.replaceChildren();
       entries.clear();
-      if (!stars.length) list.append(element(document, "li", "ir-empty", "在会话行上点 ★ 即可收藏"));
       stars.forEach((star, index) => {
         const item = element(document, "li", "ir-star");
         item.dataset.star = star.key;
@@ -65,11 +72,11 @@ export function createRail(document, root, { storage, store, jump, update }) {
         const dot = element(document, "span", "ir-dot"), title = element(document, "span", "ir-title");
         const elapsed = element(document, "small", "ir-time");
         open.append(dot, title, elapsed);
-        const up = control(document, "↑", "收藏上移", () => reorder(star.key, index - 1));
-        const down = control(document, "↓", "收藏下移", () => reorder(star.key, index + 1));
+        const up = iconButton(document, "up", "收藏上移", () => reorder(star.key, index - 1));
+        const down = iconButton(document, "down", "收藏下移", () => reorder(star.key, index + 1));
         up.disabled = index === 0;
         down.disabled = index === stars.length - 1;
-        const remove = control(document, "×", "移出收藏", () => { store.toggle(star.key, star.title); update(); });
+        const remove = iconButton(document, "close", "移出收藏", () => { store.toggle(star.key, star.title); update(); });
         item.append(open, up, down, remove);
         item.addEventListener("dragstart", event => {
           dragged = star.key;
@@ -101,12 +108,12 @@ export function createRail(document, root, { storage, store, jump, update }) {
   }
   return {
     render,
-    position(box, enabled, page) {
-      panel.hidden = !box || !enabled || box.right <= 0 || box.left >= page.innerWidth;
-      if (panel.hidden) return;
-      panel.style.left = `${Math.max(0, box.left) + 8}px`;
-      panel.style.width = `${Math.max(0, Math.min(box.width, page.innerWidth) - 16)}px`;
-      panel.style.bottom = `${Math.max(0, page.innerHeight - box.bottom) + 6}px`;
-    }
+    mount(sidebar) {
+      const content = sidebar?.querySelector('[data-slot="sidebar-content"]');
+      const viewport = content?.closest('[data-slot="scroll-area-viewport"]') ?? content?.querySelector('[data-slot="scroll-area-viewport"]');
+      const area = viewport?.parentElement;
+      if (!area) { host.remove(); return; }
+      if (area.previousElementSibling !== host) area.before(host);
+    }, dispose: () => host.remove()
   };
 }

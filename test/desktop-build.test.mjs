@@ -7,8 +7,9 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import vm from "node:vm";
 import { appUrl, mainTarget, portRecord, localSocket } from "../src/desktop/window-policy.mjs";
-import { discovery, inspectWindow } from "../src/desktop/cdp.mjs";
-import { temporary } from "./fixtures.mjs";
+import { discovery, followWindow, inspectWindow } from "../src/desktop/cdp.mjs";
+import { windowCredentials } from "../src/desktop/control.mjs";
+import { next, temporary } from "./fixtures.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const cli = fileURLToPath(new URL("../bin/irisrail.mjs", import.meta.url));
@@ -75,43 +76,108 @@ test("CDP rechecks target identity and location at evaluation time before execut
   assert.equal(await inspectWindow(target, 9222, runtime, Socket), "hud-ready");
 });
 
+test("daemon grants only the isolated main document a window credential and revokes it on navigation", { timeout: 5000 }, async () => {
+  const keys = windowCredentials(), delivered = [], scripts = new Map();
+  const endpoint = "http://127.0.0.1:12345";
+  let peer, documentId = 0, main, isolated, verified, received;
+  function documentAt(href) {
+    documentId++;
+    verified = Promise.withResolvers(); received = Promise.withResolvers();
+    const window = { desktopBridge: {}, opener: null }; window.top = window;
+    const bindings = { window, location: { href }, URL };
+    main = vm.createContext({ ...bindings });
+    isolated = vm.createContext({ ...bindings, record(address, key) {
+      assert.equal(address, endpoint);
+      delivered.push(key); received.resolve(); return true;
+    } });
+  }
+  function navigate(href) {
+    documentAt(href);
+    peer.message({ method: "Page.frameNavigated", params: { frame: { id: "main", url: href } } });
+  }
+  class Socket extends EventTarget {
+    constructor() { super(); peer = this; queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+    message(value) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(value) })); }
+    send(text) {
+      const { id, method, params } = JSON.parse(text);
+      const url = main.location.href;
+      let result = {};
+      switch (method) {
+        case "Target.getTargetInfo": result = { targetInfo: { ...target, targetId: target.id, url } }; verified.resolve(); break;
+        case "Page.getFrameTree": result = { frameTree: { frame: { id: "main", url } } }; break;
+        case "Page.createIsolatedWorld": assert.equal(params.frameId, "main"); result = { executionContextId: documentId }; break;
+        case "Page.addScriptToEvaluateOnNewDocument": scripts.set(String(id), params); result = { identifier: String(id) }; break;
+        case "Page.removeScriptToEvaluateOnNewDocument": scripts.delete(params.identifier); break;
+        case "Runtime.evaluate": {
+          if (params.contextId !== undefined) assert.equal(params.contextId, documentId);
+          result = { result: { value: vm.runInContext(params.expression, params.contextId ? isolated : main) } };
+          break;
+        }
+        case "Page.enable": case "Runtime.enable": break;
+        default: assert.fail(method);
+      }
+      queueMicrotask(() => this.message({ id, result }));
+    }
+    close() { this.dispatchEvent(new Event("close")); }
+  }
+  documentAt(target.url);
+  const runtime = 'globalThis[Symbol.for("irisrail.desktop.v2")] = record;';
+  const follower = await followWindow({ target, port: 9222, keys, endpoint, runtime, navigationBridge: "void 0;", Socket });
+  try {
+    assert.deepEqual([...scripts.values()].map(script => script.worldName), ["IrisRail.v2", undefined]);
+    assert.equal(main[Symbol.for("irisrail.desktop.v2")], undefined);
+    assert.equal(delivered.length, 1);
+    assert.ok(keys.valid(delivered[0]));
+    navigate("https://ordinary.example/");
+    assert.equal(keys.valid(delivered[0]), false);
+    await verified.promise; await next();
+    assert.equal(delivered.length, 1);
+    navigate(target.url);
+    await received.promise;
+    assert.equal(delivered.length, 2);
+    assert.ok(keys.valid(delivered[1]) && !keys.valid(delivered[0]));
+  } finally { await follower.close(); }
+  assert.equal(keys.valid(delivered[1]), false);
+  assert.equal(scripts.size, 0);
+});
+
 test("three bundles contain the identical runtime and valid scoped packaging", async () => {
-  const [runtime, edge, user, manifest, theme, bridge, options] = await Promise.all([
+  const [runtime, edge, user, manifest, bridge, options] = await Promise.all([
     "dist/ui-runtime.js", "dist/edge-mv3/ui-runtime.js", "dist/irisrail.user.js", "dist/edge-mv3/manifest.json",
-    "dist/irisrail.json", "dist/edge-mv3/navigation-bridge.js", "dist/edge-mv3/options.js"
+    "dist/edge-mv3/navigation-bridge.js", "dist/edge-mv3/options.js"
   ].map(path => readFile(join(root, path), "utf8")));
   assert.equal(edge, runtime);
   assert.equal(user.split("// ==/UserScript==\n")[1], runtime);
   for (const script of [runtime, edge, user, bridge, options]) assert.doesNotThrow(() => new vm.Script(script));
   const extension = JSON.parse(manifest);
   assert.equal(extension.manifest_version, 3);
-  assert.equal(extension.version, "0.1.0");
+  assert.equal(extension.version, "0.2.0");
   assert.deepEqual(extension.content_scripts.map(item => item.world), ["MAIN", "ISOLATED"]);
   assert.ok(extension.content_scripts.every(item => !item.all_frames && !item.matches.includes("<all_urls>")));
   for (const item of extension.content_scripts) for (const file of item.js) assert.ok((await stat(join(root, "dist/edge-mv3", file))).isFile());
   assert.ok((await stat(join(root, "dist/edge-mv3", extension.options_page))).isFile());
-  const palette = JSON.parse(theme);
-  assert.equal(palette.name, "IrisRail");
-  assert.ok(palette.css.length > 0 && palette.css.length < 100000);
+  await assert.rejects(stat(join(root, "dist/irisrail.json")), { code: "ENOENT" });
   assert.doesNotMatch(bridge, /WebSocket|Authorization|fetch\(|eval\(/);
-  assert.doesNotMatch(runtime, /WebSocket\.prototype|document\.cookie|\.desktopBridge|__IRISRAIL_CSS__/);
+  assert.doesNotMatch(runtime, /WebSocket\.prototype|document\.cookie|\.desktopBridge|__IRISRAIL_\w+__|\/oauth\/token/);
 });
 
-test("CLI guide, atomic theme install/remove and opt-in plist destination use only the fixture directory", async t => {
+test("CLI version, commands and daemon plist use only the fixture directory", async t => {
   const dir = await temporary(t);
   const invoke = (...args) => run(process.execPath, [cli, ...args]);
-  assert.match((await invoke("pair-guide")).stdout, /t3 pair --scope orchestration:read --scope orchestration:operate --label "IrisRail"/);
-  assert.match((await invoke("theme", "print", "--dir", dir)).stdout, /t3 theme set irisrail/);
-  await invoke("theme", "install", "--dir", dir);
-  await assert.rejects(invoke("theme", "install", "--dir", dir), /目标已存在/);
-  assert.equal(JSON.parse(await readFile(join(dir, "irisrail.json"))).name, "IrisRail");
-  await invoke("theme", "uninstall", "--dir", dir);
-  await assert.rejects(stat(join(dir, "irisrail.json")), { code: "ENOENT" });
+  const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  assert.equal((await invoke("--version")).stdout.trim(), version);
+  const help = (await invoke("--help")).stdout;
+  assert.equal((await invoke("-h")).stdout, help);
+  for (const name of ["enable", "disable", "status", "daemon", "render-plist", "launch", "attach", "quota-server", "--version"]) assert.ok(help.includes(name), name);
   const file = join(dir, "Agent.plist");
   const plist = (await invoke("daemon", "render-plist")).stdout;
-  assert.match(plist, /<string>attach<\/string>/);
+  assert.match(plist, /<string>daemon<\/string>/);
+  assert.match(plist, /<key>KeepAlive<\/key><true\/>/);
   assert.doesNotMatch(plist, /\{\{|killall|launchctl/);
   await invoke("daemon", "render-plist", "--output", file);
   assert.equal(await readFile(file, "utf8"), plist);
+  await assert.rejects(invoke("daemon", "render-plist", "--output", file), /EEXIST/);
+  await assert.rejects(invoke("daemon", "--port", "65536"), /无效端口/);
+  await assert.rejects(invoke("quota-server", "--port", "-1"));
   await assert.rejects(invoke("not-a-command"));
 });

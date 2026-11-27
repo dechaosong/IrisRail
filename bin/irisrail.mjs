@@ -1,146 +1,87 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
-import { promisify, parseArgs } from "node:util";
-import { access, readFile, writeFile, mkdir, unlink, link } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { appPath, discovery, inspectWindow } from "../src/desktop/cdp.mjs";
+import { readFile, writeFile } from "node:fs/promises";
+import { parseArgs } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import metadata from "../package.json" with { type: "json" };
+import { startDaemon, localRequest } from "../src/desktop/daemon.mjs";
+import { stateDir, launchAgent, renderPlist, processIdentity, launch } from "../src/desktop/macos.mjs";
+import { discovery, inspectWindow } from "../src/desktop/cdp.mjs";
 import { listenQuota } from "../src/quota/server.mjs";
 
-const execute = promisify(execFile);
-const root = fileURLToPath(new URL("../", import.meta.url));
-const usage = `IrisRail 0.1.0
-  irisrail status [--port 47331]
-  irisrail launch
-  irisrail attach
-  irisrail quota-server [--port 47331] [--config FILE] [--management-key KEY]
-  irisrail theme install|uninstall|print [--dir DIR]
-  irisrail pair-guide
-  irisrail daemon render-plist [--output FILE]`;
-
-const guide = `在目标环境运行
-t3 pair --scope orchestration:read --scope orchestration:operate --label "IrisRail"
-在该环境任一会话打开 IrisRail 设置 → 环境配对。填写 T3 服务源地址与本次生成的配对码。
-如果拿到 /pair#token=… 链接，请使用其服务源地址和解码后的 token 值。
-配对只在当前窗口内存中有效。可在 T3 的 Settings → Access 撤销该客户端。`;
-
-function options(args, names) {
-  return parseArgs({ args, options: Object.fromEntries(names.map(key => [key, { type: "string" }])) }).values;
-}
-
-function portNumber(value) {
-  if (value === undefined) return 47331;
-  if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error("端口需为 0–65535 的整数");
+const help = `IrisRail ${metadata.version}
+  irisrail enable                         启用 macOS 登录项并连接本机 T3
+  irisrail disable                        停止并移除登录项
+  irisrail status                         查看守护与本机 T3 状态
+  irisrail daemon [--port PORT]           前台运行守护，默认端口 47331
+  irisrail daemon render-plist [--output FILE]  打印登录项配置或写入新文件
+  irisrail launch                         用调试端口启动已退出的 T3
+  irisrail attach                         向已开启调试的桌面主窗口加载当前文档界面
+  irisrail quota-server [--port PORT] [--config FILE] [--management-key KEY]
+                                          独立提供 HTTP 配额，默认端口 47331
+  irisrail --version                      查看版本
+  irisrail --help | -h                    查看命令`;
+const [command, ...args] = process.argv.slice(2);
+const flags = (args, names) => parseArgs({ args, options: Object.fromEntries(names.map(name => [name, { type: "string" }])) }).values;
+const print = value => console.log(JSON.stringify(value, null, 2));
+function portOf(value = "47331") {
+  if (!/^\d+$/.test(value) || Number(value) > 65535) throw new Error("无效端口");
   return Number(value);
 }
-
-async function installed() {
-  try { await access(appPath); return true; } catch { return false; }
+function onExit(close) {
+  for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => void close());
 }
-
-async function running() {
-  if (process.platform !== "darwin") return false;
-  try {
-    await execute("/usr/bin/pgrep", ["-f", "^/Applications/T3 Code \\(Beta\\)\\.app/Contents/MacOS/T3 Code \\(Beta\\)( |$)"]);
-    return true;
-  } catch (error) { if (error.code === 1) return false; throw error; }
-}
-
-async function probeQuota(port) {
-  try {
-    const reply = await fetch(`http://127.0.0.1:${port}/healthz`, { redirect: "error", signal: AbortSignal.timeout(1200) });
-    if (reply.status === 401 && reply.headers.get("x-irisrail-quota") === "1") return "protected";
-    return reply.ok && (await reply.json()).service === "irisrail" ? "ready" : "unknown-service";
-  } catch { return "offline"; }
-}
-
-async function desktop(attach) {
-  const found = await discovery();
-  const runtime = attach ? await readFile(join(root, "dist/ui-runtime.js"), "utf8") : undefined;
-  const results = await Promise.allSettled(found.targets.map(target => inspectWindow(target, found.port, runtime)));
-  const stages = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
-  const stage = ["hud-ready", "window-found", "detected"].find(value => stages.includes(value)) ?? "detected";
-  return { cdp: true, port: found.port, stage, windows: stages.filter(value => value !== "detected").length, failedWindows: results.length - stages.length };
-}
-
-async function main([command, ...args]) {
+async function main() {
   switch (command) {
-    case "status": {
-      const flags = options(args, ["port"]);
-      const [appInstalled, appRunning, quota, probe] = await Promise.all([
-        installed(), running(), probeQuota(portNumber(flags.port)),
-        desktop(false).catch(() => ({ cdp: false, stage: "detected", windows: 0 }))
-      ]);
-      console.log(JSON.stringify({ app: appPath, installed: appInstalled, running: appRunning, ...probe,
-        stage: appInstalled || appRunning || probe.cdp ? probe.stage : "missing", quota }, null, 2));
-      break;
-    }
-    case "launch": {
-      options(args, []);
-      if (process.platform !== "darwin" || !await installed()) throw new Error(`未找到 macOS 应用 ${appPath}`);
-      if (await running()) {
-        try { await discovery(); console.log("T3 已开启调试端口，运行 irisrail attach。"); }
-        catch { throw new Error("T3 已运行，未发现可用调试端口。保存工作后自行按 ⌘Q 正常退出，再运行 irisrail launch。"); }
-      } else {
-        await execute("/usr/bin/open", ["-a", appPath, "--args", "--remote-debugging-port=0"]);
-        console.log("已请求启动 T3。主窗口就绪后运行 irisrail attach。");
+    case "enable": {
+      flags(args, []);
+      await launchAgent("enable");
+      for (let attempt = 0; ; attempt++) {
+        try { await localRequest(stateDir, "status"); break; }
+        catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes(error.code) || attempt >= 49) throw new Error("守护未就绪，请检查 47331 端口占用和登录项状态"); }
+        await delay(200);
       }
+      print(await localRequest(stateDir, "pair"));
       break;
     }
-    case "attach": {
-      options(args, []);
-      const result = await desktop(true).catch(error => {
-        if (error.code === "ENOENT") throw new Error("未找到调试端口或构建产物，请先构建并运行 irisrail launch");
-        throw error;
-      });
-      if (result.stage !== "hud-ready") throw new Error("尚未找到已就绪的 T3 主窗口，请打开侧栏或会话后重试");
-      console.log(`hud-ready · ${result.windows} 个主窗口${result.failedWindows ? `，${result.failedWindows} 个窗口未能检查` : ""}`);
+    case "disable": flags(args, []); await launchAgent("disable"); console.log("已停用 IrisRail 登录项"); break;
+    case "status": {
+      flags(args, []);
+      try { print(await localRequest(stateDir, "status")); }
+      catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes(error.code)) throw error; print({ daemon: "offline", running: !!await processIdentity() }); }
       break;
+    }
+    case "daemon": {
+      if (args[0] === "render-plist") {
+        const { output } = flags(args.slice(1), ["output"]), plist = await renderPlist();
+        if (output) await writeFile(output, plist, { flag: "wx" }); else process.stdout.write(plist);
+        break;
+      }
+      const options = flags(args, ["port"]);
+      const daemon = await startDaemon({ port: portOf(options.port), managementKey: process.env.IRISRAIL_MANAGEMENT_KEY });
+      onExit(daemon.close); break;
+    }
+    case "launch":
+      flags(args, []);
+      if (await processIdentity()) throw new Error("T3 已运行，请在 IrisRail 启用提示中选择重新打开");
+      await launch(); break;
+    case "attach": {
+      flags(args, []);
+      const { port, targets } = await discovery();
+      const runtime = await readFile(new URL("../dist/ui-runtime.js", import.meta.url), "utf8");
+      const stages = await Promise.all(targets.map(target => inspectWindow(target, port, runtime)));
+      if (!stages.includes("hud-ready")) throw new Error("当前没有就绪的 T3 主窗口");
+      console.log("hud-ready"); break;
     }
     case "quota-server": {
-      const flags = options(args, ["port", "config", "management-key"]);
-      const server = await listenQuota({ port: portNumber(flags.port), config: flags.config,
-        managementKey: flags["management-key"] ?? process.env.IRISRAIL_MANAGEMENT_KEY });
+      const options = flags(args, ["port", "config", "management-key"]);
+      const server = await listenQuota({ port: portOf(options.port), config: options.config,
+        managementKey: options["management-key"] ?? process.env.IRISRAIL_MANAGEMENT_KEY });
       console.log(`http://127.0.0.1:${server.address().port}/quota.json`);
-      for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => server.close());
-      break;
+      onExit(() => server.close()); break;
     }
-    case "theme": {
-      const [action, ...rest] = args;
-      const flags = options(rest, ["dir"]);
-      const dir = resolve(flags.dir ?? join(homedir(), ".t3/userdata/themes"));
-      const path = join(dir, "irisrail.json");
-      if (action === "print") { console.log(`主题文件 ${path}\n启用：t3 theme set irisrail\n切回：t3 theme set t3-chat`); break; }
-      if (action === "uninstall") { await unlink(path); console.log(`已移除 ${path}`); break; }
-      if (action !== "install") throw new Error(usage);
-      const data = await readFile(join(root, "dist/irisrail.json"));
-      await mkdir(dir, { recursive: true });
-      const temporary = join(dir, `.irisrail-${randomUUID()}.tmp`);
-      await writeFile(temporary, data, { flag: "wx" });
-      try { await link(temporary, path); }
-      catch (error) { if (error.code === "EEXIST") throw new Error(`目标已存在，请先检查 ${path}`); throw error; }
-      finally { await unlink(temporary); }
-      console.log(`已安装 ${path}\nt3 theme set irisrail`);
-      break;
-    }
-    case "pair-guide": options(args, []); console.log(guide); break;
-    case "daemon": {
-      const [action, ...rest] = args;
-      if (action !== "render-plist") throw new Error(usage);
-      const { output } = options(rest, ["output"]);
-      const xml = text => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-      const template = await readFile(join(root, "packaging/macos/LaunchAgent.plist.in"), "utf8");
-      const plist = template.replace("{{NODE}}", () => xml(process.execPath)).replace("{{CLI}}", () => xml(fileURLToPath(import.meta.url)));
-      if (output) await writeFile(output, plist, { flag: "wx" });
-      else process.stdout.write(plist);
-      break;
-    }
-    case "--version": console.log("0.1.0"); break;
-    case undefined: case "-h": case "--help": console.log(usage); break;
-    default: throw new Error(usage);
+    case "--version": console.log(metadata.version); break;
+    case "--help": case "-h": case undefined: console.log(help); break;
+    default: throw new Error(help);
   }
 }
-
-main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
+main().catch(error => { console.error(error.code === "EADDRINUSE" ? "IrisRail 端口或本机控制地址已被占用" : error.message); process.exitCode = 1; });

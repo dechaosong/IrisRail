@@ -35,7 +35,7 @@ test("FLIP clones and their descendants are excluded; real rows receive only ide
   const threads = new Map([[key, sample()]]);
   decorateRows(sidebar, threads, { status: true, duration: true });
   decorateRows(sidebar, threads, { status: true, duration: true });
-  assert.deepEqual(changes, ["data-irisrail-status", "data-irisrail-duration"]);
+  assert.deepEqual(changes, ["data-irisrail-state", "data-irisrail-duration"]);
   assert.equal(attributes.get("data-irisrail-duration"), "2m 00s");
   decorateRows(sidebar, threads, {});
   assert.equal(attributes.size, 0);

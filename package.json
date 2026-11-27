@@ -1,6 +1,6 @@
 {
   "name": "irisrail",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "T3 Code 的会话侧栏、收藏导轨与输入框仪表条",
   "type": "module",
   "bin": { "irisrail": "./bin/irisrail.mjs" },

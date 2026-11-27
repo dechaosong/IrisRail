@@ -1,0 +1,12 @@
+li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }
+[inert] [data-irisrail-host="row"] { display: none; }
+li[data-irisrail-state]:not([inert], [inert] *) { position: relative; }
+li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row],
+li[data-irisrail-state]:not([inert], [inert] *) [data-testid="sidebar-row-card"] {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 8%, transparent), transparent 70%);
+}
+li[data-irisrail-state]:not([inert]):not([inert] *)::before {
+  content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;
+  width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;
+}
+li[data-irisrail-state="idle"]::before { opacity: .25; }
