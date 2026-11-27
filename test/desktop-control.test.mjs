@@ -6,7 +6,7 @@ import { EventEmitter } from "node:events";
 import { controlApi, revisions, windowCredentials, windowHeader } from "../src/desktop/control.mjs";
 import { listenQuota } from "../src/quota/server.mjs";
 
-test("all four desktop POST routes reject invalid Host, Origin and window credentials before any operation", async t => {
+test("all five desktop POST routes reject invalid Host, Origin and window credentials before any operation", async t => {
   let time = 0;
   const keys = windowCredentials({ now: () => time, ttl: 10 });
   const expired = keys.issue("old");
@@ -18,7 +18,8 @@ test("all four desktop POST routes reject invalid Host, Origin and window creden
   const calls = [];
   const controller = controlApi({ keys, revision: revisions(), status: () => ({ daemon: "ready" }),
     session: { pair: () => { calls.push("pair"); return "a"; }, view: () => { calls.push("view"); return {}; },
-      command: () => { calls.push("command"); return { ok: true }; } },
+      command: () => { calls.push("command"); return { ok: true }; },
+      refreshQuota: () => { calls.push("refresh-quota"); return {}; } },
     sources: { forWindow: () => [], set: () => { calls.push("source"); } } });
   const server = await listenQuota({ port: 0, controller });
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -42,7 +43,7 @@ test("all four desktop POST routes reject invalid Host, Origin and window creden
     [{ [windowHeader]: "unrecognized" }, 401, "window"], [{ [windowHeader]: closed }, 401, "window"],
     [{ [windowHeader]: rotated }, 401, "window"], [{ [windowHeader]: expired }, 401, "window"]
   ];
-  const routes = ["pair", "view", "command", "source"];
+  const routes = ["pair", "view", "command", "source", "refresh-quota"];
   for (const route of routes) {
     for (const [patch, status, error] of invalid) {
       const headers = Object.fromEntries(Object.entries({ ...valid, ...patch }).filter(([, value]) => value !== undefined));

@@ -28,16 +28,16 @@ export function realRow(target) {
   return target?.closest?.("[inert]") ? null : target?.closest?.(slots.row) ?? null;
 }
 
-export function nativeSettings(storage, observed = {}, desktop = false) {
+export function nativeSettings(storage, observed = {}) {
   try {
     const settings = JSON.parse(storage.getItem("t3code:client-settings:v1")) ?? {};
     return {
-      confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? desktop,
+      confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };
   } catch {
-    return { confirmArchive: true, working: true, boring: false };
+    return { confirmArchive: observed.confirmArchive ?? false, working: observed.working ?? true, boring: observed.boring ?? false };
   }
 }
 

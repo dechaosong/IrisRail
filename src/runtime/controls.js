@@ -35,6 +35,7 @@ const paths = {
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
   more: "M4 12h1 M11.5 12h1 M19 12h1", bolt: "m13 2-9 12h7l-1 8 10-13h-7z",
+  refresh: "M20 7v5h-5 M19.4 10a7.5 7.5 0 1 0-.8 6",
   prism: "m3 17 8-14 4 7-4 7z M5 21h10l6-10h-6"
 };
 export function svgNode(document, tag, attrs) {
@@ -67,8 +68,9 @@ export function boxOf(node) {
 }
 
 export const featureLabels = {
-  status: "侧栏状态色", duration: "会话耗时", actions: "行内操作", order: "原生分区排序",
-  rail: "收藏导轨", hud: "底栏仪表", context: "上下文占用", quota: "额度窗口", cache: "缓存命中率", tpm: "输出 TPM"
+  hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
+  status: "会话状态色条", duration: "显示会话耗时", actions: "悬停快捷归档与收藏", order: "允许上下调整顺序",
+  rail: "显示顶部收藏栏", hideLocalMachine: "隐藏本机设备名"
 };
 
 export const statusLabels = {

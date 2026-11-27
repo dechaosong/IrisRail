@@ -47,7 +47,7 @@ export function revisions() {
 
 export function controlApi({ keys, revision, status, session, sources }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"]]);
+    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -94,6 +94,9 @@ export function controlApi({ keys, revision, status, session, sources }) {
         break;
       case "/v1/command":
         result = await session.command(body);
+        break;
+      case "/v1/refresh-quota":
+        result = await session.refreshQuota(body);
         break;
       case "/v1/source":
         await sources.set(body.url);

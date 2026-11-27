@@ -37,11 +37,29 @@ function setRowAttribute(row, name, value) {
   } else if (row.getAttribute(name) !== value) row.setAttribute(name, value);
 }
 
-export function decorateRows(sidebar, threads, flags, now = Date.now()) {
+function statusSlot(button) {
+  return button?.querySelector(button.dataset.testid === "sidebar-row-card" ? '[class~="group/sidebar-status-slot"]' : "span.ml-auto.shrink-0");
+}
+
+function nativeDuration(slot) {
+  if (!slot?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+  const visible = node => node.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+  const elapsed = slot.querySelector('[aria-hidden="true"] .tabular-nums');
+  if (elapsed?.textContent.trim() && visible(elapsed)) return true;
+  const timed = /\d+\s*(?:分钟|小时|秒钟?|分|[hms]\b|hours?\b|minutes?\b|seconds?\b|mins?\b|secs?\b)/i;
+  return [slot, ...slot.querySelectorAll("span")].some(node => visible(node) &&
+    [...node.childNodes].some(child => child.nodeType === 3 && timed.test(child.textContent)));
+}
+
+export function decorateRows(sidebar, threads, flags, now = Date.now(), localEnvironment) {
   for (const row of realRows(sidebar)) {
     const thread = threads.get(row.dataset.threadItem);
     setRowAttribute(row, "data-irisrail-state", flags.status && thread && rowStatus(thread));
-    setRowAttribute(row, "data-irisrail-duration", flags.duration && duration(thread, now));
+    const button = row.querySelector(slots.button);
+    const showDuration = flags.duration && (!isRunning(thread) || !nativeDuration(statusSlot(button)));
+    setRowAttribute(row, "data-irisrail-duration", showDuration && duration(thread, now));
+    setRowAttribute(row, "data-irisrail-hide-machine", flags.hideLocalMachine && localEnvironment &&
+      row.dataset.threadItem.startsWith(`${localEnvironment}:`) && button?.dataset.testid === "sidebar-row-card" && "true");
   }
 }
 
@@ -85,25 +103,24 @@ export function rowTools(document, act) {
     return { host, elapsed, tools, more, buttons };
   }
   return {
-    render(sidebar, threads, flags, options, now) {
+    render(sidebar, threads, flags, options) {
       const rows = realRows(sidebar), visible = new Set(rows);
       for (const [row, entry] of entries) if (!visible.has(row)) { entry.host.remove(); entries.delete(row); }
       for (const row of rows) {
         const button = row.querySelector(slots.button);
-        const card = button?.dataset.testid === "sidebar-row-card";
-        const slot = button?.querySelector(card ? '[class~="group/sidebar-status-slot"]' : 'span.ml-auto.shrink-0');
+        const slot = statusSlot(button);
         const entry = entries.get(row);
         if (!slot || (!flags.duration && !flags.actions)) { entry?.host.remove(); continue; }
         const ui = entry ?? make(row);
         if (!entry) entries.set(row, ui);
         if (slot.previousElementSibling !== ui.host) slot.before(ui.host);
         const key = row.dataset.threadItem, thread = threads.get(key);
-        ui.elapsed.textContent = flags.duration ? duration(thread, now) : "";
+        ui.elapsed.textContent = row.dataset.irisrailDuration ?? "";
         ui.host.dataset.actions = String(!!flags.actions);
         const settings = options(row, thread);
         for (const [name, pair] of ui.buttons) for (const item of pair) {
           item.hidden = name === "star" ? !flags.rail : ["up", "down"].includes(name) ? !settings.order : false;
-          item.disabled = name === "archive" ? !thread || isRunning(thread) || settings.busy :
+          item.disabled = name === "archive" ? (!thread && !settings.connectFirst) || isRunning(thread) || settings.busy :
             ["up", "down"].includes(name) ? !settings.canMove(name) : false;
           if (name === "star") item.setAttribute("aria-pressed", String(settings.starred));
         }

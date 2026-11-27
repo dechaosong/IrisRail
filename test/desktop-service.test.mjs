@@ -10,7 +10,7 @@ import { bounded, next, quota, shell, temporary } from "./fixtures.mjs";
 const origin = "http://127.0.0.1:31234";
 const pairOutput = `Pairing URL: ${origin}/pair#token=fixture-bootstrap\n`;
 
-function environment(t) {
+function environment(t, providers = [{ instanceId: "demo-primary" }]) {
   const descriptor = { environmentId: "a", orchestrationProtocolVersion: 2 };
   const grant = { token_type: "Bearer", access_token: "fixture-access", expires_in: 900,
     scope: "orchestration:read orchestration:operate diagnostics:read" };
@@ -51,14 +51,16 @@ function environment(t) {
       const subscription = frame.tag === "subscribeServerConfig";
       if (subscription) assert.deepEqual(frame.payload, { usageLimitSources: true });
       else assert.equal(frame.tag, "orchestration.dispatchCommand");
-      const reply = subscription ? { _tag: "Chunk", values: [{ type: "snapshot", config: { providers: [{ instanceId: "demo-primary" }] } }] } :
+      const reply = subscription ? { _tag: "Chunk", values: [{ type: "snapshot", config: { providers } }] } :
         { _tag: "Exit", exit: { _tag: "Success", value: {} } };
       queueMicrotask(() => this.onmessage({ data: JSON.stringify({ requestId: frame.id, ...reply }) }));
     }
     close() { this.readyState = 3; this.onclose?.(); }
   }
   let time = 0;
-  return { options: { store, runPair, fetcher, Socket, now: () => time }, descriptor, grant, store, runPair, requests, frames,
+  const unexpectedProbe = () => assert.fail("unexpected provider probe");
+  return { options: { store, runPair, fetcher, Socket, now: () => time, settingsReader: async () => ({}),
+    codexProbe: unexpectedProbe, antigravityProbe: unexpectedProbe }, descriptor, grant, store, runPair, requests, frames,
     advance: ms => { time += ms; } };
 }
 
@@ -135,6 +137,55 @@ function daemonOptions(dir, sessionOptions) {
     prompt: unexpected, reopen: unexpected, observeTargets: unexpected, follow: unexpected, fetchSource: unexpected };
 }
 
+test("paired view returns before a probe, revision wakes two windows, and refreshes share the scoped result", { timeout: 6000 }, async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "fixture@example.invalid", label: "ChatGPT Pro 500 Subscription" };
+  const provider = { instanceId: "codex", driver: "codex", auth, usageLimits: { windows: [], unavailable: { reason: "unsupported" } } };
+  const env = environment(t, [provider, { ...provider, instanceId: "sample-proxy" }]), gate = Promise.withResolvers();
+  const seenRefresh = Promise.withResolvers(); let routeReads = 0;
+  const probe = t.mock.fn(() => gate.promise);
+  const options = { ...env.options, codexProbe: probe, settingsReader: () => {
+    if (++routeReads >= 2) seenRefresh.resolve();
+    return { codex: {}, "sample-proxy": { proxy: true } };
+  } };
+  const keys = [];
+  const daemon = await startDaemon({ ...daemonOptions(await temporary(t), options), discover: async () => ({ port: 1234, targets: [{ id: "one" }, { id: "two" }] }),
+    follow: async ({ target, keys: store }) => { keys.push(store.issue(target.id)); return { close: () => store.revoke(target.id) }; } });
+  t.after(daemon.close);
+  const request = (path, body, index = 0) => fetch(`http://127.0.0.1:${daemon.port}/v1/${path}`, { method: body ? "POST" : "GET",
+    headers: { origin: "t3code://app", [windowHeader]: keys[index], "content-type": "application/json" }, ...(body && { body: JSON.stringify(body) }) });
+  const ref = { environmentId: "a", instanceId: "codex" };
+  await request("pair", { environmentId: "a" });
+  const cold = await (await request("view", { environmentId: "a", threadId: null })).json();
+  assert.equal(cold.detail, null); assert.equal(cold.quotas.codex.status, "loading"); assert.equal(cold.quotas["sample-proxy"].status, "proxy");
+  assert.equal(probe.mock.callCount(), 1); assert.doesNotMatch(JSON.stringify(cold), /@|fixture-access/);
+  const revision = (await (await request("status")).json()).revision;
+  const changes = [0, 1].map(index => request(`changes?after=${revision}`, null, index));
+  const refresh = request("refresh-quota", ref, 1);
+  await seenRefresh.promise; await next();
+  gate.resolve({ account: { planType: "pro" }, limits: { rateLimits: { secondary: { windowDurationMins: 10080, usedPercent: 11 },
+    credits: { hasCredits: true, balance: "19632.08" } } } });
+  for (const response of await Promise.all(changes)) assert.ok((await response.json()).revision > revision);
+  assert.equal((await (await refresh).json()).creditsBalance, 19632.08);
+  const warm = await (await request("view", { environmentId: "a", threadId: "thread:1" })).json();
+  assert.equal(warm.quotas.codex.plan, "Pro 套餐"); assert.equal(warm.quotas.codex.pools.default.windows[0].remainingPercent, 89);
+  assert.equal(probe.mock.callCount(), 1);
+  assert.ok(!(await request("refresh-quota", { ...ref, environmentId: "b" })).ok);
+});
+
+test("a cold view returns the conversation while settings routing is still blocked and never exposes an unclassified quota", { timeout: 3000 }, async t => {
+  const env = environment(t, [{ instanceId: "named", driver: "codex", auth: { type: "chatgpt", status: "authenticated" },
+    usageLimits: { windows: [{ kind: "weekly", id: "week", usedPercent: 12 }] } }]);
+  const settings = Promise.withResolvers(), changed = t.mock.fn(), probe = t.mock.fn();
+  const session = createSession({ ...env.options, changed, settingsReader: () => settings.promise, codexProbe: probe });
+  t.after(session.close); await session.pair("a"); await next();
+  const before = changed.mock.callCount(), ref = { environmentId: "a", threadId: "thread:1" };
+  const cold = await session.view(ref); assert.equal(cold.detail.sequence, 7); assert.deepEqual(cold.quotas, {});
+  assert.doesNotMatch(JSON.stringify(cold.config), /usedPercent/);
+  settings.resolve({ named: { proxy: true } }); await next();
+  assert.ok(changed.mock.callCount() > before); assert.equal((await session.view(ref)).quotas.named.status, "proxy");
+  assert.equal(probe.mock.callCount(), 0);
+});
+
 test("two desktop windows and the CLI share pairing, then a restarted daemon restores the grant and source", { timeout: 10000 }, async t => {
   const dir = await temporary(t), env = environment(t), credentials = new Map();
   const gate = Promise.withResolvers(), entered = Promise.withResolvers();
@@ -173,14 +224,16 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   daemon = await startDaemon(options);
   await next();
   const status = await localRequest(dir, "status");
-  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.2.0", "connected", "connected", "a", 2]);
+  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.3.0", "connected", "connected", "a", 2]);
   assert.deepEqual(status.source, { state: "configured", origin: "https://quota.example" });
   assert.doesNotMatch(JSON.stringify(status), /fixture-access|fixture-bootstrap|account=fixture/);
   assert.equal((await post("pair", left, {})).status, 401);
   assert.equal((await post("source", right, { url: "" })).status, 401);
   const restored = await post("view", credentials.get("right"), { environmentId: "a", threadId: "thread:1" });
   assert.equal(restored.status, 200);
-  assert.deepEqual((await restored.json()).custom[0].quotaAccounts, quota().accounts);
+  assert.deepEqual((await restored.json()).custom, []);
+  const fresh = await post("view", credentials.get("right"), { environmentId: "a", threadId: "thread:1" });
+  assert.deepEqual((await fresh.json()).custom[0].quotaAccounts, quota().accounts);
   assert.equal(env.runPair.mock.callCount(), 1);
   assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
 });

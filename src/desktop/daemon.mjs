@@ -61,7 +61,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
   const revision = revisions(), keys = windowCredentials(), windows = new Map();
   const session = createSession({ ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, prompting, lastPrompt, desktop = "waiting";
-  const status = () => ({ service: "irisrail", version: "0.2.0", daemon: "ready", desktop, windows: windows.size,
+  const status = () => ({ service: "irisrail", version: "0.3.0", daemon: "ready", desktop, windows: windows.size,
     ...session.status(), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => sources.read(),
     controller: (...args) => controller(...args) });

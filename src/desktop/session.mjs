@@ -4,9 +4,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { access } from "node:fs/promises";
 import { buildCommand } from "../adapters/native-actions.mjs";
-import { quotaWindows } from "../adapters/metrics.mjs";
-import { createUsageReader, missingWindows } from "../adapters/usage.mjs";
-import { httpReader, protocolHeader, shellData, threadData } from "../adapters/snapshots.mjs";
+import { createProviderQuotas } from "./provider-quotas.mjs";
+import { httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
 
 const execute = promisify(execFile);
@@ -67,14 +66,16 @@ export function parseLocalPair(text) {
 }
 
 export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket,
-  now = Date.now, changed = () => {} } = {}) {
-  let record, reader, rpc, config, usage, pairing, timer, reconnect, generation = 0, state = "disconnected";
+  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir } = {}) {
+  let record, reader, rpc, config, quotas, pairing, timer, reconnect, routingReady = false, generation = 0, state = "disconnected";
   const views = new Map();
   function reset(nextState) {
     generation++;
     clearTimeout(timer); clearTimeout(reconnect);
     rpc?.close();
-    record = reader = rpc = config = usage = null;
+    quotas?.close();
+    record = reader = rpc = config = quotas = null;
+    routingReady = false;
     views.clear();
     state = nextState;
     changed();
@@ -89,11 +90,12 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     const headers = { Authorization: `Bearer ${value.token}` };
     reader = httpReader(value.origin, fetcher, { headers, credentials: "omit" });
     rpc = upstream;
-    usage = createUsageReader(input => rpc.request("server.getUsageSummary", input), changed, now);
+    quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir });
     const stream = () => {
       if (generation !== epoch) return;
       rpc.request("subscribeServerConfig", { usageLimitSources: true }, event => {
         if (generation !== epoch) return;
+        if (quotas.update(event)) routingReady = false;
         const next = applyConfig(config, event);
         if (next !== config || state !== "connected") { config = next; state = "connected"; changed(); }
       }).then(() => retry(), retry);
@@ -178,13 +180,21 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     async view(ref, custom = []) {
       ensure(ref.environmentId);
       const epoch = generation;
-      const { shell, detail } = await snapshot(ref);
-      const provider = config?.providers.find(item => item.instanceId === detail?.providerInstanceId);
-      const windows = quotaWindows(config, provider?.instanceId, detail?.model, custom);
-      const keys = missingWindows(provider, windows);
-      const local = keys.length ? await usage(provider.driver, keys) : {};
+      const reading = quotas.view(), conversation = snapshot(ref);
+      const [{ shell, detail }, result] = await Promise.all([conversation, routingReady ? reading : Promise.race([reading, conversation.then(() => null)])]);
       if (generation !== epoch) throw new Error("环境连接已更换");
-      return { shell, detail, config, custom, local };
+      if (result) routingReady = true;
+      else void reading.then(() => { if (generation === epoch && !routingReady) { routingReady = true; changed(); } });
+      const accounts = result ?? {};
+      const eligible = id => accounts[id] && !["proxy", "unverified", "unauthenticated", "externalUsage"].includes(accounts[id].status);
+      const sources = list => list.map(source => ({ ...source, quotaAccounts: source.quotaAccounts.filter(account => eligible(account.providerInstanceId)) }));
+      const publicConfig = config && { ...config, providers: config.providers.map(({ usageLimits, ...provider }) => provider),
+        usageLimitSources: sources(config.usageLimitSources) };
+      return { shell, detail, config: publicConfig, custom: sources(custom), quotas: accounts };
+    },
+    async refreshQuota({ environmentId, instanceId }) {
+      ensure(environmentId);
+      return quotas.refresh(instanceId);
     },
     async command({ environmentId, command }) {
       ensure(environmentId);

@@ -32,6 +32,9 @@ async function bundle(path) {
 
 const entry = await bundle(join(root, "src/runtime/index.js"));
 const runtime = `(() => {\n"use strict";\nconst modules = Object.create(null);\n${[...modules.values()].join("\n")}\nmodules[${JSON.stringify(entry)}].boot();\n})();\n`;
+modules.clear();
+const bridgeEntry = await bundle(join(root, "packaging/edge/navigation-bridge.js"));
+const bridge = `(() => {\n"use strict";\nconst modules = Object.create(null);\n${[...modules.values()].join("\n")}\nmodules[${JSON.stringify(bridgeEntry)}].startBridge();\n})();\n`;
 const manifest = JSON.parse(await source("packaging/edge/manifest.json"));
 manifest.version = version;
 const userscript = `// ==UserScript==
@@ -51,7 +54,8 @@ await Promise.all([
   writeFile(join(edge, "ui-runtime.js"), runtime),
   writeFile(join(dist, "irisrail.user.js"), userscript),
   writeFile(join(edge, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n"),
-  ...(await readdir(join(root, "packaging/edge"))).filter(name => name !== "manifest.json")
+  writeFile(join(edge, "navigation-bridge.js"), bridge),
+  ...(await readdir(join(root, "packaging/edge"))).filter(name => !["manifest.json", "navigation-bridge.js"].includes(name))
     .map(name => copyFile(join(root, "packaging/edge", name), join(edge, name)))
 ]);
-console.log(`IrisRail ${version} · ${modules.size} 个运行时模块 · desktop / Edge MV3 / userscript`);
+console.log(`IrisRail ${version} · desktop / Edge MV3 / userscript`);

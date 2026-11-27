@@ -1,4 +1,4 @@
-import { tokenBreakdown } from "./usage.mjs";
+import { tokenBreakdown, windowKind } from "./usage.mjs";
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -44,7 +44,7 @@ export function projectionMetrics(projection) {
     id: latestTurn.id, status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
     scope: latestTurn.turnTokenUsage?.usageScope, usageStatus: latestTurn.turnTokenUsage?.usageStatus,
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
-    streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt
+    streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt, reportAt: latestTurn.turnTokenUsage?.updatedAt
   };
   const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
     item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
@@ -52,7 +52,7 @@ export function projectionMetrics(projection) {
   return { context, turn, breakdown };
 }
 
-export function createTpmMeter() {
+export function createTpsMeter() {
   let baseline = null, previous = null, estimate = null;
   function reset() { baseline = previous = estimate = null; }
   return {
@@ -64,35 +64,43 @@ export function createTpmMeter() {
       const seconds = (timeMs(turn.completedAt) - timeMs(turn.startedAt)) / 1000;
       if (turn.scope === "main_agent" && turn.usageStatus === "complete" && count(turn.outputTokens) !== null && Number.isFinite(seconds) && seconds > 0) {
         reset();
-        return { value: turn.outputTokens * 60 / seconds, estimated: false };
+        return { value: turn.outputTokens / seconds, estimated: false };
       }
       if (turn.status !== "running" || (turn.scope && turn.scope !== "main_agent")) { reset(); return null; }
-      const tokens = count(turn.outputTokens) ?? count(turn.streamTokens);
-      const at = turn.outputTokens != null ? now : timeMs(turn.sampleAt);
+      const stream = count(turn.streamTokens), tokens = stream ?? count(turn.outputTokens);
+      const timestamp = timeMs(stream !== null ? turn.sampleAt : turn.reportAt);
+      const at = Number.isFinite(timestamp) ? timestamp : now;
       if (tokens === null || !Number.isFinite(at)) { reset(); return null; }
       const next = { identity, tokens, at };
       if (!previous || tokens < previous.tokens || at < previous.at) {
         baseline = previous = next;
         estimate = null;
-      } else if (tokens > previous.tokens && at > previous.at) {
+      } else if (tokens > previous.tokens) {
         previous = next;
-        estimate = { value: (tokens - baseline.tokens) * 60000 / (at - baseline.at), estimated: true };
+        if (at - baseline.at >= 250) {
+          estimate = { value: (tokens - baseline.tokens) * 1000 / (at - baseline.at), estimated: true };
+          baseline = next;
+        }
       }
       return estimate;
     }
   };
 }
 
-export function quotaWindows(config, providerInstanceId, model, custom = []) {
+export function formatTps(sample) {
+  return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
+}
+
+export function quotaWindows(config, providerInstanceId, model, custom = [], hostWindows = true) {
   if (!providerInstanceId) return [];
   const provider = config?.providers?.find(item => item.instanceId === providerInstanceId);
-  const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId }));
+  const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId, checkedAt: provider.usageLimits.checkedAt }));
   const external = [...(config?.usageLimitSources ?? []), ...custom].flatMap(source => (source.quotaAccounts ?? [])
     .filter(account => account.providerInstanceId === providerInstanceId)
     .flatMap(account => account.windows.map(item => ({ ...item, source: source.label ?? "外部额度", sourceId: source.id,
-      account: account.label, accountId: account.id }))));
+      account: account.label, accountId: account.id, checkedAt: source.checkedAt }))));
   const seen = new Set();
-  return [...local, ...external].filter(item => {
+  return [...(hostWindows ? local : []), ...external].filter(item => {
     if ((!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) ||
         (item.modelIds?.length && !item.modelIds.includes(model))) return false;
     const identity = JSON.stringify([item.sourceId, item.accountId, item.id ?? item.label]);
@@ -100,4 +108,25 @@ export function quotaWindows(config, providerInstanceId, model, custom = []) {
     seen.add(identity);
     return true;
   });
+}
+
+export function subscriptionView(frame, selection, managed = false) {
+  const id = selection?.instanceId, model = selection?.model, account = frame?.quotas?.[id];
+  const provider = frame?.config?.providers?.find(item => item.instanceId === id);
+  if (!id || provider?.proxy || provider?.driver === "magpie" || (managed && !account) ||
+      ["proxy", "unverified", "externalUsage", "unauthenticated"].includes(account?.status)) return { account, windows: [] };
+  const poolKey = model && (/^(?:claude|gpt)/i.test(model) ? "claude-gpt" : "gemini");
+  const pool = account?.pools?.[poolKey] ?? account?.pools?.default;
+  const otherPool = poolKey && account?.pools?.[poolKey === "gemini" ? "claude-gpt" : "gemini"];
+  const own = (pool?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
+  const external = quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
+  const windows = [], kinds = new Set();
+  for (const item of [...own, ...external]) {
+    const kind = windowKind(item);
+    if (kind && kinds.has(kind)) continue;
+    if (kind) kinds.add(kind);
+    windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
+  }
+  return { account, label: account?.label ?? provider?.displayName ?? id, pool, otherPool, windows,
+    five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }

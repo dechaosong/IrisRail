@@ -34,7 +34,13 @@ export async function archiveThread(ref, options) {
   const revision = options.routeRevision?.();
   const wasOpen = sameRef(options.current(), ref);
   await options.dispatch(ref, "thread.archive");
-  options.undo(() => options.dispatch(ref, "thread.unarchive"));
-  if (wasOpen && options.href() === href && options.routeRevision?.() === revision) await options.draft(ref, thread.projectId);
+  let departure;
+  const onDraft = () => departure?.href && options.href() === departure.href && options.routeRevision?.() === departure.revision;
+  options.undo(async () => {
+    const restorePage = onDraft();
+    await options.dispatch(ref, "thread.unarchive");
+    if (restorePage && onDraft()) await options.back?.(ref);
+  });
+  if (wasOpen && options.href() === href && options.routeRevision?.() === revision) departure = await options.draft(ref, thread.projectId);
   return "archived";
 }

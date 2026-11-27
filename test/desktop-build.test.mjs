@@ -124,7 +124,7 @@ test("daemon grants only the isolated main document a window credential and revo
   const runtime = 'globalThis[Symbol.for("irisrail.desktop.v2")] = record;';
   const follower = await followWindow({ target, port: 9222, keys, endpoint, runtime, navigationBridge: "void 0;", Socket });
   try {
-    assert.deepEqual([...scripts.values()].map(script => script.worldName), ["IrisRail.v2", undefined]);
+    assert.deepEqual([...scripts.values()].map(script => script.worldName), ["IrisRail.v3", undefined]);
     assert.equal(main[Symbol.for("irisrail.desktop.v2")], undefined);
     assert.equal(delivered.length, 1);
     assert.ok(keys.valid(delivered[0]));
@@ -151,7 +151,7 @@ test("three bundles contain the identical runtime and valid scoped packaging", a
   for (const script of [runtime, edge, user, bridge, options]) assert.doesNotThrow(() => new vm.Script(script));
   const extension = JSON.parse(manifest);
   assert.equal(extension.manifest_version, 3);
-  assert.equal(extension.version, "0.2.0");
+  assert.equal(extension.version, "0.3.0");
   assert.deepEqual(extension.content_scripts.map(item => item.world), ["MAIN", "ISOLATED"]);
   assert.ok(extension.content_scripts.every(item => !item.all_frames && !item.matches.includes("<all_urls>")));
   for (const item of extension.content_scripts) for (const file of item.js) assert.ok((await stat(join(root, "dist/edge-mv3", file))).isFile());

@@ -10,3 +10,5 @@ li[data-irisrail-state]:not([inert]):not([inert] *)::before {
   width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;
 }
 li[data-irisrail-state="idle"]::before { opacity: .25; }
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] div.mt-0\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] div.mt-0\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { visibility: hidden; }

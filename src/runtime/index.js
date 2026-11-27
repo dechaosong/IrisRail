@@ -1,11 +1,12 @@
 import { slots, realRows, realRow, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
-import { routeRef, sameRef, navigateThread, openProjectDraft, projectDraftButton } from "../adapters/navigation.js";
+import { sameRef, navigateThread, openProjectDraft } from "../adapters/navigation.js";
+import { composerKey, composerRoute, composerSelection, composerState } from "../adapters/selection.mjs";
 import { createSnapshotTracker } from "../adapters/snapshots.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, manualSection, planMove } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel } from "../adapters/native-menu.mjs";
-import { createTpmMeter } from "../adapters/metrics.mjs";
+import { createTpsMeter } from "../adapters/metrics.mjs";
 import { decorateRows, rowTools, sharedClock } from "./rows.js";
 import { element, control, shadowHost } from "./controls.js";
 import { createRail, starStore } from "./rail.js";
@@ -14,7 +15,7 @@ import { createSettings, settingsStore } from "./settings.js";
 import { desktopClient } from "./desktop-client.js";
 
 const rowCss = "__IRISRAIL_ROWS_CSS__";
-const version = "0.2.0";
+const version = "0.3.0";
 
 let activeRoot = null;
 
@@ -35,14 +36,15 @@ export function install(page = window, desktop) {
   document.body.append(root);
   const frames = new Map(), watches = new Map();
   const connection = id => desktop?.connection(id);
-  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpmMeter();
+  const desktopWindow = !!desktop || page.location.protocol === "t3code:";
+  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
   const store = starStore(storage), busy = new Set();
   const settings = settingsStore(storage);
   let flags = settings.get();
-  let threads = new Map(), hovered, lastHref, previousKey, tpm, lastRefresh = -Infinity;
+  let threads = new Map(), hovered, lastHref, previousKey, tps, lastRefresh = -Infinity;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
-  const preferences = () => nativeSettings(storage, observedPreferences, page.location.protocol === "t3code:");
+  const preferences = () => nativeSettings(storage, observedPreferences);
   const subscriptions = new AbortController();
   const clock = sharedClock(() => {
     render();
@@ -67,18 +69,57 @@ export function install(page = window, desktop) {
     notice.hidden = false;
   }
   const sidebar = () => document.querySelector(slots.sidebar);
-  const current = () => routeRef(page.location.href);
+  function selection(route, detail, thread) {
+    const data = document.documentElement.dataset.irisrailSelection;
+    if (data !== undefined) {
+      try {
+        const selected = JSON.parse(data), resolved = composerSelection(route, null, detail, thread);
+        if (resolved && typeof selected?.environmentId === "string" && (route.draftId || selected.environmentId === route.environmentId)) {
+          resolved.environmentId = selected.environmentId;
+          if (typeof selected.instanceId === "string") {
+            resolved.instanceId = selected.instanceId; resolved.model = typeof selected.model === "string" ? selected.model : undefined;
+          }
+          return resolved;
+        }
+      } catch {}
+    }
+    return composerSelection(route, composerState(storage), detail, thread);
+  }
+  function current() {
+    const route = composerRoute(page.location.href);
+    if (!route?.draftId) return route;
+    const environmentId = selection(route)?.environmentId ?? desktop?.status().environmentId;
+    return environmentId ? { environmentId, threadId: null, draftId: route.draftId } : null;
+  }
   const dispatch = actionClient(connection);
   const rail = createRail(document, {
     storage, store, update: render,
     jump: key => navigateThread(key, page).catch(error => notify(error.message))
   });
+  const refreshing = new Set();
+  const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  async function refreshQuota(instanceId) {
+    const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
+    if (!instanceId || !connection(environmentId) || refreshing.has(key)) return;
+    refreshing.add(key); render();
+    try {
+      const account = await desktop.request("refresh-quota", { environmentId, instanceId });
+      const frame = frames.get(environmentId);
+      if (frame && account.instanceId === instanceId) frame.quotas = { ...frame.quotas, [instanceId]: account };
+    } catch (error) { notify(error.message); }
+    finally { refreshing.delete(key); render(); }
+  }
   const center = createSettings(document, settings, {
     status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
-    pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    accounts: () => {
+      const id = accountEnvironment();
+      return connection(id) ? Object.values(frames.get(id)?.quotas ?? {}).map(account =>
+        ({ ...account, refreshing: refreshing.has(JSON.stringify([id, account.instanceId])) })) : [];
+    },
+    refreshQuota, pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
-  const hud = createComposer(document, { refresh: () => refresh(true), settings: button => center.open(button) });
+  const hud = createComposer(document, { refresh: () => refresh(true), refreshQuota, notify, settings: button => center.open(button) });
   const tools = rowTools(document, act);
 
   function layout() {
@@ -101,6 +142,7 @@ export function install(page = window, desktop) {
     return changes.map(change => ({ ...change, type: group === "pinned" ? "thread.pin.reorder" : "thread.active.reorder" }));
   }
   function nativeArchive(row) {
+    if (desktopWindow) { notify("请先在 IrisRail 设置中连接本机 T3"); return; }
     const button = row.querySelector(slots.button);
     if (!button) return;
     const rect = button.getBoundingClientRect();
@@ -116,6 +158,30 @@ export function install(page = window, desktop) {
       }
     });
   }
+  function depart(ref, projectId, frame) {
+    const start = page.location.href, revision = routeRevision, listeners = new AbortController();
+    return new Promise(resolve => {
+      const finish = value => { listeners.abort(); clearTimeout(timer); resolve(value); };
+      const arrived = () => {
+        if (page.location.href === start) return;
+        const route = composerRoute(page.location.href), meta = route?.draftId && composerState(storage)?.draftThreadsByThreadKey?.[route.draftId];
+        finish(route?.draftId && (!meta || (meta.environmentId === ref.environmentId && meta.projectId === projectId)) ?
+          { href: page.location.href, revision: routeRevision } : null);
+      };
+      const timer = setTimeout(() => finish(null), 900);
+      for (const type of ["popstate", "hashchange"]) page.addEventListener(type, arrived, { signal: listeners.signal });
+      page.navigation?.addEventListener("currententrychange", arrived, { signal: listeners.signal });
+      const project = frame?.shell?.projects.find(item => item.id === projectId);
+      const fallback = () => {
+        if (page.location.href === start && routeRevision === revision && openProjectDraft(ref, projectId, page, project, frame?.shell?.threads)) arrived();
+        else finish(null);
+      };
+      const detail = JSON.stringify({ ...ref, projectId });
+      document.addEventListener("irisrail:draft-failed:v1", event => { if (event.detail === detail) fallback(); }, { signal: listeners.signal });
+      if (!projectId || document.dispatchEvent(new page.CustomEvent("irisrail:open-draft:v1", { detail, cancelable: true }))) fallback();
+      else arrived();
+    });
+  }
   async function act(action, row) {
     if (!row?.isConnected || row.closest("[inert]")) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
@@ -129,23 +195,22 @@ export function install(page = window, desktop) {
     render();
     try {
       if (action === "archive") {
+        if (desktopWindow && !connection(ref.environmentId)) { notify("请先在 IrisRail 设置中连接本机 T3"); return; }
         if (!thread || isRunning(thread)) return;
         const frame = frames.get(ref.environmentId);
-        const project = frame?.shell?.projects.find(item => item.id === thread.projectId);
-        if (sameRef(current(), ref) && !projectDraftButton(ref, thread.projectId, page, project)) {
-          const revision = routeRevision;
-          const outcome = await archiveInPalette(page, frame?.config?.paletteBinding, () =>
-            routeRevision === revision && sameRef(ref, current()) && !isRunning(threads.get(key)));
+        if (!connection(ref.environmentId)) {
+          if (!sameRef(ref, current())) { nativeArchive(row); return; }
+          const revision = routeRevision, outcome = await archiveInPalette(page, frame?.config?.paletteBinding, () =>
+            revision === routeRevision && sameRef(ref, current()) && !isRunning(threads.get(key)));
           if (outcome === "unavailable" && row.isConnected) nativeArchive(row);
-          if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
+          else if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
           return;
         }
-        if (!connection(ref.environmentId)) { nativeArchive(row); return; }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
           confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
           dispatch, undo: undo => notify("已归档会话", undo),
-          draft: (target, projectId) => openProjectDraft(target, projectId, page, project)
+          draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
       } else {
         const changes = movePlan(row, action === "up" ? -1 : 1);
@@ -160,17 +225,21 @@ export function install(page = window, desktop) {
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
-    if (key !== previousKey) { previousKey = key; meter.reset(); tpm = null; }
+    if (key !== previousKey) { previousKey = key; meter.reset(); tps = null; }
     const frame = ref && frames.get(ref.environmentId);
-    const visible = frame?.ref.threadId === ref?.threadId ? frame : null;
+    const visible = frame?.ref.threadId === ref?.threadId ? frame : frame && { ...frame, detail: null };
+    const selected = selection(composerRoute(page.location.href), visible?.detail, threads.get(key));
     const now = Date.now(), side = sidebar();
-    decorateRows(side, threads, flags, now);
+    const localId = desktop?.status().connection === "connected" ? desktop.status().environmentId : sameOrigin.localEnvironment();
+    decorateRows(side, threads, flags, now, localId);
     rail.render(threads, flags, now);
-    hud.render(visible, threads.get(key), tpm, flags);
+    hud.render(desktop && !connection(ref?.environmentId) && visible ? { ...visible, quotas: {} } : visible,
+      selected, tps, flags, !!desktop, refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])));
+    center.sync();
     const starred = new Set(store.read().map(item => item.key)), prefs = layout();
     tools.render(side, threads, flags, row => {
       const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
-      return { starred: starred.has(id), busy: busy.has(id), order: flags.order && section(row, prefs),
+      return { starred: starred.has(id), busy: busy.has(id), connectFirst: desktopWindow && !paired, order: flags.order && section(row, prefs),
         canMove: direction => row === hovered && paired && !busy.has(id) && movePlan(row, direction === "up" ? -1 : 1).length > 0 };
     }, now);
     clock(!flags.powerSave && !document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud));
@@ -183,18 +252,22 @@ export function install(page = window, desktop) {
     if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
       const key = `${ref.environmentId}:${ref.threadId}`;
       if (key !== previousKey) { previousKey = key; meter.reset(); }
-      tpm = meter.sample(key, frame.detail?.turn);
+      tps = meter.sample(key, frame.detail?.turn);
     }
     render();
   }
   function refresh(force = false) {
-    if (disposed || document.hidden) return;
+    if (disposed || (!force && document.hidden)) return;
     const changed = page.location.href !== lastHref;
-    if (changed) { routeRevision++; lastHref = page.location.href; hovered = null; render(); }
+    if (changed) {
+      routeRevision++; lastHref = page.location.href; hovered = null;
+      document.dispatchEvent(new page.Event("irisrail:read-selection:v1")); render();
+    }
     if (!changed && !force && Date.now() - lastRefresh < 5000) return;
     lastRefresh = Date.now();
     const ref = current(), environments = new Set();
     if (ref) environments.add(ref.environmentId);
+    if (desktop?.status().environmentId) environments.add(desktop.status().environmentId);
     for (const row of realRows(sidebar())) {
       const id = splitKey(row.dataset.threadItem)?.environmentId;
       if (id) environments.add(id);
@@ -243,7 +316,14 @@ export function install(page = window, desktop) {
   on(document, "scroll", hud.layout, true);
   on(page, "resize", () => { mount(); hud.layout(); });
   settings.listen(next => { flags = next; center.sync(); render(); if (!flags.powerSave) refresh(false); });
-  on(page, "storage", () => settings.reload());
+  on(page, "storage", event => {
+    if (event.key === "t3code:client-settings:v1" || event.key === null) {
+      for (const field of Object.keys(observedPreferences)) delete observedPreferences[field];
+      visibleSettings(document, observedPreferences);
+    }
+    settings.reload(); if (event.key === composerKey) { render(); refresh(false); }
+  });
+  on(document, "irisrail:selection:v1", () => { render(); if (current()?.environmentId && !watches.has(current().environmentId)) refresh(true); });
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
@@ -258,7 +338,7 @@ export function install(page = window, desktop) {
     tools.dispose(); rail.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
-  on(root, "irisrail:state", () => { center.sync(); if (!flags.powerSave) refresh(true); else render(); });
+  on(root, "irisrail:state", () => { center.sync(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
@@ -268,7 +348,7 @@ export function install(page = window, desktop) {
 
 export function boot(page = window) {
   if (page.top !== page || page.opener) return;
-  const key = Symbol.for("irisrail.boot.v2");
+  const key = Symbol.for("irisrail.boot.v3");
   if (page[key]) return;
   page[key] = true;
   const desktop = page[Symbol.for("irisrail.isolated.v2")] && desktopClient(page, () =>

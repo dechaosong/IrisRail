@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -73,7 +74,7 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
     const expression = `(() => {
       if (!(${guard}) || !(${host})) return "detected";
       ${runtime ?? ""}
-      return document.querySelector('body > #irisrail-root[data-version="0.2.0"]') ? "hud-ready" : "window-found";
+      return document.querySelector('body > #irisrail-root[data-version="0.3.0"]') ? "hud-ready" : "window-found";
     })()`;
     const result = await client.call("Runtime.evaluate", { expression, returnByValue: true });
     if (result.exceptionDetails) throw new Error("IrisRail 运行时初始化失败");
@@ -81,7 +82,7 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
   } finally { client.close(); }
 }
 
-const world = "IrisRail.v2";
+const world = "IrisRail.v3";
 const pageGuard = `window === window.top && !window.opener && !window.matchMedia?.("(display-mode: picture-in-picture)").matches && (${appUrl})(location.href)`;
 
 export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, Socket = WebSocket, closed = () => {} }) {
@@ -90,7 +91,14 @@ export async function followWindow({ target, port, runtime, navigationBridge, ke
   let client, stopped = false, context = null, preloaded = false, epoch = 0, rotation, scheduled;
   const scripts = [];
   const guarded = code => `(() => { if (!(${pageGuard})) return; ${code}\n})()`;
-  const bootstrap = guarded(`globalThis[Symbol.for("irisrail.isolated.v2")] = true;\n${runtime}`);
+  const bundleKey = `irisrail.bundle.${createHash("sha256").update(runtime).digest("hex").slice(0, 12)}`;
+  const bootstrap = guarded(`const bundle = Symbol.for(${JSON.stringify(bundleKey)});
+if (!globalThis[bundle]) {
+  delete globalThis[Symbol.for("irisrail.boot.v3")];
+  globalThis[bundle] = true;
+  globalThis[Symbol.for("irisrail.isolated.v2")] = true;
+  ${runtime}
+}`);
   function invalidate() { epoch++; context = null; preloaded = false; keys.revoke(id); }
   function schedule() {
     if (stopped || !client || scheduled) return;
@@ -121,7 +129,7 @@ export async function followWindow({ target, port, runtime, navigationBridge, ke
       if (!await verify()) { keys.revoke(id); return; }
       const { frameTree } = await client.call("Page.getFrameTree");
       if (frameTree.frame.parentId || !appUrl(frameTree.frame.url)) return;
-      let initialized = context !== null;
+      let initialized = context !== null, needsBootstrap = !initialized || preloaded;
       if (!initialized) {
         const { executionContextId } = await client.call("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: world });
         if (version !== epoch || stopped) return;
@@ -130,7 +138,7 @@ export async function followWindow({ target, port, runtime, navigationBridge, ke
         preloaded = false;
       }
       const evaluate = expression => client.call("Runtime.evaluate", { expression, contextId: context, returnByValue: true });
-      if (!initialized) await evaluate(bootstrap);
+      if (needsBootstrap) await evaluate(bootstrap);
       if (version !== epoch || stopped) return;
       const credential = keys.issue(id);
       try {

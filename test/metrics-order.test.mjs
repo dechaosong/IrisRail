@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { projectionMetrics, createTpmMeter, quotaWindows } from "../src/adapters/metrics.mjs";
+import { projectionMetrics, createTpsMeter, formatTps, quotaWindows } from "../src/adapters/metrics.mjs";
 import { orderKeyBetween, activeOrderKey, planMove, validOrderKey, manualSection } from "../src/adapters/order.mjs";
 import { sample, bounded } from "./fixtures.mjs";
 
@@ -27,11 +27,13 @@ test("context uses active provider, newest usage, and strictly newer completed c
   assert.equal(projectionMetrics(projection).turn.id, "current");
 });
 
-test("TPM is main-agent output over elapsed seconds; no context or partial fallback", () => {
-  const meter = createTpmMeter();
+test("TPS measures completed main-agent output per second and formats exact and estimated rates", () => {
+  const meter = createTpsMeter();
   const turn = { id: "t", scope: "main_agent", usageStatus: "complete", status: "completed",
     outputTokens: 2400, startedAt: "2026-11-01T00:00:00Z", completedAt: "2026-11-01T00:00:30Z" };
-  assert.deepEqual(meter.sample("environment:thread", turn), { value: 4800, estimated: false });
+  assert.deepEqual(meter.sample("environment:thread", turn), { value: 80, estimated: false });
+  assert.equal(formatTps({ value: 8.51, estimated: false }), "8.5 tok/s");
+  assert.equal(formatTps({ value: 57.6, estimated: true }), "≈58 tok/s");
   for (const patch of [{ scope: "subagent" }, { usageStatus: "partial" }, { completedAt: turn.startedAt },
     { completedAt: "?" }, { startedAt: null }, { outputTokens: null, usedTokens: 360, durationMs: 120 }]) {
     assert.equal(meter.sample("env:thread", { ...turn, ...patch }), null);
@@ -40,17 +42,21 @@ test("TPM is main-agent output over elapsed seconds; no context or partial fallb
 });
 
 test("stream estimate resets on turn, environment, time or counter rollback", () => {
-  const meter = createTpmMeter();
+  const meter = createTpsMeter();
   const turn = { id: "one", scope: "main_agent", usageStatus: "partial", status: "running" };
   const sampleRate = (outputTokens, now, key = "a:one", id = "one") => meter.sample(key, { ...turn, id, outputTokens }, now);
   assert.equal(sampleRate(4, 1000), null);
-  assert.deepEqual(sampleRate(14, 2000), { value: 600, estimated: true });
-  assert.deepEqual(sampleRate(24, 3000), { value: 600, estimated: true });
+  assert.equal(sampleRate(6, 1200), null);
+  assert.deepEqual(sampleRate(14, 2000), { value: 10, estimated: true });
+  assert.deepEqual(sampleRate(34, 3000), { value: 20, estimated: true });
   assert.equal(sampleRate(2, 4000), null);
-  assert.equal(sampleRate(5, 5000).value, 180);
+  assert.equal(sampleRate(5, 5000).value, 3);
   assert.equal(sampleRate(999, 6000, "a:one", "two"), null);
   assert.equal(sampleRate(1000, 7000, "b:one", "two"), null);
   assert.equal(sampleRate(1001, 6500, "b:one", "two"), null);
+  const stream = (streamTokens, sampleAt) => meter.sample("stream", { ...turn, outputTokens: 1, streamTokens, sampleAt });
+  assert.equal(stream(2, 1000), null);
+  assert.deepEqual(stream(31, 1500), { value: 58, estimated: true });
 });
 
 test("quota matches instance, model and bound accounts without mixing same-driver identities", () => {

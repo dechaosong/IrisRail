@@ -83,7 +83,7 @@ export function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers
       item.timeout = setTimeout(() => {
         item.finish(new Error("等待 T3 响应超时"));
         if (peer.readyState === 1) peer.send(JSON.stringify({ _tag: "Interrupt", requestId: id, interruptors: [] }));
-      }, tag === "server.getUsageSummary" ? 90000 : 15000);
+      }, 15000);
       pending.set(id, item);
       try { peer.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); }
       catch (error) { item.finish(error); }

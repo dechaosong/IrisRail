@@ -9,7 +9,7 @@ const threadFields = ["id", "projectId", "title", "providerInstanceId", "status"
 function rowData(thread) {
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
-    model: thread.modelSelection?.model,
+    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, model: thread.modelSelection?.model,
     pendingRuntimeRequest: thread.pendingRuntimeRequest && { kind: thread.pendingRuntimeRequest.kind, blocking: thread.pendingRuntimeRequest.blocking }
   };
 }
@@ -30,20 +30,26 @@ export function threadData(snapshot, threadId) {
 }
 
 export function configData(config) {
+  const labelOf = label => typeof label === "string" && !label.includes("@") ? label : undefined;
   const windows = values => (values ?? []).map(({ id, kind, label, usedPercent, resetsAt, modelIds, windowDurationMins }) =>
-    ({ id, kind, label, usedPercent, resetsAt, modelIds, windowDurationMins }));
+    ({ id, kind, label: labelOf(label), usedPercent, resetsAt, modelIds, windowDurationMins }));
   return {
     paletteBinding: paletteBinding(config?.keybindings),
-    providers: (config?.providers ?? []).map(provider => ({
-      instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
-      usageLimits: { windows: windows(provider.usageLimits?.windows),
-        ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
-        ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
-    })),
+    providers: (config?.providers ?? []).map(provider => {
+      const displayName = labelOf(provider.displayName ?? provider.name);
+      return {
+        instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
+        ...(displayName && { displayName }),
+        ...(["apiKey", "customEndpoint"].includes(provider.auth?.type) && { proxy: true }),
+        usageLimits: { windows: windows(provider.usageLimits?.windows),
+          ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
+          ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
+      };
+    }),
     usageLimitSources: (config?.usageLimitSources ?? []).map(source => ({
-      id: source.id, label: source.label, checkedAt: source.checkedAt,
+      id: source.id, label: labelOf(source.label), checkedAt: source.checkedAt,
       quotaAccounts: (source.quotaAccounts ?? []).map(account => ({
-        id: account.id, providerInstanceId: account.providerInstanceId, label: account.label, windows: windows(account.windows)
+        id: account.id, providerInstanceId: account.providerInstanceId, label: labelOf(account.label), windows: windows(account.windows)
       }))
     }))
   };
@@ -125,6 +131,8 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
       state.shell = previous.shell;
       state.shellSource = "cached";
       state.config = previous.config;
+      state.quotas = previous.quotas;
+      state.custom = previous.custom;
     }
     let cached = {};
     try { cached = await cache(ref); } catch (error) { fail(error); }
@@ -146,7 +154,7 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
         if (frame.shell) { state.shell = frame.shell; state.shellSource = "live"; }
         if (frame.detail) { state.detail = frame.detail; state.detailSource = "live"; }
         if (frame.config) state.config = frame.config;
-        state.local = frame.local;
+        state.quotas = frame.quotas;
         state.custom = frame.custom;
         state.error = frame.error ?? null;
         emit();

@@ -1,15 +1,9 @@
 import { slots, splitKey, realRows } from "./selectors.js";
+import { composerRoute } from "./selection.mjs";
 
 export function routeRef(href) {
-  const url = new URL(href);
-  const path = url.hash.startsWith("#/") ? url.hash.slice(1).split(/[?#]/)[0] : url.pathname;
-  const parts = path.split("/").filter(Boolean);
-  if (parts.length !== 2 || ["draft", "settings", "projects", "threads", "linked"].includes(parts[0])) return null;
-  try {
-    return { environmentId: decodeURIComponent(parts[0]), threadId: decodeURIComponent(parts[1]) };
-  } catch {
-    return null;
-  }
+  const route = composerRoute(href);
+  return route?.threadId ? route : null;
 }
 
 export function sameRef(left, right) {
@@ -31,22 +25,26 @@ export async function navigateThread(key, page = window) {
 
 export function projectDraftButton(ref, projectId, page, project) {
   const sidebar = page.document.querySelector(slots.sidebar);
-  let path = project?.id === projectId ? project.workspaceRoot?.trim() : null;
+  let path = project?.id === projectId ? project?.workspaceRoot?.trim() : null;
   if (path && !/^(?:\/|\\|[A-Za-z]:[\\/])$/.test(path)) path = path.replace(/[\\/]+$/, "");
   if (path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path)) path = path.replaceAll("/", "\\").toLowerCase();
   return path && Array.from(sidebar?.querySelectorAll("button[data-sidebar-action-for]") ?? [])
     .find(item => item.dataset.sidebarActionFor === `folder:${ref.environmentId}:${path}`);
 }
 
-export function openProjectDraft(ref, projectId, page = window, project) {
-  if (!projectId || !sameRef(ref, routeRef(page.location.href))) return false;
+export function openProjectDraft(ref, projectId, page = window, project, threads = []) {
+  if (!sameRef(ref, routeRef(page.location.href))) return false;
   const sidebar = page.document.querySelector(slots.sidebar);
   const projectButton = projectDraftButton(ref, projectId, page, project);
   if (projectButton && !projectButton.disabled) { projectButton.click(); return true; }
+  const candidates = new Set(threads.filter(thread => projectId && thread.projectId === projectId && thread.id !== ref.threadId && !thread.archivedAt)
+    .map(thread => `${ref.environmentId}:${thread.id}`));
+  const rows = realRows(sidebar), index = rows.findIndex(row => row.dataset.threadItem === `${ref.environmentId}:${ref.threadId}`);
+  const adjacent = rows.slice(index + 1).concat(rows.slice(0, index).reverse())
+    .find(row => candidates.has(row.dataset.threadItem))?.querySelector(slots.button);
+  if (adjacent) { adjacent.click(); return true; }
   const button = sidebar?.querySelector(slots.newThread);
-  const currentRow = realRows(sidebar).find(row => row.dataset.threadItem === `${ref.environmentId}:${ref.threadId}`);
-  if (!button || button.disabled || currentRow?.querySelector(slots.button)?.getAttribute("aria-current") !== "page" ||
-      !page.document.querySelector(slots.composer)) throw new Error("已归档。当前窗口缺少可核实的原项目草稿入口。");
+  if (!button || button.disabled) return false;
   button.dispatchEvent(new page.MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true }));
   return true;
 }

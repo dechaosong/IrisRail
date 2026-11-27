@@ -42,10 +42,10 @@ export async function quotaSource(dir, port, changed, fetcher = fetch, now = Dat
   if (url) state = "configured";
   return {
     read, status: () => ({ state, origin: url ? new URL(url).origin : null }),
-    async forWindow() {
+    forWindow() {
       if (!url) return [];
-      try { return [{ id: "irisrail-http", label: "自定义 HTTP", quotaAccounts: (await read()).accounts }]; }
-      catch { return []; }
+      void read().catch(() => {});
+      return cached ? [{ id: "irisrail-http", label: "自定义 HTTP", quotaAccounts: cached.accounts }] : [];
     },
     set(value) {
       const next = validate(value);

@@ -27,7 +27,7 @@ test("navigation splits only the first colon, clicks a real row, falls back to t
 
 test("FLIP clones and their descendants are excluded; real rows receive only idempotent attributes", () => {
   const key = "a:thread:1", attributes = new Map(), changes = [];
-  const row = { dataset: { threadItem: key }, closest: () => null, hasAttribute: name => attributes.has(name),
+  const row = { dataset: { threadItem: key }, closest: () => null, querySelector: () => null, hasAttribute: name => attributes.has(name),
     getAttribute: name => attributes.get(name), setAttribute(name, value) { changes.push(name); attributes.set(name, value); },
     removeAttribute: name => attributes.delete(name) };
   const clone = { closest: () => true, dataset: row.dataset, setAttribute: () => assert.fail("clone changed") };
@@ -124,17 +124,43 @@ test("leaving and returning to the same href during archive preserves the user's
   assert.ok(events.includes("undo") && !events.includes("draft"));
 });
 
+test("undo on a different route or a revisited draft restores the thread without taking over navigation", async () => {
+  for (const change of ["new page", "revisited"]) {
+    const { ref, options, events } = archiveCase();
+    let href = "/host/t", revision = 0;
+    await archiveThread(ref, { ...options, href: () => href, routeRevision: () => revision,
+      draft: () => { href = "/draft/new"; return { href, revision: ++revision }; }, back: () => assert.fail("unexpected navigation") });
+    if (change === "new page") href = "/host/other";
+    else revision += 2;
+    await options.revert();
+    assert.equal(events.at(-1), "thread.unarchive");
+  }
+});
+
 test("project draft selects the original environment's native project control, including after the row leaves", () => {
   const ref = { environmentId: "a", threadId: "id" }, events = [];
   const folder = id => ({ dataset: { sidebarActionFor: id }, click: () => events.push(id) });
   const sidebar = { querySelectorAll: selector => selector === slots.row ? [] : [folder("folder:b:/work"), folder("folder:a:/work")],
-    querySelector: () => ({ dispatchEvent: () => assert.fail("unscoped draft") }) };
-  const page = { location: { href: "t3code://app/#/a/id" }, document: { querySelector: () => sidebar } };
+    querySelector: () => null };
+  const page = { location: { href: "t3code://app/#/a/id" }, CustomEvent, document: { querySelector: () => sidebar, dispatchEvent: () => true } };
   assert.ok(openProjectDraft(ref, "project", page, { id: "project", workspaceRoot: "/work/" }));
   assert.deepEqual(events, ["folder:a:/work"]);
-  assert.throws(() => openProjectDraft(ref, "different", page, { id: "project", workspaceRoot: "/work" }), /原项目/);
+  assert.equal(openProjectDraft(ref, "different", page, { id: "project", workspaceRoot: "/work" }), false);
   page.location.href = "t3code://app/#/b/id";
   assert.equal(openProjectDraft(ref, "project", page, { id: "project", workspaceRoot: "/work" }), false);
+});
+
+test("archive departure picks a visible neighbor in the same project and environment before the top new-thread button", () => {
+  const clicked = [], ref = { environmentId: "a", threadId: "current" };
+  const ids = ["a:current", "b:neighbor", "a:archived", "a:unrelated", "a:neighbor"];
+  const rows = ids.map(id => ({ dataset: { threadItem: id }, closest: () => null, querySelector: () => ({ click: () => clicked.push(id) }) }));
+  const sidebar = { querySelectorAll: selector => selector === slots.row ? rows : [], querySelector: () => ({ dispatchEvent: () => clicked.push("new") }) };
+  const page = { document: { querySelector: () => sidebar }, location: { href: "https://fixture.invalid/a/current" }, MouseEvent: Event };
+  const threads = [{ id: "neighbor", projectId: "p" }, { id: "unrelated", projectId: "other" }, { id: "archived", projectId: "p", archivedAt: 100 }];
+  assert.equal(openProjectDraft(ref, "p", page, undefined, threads), true);
+  rows.pop();
+  assert.equal(openProjectDraft(ref, "p", page, undefined, threads), true);
+  assert.deepEqual(clicked, ["a:neighbor", "new"]);
 });
 
 test("starred local ordering persists independently across environments and shelf layouts", () => {

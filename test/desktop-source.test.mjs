@@ -26,7 +26,8 @@ test("quota source shares reads, redacts the configured URL and recovers after i
   await save;
   const [first, second, custom] = await Promise.all(pending);
   assert.deepEqual(first, value); assert.deepEqual(second, value);
-  assert.deepEqual(custom, [{ id: "irisrail-http", label: "自定义 HTTP", quotaAccounts: value.accounts }]);
+  assert.deepEqual(custom, []);
+  assert.deepEqual(source.forWindow(), [{ id: "irisrail-http", label: "自定义 HTTP", quotaAccounts: value.accounts }]);
   assert.deepEqual(source.status(), { state: "ready", origin: "https://source.example" });
   assert.equal((await stat(join(dir, "quota-source.json"))).mode & 0o777, 0o600);
   time = 29999;

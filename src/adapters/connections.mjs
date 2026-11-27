@@ -1,11 +1,8 @@
 import { httpReader } from "./snapshots.mjs";
 import { applyConfig, createRpc } from "./rpc.mjs";
-import { createUsageReader, missingWindows } from "./usage.mjs";
-import { quotaWindows } from "./metrics.mjs";
 
 export function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
-  const usage = createUsageReader(input => rpc.request("server.getUsageSummary", input), changed);
   function subscribe() {
     if (!changed || closed || stream || Date.now() - lastAttempt < 10000) return;
     lastAttempt = Date.now();
@@ -25,13 +22,9 @@ export function sameOriginConnection(page, fetcher = page.fetch.bind(page), chan
     }
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...reader, environmentId, async limits(detail, cached) {
-      const config = live ?? cached;
-      const provider = config?.providers?.find(item => item.instanceId === detail?.providerInstanceId);
-      const missing = missingWindows(provider, quotaWindows(config, provider?.instanceId, detail?.model));
-      return { config, local: missing.length && rpc ? await usage(provider.driver, missing) : {} };
-    } };
+    return { ...reader, environmentId, limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.close = () => { closed = true; rpc?.close(); };
+  resolve.localEnvironment = () => ["localhost", "127.0.0.1", "[::1]"].includes(page.location.hostname) ? identity : null;
   return resolve;
 }

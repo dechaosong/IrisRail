@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IrisRail
 // @namespace    io.github.dechaosong.irisrail
-// @version      0.2.0
+// @version      0.3.0
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -44,16 +44,16 @@ function realRow(target) {
   return target?.closest?.("[inert]") ? null : target?.closest?.(slots.row) ?? null;
 }
 
-function nativeSettings(storage, observed = {}, desktop = false) {
+function nativeSettings(storage, observed = {}) {
   try {
     const settings = JSON.parse(storage.getItem("t3code:client-settings:v1")) ?? {};
     return {
-      confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? desktop,
+      confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };
   } catch {
-    return { confirmArchive: true, working: true, boring: false };
+    return { confirmArchive: observed.confirmArchive ?? false, working: observed.working ?? true, boring: observed.boring ?? false };
   }
 }
 
@@ -66,19 +66,45 @@ function visibleSettings(document, observed) {
 
 return { slots, splitKey, realRows, realRow, nativeSettings, visibleSettings };
 })();
-modules["src/adapters/navigation.js"] = (() => {
-const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
+modules["src/adapters/selection.mjs"] = (() => {
+const composerKey = "t3code:composer-drafts:v1";
 
-function routeRef(href) {
+function composerRoute(href) {
   const url = new URL(href);
   const path = url.hash.startsWith("#/") ? url.hash.slice(1).split(/[?#]/)[0] : url.pathname;
   const parts = path.split("/").filter(Boolean);
-  if (parts.length !== 2 || ["draft", "settings", "projects", "threads", "linked"].includes(parts[0])) return null;
+  if (parts.length !== 2 || ["settings", "projects", "threads", "linked"].includes(parts[0])) return null;
   try {
-    return { environmentId: decodeURIComponent(parts[0]), threadId: decodeURIComponent(parts[1]) };
-  } catch {
-    return null;
-  }
+    const id = decodeURIComponent(parts[1]);
+    return parts[0] === "draft" ? { draftId: id } : { environmentId: decodeURIComponent(parts[0]), threadId: id };
+  } catch { return null; }
+}
+
+function composerState(storage) {
+  try { const saved = JSON.parse(storage.getItem(composerKey)); return saved?.state ?? saved; } catch { return null; }
+}
+
+function composerSelection(route, state, detail, thread) {
+  if (!route) return null;
+  const isDraft = !!route.draftId, key = route.draftId ?? `${route.environmentId}:${route.threadId}`;
+  const meta = isDraft && state?.draftThreadsByThreadKey?.[key], draft = state?.draftsByThreadKey?.[key];
+  const active = draft?.activeProvider ?? (isDraft ? state?.stickyActiveProvider : null);
+  const choice = active && (draft?.modelSelectionByProvider?.[active] ?? (isDraft && state?.stickyModelSelectionByProvider?.[active]));
+  const explicit = isDraft || draft?.modelSelectionExplicit === true;
+  return { environmentId: route.environmentId ?? meta?.environmentId, projectId: meta?.projectId, isDraft,
+    instanceId: explicit && active ? choice?.instanceId ?? active : detail?.providerInstanceId ?? thread?.providerInstanceId,
+    model: explicit && active ? choice?.model : detail?.model ?? thread?.model };
+}
+
+return { composerKey, composerRoute, composerState, composerSelection };
+})();
+modules["src/adapters/navigation.js"] = (() => {
+const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
+const { composerRoute } = modules["src/adapters/selection.mjs"];
+
+function routeRef(href) {
+  const route = composerRoute(href);
+  return route?.threadId ? route : null;
 }
 
 function sameRef(left, right) {
@@ -100,22 +126,26 @@ async function navigateThread(key, page = window) {
 
 function projectDraftButton(ref, projectId, page, project) {
   const sidebar = page.document.querySelector(slots.sidebar);
-  let path = project?.id === projectId ? project.workspaceRoot?.trim() : null;
+  let path = project?.id === projectId ? project?.workspaceRoot?.trim() : null;
   if (path && !/^(?:\/|\\|[A-Za-z]:[\\/])$/.test(path)) path = path.replace(/[\\/]+$/, "");
   if (path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path)) path = path.replaceAll("/", "\\").toLowerCase();
   return path && Array.from(sidebar?.querySelectorAll("button[data-sidebar-action-for]") ?? [])
     .find(item => item.dataset.sidebarActionFor === `folder:${ref.environmentId}:${path}`);
 }
 
-function openProjectDraft(ref, projectId, page = window, project) {
-  if (!projectId || !sameRef(ref, routeRef(page.location.href))) return false;
+function openProjectDraft(ref, projectId, page = window, project, threads = []) {
+  if (!sameRef(ref, routeRef(page.location.href))) return false;
   const sidebar = page.document.querySelector(slots.sidebar);
   const projectButton = projectDraftButton(ref, projectId, page, project);
   if (projectButton && !projectButton.disabled) { projectButton.click(); return true; }
+  const candidates = new Set(threads.filter(thread => projectId && thread.projectId === projectId && thread.id !== ref.threadId && !thread.archivedAt)
+    .map(thread => `${ref.environmentId}:${thread.id}`));
+  const rows = realRows(sidebar), index = rows.findIndex(row => row.dataset.threadItem === `${ref.environmentId}:${ref.threadId}`);
+  const adjacent = rows.slice(index + 1).concat(rows.slice(0, index).reverse())
+    .find(row => candidates.has(row.dataset.threadItem))?.querySelector(slots.button);
+  if (adjacent) { adjacent.click(); return true; }
   const button = sidebar?.querySelector(slots.newThread);
-  const currentRow = realRows(sidebar).find(row => row.dataset.threadItem === `${ref.environmentId}:${ref.threadId}`);
-  if (!button || button.disabled || currentRow?.querySelector(slots.button)?.getAttribute("aria-current") !== "page" ||
-      !page.document.querySelector(slots.composer)) throw new Error("已归档。当前窗口缺少可核实的原项目草稿入口。");
+  if (!button || button.disabled) return false;
   button.dispatchEvent(new page.MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true }));
   return true;
 }
@@ -123,27 +153,7 @@ function openProjectDraft(ref, projectId, page = window, project) {
 return { routeRef, sameRef, navigateThread, projectDraftButton, openProjectDraft };
 })();
 modules["src/adapters/usage.mjs"] = (() => {
-const hour = 3600000;
-const day = 24 * hour;
-const iso = instant => new Date(instant).toISOString();
-const date = instant => iso(instant).slice(0, 10);
 const count = value => Number.isSafeInteger(value) && value >= 0;
-
-function rollingQueries(hours, end) {
-  const start = end - hours * hour;
-  const hourly = (from, to) => ({
-    sinceDay: date(from), untilDay: date(to - 1), timeZone: "UTC", resolution: "hour",
-    sinceTime: iso(from), untilTime: iso(to), provisional: true
-  });
-  if (hours === 5) return [hourly(start, end)];
-  if (hours !== 168) throw new RangeError("仅支持 5h 和 168h 窗口");
-  const first = Math.ceil(start / day) * day, last = Math.floor(end / day) * day;
-  const queries = [];
-  if (start < first) queries.push(hourly(start, first));
-  queries.push({ sinceDay: date(first), untilDay: date(last - 1), timeZone: "UTC", resolution: "day", provisional: true });
-  if (last < end) queries.push(hourly(last, end));
-  return queries;
-}
 
 function tokenBreakdown(values) {
   if (!values.length) return null;
@@ -167,83 +177,16 @@ function tokenBreakdown(values) {
     output: knowOutput ? output : null, total: knowOutput ? input + output : null, cacheRate: input ? 100 * cached / input : null };
 }
 
-const zeroTotals = { uncachedInputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0, outputTokens: 0 };
-
-function summarizeUsage(responses, driver) {
-  if (!responses.length || responses.some(value => !Array.isArray(value?.sources) || !Array.isArray(value.buckets))) {
-    return { state: "failed" };
-  }
-  const sources = responses.flatMap(value => value.sources.filter(source => source.fingerprint?.provider === driver));
-  if (!sources.length || sources.every(source => source.status === "missing")) return { state: "missing" };
-  if (sources.every(source => source.status === "failed")) return { state: "failed" };
-  const complete = responses.every(value => {
-    const matches = value.sources.filter(source => source.fingerprint?.provider === driver);
-    return matches.some(source => source.status === "ok") && !matches.some(source => ["partial", "failed"].includes(source.status));
-  });
-  const buckets = responses.flatMap(value => value.buckets.filter(bucket => bucket.provider === driver).map(bucket => bucket.totals));
-  const totals = tokenBreakdown(buckets.length ? buckets : [zeroTotals]);
-  if (totals?.total == null) return { state: "partial" };
-  return { state: complete ? (sources.some(source => source.refreshing) ? "cached" : "ok") : "partial",
-    totals, driver, readAt: responses.map(value => value.readAt).filter(Boolean).sort()[0] };
-}
-
-function createUsageReader(query, changed = () => {}, now = Date.now) {
-  const cache = new Map();
-  return async (driver, keys = ["five", "week"]) => {
-    const end = now();
-    async function load(key) {
-      const id = `${driver}:${key}`;
-      const current = cache.get(id);
-      if (current && (current.pending || end - current.end < 60000)) return current.pending ?? current.value;
-      const entry = { end };
-      cache.set(id, entry);
-      const queries = rollingQueries(key === "week" ? 168 : 5, end);
-      const read = async exact => {
-        const replies = await Promise.all(queries.map(input => query(exact ? { ...input, provisional: false, awaitRefresh: true } : input)));
-        return { ...summarizeUsage(replies, driver), end: iso(end) };
-      };
-      entry.pending = read(false).catch(() => ({ state: "failed" })).then(value => {
-        entry.value = value;
-        entry.pending = null;
-        if (value.state === "cached") {
-          void read(true).then(fresh => { entry.value = fresh; changed(); }, () => {});
-        }
-        return value;
-      });
-      return entry.pending;
-    }
-    return Object.fromEntries(await Promise.all(keys.map(async key => [key, await load(key)])));
-  };
-}
-
 function windowKind(item) {
   if (item.kind === "weekly" || item.windowDurationMins === 10080) return "week";
   if (item.windowDurationMins === 300 || (item.kind === "session" && /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`))) return "five";
   return null;
 }
 
-function missingWindows(provider, windows) {
-  if (!provider?.driver || (provider.usageLimits?.unavailable && provider.usageLimits.unavailable.reason !== "unsupported")) return [];
-  return ["five", "week"].filter(key => !windows.some(item => windowKind(item) === key));
-}
-
-function displayWindow(key, windows, local, flags) {
-  const limit = windows.find(item => windowKind(item) === key);
-  const label = key === "week" ? "周" : "5h";
-  const percent = used => flags.quotaMode === "used" ? used : Math.max(0, 100 - used);
-  if (limit) return { ...limit, label, percent: percent(limit.usedPercent) };
-  const sample = local?.[key];
-  if (!["ok", "cached"].includes(sample?.state)) return null;
-  const used = sample.totals.total, budget = key === "week" ? flags.weekBudget : flags.fiveBudget;
-  if (!budget) return { label: key === "week" ? "7d" : "5h", tokens: used, source: "本地用量", sample };
-  const usedPercent = used * 100 / budget;
-  return { label, usedPercent, percent: percent(usedPercent), tokens: used, budget, source: "本地预算", sample };
-}
-
-return { rollingQueries, tokenBreakdown, summarizeUsage, createUsageReader, windowKind, missingWindows, displayWindow };
+return { tokenBreakdown, windowKind };
 })();
 modules["src/adapters/metrics.mjs"] = (() => {
-const { tokenBreakdown } = modules["src/adapters/usage.mjs"];
+const { tokenBreakdown, windowKind } = modules["src/adapters/usage.mjs"];
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -289,7 +232,7 @@ function projectionMetrics(projection) {
     id: latestTurn.id, status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
     scope: latestTurn.turnTokenUsage?.usageScope, usageStatus: latestTurn.turnTokenUsage?.usageStatus,
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
-    streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt
+    streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt, reportAt: latestTurn.turnTokenUsage?.updatedAt
   };
   const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
     item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
@@ -297,7 +240,7 @@ function projectionMetrics(projection) {
   return { context, turn, breakdown };
 }
 
-function createTpmMeter() {
+function createTpsMeter() {
   let baseline = null, previous = null, estimate = null;
   function reset() { baseline = previous = estimate = null; }
   return {
@@ -309,35 +252,43 @@ function createTpmMeter() {
       const seconds = (timeMs(turn.completedAt) - timeMs(turn.startedAt)) / 1000;
       if (turn.scope === "main_agent" && turn.usageStatus === "complete" && count(turn.outputTokens) !== null && Number.isFinite(seconds) && seconds > 0) {
         reset();
-        return { value: turn.outputTokens * 60 / seconds, estimated: false };
+        return { value: turn.outputTokens / seconds, estimated: false };
       }
       if (turn.status !== "running" || (turn.scope && turn.scope !== "main_agent")) { reset(); return null; }
-      const tokens = count(turn.outputTokens) ?? count(turn.streamTokens);
-      const at = turn.outputTokens != null ? now : timeMs(turn.sampleAt);
+      const stream = count(turn.streamTokens), tokens = stream ?? count(turn.outputTokens);
+      const timestamp = timeMs(stream !== null ? turn.sampleAt : turn.reportAt);
+      const at = Number.isFinite(timestamp) ? timestamp : now;
       if (tokens === null || !Number.isFinite(at)) { reset(); return null; }
       const next = { identity, tokens, at };
       if (!previous || tokens < previous.tokens || at < previous.at) {
         baseline = previous = next;
         estimate = null;
-      } else if (tokens > previous.tokens && at > previous.at) {
+      } else if (tokens > previous.tokens) {
         previous = next;
-        estimate = { value: (tokens - baseline.tokens) * 60000 / (at - baseline.at), estimated: true };
+        if (at - baseline.at >= 250) {
+          estimate = { value: (tokens - baseline.tokens) * 1000 / (at - baseline.at), estimated: true };
+          baseline = next;
+        }
       }
       return estimate;
     }
   };
 }
 
-function quotaWindows(config, providerInstanceId, model, custom = []) {
+function formatTps(sample) {
+  return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
+}
+
+function quotaWindows(config, providerInstanceId, model, custom = [], hostWindows = true) {
   if (!providerInstanceId) return [];
   const provider = config?.providers?.find(item => item.instanceId === providerInstanceId);
-  const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId }));
+  const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId, checkedAt: provider.usageLimits.checkedAt }));
   const external = [...(config?.usageLimitSources ?? []), ...custom].flatMap(source => (source.quotaAccounts ?? [])
     .filter(account => account.providerInstanceId === providerInstanceId)
     .flatMap(account => account.windows.map(item => ({ ...item, source: source.label ?? "外部额度", sourceId: source.id,
-      account: account.label, accountId: account.id }))));
+      account: account.label, accountId: account.id, checkedAt: source.checkedAt }))));
   const seen = new Set();
-  return [...local, ...external].filter(item => {
+  return [...(hostWindows ? local : []), ...external].filter(item => {
     if ((!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) ||
         (item.modelIds?.length && !item.modelIds.includes(model))) return false;
     const identity = JSON.stringify([item.sourceId, item.accountId, item.id ?? item.label]);
@@ -347,7 +298,28 @@ function quotaWindows(config, providerInstanceId, model, custom = []) {
   });
 }
 
-return { timeMs, projectionMetrics, createTpmMeter, quotaWindows };
+function subscriptionView(frame, selection, managed = false) {
+  const id = selection?.instanceId, model = selection?.model, account = frame?.quotas?.[id];
+  const provider = frame?.config?.providers?.find(item => item.instanceId === id);
+  if (!id || provider?.proxy || provider?.driver === "magpie" || (managed && !account) ||
+      ["proxy", "unverified", "externalUsage", "unauthenticated"].includes(account?.status)) return { account, windows: [] };
+  const poolKey = model && (/^(?:claude|gpt)/i.test(model) ? "claude-gpt" : "gemini");
+  const pool = account?.pools?.[poolKey] ?? account?.pools?.default;
+  const otherPool = poolKey && account?.pools?.[poolKey === "gemini" ? "claude-gpt" : "gemini"];
+  const own = (pool?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
+  const external = quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
+  const windows = [], kinds = new Set();
+  for (const item of [...own, ...external]) {
+    const kind = windowKind(item);
+    if (kind && kinds.has(kind)) continue;
+    if (kind) kinds.add(kind);
+    windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
+  }
+  return { account, label: account?.label ?? provider?.displayName ?? id, pool, otherPool, windows,
+    five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
+}
+
+return { timeMs, projectionMetrics, createTpsMeter, formatTps, quotaWindows, subscriptionView };
 })();
 modules["src/adapters/native-menu.mjs"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
@@ -422,7 +394,7 @@ const threadFields = ["id", "projectId", "title", "providerInstanceId", "status"
 function rowData(thread) {
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
-    model: thread.modelSelection?.model,
+    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, model: thread.modelSelection?.model,
     pendingRuntimeRequest: thread.pendingRuntimeRequest && { kind: thread.pendingRuntimeRequest.kind, blocking: thread.pendingRuntimeRequest.blocking }
   };
 }
@@ -443,20 +415,26 @@ function threadData(snapshot, threadId) {
 }
 
 function configData(config) {
+  const labelOf = label => typeof label === "string" && !label.includes("@") ? label : undefined;
   const windows = values => (values ?? []).map(({ id, kind, label, usedPercent, resetsAt, modelIds, windowDurationMins }) =>
-    ({ id, kind, label, usedPercent, resetsAt, modelIds, windowDurationMins }));
+    ({ id, kind, label: labelOf(label), usedPercent, resetsAt, modelIds, windowDurationMins }));
   return {
     paletteBinding: paletteBinding(config?.keybindings),
-    providers: (config?.providers ?? []).map(provider => ({
-      instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
-      usageLimits: { windows: windows(provider.usageLimits?.windows),
-        ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
-        ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
-    })),
+    providers: (config?.providers ?? []).map(provider => {
+      const displayName = labelOf(provider.displayName ?? provider.name);
+      return {
+        instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
+        ...(displayName && { displayName }),
+        ...(["apiKey", "customEndpoint"].includes(provider.auth?.type) && { proxy: true }),
+        usageLimits: { windows: windows(provider.usageLimits?.windows),
+          ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
+          ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
+      };
+    }),
     usageLimitSources: (config?.usageLimitSources ?? []).map(source => ({
-      id: source.id, label: source.label, checkedAt: source.checkedAt,
+      id: source.id, label: labelOf(source.label), checkedAt: source.checkedAt,
       quotaAccounts: (source.quotaAccounts ?? []).map(account => ({
-        id: account.id, providerInstanceId: account.providerInstanceId, label: account.label, windows: windows(account.windows)
+        id: account.id, providerInstanceId: account.providerInstanceId, label: labelOf(account.label), windows: windows(account.windows)
       }))
     }))
   };
@@ -538,6 +516,8 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
       state.shell = previous.shell;
       state.shellSource = "cached";
       state.config = previous.config;
+      state.quotas = previous.quotas;
+      state.custom = previous.custom;
     }
     let cached = {};
     try { cached = await cache(ref); } catch (error) { fail(error); }
@@ -559,7 +539,7 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
         if (frame.shell) { state.shell = frame.shell; state.shellSource = "live"; }
         if (frame.detail) { state.detail = frame.detail; state.detailSource = "live"; }
         if (frame.config) state.config = frame.config;
-        state.local = frame.local;
+        state.quotas = frame.quotas;
         state.custom = frame.custom;
         state.error = frame.error ?? null;
         emit();
@@ -744,7 +724,7 @@ function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers = {}, 
       item.timeout = setTimeout(() => {
         item.finish(new Error("等待 T3 响应超时"));
         if (peer.readyState === 1) peer.send(JSON.stringify({ _tag: "Interrupt", requestId: id, interruptors: [] }));
-      }, tag === "server.getUsageSummary" ? 90000 : 15000);
+      }, 15000);
       pending.set(id, item);
       try { peer.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); }
       catch (error) { item.finish(error); }
@@ -758,12 +738,9 @@ return { applyConfig, createRpc };
 modules["src/adapters/connections.mjs"] = (() => {
 const { httpReader } = modules["src/adapters/snapshots.mjs"];
 const { applyConfig, createRpc } = modules["src/adapters/rpc.mjs"];
-const { createUsageReader, missingWindows } = modules["src/adapters/usage.mjs"];
-const { quotaWindows } = modules["src/adapters/metrics.mjs"];
 
 function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
-  const usage = createUsageReader(input => rpc.request("server.getUsageSummary", input), changed);
   function subscribe() {
     if (!changed || closed || stream || Date.now() - lastAttempt < 10000) return;
     lastAttempt = Date.now();
@@ -783,14 +760,10 @@ function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
     }
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...reader, environmentId, async limits(detail, cached) {
-      const config = live ?? cached;
-      const provider = config?.providers?.find(item => item.instanceId === detail?.providerInstanceId);
-      const missing = missingWindows(provider, quotaWindows(config, provider?.instanceId, detail?.model));
-      return { config, local: missing.length && rpc ? await usage(provider.driver, missing) : {} };
-    } };
+    return { ...reader, environmentId, limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.close = () => { closed = true; rpc?.close(); };
+  resolve.localEnvironment = () => ["localhost", "127.0.0.1", "[::1]"].includes(page.location.hostname) ? identity : null;
   return resolve;
 }
 
@@ -910,8 +883,14 @@ async function archiveThread(ref, options) {
   const revision = options.routeRevision?.();
   const wasOpen = sameRef(options.current(), ref);
   await options.dispatch(ref, "thread.archive");
-  options.undo(() => options.dispatch(ref, "thread.unarchive"));
-  if (wasOpen && options.href() === href && options.routeRevision?.() === revision) await options.draft(ref, thread.projectId);
+  let departure;
+  const onDraft = () => departure?.href && options.href() === departure.href && options.routeRevision?.() === departure.revision;
+  options.undo(async () => {
+    const restorePage = onDraft();
+    await options.dispatch(ref, "thread.unarchive");
+    if (restorePage && onDraft()) await options.back?.(ref);
+  });
+  if (wasOpen && options.href() === href && options.routeRevision?.() === revision) departure = await options.draft(ref, thread.projectId);
   return "archived";
 }
 
@@ -941,7 +920,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: var(--border); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-accent: var(--primary); --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:hover, .ir-icon[aria-pressed=true] { color: var(--foreground); }\n.ir-icon[aria-pressed=true] svg { fill: currentColor; }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 6px; white-space: nowrap; font-size: 12px; line-height: 1; }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n.ir-dot-sep { margin-inline: 2px; opacity: .32; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: 0 10px 36px var(--ir-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(332px, calc(100vw - 16px)); max-height: min(70vh, 560px); padding: 14px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-detail-head { font-size: 15px; }\n.ir-metric-section { padding: 10px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 8px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; }\n.ir-metric-value { margin-top: 5px; font-weight: 600; font-variant-numeric: tabular-nums; }\n.ir-bar { display: flex; height: 5px; overflow: hidden; background: var(--ir-soft); border-radius: 5px; margin: 6px 0; }\n.ir-bar i { display: block; background: var(--primary); }\n.ir-bar [data-tone=cached] { background: color-mix(in srgb, var(--primary) 45%, var(--background)); }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 3px 6px; margin: 8px 0 0; font-size: 11px; }\n.ir-token-grid dt { color: var(--ir-dim); }\n.ir-token-grid dd { text-align: end; margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--border); border-radius: 14px; background: var(--background); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 12px; }\n.ir-settings-head[aria-expanded=false] > svg:last-child, .ir-rail-toggle[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-radius: 9px; }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform .15s; }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-budget { display: grid; justify-items: end; gap: 4px; }\n.ir-setting-row input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-budget input { width: 12ch; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: var(--primary); opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(550px, calc(100vw - 24px)); max-height: min(80dvh, 680px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n:host([data-irisrail-host=rail]) { display: block; flex: 0 0 auto; min-height: 0; max-height: 35%; overflow: auto; }\n.ir-rail { margin: 0 8px 4px; padding-block: 2px; border-bottom: 1px solid var(--border); }\n.ir-rail-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px; }\n.ir-rail-toggle small { color: var(--ir-dim); font-variant-numeric: tabular-nums; }\n.ir-rail-toggle > :last-child { margin-inline-start: auto; color: var(--ir-dim); }\n.ir-stars { margin: 0; padding: 0; list-style: none; }\n.ir-star, .ir-star > :first-child { display: flex; align-items: center; gap: 5px; min-width: 0; }\n.ir-star > :first-child { flex: 1; padding: 4px 6px; text-align: start; }\n.ir-star > .ir-icon { display: none; }\n.ir-star:is(:hover,:focus-within) > .ir-icon { display: inline-grid; }\n.ir-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-time, .ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n.ir-time { margin-inline-start: auto; }\n.ir-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ir-state,var(--muted-foreground)); }\n:host([data-irisrail-host=row]) { display: inline-flex; align-items: center; flex: 0 0 auto; }\n.ir-row-actions { display: none; align-items: center; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions { display: inline-flex; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-elapsed { display: none; }\n.ir-row-actions [aria-label=\"更多会话操作\"] { display: none; }\n.ir-row-menu { padding: 3px; border-radius: 7px; }\n.ir-row-menu:popover-open { display: flex; }\n@container irisrail-row (max-width: 245px) {\n  .ir-row-actions :is([data-action=up],[data-action=down]) { display: none; }\n  .ir-row-actions:has(:is([data-action=up],[data-action=down]):not([hidden])) [aria-label=\"更多会话操作\"] { display: inline-grid; }\n  .ir-row-menu :is([data-action=star],[data-action=archive]) { display: none; }\n}\n@container irisrail-row (max-width: 170px) {\n  .ir-row-actions [data-action] { display: none; }\n  .ir-row-actions [aria-label=\"更多会话操作\"], .ir-row-menu :is([data-action=star],[data-action=archive]) { display: inline-grid; }\n}\n.ir-notice { position: fixed; z-index: 901; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--popover); box-shadow: 0 3px 12px var(--ir-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: var(--border); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-accent: var(--primary); --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:hover, .ir-icon[aria-pressed=true] { color: var(--foreground); }\n.ir-icon[aria-pressed=true] svg { fill: currentColor; }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 6px; white-space: nowrap; font-size: 12px; line-height: 1; }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part[data-part=tps] .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .32; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: 0 10px 36px var(--ir-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(332px, calc(100vw - 16px)); max-height: min(70vh, 560px); padding: 14px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; margin-top: 8px; font-variant-numeric: tabular-nums; }\n.ir-other-pool { margin-top: 8px; color: var(--ir-dim); font-size: 11px; }\n.ir-metric-section { padding: 10px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 8px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; }\n.ir-metric-value { margin-top: 5px; font-weight: 600; font-variant-numeric: tabular-nums; }\n.ir-bar { display: flex; height: 5px; overflow: hidden; background: var(--ir-soft); border-radius: 5px; margin: 6px 0; }\n.ir-bar i { display: block; background: var(--primary); }\n.ir-bar [data-tone=cached] { background: color-mix(in srgb, var(--primary) 45%, var(--background)); }\n.ir-bar [data-tone=low] { background: #f59e0b; }\n.ir-bar [data-tone=critical] { background: #ef4444; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 3px 6px; margin: 8px 0 0; font-size: 11px; }\n.ir-token-grid dt { color: var(--ir-dim); }\n.ir-token-grid dd { text-align: end; margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--border); border-radius: 14px; background: var(--background); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 12px; }\n.ir-settings-head[aria-expanded=false] > svg:last-child, .ir-rail-toggle[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-radius: 9px; }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform .15s; }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: var(--primary); opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(550px, calc(100vw - 24px)); max-height: min(80dvh, 680px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n:host([data-irisrail-host=rail]) { display: block; flex: 0 0 auto; min-height: 0; max-height: 35%; overflow: auto; }\n.ir-rail { margin: 0 8px 4px; padding-block: 2px; border-bottom: 1px solid var(--border); }\n.ir-rail-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px; }\n.ir-rail-toggle small { color: var(--ir-dim); font-variant-numeric: tabular-nums; }\n.ir-rail-toggle > :last-child { margin-inline-start: auto; color: var(--ir-dim); }\n.ir-stars { margin: 0; padding: 0; list-style: none; }\n.ir-star, .ir-star > :first-child { display: flex; align-items: center; gap: 5px; min-width: 0; }\n.ir-star > :first-child { flex: 1; padding: 4px 6px; text-align: start; }\n.ir-star > .ir-icon { display: none; }\n.ir-star:is(:hover,:focus-within) > .ir-icon { display: inline-grid; }\n.ir-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-time, .ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n.ir-time { margin-inline-start: auto; }\n.ir-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ir-state,var(--muted-foreground)); }\n:host([data-irisrail-host=row]) { display: inline-flex; align-items: center; flex: 0 0 auto; }\n.ir-row-actions { display: none; align-items: center; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions { display: inline-flex; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-elapsed { display: none; }\n.ir-row-actions [aria-label=\"更多会话操作\"] { display: none; }\n.ir-row-menu { padding: 3px; border-radius: 7px; }\n.ir-row-menu:popover-open { display: flex; }\n@container irisrail-row (max-width: 245px) {\n  .ir-row-actions :is([data-action=up],[data-action=down]) { display: none; }\n  .ir-row-actions:has(:is([data-action=up],[data-action=down]):not([hidden])) [aria-label=\"更多会话操作\"] { display: inline-grid; }\n  .ir-row-menu :is([data-action=star],[data-action=archive]) { display: none; }\n}\n@container irisrail-row (max-width: 170px) {\n  .ir-row-actions [data-action] { display: none; }\n  .ir-row-actions [aria-label=\"更多会话操作\"], .ir-row-menu :is([data-action=star],[data-action=archive]) { display: inline-grid; }\n}\n.ir-notice { position: fixed; z-index: 901; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--popover); box-shadow: 0 3px 12px var(--ir-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -955,6 +934,7 @@ const paths = {
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
   more: "M4 12h1 M11.5 12h1 M19 12h1", bolt: "m13 2-9 12h7l-1 8 10-13h-7z",
+  refresh: "M20 7v5h-5 M19.4 10a7.5 7.5 0 1 0-.8 6",
   prism: "m3 17 8-14 4 7-4 7z M5 21h10l6-10h-6"
 };
 function svgNode(document, tag, attrs) {
@@ -987,8 +967,9 @@ function boxOf(node) {
 }
 
 const featureLabels = {
-  status: "侧栏状态色", duration: "会话耗时", actions: "行内操作", order: "原生分区排序",
-  rail: "收藏导轨", hud: "底栏仪表", context: "上下文占用", quota: "额度窗口", cache: "缓存命中率", tpm: "输出 TPM"
+  hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
+  status: "会话状态色条", duration: "显示会话耗时", actions: "悬停快捷归档与收藏", order: "允许上下调整顺序",
+  rail: "显示顶部收藏栏", hideLocalMachine: "隐藏本机设备名"
 };
 
 const statusLabels = {
@@ -1038,11 +1019,29 @@ function setRowAttribute(row, name, value) {
   } else if (row.getAttribute(name) !== value) row.setAttribute(name, value);
 }
 
-function decorateRows(sidebar, threads, flags, now = Date.now()) {
+function statusSlot(button) {
+  return button?.querySelector(button.dataset.testid === "sidebar-row-card" ? '[class~="group/sidebar-status-slot"]' : "span.ml-auto.shrink-0");
+}
+
+function nativeDuration(slot) {
+  if (!slot?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+  const visible = node => node.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+  const elapsed = slot.querySelector('[aria-hidden="true"] .tabular-nums');
+  if (elapsed?.textContent.trim() && visible(elapsed)) return true;
+  const timed = /\d+\s*(?:分钟|小时|秒钟?|分|[hms]\b|hours?\b|minutes?\b|seconds?\b|mins?\b|secs?\b)/i;
+  return [slot, ...slot.querySelectorAll("span")].some(node => visible(node) &&
+    [...node.childNodes].some(child => child.nodeType === 3 && timed.test(child.textContent)));
+}
+
+function decorateRows(sidebar, threads, flags, now = Date.now(), localEnvironment) {
   for (const row of realRows(sidebar)) {
     const thread = threads.get(row.dataset.threadItem);
     setRowAttribute(row, "data-irisrail-state", flags.status && thread && rowStatus(thread));
-    setRowAttribute(row, "data-irisrail-duration", flags.duration && duration(thread, now));
+    const button = row.querySelector(slots.button);
+    const showDuration = flags.duration && (!isRunning(thread) || !nativeDuration(statusSlot(button)));
+    setRowAttribute(row, "data-irisrail-duration", showDuration && duration(thread, now));
+    setRowAttribute(row, "data-irisrail-hide-machine", flags.hideLocalMachine && localEnvironment &&
+      row.dataset.threadItem.startsWith(`${localEnvironment}:`) && button?.dataset.testid === "sidebar-row-card" && "true");
   }
 }
 
@@ -1086,25 +1085,24 @@ function rowTools(document, act) {
     return { host, elapsed, tools, more, buttons };
   }
   return {
-    render(sidebar, threads, flags, options, now) {
+    render(sidebar, threads, flags, options) {
       const rows = realRows(sidebar), visible = new Set(rows);
       for (const [row, entry] of entries) if (!visible.has(row)) { entry.host.remove(); entries.delete(row); }
       for (const row of rows) {
         const button = row.querySelector(slots.button);
-        const card = button?.dataset.testid === "sidebar-row-card";
-        const slot = button?.querySelector(card ? '[class~="group/sidebar-status-slot"]' : 'span.ml-auto.shrink-0');
+        const slot = statusSlot(button);
         const entry = entries.get(row);
         if (!slot || (!flags.duration && !flags.actions)) { entry?.host.remove(); continue; }
         const ui = entry ?? make(row);
         if (!entry) entries.set(row, ui);
         if (slot.previousElementSibling !== ui.host) slot.before(ui.host);
         const key = row.dataset.threadItem, thread = threads.get(key);
-        ui.elapsed.textContent = flags.duration ? duration(thread, now) : "";
+        ui.elapsed.textContent = row.dataset.irisrailDuration ?? "";
         ui.host.dataset.actions = String(!!flags.actions);
         const settings = options(row, thread);
         for (const [name, pair] of ui.buttons) for (const item of pair) {
           item.hidden = name === "star" ? !flags.rail : ["up", "down"].includes(name) ? !settings.order : false;
-          item.disabled = name === "archive" ? !thread || isRunning(thread) || settings.busy :
+          item.disabled = name === "archive" ? (!thread && !settings.connectFirst) || isRunning(thread) || settings.busy :
             ["up", "down"].includes(name) ? !settings.canMove(name) : false;
           if (name === "star") item.setAttribute("aria-pressed", String(settings.starred));
         }
@@ -1241,20 +1239,42 @@ return { starredKey, starStore, createRail };
 })();
 modules["src/runtime/composer.js"] = (() => {
 const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
-const { quotaWindows } = modules["src/adapters/metrics.mjs"];
-const { displayWindow, windowKind } = modules["src/adapters/usage.mjs"];
+const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
+const { windowKind } = modules["src/adapters/usage.mjs"];
 
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
-const compact = value => value >= 1e9 ? `${Number((value / 1e9).toFixed(1))}B` : value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
-  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}K` : String(value);
-const windowText = item => item.percent == null ? compact(item.tokens) : pct(item.percent);
+const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
+  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
+const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
+const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
+const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
+const observed = (at, stale) => {
+  if (!at) return "";
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
+  return `${stale ? "上次读数 · " : ""}${minutes ? `${minutes}分前` : "刚刚更新"}`;
+};
 function resetTime(at, now) {
   const minutes = Math.ceil((Date.parse(at) - now) / 60000);
-  if (!Number.isFinite(minutes)) return "";
+  if (!Number.isFinite(minutes) || Date.parse(at) <= 0) return "";
   if (minutes <= 0) return "等待重置";
   const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
-  return `${days ? `${days}天` : ""}${hours ? `${hours}时` : ""}${minutes % 60}分后重置`;
+  return `${days ? `${days}天` : ""}${hours ? `${hours}时` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}分`}后重置`;
+}
+
+function fillCompact(document, composer) {
+  const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]') ?? [])]
+    .find(node => (node.tagName === "TEXTAREA" || node.isContentEditable) && !node.disabled && !node.readOnly && boxOf(node) && !node.closest("[inert]"));
+  if (!input) return "未找到当前会话输入框";
+  const textarea = input.tagName === "TEXTAREA";
+  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
+      input.querySelector('[contenteditable="false"],img')) return "输入框已有草稿，请先清空或发送";
+  input.focus();
+  if (textarea) {
+    Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, "value").set.call(input, "/compact");
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "/compact" }));
+  } else if (!document.execCommand("insertText", false, "/compact")) return "输入框暂时无法填入 /compact";
+  return null;
 }
 function ring(document, value) {
   const svg = svgNode(document, "svg", { width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": true, class: "ir-ring" });
@@ -1275,7 +1295,8 @@ function createComposer(document, actions) {
   panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
   const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
   const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
-  heading.append(element(document, "strong", "", "用量明细"), gear); panel.append(heading, content);
+  const reload = iconButton(document, "refresh", "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
+  heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
   shadow.append(summary, probe, panel);
   let footer, group, controls, model = {}, parts = [], signature, displayed, timer;
   const watched = new Set();
@@ -1323,7 +1344,8 @@ function createComposer(document, actions) {
     });
   }
   function detail() {
-    const { frame, context, breakdown, windows = [], five, week, tpm, flags = {} } = model;
+    const { frame, context, breakdown, subscription = {}, tps, flags = {} } = model;
+    const { account, windows = [], five, week, pool, otherPool } = subscription;
     content.replaceChildren();
     function section(label, source) {
       const group = element(document, "section", "ir-metric-section");
@@ -1343,7 +1365,12 @@ function createComposer(document, actions) {
     if (context || breakdown) {
       const group = section("上下文", frame?.detailSource === "cached" ? "缓存快照" : "会话快照");
       if (context) {
-        group.append(element(document, "div", "ir-metric-value", `${tokens(context.usedTokens)}${context.maxTokens ? ` / ${tokens(context.maxTokens)}` : ""} tokens`));
+        if (context.usedPercent >= 65) group.firstElementChild.append(control(document, "填入 /compact", "填入 /compact", () => {
+          const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
+          if (result) actions.notify(result); else open(false);
+        }));
+        const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
+        const counts = element(document, "div", "ir-metric-value", text(contextCount)); counts.title = text(tokens); group.append(counts);
         if (context.usedPercent != null) {
           const cached = Math.min(context.usedTokens, context.cachedInputTokens ?? 0) * 100 / context.maxTokens;
           bars(group, `上下文已用 ${pct(context.usedPercent)}`, [["input", context.usedPercent - cached], ["cached", cached]]);
@@ -1353,36 +1380,47 @@ function createComposer(document, actions) {
         const grid = element(document, "dl", "ir-token-grid");
         for (const [name, value] of [[breakdown.uncached == null ? "总输入" : "未缓存输入", breakdown.uncached ?? breakdown.input],
           ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
-          if (value != null) grid.append(element(document, "dt", "", name), element(document, "dd", "", tokens(value)));
+          if (value != null) {
+            const amount = element(document, "dd", "", compact(value)); amount.title = tokens(value);
+            grid.append(element(document, "dt", "", name), amount);
+          }
         }
         group.append(grid);
       }
     }
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
-    function quotaDetail(item, name) {
-      const group = section(name, [item.source, item.account].filter(Boolean).join(" · "));
-      if (item.percent != null) {
-        group.append(element(document, "div", "ir-metric-value", `${mode} ${pct(item.percent)}`));
-        bars(group, `${mode} ${pct(item.percent)}`, [["quota", item.percent]]);
+    if (windows.length || account?.creditsBalance != null || otherPool) {
+      const group = section([subscription.label, pool?.label || account?.plan || windows[0]?.source].filter(Boolean).join(" · "),
+        observed(account?.checkedAt ?? windows[0]?.checkedAt, account?.stale));
+      for (const item of [week, five, ...windows.filter(item => item !== week && item !== five)]) {
+        if (!item) continue;
+        const percent = percentOf(item, flags), kind = windowKind(item);
+        const line = element(document, "div", "ir-quota-line");
+        line.dataset.warning = warning(item.remainingPercent);
+        line.append(element(document, "span", "", kind === "week" ? "每周限额" : kind === "five" ? "5h 限额" : item.label),
+          element(document, "b", "", `${mode} ${pct(percent)}`));
+        group.append(line); bars(group, `${mode} ${pct(percent)}`, [[warning(item.remainingPercent) || "quota", percent]]);
+        const note = [item.account, item.source, resetTime(item.resetsAt, Date.now())].filter(Boolean).join(" · ");
+        if (note) group.append(element(document, "small", "ir-note", note));
       }
-      if (item.tokens != null) group.append(element(document, "div", "ir-metric-value",
-        `${tokens(item.tokens)}${item.budget ? ` / ${tokens(item.budget)}` : ""} tokens`));
-      const notes = [resetTime(item.resetsAt, Date.now())];
-      if (item.sample) notes.push(`当前环境 · ${item.sample.driver}`, item.sample.state === "cached" ? "缓存，正在更新" : "",
-        item.sample.readAt ? `读取于 ${new Date(item.sample.readAt).toLocaleString()}` : "");
-      if (notes.some(Boolean)) group.append(element(document, "small", "ir-note", notes.filter(Boolean).join(" · ")));
+      if (account?.creditsBalance != null) {
+        const line = element(document, "div", "ir-quota-line");
+        const amount = element(document, "b", "", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
+        line.append(document.createTextNode("可用点数"), amount); group.append(line);
+      }
+      if (account?.resetCredits) group.append(element(document, "small", "ir-note", `可重置 ${account.resetCredits} 次`));
+      if (otherPool) {
+        const items = ["week", "five"].map(key => otherPool.windows.find(item => windowKind(item) === key)).filter(Boolean);
+        group.append(element(document, "div", "ir-other-pool", `同账号 · ${otherPool.label}　${items.map(item =>
+          `${item.label} ${mode} ${pct(percentOf(item, flags))}`).join(" · ")}`));
+      }
+    } else if (account?.externalUsage) {
+      const group = section(account.label), link = element(document, "a", "", account.externalUsage.label);
+      link.href = account.externalUsage.url; link.target = "_blank"; link.rel = "noreferrer"; group.append(link);
+    } else if (account && account.status !== "proxy") {
+      section(account.label, { loading: "正在读取配额", unauthenticated: "未登录" }[account.status] ?? "额度暂不可用");
     }
-    for (const [name, item] of [["5h", five], ["滚动 7d", week]]) if (item) quotaDetail(item, name);
-    for (const item of windows) {
-      const primary = windowKind(item) === "week" ? week : windowKind(item) === "five" ? five : null;
-      if (primary && primary.id === item.id && primary.sourceId === item.sourceId && primary.accountId === item.accountId) continue;
-      quotaDetail({ ...item, percent: flags.quotaMode === "used" ? item.usedPercent : 100 - item.usedPercent }, item.label);
-    }
-    for (const [key, sample] of Object.entries(frame?.local ?? {})) {
-      const label = { partial: "部分覆盖", missing: "缺少用量记录", failed: "读取失败" }[sample.state];
-      if (label) section(key === "week" ? "滚动 7d" : "5h", label);
-    }
-    if (flags.tpm && tpm) section("输出 TPM", `${tpm.estimated ? "≈" : ""}${Math.round(tpm.value).toLocaleString()}`);
+    if (flags.tps && tps) section("输出速度", formatTps(tps));
     if (!content.childElementCount) section("用量", frame?.error ?? "等待数据");
   }
   function mount() {
@@ -1409,36 +1447,45 @@ function createComposer(document, actions) {
     const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
     const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
     const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
-    const condensed = parts.filter(node => node.dataset.part !== "cache"), one = parts.filter(node => node.dataset.part === "context").slice(0, 1);
-    if (!one.length && condensed.length) one.push(condensed[0]);
-    const selected = hidden ? [] : [parts, condensed, one].find(list => list.length && fits(list)) ?? [];
+    const withoutTps = parts.filter(node => node.dataset.part !== "tps");
+    const withoutCache = withoutTps.filter(node => node.dataset.part !== "cache");
+    const primary = withoutCache.filter(node => node.dataset.part !== "five" || !model.subscription?.week);
+    const context = primary.filter(node => node.dataset.part === "context");
+    const selected = hidden ? [] : [parts, withoutTps, withoutCache, primary, context.length ? context : primary.slice(0, 1)]
+      .find(list => list.length && fits(list)) ?? [];
     const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
     if (displayed !== key) { displayed = key; fill(summary, selected); }
     host.dataset.collapsed = String(!selected.length);
     summary.hidden = !selected.length;
     if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
   }
-  function render(frame, thread, tpm, flags) {
-    const context = frame?.detail?.context, provider = frame?.detail?.providerInstanceId ?? thread?.providerInstanceId;
-    const windows = quotaWindows(frame?.config, provider, frame?.detail?.model ?? thread?.model, frame?.custom);
-    const five = displayWindow("five", windows, frame?.local, flags), week = displayWindow("week", windows, frame?.local, flags);
-    const breakdown = frame?.detail?.breakdown ?? week?.sample?.totals ?? five?.sample?.totals;
-    model = { frame, context, windows, five, week, breakdown, tpm, flags };
-    const quota = flags.quota && (week ?? five), cache = flags.cache && breakdown?.cacheRate != null;
+  function render(frame, selection, tps, flags, managed, refreshing) {
+    const context = frame?.detail?.context, breakdown = frame?.detail?.breakdown;
+    const subscription = subscriptionView(frame, selection, managed), { five, week, account } = subscription;
+    model = { frame, selection, context, breakdown, subscription, tps, flags };
+    reload.disabled = !account || account.status === "proxy" || refreshing;
+    reload.setAttribute("aria-busy", String(!!refreshing));
+    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : [five, week]).filter(item => flags.quota && item);
+    const cache = flags.cache && breakdown?.cacheRate != null, speed = flags.tps && tps && formatTps(tps);
     const percent = flags.context ? context?.usedPercent : null;
-    const next = JSON.stringify([flags.hud, quota?.label, quota && windowText(quota), cache && pct(breakdown.cacheRate), percent, flags.quotaMode]);
+    const next = JSON.stringify([flags.hud, quotas, speed, cache && pct(breakdown.cacheRate), percent, flags.quotaMode]);
     if (signature !== next) {
       signature = next; parts = [];
       if (flags.hud) {
-        if (quota) parts.push(part("quota", quota.label, windowText(quota)));
+        for (const item of quotas) {
+          const key = windowKind(item), node = part(key, key === "week" ? "周" : "5h", pct(percentOf(item, flags)));
+          node.dataset.warning = warning(item.remainingPercent); parts.push(node);
+        }
         if (cache) parts.push(part("cache", "缓存", pct(breakdown.cacheRate)));
+        if (speed) parts.push(part("tps", "", speed));
         if (percent != null) parts.push(part("context", "", pct(percent), percent));
-      } else {
+      }
+      if (!parts.length) {
         const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
         compact.append(icon(document, "gear")); parts.push(compact);
       }
       fill(probe, parts);
-      summary.setAttribute("aria-label", ["打开用量明细", flags.hud && quota ? `${quota.source} ${quota.label} ${quota.percent == null ? "" : flags.quotaMode === "used" ? "已用" : "剩余"} ${windowText(quota)}` : "",
+      summary.setAttribute("aria-label", ["打开用量明细", ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), speed,
         flags.hud && cache ? `缓存 ${pct(breakdown.cacheRate)}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
     }
     if (panel.matches(":popover-open")) detail();
@@ -1453,15 +1500,20 @@ modules["src/runtime/settings.js"] = (() => {
 const { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } = modules["src/runtime/controls.js"];
 
 const storageKey = "irisrail.settings.v1";
-const basic = Object.fromEntries(Object.keys(featureLabels).map(key => [key, key !== "tpm"]));
+const basic = Object.fromEntries(Object.keys(featureLabels).map(key => [key, true]));
 const presets = {
   "完整增强": { ...basic, powerSave: false },
-  "专注极简": { ...basic, actions: false, order: false, duration: false, cache: false, powerSave: false },
+  "专注极简": { ...basic, actions: false, order: false, duration: false, cache: false, tps: false, powerSave: false },
   "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), rail: true, powerSave: true }
 };
-const defaults = { ...presets["完整增强"], quotaMode: "remaining", fiveBudget: 0, weekBudget: 0 };
 function settingsStore(storage) {
-  const read = () => ({ ...defaults, ...loadValue(storage, storageKey, {}) });
+  const read = () => {
+    const saved = loadValue(storage, storageKey, {}), preset = presets[saved.preset] ?? presets["完整增强"];
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "both" };
+    for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
+    if (["fiveBudget", "weekBudget", "tpm"].some(key => Object.hasOwn(saved, key))) storage.setItem(storageKey, JSON.stringify(result));
+    return result;
+  };
   let value = read();
   const listeners = new Set();
   function publish(next) { value = next; for (const callback of listeners) callback(value); }
@@ -1498,17 +1550,25 @@ function choiceGroup(document, label, options, choose, role = "radiogroup") {
     });
   } };
 }
-const tabs = ["底栏仪表", "侧栏与排序", "额度与预算", "服务与连接"];
+const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接"];
+const hints = {
+  hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
+  tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
+  status: "用每行左侧的颜色区分运行、等待和完成。", duration: "补充运行计时，完成后显示本轮总耗时。",
+  actions: "指向或聚焦会话时显示操作按钮。", order: "在支持手动排序的分区内移动会话。",
+  rail: "在侧栏滚动区上方集中查看收藏的会话。", hideLocalMachine: "收起本机卡片的设备图标与名称，远端设备名照常显示。"
+};
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
-  configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示" };
+  configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
+  proxy: "代理账号", unverified: "等待账号设置", unauthenticated: "未登录", loading: "正在读取", externalUsage: "请查看官方用量" };
 
 function settingsCard(document, store, actions, prefix) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = control(document, "", "展开或折叠 IrisRail 设置", () => { body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden)); });
   head.className = "ir-settings-head";
   const summary = element(document, "span", "ir-preset-name");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", "v0.2.0"), summary, icon(document, "chevron"));
+  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", "v0.3.0"), summary, icon(document, "chevron"));
   head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
@@ -1520,53 +1580,57 @@ function settingsCard(document, store, actions, prefix) {
     return panel;
   });
   const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
-  tabBar.buttons.forEach((button, index) => { button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id); });
+  const descriptions = ["选择要看的指标", "调整会话列表", "查看账号与限额", "连接桌面环境"];
+  tabBar.buttons.forEach((button, index) => {
+    button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id);
+    const copy = element(document, "span", "ir-setting-copy");
+    copy.append(element(document, "span", "ir-setting-label", tabs[index]), element(document, "small", "ir-setting-hint", descriptions[index]));
+    button.replaceChildren(copy);
+  });
   function select(index) { tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; }); }
   select(0);
   const syncers = [];
-  function row(index, label, widget) {
+  function row(index, label, hint, widget) {
     const line = element(document, "div", "ir-setting-row");
-    line.append(element(document, "span", "ir-setting-label", label), widget); panels[index].append(line);
+    const copy = element(document, "span", "ir-setting-copy");
+    copy.append(element(document, "span", "ir-setting-label", label), element(document, "span", "ir-setting-hint", hint));
+    line.append(copy, widget); panels[index].append(line);
   }
-  for (const key of ["hud", "context", "cache", "quota", "tpm", "status", "duration", "rail", "actions", "order"]) {
-    const label = featureLabels[key];
+  for (const [key, label] of Object.entries(featureLabels)) {
     const toggle = control(document, "", label, () => use(key, !store.get()[key]));
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
-    toggle.append(element(document, "span")); row(["hud", "context", "cache", "quota", "tpm"].includes(key) ? 0 : 1, label, toggle);
+    toggle.append(element(document, "span")); row(["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1, label, hints[key], toggle);
     syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
   }
-  const mode = choiceGroup(document, "额度口径", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
-  row(2, "额度口径", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
-  for (const [key, label] of [["fiveBudget", "5h 预算"], ["weekBudget", "周预算"]]) {
-    const box = element(document, "div", "ir-budget"), input = element(document, "input");
-    input.type = "number"; input.min = "1"; input.step = "1"; input.placeholder = "tokens"; input.setAttribute("aria-label", `${label}自定义 tokens`);
-    const choices = [[0, "关闭"], [20000000, "20M"], [100000000, "100M"], [500000000, "500M"], [1000000000, "1B"], ["custom", "自定义"]];
-    let editing = false;
-    const group = choiceGroup(document, label, choices, value => {
-      editing = value === "custom";
-      if (!editing) { use(key, value); return; }
-      input.hidden = false; group.sync("custom"); input.focus();
-    });
-    function commit() {
-      if (!input.value) return;
-      const value = input.valueAsNumber;
-      if (!Number.isSafeInteger(value) || value <= 0) { input.reportValidity(); return; }
-      editing = false; use(key, value);
+  const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
+  row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
+  const windows = choiceGroup(document, "底部配额窗口", [["both", "5h + 周双显"], ["primary", "仅主窗口"]], value => use("quotaWindow", value));
+  row(2, "底部配额窗口", "主窗口优先显示周限额。", windows.group); syncers.push(flags => windows.sync(flags.quotaWindow));
+  const accounts = element(document, "div", "ir-accounts");
+  row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
+  let accountSignature;
+  syncers.push(() => {
+    const list = actions.accounts(), signature = JSON.stringify(list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing]));
+    if (signature === accountSignature) return;
+    accountSignature = signature; accounts.replaceChildren();
+    if (!list.length) accounts.textContent = "等待本机环境的账号信息";
+    for (const account of list) {
+      const line = element(document, "div", "ir-account");
+      line.append(element(document, "span", "", `${account.label} · ${account.stale ? "上次读数" : stateText[account.status] ?? "等待数据"}`));
+      if (account.status !== "proxy") {
+        const button = control(document, "立即刷新", `立即刷新 ${account.label}`, () => actions.refreshQuota(account.instanceId));
+        button.disabled = account.refreshing; line.append(button);
+      }
+      accounts.append(line);
     }
-    input.addEventListener("change", commit);
-    input.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); commit(); } });
-    box.append(group.group, input); row(2, label, box);
-    syncers.push(flags => {
-      const custom = editing || !choices.some(([value]) => value === flags[key]);
-      group.sync(custom ? "custom" : flags[key]); input.hidden = !custom;
-      if (!editing) input.value = custom ? String(flags[key]) : "";
-    });
-  }
+  });
   const url = element(document, "input");
   url.type = "url"; url.placeholder = "https://…"; url.setAttribute("aria-label", "自定义 HTTP 配额源 URL");
   const form = element(document, "form", "ir-source-form");
   const save = element(document, "button", "ir-button", "保存"); save.type = "submit";
-  form.append(url, save); row(2, "HTTP 配额源", form);
+  form.append(url, save);
+  const advanced = element(document, "details", "ir-advanced");
+  advanced.append(element(document, "summary", "", "自定义 HTTP 配额源（高级）"), form); panels[2].append(advanced);
   const result = element(document, "output", "ir-feedback"); result.setAttribute("aria-live", "polite");
   panels[2].append(result);
   form.addEventListener("submit", async event => {
@@ -1574,8 +1638,9 @@ function settingsCard(document, store, actions, prefix) {
     try { await actions.source(url.value.trim()); url.value = ""; result.textContent = "已保存"; }
     catch (error) { result.textContent = error.message; } finally { save.disabled = false; }
   });
-  const statusNodes = ["后台守护", "T3 主窗口", "环境连接", "配额源"].map(label => {
-    const text = element(document, "span", "ir-service-state"); row(3, label, text); return text;
+  const statusNodes = [["后台守护", "负责本机配对和订阅额度读取。"], ["T3 主窗口", "显示桌面主窗口接入情况。"],
+    ["当前环境连接", "连接后可读取账号额度和执行快捷归档。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
+    const text = element(document, "span", "ir-service-state"); row(3, label, hint, text); return text;
   });
   const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");
   let pairing = false;
@@ -1682,13 +1747,14 @@ return { desktopClient };
 })();
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, realRow, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
-const { routeRef, sameRef, navigateThread, openProjectDraft, projectDraftButton } = modules["src/adapters/navigation.js"];
+const { sameRef, navigateThread, openProjectDraft } = modules["src/adapters/navigation.js"];
+const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
 const { createSnapshotTracker } = modules["src/adapters/snapshots.mjs"];
 const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
 const { activeOrderKey, manualSection, planMove } = modules["src/adapters/order.mjs"];
 const { isRunning, actionClient, archiveThread } = modules["src/adapters/native-actions.mjs"];
 const { archiveInPalette, archiveLabel } = modules["src/adapters/native-menu.mjs"];
-const { createTpmMeter } = modules["src/adapters/metrics.mjs"];
+const { createTpsMeter } = modules["src/adapters/metrics.mjs"];
 const { decorateRows, rowTools, sharedClock } = modules["src/runtime/rows.js"];
 const { element, control, shadowHost } = modules["src/runtime/controls.js"];
 const { createRail, starStore } = modules["src/runtime/rail.js"];
@@ -1696,8 +1762,8 @@ const { createComposer } = modules["src/runtime/composer.js"];
 const { createSettings, settingsStore } = modules["src/runtime/settings.js"];
 const { desktopClient } = modules["src/runtime/desktop-client.js"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) { position: relative; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 8%, transparent), transparent 70%);\n}\nli[data-irisrail-state]:not([inert]):not([inert] *)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli[data-irisrail-state=\"idle\"]::before { opacity: .25; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
-const version = "0.2.0";
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) { position: relative; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 8%, transparent), transparent 70%);\n}\nli[data-irisrail-state]:not([inert]):not([inert] *)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli[data-irisrail-state=\"idle\"]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { visibility: hidden; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
+const version = "0.3.0";
 
 let activeRoot = null;
 
@@ -1718,14 +1784,15 @@ function install(page = window, desktop) {
   document.body.append(root);
   const frames = new Map(), watches = new Map();
   const connection = id => desktop?.connection(id);
-  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpmMeter();
+  const desktopWindow = !!desktop || page.location.protocol === "t3code:";
+  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
   const store = starStore(storage), busy = new Set();
   const settings = settingsStore(storage);
   let flags = settings.get();
-  let threads = new Map(), hovered, lastHref, previousKey, tpm, lastRefresh = -Infinity;
+  let threads = new Map(), hovered, lastHref, previousKey, tps, lastRefresh = -Infinity;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
-  const preferences = () => nativeSettings(storage, observedPreferences, page.location.protocol === "t3code:");
+  const preferences = () => nativeSettings(storage, observedPreferences);
   const subscriptions = new AbortController();
   const clock = sharedClock(() => {
     render();
@@ -1750,18 +1817,57 @@ function install(page = window, desktop) {
     notice.hidden = false;
   }
   const sidebar = () => document.querySelector(slots.sidebar);
-  const current = () => routeRef(page.location.href);
+  function selection(route, detail, thread) {
+    const data = document.documentElement.dataset.irisrailSelection;
+    if (data !== undefined) {
+      try {
+        const selected = JSON.parse(data), resolved = composerSelection(route, null, detail, thread);
+        if (resolved && typeof selected?.environmentId === "string" && (route.draftId || selected.environmentId === route.environmentId)) {
+          resolved.environmentId = selected.environmentId;
+          if (typeof selected.instanceId === "string") {
+            resolved.instanceId = selected.instanceId; resolved.model = typeof selected.model === "string" ? selected.model : undefined;
+          }
+          return resolved;
+        }
+      } catch {}
+    }
+    return composerSelection(route, composerState(storage), detail, thread);
+  }
+  function current() {
+    const route = composerRoute(page.location.href);
+    if (!route?.draftId) return route;
+    const environmentId = selection(route)?.environmentId ?? desktop?.status().environmentId;
+    return environmentId ? { environmentId, threadId: null, draftId: route.draftId } : null;
+  }
   const dispatch = actionClient(connection);
   const rail = createRail(document, {
     storage, store, update: render,
     jump: key => navigateThread(key, page).catch(error => notify(error.message))
   });
+  const refreshing = new Set();
+  const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  async function refreshQuota(instanceId) {
+    const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
+    if (!instanceId || !connection(environmentId) || refreshing.has(key)) return;
+    refreshing.add(key); render();
+    try {
+      const account = await desktop.request("refresh-quota", { environmentId, instanceId });
+      const frame = frames.get(environmentId);
+      if (frame && account.instanceId === instanceId) frame.quotas = { ...frame.quotas, [instanceId]: account };
+    } catch (error) { notify(error.message); }
+    finally { refreshing.delete(key); render(); }
+  }
   const center = createSettings(document, settings, {
     status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
-    pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    accounts: () => {
+      const id = accountEnvironment();
+      return connection(id) ? Object.values(frames.get(id)?.quotas ?? {}).map(account =>
+        ({ ...account, refreshing: refreshing.has(JSON.stringify([id, account.instanceId])) })) : [];
+    },
+    refreshQuota, pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
-  const hud = createComposer(document, { refresh: () => refresh(true), settings: button => center.open(button) });
+  const hud = createComposer(document, { refresh: () => refresh(true), refreshQuota, notify, settings: button => center.open(button) });
   const tools = rowTools(document, act);
 
   function layout() {
@@ -1784,6 +1890,7 @@ function install(page = window, desktop) {
     return changes.map(change => ({ ...change, type: group === "pinned" ? "thread.pin.reorder" : "thread.active.reorder" }));
   }
   function nativeArchive(row) {
+    if (desktopWindow) { notify("请先在 IrisRail 设置中连接本机 T3"); return; }
     const button = row.querySelector(slots.button);
     if (!button) return;
     const rect = button.getBoundingClientRect();
@@ -1799,6 +1906,30 @@ function install(page = window, desktop) {
       }
     });
   }
+  function depart(ref, projectId, frame) {
+    const start = page.location.href, revision = routeRevision, listeners = new AbortController();
+    return new Promise(resolve => {
+      const finish = value => { listeners.abort(); clearTimeout(timer); resolve(value); };
+      const arrived = () => {
+        if (page.location.href === start) return;
+        const route = composerRoute(page.location.href), meta = route?.draftId && composerState(storage)?.draftThreadsByThreadKey?.[route.draftId];
+        finish(route?.draftId && (!meta || (meta.environmentId === ref.environmentId && meta.projectId === projectId)) ?
+          { href: page.location.href, revision: routeRevision } : null);
+      };
+      const timer = setTimeout(() => finish(null), 900);
+      for (const type of ["popstate", "hashchange"]) page.addEventListener(type, arrived, { signal: listeners.signal });
+      page.navigation?.addEventListener("currententrychange", arrived, { signal: listeners.signal });
+      const project = frame?.shell?.projects.find(item => item.id === projectId);
+      const fallback = () => {
+        if (page.location.href === start && routeRevision === revision && openProjectDraft(ref, projectId, page, project, frame?.shell?.threads)) arrived();
+        else finish(null);
+      };
+      const detail = JSON.stringify({ ...ref, projectId });
+      document.addEventListener("irisrail:draft-failed:v1", event => { if (event.detail === detail) fallback(); }, { signal: listeners.signal });
+      if (!projectId || document.dispatchEvent(new page.CustomEvent("irisrail:open-draft:v1", { detail, cancelable: true }))) fallback();
+      else arrived();
+    });
+  }
   async function act(action, row) {
     if (!row?.isConnected || row.closest("[inert]")) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
@@ -1812,23 +1943,22 @@ function install(page = window, desktop) {
     render();
     try {
       if (action === "archive") {
+        if (desktopWindow && !connection(ref.environmentId)) { notify("请先在 IrisRail 设置中连接本机 T3"); return; }
         if (!thread || isRunning(thread)) return;
         const frame = frames.get(ref.environmentId);
-        const project = frame?.shell?.projects.find(item => item.id === thread.projectId);
-        if (sameRef(current(), ref) && !projectDraftButton(ref, thread.projectId, page, project)) {
-          const revision = routeRevision;
-          const outcome = await archiveInPalette(page, frame?.config?.paletteBinding, () =>
-            routeRevision === revision && sameRef(ref, current()) && !isRunning(threads.get(key)));
+        if (!connection(ref.environmentId)) {
+          if (!sameRef(ref, current())) { nativeArchive(row); return; }
+          const revision = routeRevision, outcome = await archiveInPalette(page, frame?.config?.paletteBinding, () =>
+            revision === routeRevision && sameRef(ref, current()) && !isRunning(threads.get(key)));
           if (outcome === "unavailable" && row.isConnected) nativeArchive(row);
-          if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
+          else if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
           return;
         }
-        if (!connection(ref.environmentId)) { nativeArchive(row); return; }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
           confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
           dispatch, undo: undo => notify("已归档会话", undo),
-          draft: (target, projectId) => openProjectDraft(target, projectId, page, project)
+          draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
       } else {
         const changes = movePlan(row, action === "up" ? -1 : 1);
@@ -1843,17 +1973,21 @@ function install(page = window, desktop) {
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
-    if (key !== previousKey) { previousKey = key; meter.reset(); tpm = null; }
+    if (key !== previousKey) { previousKey = key; meter.reset(); tps = null; }
     const frame = ref && frames.get(ref.environmentId);
-    const visible = frame?.ref.threadId === ref?.threadId ? frame : null;
+    const visible = frame?.ref.threadId === ref?.threadId ? frame : frame && { ...frame, detail: null };
+    const selected = selection(composerRoute(page.location.href), visible?.detail, threads.get(key));
     const now = Date.now(), side = sidebar();
-    decorateRows(side, threads, flags, now);
+    const localId = desktop?.status().connection === "connected" ? desktop.status().environmentId : sameOrigin.localEnvironment();
+    decorateRows(side, threads, flags, now, localId);
     rail.render(threads, flags, now);
-    hud.render(visible, threads.get(key), tpm, flags);
+    hud.render(desktop && !connection(ref?.environmentId) && visible ? { ...visible, quotas: {} } : visible,
+      selected, tps, flags, !!desktop, refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])));
+    center.sync();
     const starred = new Set(store.read().map(item => item.key)), prefs = layout();
     tools.render(side, threads, flags, row => {
       const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
-      return { starred: starred.has(id), busy: busy.has(id), order: flags.order && section(row, prefs),
+      return { starred: starred.has(id), busy: busy.has(id), connectFirst: desktopWindow && !paired, order: flags.order && section(row, prefs),
         canMove: direction => row === hovered && paired && !busy.has(id) && movePlan(row, direction === "up" ? -1 : 1).length > 0 };
     }, now);
     clock(!flags.powerSave && !document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud));
@@ -1866,18 +2000,22 @@ function install(page = window, desktop) {
     if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
       const key = `${ref.environmentId}:${ref.threadId}`;
       if (key !== previousKey) { previousKey = key; meter.reset(); }
-      tpm = meter.sample(key, frame.detail?.turn);
+      tps = meter.sample(key, frame.detail?.turn);
     }
     render();
   }
   function refresh(force = false) {
-    if (disposed || document.hidden) return;
+    if (disposed || (!force && document.hidden)) return;
     const changed = page.location.href !== lastHref;
-    if (changed) { routeRevision++; lastHref = page.location.href; hovered = null; render(); }
+    if (changed) {
+      routeRevision++; lastHref = page.location.href; hovered = null;
+      document.dispatchEvent(new page.Event("irisrail:read-selection:v1")); render();
+    }
     if (!changed && !force && Date.now() - lastRefresh < 5000) return;
     lastRefresh = Date.now();
     const ref = current(), environments = new Set();
     if (ref) environments.add(ref.environmentId);
+    if (desktop?.status().environmentId) environments.add(desktop.status().environmentId);
     for (const row of realRows(sidebar())) {
       const id = splitKey(row.dataset.threadItem)?.environmentId;
       if (id) environments.add(id);
@@ -1926,7 +2064,14 @@ function install(page = window, desktop) {
   on(document, "scroll", hud.layout, true);
   on(page, "resize", () => { mount(); hud.layout(); });
   settings.listen(next => { flags = next; center.sync(); render(); if (!flags.powerSave) refresh(false); });
-  on(page, "storage", () => settings.reload());
+  on(page, "storage", event => {
+    if (event.key === "t3code:client-settings:v1" || event.key === null) {
+      for (const field of Object.keys(observedPreferences)) delete observedPreferences[field];
+      visibleSettings(document, observedPreferences);
+    }
+    settings.reload(); if (event.key === composerKey) { render(); refresh(false); }
+  });
+  on(document, "irisrail:selection:v1", () => { render(); if (current()?.environmentId && !watches.has(current().environmentId)) refresh(true); });
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
@@ -1941,7 +2086,7 @@ function install(page = window, desktop) {
     tools.dispose(); rail.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
-  on(root, "irisrail:state", () => { center.sync(); if (!flags.powerSave) refresh(true); else render(); });
+  on(root, "irisrail:state", () => { center.sync(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
@@ -1951,7 +2096,7 @@ function install(page = window, desktop) {
 
 function boot(page = window) {
   if (page.top !== page || page.opener) return;
-  const key = Symbol.for("irisrail.boot.v2");
+  const key = Symbol.for("irisrail.boot.v3");
   if (page[key]) return;
   page[key] = true;
   const desktop = page[Symbol.for("irisrail.isolated.v2")] && desktopClient(page, () =>
