@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>IrisRail · T3 站点</title>
+<style>
+  :root{color-scheme:light dark;font:15px/1.55 system-ui,sans-serif}
+  body{max-width:38rem;margin:8vh auto;padding:0 1rem}h1{font-size:1.6rem}
+  form{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end}label{display:grid;gap:.25rem;flex:1}
+  input,button{padding:.5rem;font:inherit}ul{padding-left:1.25rem}li{margin:.4rem 0;overflow-wrap:anywhere}li button{margin-left:.6rem}
+</style>
+<h1>IrisRail 站点</h1>
+<p>扩展已支持 app.t3.codes 和本机回环地址。添加自托管 T3 站点后，刷新该页即可使用导轨。显示选项在会话输入框的齿轮中。</p>
+<form id="site-form">
+  <label>自托管 T3 源地址<input id="origin" type="url" required placeholder="https://t3.example.org"></label>
+  <button>授权并添加</button>
+</form>
+<p>Edge 的站点权限覆盖所选协议和主机的全部端口。</p>
+<ul id="sites"></ul>
+<output id="status" role="status"></output>
+<script src="options.js" type="module"></script>
+</html>

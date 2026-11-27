@@ -1,0 +1,15 @@
+{
+  "name": "irisrail",
+  "version": "0.1.0",
+  "description": "T3 Code 的会话侧栏、收藏导轨与输入框仪表条",
+  "type": "module",
+  "bin": { "irisrail": "./bin/irisrail.mjs" },
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "npm run build && npm test"
+  },
+  "files": ["bin/", "src/", "dist/", "packaging/", "scripts/", "test/", "README.md", "LICENSE"],
+  "license": "MIT"
+}

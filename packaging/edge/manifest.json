@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "IrisRail",
+  "version": "0.1.0",
+  "description": "T3 Code 会话导轨和输入框仪表条",
+  "permissions": ["scripting"],
+  "host_permissions": ["https://app.t3.codes/*", "http://localhost/*", "http://127.0.0.1/*"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": ["https://app.t3.codes/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["navigation-bridge.js"], "world": "MAIN", "all_frames": false, "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://app.t3.codes/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["ui-runtime.js"], "world": "ISOLATED", "all_frames": false, "run_at": "document_idle"
+    }
+  ]
+}
