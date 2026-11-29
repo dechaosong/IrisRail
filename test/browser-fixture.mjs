@@ -20,10 +20,12 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
     if (active?.kind === "thread") {
       pane.hidden = false;
       pane.dataset.childThread = active.threadId;
+      pane.dataset.sideChatPane = active.threadId;
       if (!pane.firstElementChild) pane.append(document.getElementById("side-composer").content.cloneNode(true));
     } else {
       pane.hidden = true;
       delete pane.dataset.childThread;
+      pane.dataset.sideChatPane = "";
       pane.replaceChildren();
     }
   }
@@ -66,8 +68,8 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
     store.set(state);
   };
   const request = async (name, body, signal) => {
-    const reply = await fetch(`/fixture/${name}`, { method: "POST", body: JSON.stringify(body), signal });
-    if (!reply.ok) throw Object.assign(new Error("fixture command rejected"), { status: reply.status });
+    const reply = await fetch(`/fixture/${name}`, { method: "POST", body: JSON.stringify(body ?? null), signal });
+    if (!reply.ok) throw Object.assign(new Error("fixture command rejected"), { status: reply.status, code: (await reply.json()).error });
     return reply.json();
   };
   window.fixtureConnected = paired;
@@ -82,7 +84,8 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
     status: () => ({ daemon: fixtureOffline ? "offline" : "ready", connection: fixtureOffline ? "disconnected" : fixtureReconnect ? "reconnect" : fixtureConnecting ? "connecting" : fixtureConnected ? "connected" : "disconnected",
       desktop: "connected", environmentId: fixtureReconnect ? null : fixtureStatusEnvironment, connectionGeneration: fixtureGeneration, shellRevision: fixtureShellRevision }),
     connection: id => fixtureConnected && !fixtureOffline && !fixtureConnecting && !fixtureReconnect && ["a", "b"].includes(id) ?
-      { environmentId: id, generation: fixtureGeneration, view: (ref, signal) => request("view", ref, signal), dispatch: command => request("command", command) } : null,
+      { environmentId: id, generation: fixtureGeneration, view: (ref, signal) => request("view", ref, signal),
+        history: (threadId, signal) => request("history", { threadId }, signal), dispatch: command => request("command", command) } : null,
     wake() { fixtureWakeCalls++; return window.fixtureWake?.() ?? Promise.resolve(this.status()); },
     request, close() {}
   };
@@ -258,7 +261,17 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         if (!accepted) response.statusCode = 409;
         return response.end(JSON.stringify({ ok: Boolean(accepted) }));
       }
-      if (path === "/fixture/refresh-quota") { refreshes.push(body); return response.end(JSON.stringify(quotas[body.instanceId])); }
+      if (path === "/fixture/refresh-quota") {
+        refreshes.push(body);
+        await control.refreshQuota?.(body);
+        return response.end(JSON.stringify(quotas[body.instanceId]));
+      }
+      if (path === "/fixture/host-privacy") {
+        const result = await control.hostPrivacy?.(body);
+        if (result?.error) response.statusCode = 409;
+        return response.end(JSON.stringify(result ?? {}));
+      }
+      if (path === "/fixture/history") return response.end(JSON.stringify(control.history ?? {}));
       views.push(body);
       const status = await control.view?.(body, response);
       if (status) return response.writeHead(status).end("{}");
@@ -268,6 +281,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       const accounts = coldRead || !quotas.cold ? quotas : { ...quotas, cold: { instanceId: "cold", label: "Cold", status: "idle" } };
       return response.end(JSON.stringify({ shell: shellData(data), quotas: accounts, config }));
     }
+    if (path.startsWith("/api/orchestration/v2/threads/") && control.history) return response.end(JSON.stringify(control.history));
     if (path === "/.well-known/t3/environment") return response.end(JSON.stringify({ environmentId: "a", orchestrationProtocolVersion: 2 }));
     const boundedId = rightPanel && path.match(/^\/api\/orchestration\/threads\/([^/]+)\/bounded\?deferWork=1$/)?.[1];
     if (path === "/api/orchestration/shell" || path === "/api/orchestration/threads/thread%3A1/bounded?deferWork=1" || boundedId) {
@@ -280,7 +294,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
   await withEdge(t, origin + "/a/thread%3A1", async page => {
     await page.evaluate(() => window.fixtureReady.then(() => true));
     if (mv3) {
-      await page.waitFor("MV3 运行时挂载", () => document.getElementById("irisrail-root")?.dataset.version === "0.7.0");
+      await page.waitFor("MV3 运行时挂载", () => document.getElementById("irisrail-root")?.dataset.version === "0.8.0");
       await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
     }
     if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large) => ui("hud", ".ir-hud")?.textContent.includes(week) &&

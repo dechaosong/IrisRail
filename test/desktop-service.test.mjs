@@ -267,7 +267,7 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   daemon = await startDaemon(options);
   await next();
   const status = await localRequest(dir, "status");
-  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.7.0", "connected", "connected", "a", 2]);
+  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.8.0", "connected", "connected", "a", 2]);
   assert.deepEqual(status.source, { state: "configured", origin: "https://quota.example" });
   assert.doesNotMatch(JSON.stringify(status), /fixture-access|fixture-bootstrap|account=fixture/);
   assert.equal((await post("pair", left, {})).status, 401);
@@ -301,7 +301,7 @@ test("daemon remembers a declined Dock prompt across restart and recognizes a ne
   await daemon.tick();
   await next();
   assert.equal(prompt.mock.callCount(), 2);
-  assert.deepEqual(reopen.mock.calls[0].arguments, [processId]);
+  assert.deepEqual(reopen.mock.calls[0].arguments, [processId, { blockTelemetry: false }]);
   assert.equal(env.runPair.mock.callCount(), 0);
 });
 

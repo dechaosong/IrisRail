@@ -79,9 +79,9 @@ export function revisions() {
   };
 }
 
-export function controlApi({ keys, revision, status, session, sources }) {
+export function controlApi({ keys, revision, status, session, sources, privacy }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"]]);
+    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -91,7 +91,7 @@ export function controlApi({ keys, revision, status, session, sources }) {
     response.setHeader("vary", "Origin");
     if (request.method === "OPTIONS") {
       const allowed = (headers["access-control-request-headers"] ?? "").toLowerCase().split(",").map(item => item.trim());
-      if (headers["access-control-request-method"] !== method || !allowed.includes(windowHeader) ||
+      if (!method.split(", ").includes(headers["access-control-request-method"]) || !allowed.includes(windowHeader) ||
           !allowed.every(item => [windowHeader, "content-type"].includes(item))) return send(403, '{"error":"preflight"}');
       return send(204, "", { "access-control-allow-methods": method, "access-control-allow-headers": `${windowHeader}, content-type` });
     }
@@ -99,9 +99,9 @@ export function controlApi({ keys, revision, status, session, sources }) {
     const admission = keys.admit(headers[windowHeader]);
     if (!admission) return unauthorized();
     const { valid, signal } = admission;
-    if (request.method !== method) return send(405, '{"error":"method"}');
+    if (!method.split(", ").includes(request.method)) return send(405, '{"error":"method"}');
     let body;
-    if (method === "POST") {
+    if (request.method === "POST") {
       if (headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") return send(415, '{"error":"json_required"}');
       const chunks = [];
       let bytes = 0;
@@ -141,6 +141,19 @@ export function controlApi({ keys, revision, status, session, sources }) {
         break;
       case "/v1/refresh-quota":
         result = await session.refreshQuota(body);
+        break;
+      case "/v1/thread-history":
+        result = await session.history(body);
+        break;
+      case "/v1/host-privacy":
+        if (!privacy) return send(503, '{"error":"host_unavailable"}');
+        try { result = request.method === "GET" ? await privacy.status() : await privacy.update(body, valid); }
+        catch (error) {
+          if (error.message === "window") return unauthorized();
+          if (error.message === "invalid_privacy_action") return send(400, JSON.stringify({ error: error.message }));
+          if (error.message === "host_settings_changed") return send(409, JSON.stringify({ error: error.message }));
+          return send(503, '{"error":"host_unavailable"}');
+        }
         break;
       case "/v1/source":
         await sources.set(body.url);

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { accountKey, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir } from "./quota-probes.mjs";
 import { windowKind } from "../adapters/usage.mjs";
 
-const successTtl = 120000, failureTtl = 60000, probeTtl = 5000;
+const successTtl = 300000, failureTtl = 60000, probeTtl = 5000;
 const clamp = value => Math.min(100, Math.max(0, value));
 const number = value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)) ? Number(value) : null;
 const safeLabel = value => typeof value === "string" && !value.includes("@") ? value.trim() : "";
@@ -211,7 +211,7 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
     const native = !route?.loopbackBridge && provider.windows.length ? { ...base, status: "ready", plan: planLabel(provider.plan),
       checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
-    const load = agy ? async signal => antigravityQuota(await antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal }, probeAntigravity)) :
+    const load = agy ? signal => antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal, validate: antigravityQuota }, probeAntigravity) :
       codex && (route.loopbackBridge || !native || native.creditsBalance == null || entry?.pending || force) ?
         async signal => {
           const response = await sharedCodex(provider, route, signal);
@@ -244,12 +244,16 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const signal = entry.controller.signal;
     entry.pending = Promise.resolve().then(() => { signal.throwIfAborted(); return load(signal); }).then(result => {
       if (signal.aborted) return;
-      entry.value = { ...base, ...result, checkedAt: new Date(now()).toISOString() };
+      if (result.status === "unavailable" && entry.value.status === "ready") {
+        entry.value = { ...entry.value, stale: true, refreshFailed: true };
+      } else {
+        entry.value = { ...base, ...result, checkedAt: new Date(now()).toISOString() };
+      }
       entry.expires = now() + (result.status === "ready" ? successTtl : failureTtl);
       if (result.status === "ready") disk?.save(diskKey, entry.value);
     }, () => {
       if (signal.aborted) return;
-      if (entry.value.status === "ready") entry.value = { ...entry.value, stale: true };
+      if (entry.value.status === "ready") entry.value = { ...entry.value, stale: true, refreshFailed: true };
       else if (!blocked(entry.value.status)) entry.value = { ...base, status: "unavailable" };
       entry.expires = now() + failureTtl;
     }).finally(() => { entry.pending = null; if (!signal.aborted) changed(); });
@@ -268,8 +272,9 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
   }
   function snapshot(activeInstanceId, stale = false) {
     return closed ? {} : Object.fromEntries([...providers.values()].map(provider => {
-      const { value } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
-      return [provider.instanceId, stale && value.status === "ready" ? { ...value, stale: true } : value];
+      const { value, pending } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
+      return [provider.instanceId, value.status === "ready" && (stale || pending) ?
+        { ...value, stale: true, ...(pending && { refreshing: true }) } : value];
     }));
   }
   return { update, snapshot, readRouting, cacheReady: () => disk?.ready, flushCache: () => disk?.flush(), async view(activeInstanceId) {

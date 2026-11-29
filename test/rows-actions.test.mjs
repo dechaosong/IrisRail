@@ -394,6 +394,27 @@ test("child visibility defaults and persistence match all three presets", () => 
   assert.equal(settingsStore(storage).get().subagents, false);
 });
 
+test("row action presets keep Markdown opt-in and retain individual choices when the parent is toggled", () => {
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const store = settingsStore(storage), state = settings => {
+    const { actions, order, rowArchive, rowUnread, exportMarkdown } = settings.get();
+    return [actions, order, rowArchive, rowUnread, exportMarkdown];
+  };
+  assert.deepEqual(state(store), [true, true, true, true, false]);
+  for (const [preset, enabled] of [["完整增强", true], ["专注极简", false], ["静默省电", false]]) {
+    store.preset(preset);
+    assert.deepEqual(state(settingsStore(storage)), [enabled, enabled, true, true, false]);
+  }
+  store.set({ actions: true, rowArchive: false, rowUnread: false, exportMarkdown: true, order: true });
+  store.set({ actions: false });
+  assert.deepEqual(state(settingsStore(storage)), [false, true, false, false, true]);
+  store.set({ actions: true });
+  assert.deepEqual(state(settingsStore(storage)), [true, true, false, false, true]);
+  storage.setItem("irisrail.settings.v1", JSON.stringify({ actions: false, exportMarkdown: true }));
+  assert.deepEqual(state(settingsStore(storage)), [false, true, true, true, false]);
+});
+
 test("right panel discovers feature-compatible exports once across concurrent same-origin callers", async () => {
   const names = ["https://app.test/assets/rightPanelStore-valid.js", "https://app.test/assets/rightPanelStore-other.js",
     "https://foreign.test/assets/rightPanelStore-foreign.js", "https://app.test/other/rightPanelStore-other.js"];

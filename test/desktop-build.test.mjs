@@ -93,14 +93,14 @@ test("CDP rechecks target identity and location at evaluation time before execut
 
 test("daemon grants only the isolated main document a window credential and revokes it on navigation", { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
-  const keys = windowCredentials(), delivered = [], scripts = new Map();
+  const keys = windowCredentials(), delivered = [], scripts = new Map(), network = [];
   const endpoint = "http://127.0.0.1:12345";
   let peer, documentId = 0, main, isolated, frameOverride, rejectVerify;
   const status = () => ({ daemon: "ready", connection: "connected", revision: 7 });
   function documentAt(href) {
     documentId++;
     const window = { desktopBridge: {}, opener: null }; window.top = window;
-    const bindings = { window, location: { href }, URL };
+    const bindings = { window, location: { href }, URL, fetch: async () => true, navigator: { sendBeacon: () => true } };
     main = vm.createContext({ ...bindings });
     isolated = vm.createContext({ ...bindings, record(address, key, initialStatus) {
       assert.equal(address, endpoint);
@@ -136,6 +136,8 @@ test("daemon grants only the isolated main document a window credential and revo
           result = { result: { value: vm.runInContext(params.expression, params.contextId ? isolated : main) } };
           break;
         }
+        case "Network.enable": network.push("enabled"); break;
+        case "Network.setBlockedURLs": network.push(params.urls); break;
         case "Page.enable": case "Runtime.enable": break;
         default: assert.fail(method);
       }
@@ -149,6 +151,14 @@ test("daemon grants only the isolated main document a window credential and revo
   try {
     assert.deepEqual([...scripts.values()].map(script => script.worldName), ["IrisRail.v3", undefined]);
     assert.equal(main[Symbol.for("irisrail.desktop.v2")], undefined);
+    await follower.setTelemetry(true);
+    assert.deepEqual(network, ["enabled", ["*://ingest.t3.codes/*", "*://*.ingest.t3.codes/*"]]);
+    assert.equal(scripts.size, 3);
+    await assert.rejects(vm.runInContext('fetch("https://ingest.t3.codes/test")', main), /blocked/);
+    await follower.setTelemetry(false);
+    assert.deepEqual(network.at(-1), []);
+    assert.equal(scripts.size, 2);
+    assert.equal(await vm.runInContext('fetch("https://ingest.t3.codes/test")', main), true);
     assert.equal(delivered.length, 1);
     assert.ok(keys.valid(delivered[0]));
     rejectVerify = true;
@@ -194,10 +204,10 @@ test("three bundles contain the identical runtime and valid scoped packaging", a
   for (const script of [runtime, edge, user, bridge, options]) assert.doesNotThrow(() => new vm.Script(script));
   const extension = JSON.parse(manifest);
   assert.equal(extension.manifest_version, 3);
-  assert.equal(extension.version, "0.7.0");
+  assert.equal(extension.version, "0.8.0");
   assert.equal((await import("../src/version.mjs")).version, extension.version);
-  assert.match(runtime, /const version = "0\.7\.0"/);
-  assert.match(user, /@version\s+0\.7\.0/);
+  assert.match(runtime, /const version = "0\.8\.0"/);
+  assert.match(user, /@version\s+0\.8\.0/);
   for (const script of [runtime, bridge]) {
     assert.match(script, /src\/adapters\/right-panel\.mjs/);
     assert.match(script, /irisrail:open-right-thread-result:v1/);

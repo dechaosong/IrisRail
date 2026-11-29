@@ -1,3 +1,5 @@
+import { observeTranslations } from "./i18n.js";
+
 export function element(document, tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -25,10 +27,14 @@ export function shadowHost(document, kind) {
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
+  observeTranslations(document, shadow);
   return { host, shadow };
 }
 
 const paths = {
+  branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
+  export: "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4",
+  chat: "M20 11a7 7 0 0 1-7 7H8l-4 3v-6a7 7 0 0 1 6-11h3a7 7 0 0 1 7 7ZM9 11h.01m4 0h.01m4 0h.01",
   archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
@@ -51,10 +57,17 @@ export function icon(document, name) {
   if (name === "prism") svg.append(svgNode(document, "path", { d: "m11 17 4-7 6 1-6 10H5", class: "ir-prism-edge" }));
   return svg;
 }
-const tooltips = new WeakMap();
+const tooltips = new WeakMap(), tooltipLabels = new WeakMap();
 
 export function tooltip(button, label) {
+  if (tooltipLabels.get(button) === label) return;
+  tooltipLabels.set(button, label);
   button.dataset.irTip = label;
+  const active = tooltips.get(button.getRootNode());
+  if (active?.owner === button) {
+    if (label) active.tip.textContent = label;
+    else { active.tip.hidePopover(); active.owner = null; }
+  }
   if (button.hasAttribute("data-ir-tip-bound")) return;
   button.dataset.irTipBound = "";
   button.removeAttribute("title");
@@ -113,9 +126,12 @@ export function boxOf(node) {
 
 export const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
-  status: "会话状态色条", actions: "悬停快捷操作", order: "允许调整会话顺序",
+  status: "会话状态色条", actions: "更多会话操作 (⋯)",
   subagents: "显示关联子任务", notify: "后台待处理与完成提醒",
   hideLocalMachine: "隐藏本机设备名"
+};
+export const rowActionLabels = {
+  order: "拖动调整顺序", rowArchive: "归档会话", rowUnread: "标为未读", exportMarkdown: "导出 Markdown"
 };
 
 export const statusLabels = {

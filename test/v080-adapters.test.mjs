@@ -1,0 +1,44 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { quotaCache, quotaCacheKey, retainQuotas } from "../src/adapters/quota-cache.mjs";
+import { conversationMarkdown, historyMessages } from "../src/adapters/markdown.mjs";
+import { antigravityProbe } from "../src/desktop/quota-probes.mjs";
+
+test("quota last-known-good storage keeps window data and evicts authoritative removals without account labels", () => {
+  const values = new Map(), cache = quotaCache({ getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) });
+  const account = { status: "ready", label: "name@example.invalid", checkedAt: "2026-11-30T00:00:00Z", plan: "Pro",
+    pools: { default: { windows: [{ usedPercent: 30, remainingPercent: 70, label: "weekly", account: "name@example.invalid" }] } } };
+  cache.save("production", { provider: account });
+  assert.ok(!values.get(quotaCacheKey).includes("@"));
+  assert.equal(cache.read("production").provider.pools.default.windows[0].remainingPercent, 70);
+  assert.equal(cache.read("production").provider.refreshFailed, true);
+  assert.deepEqual(cache.read("remote"), {});
+  assert.equal(retainQuotas({ provider: account }, { provider: { status: "unavailable" } }).provider.checkedAt, account.checkedAt);
+  assert.deepEqual(retainQuotas({ provider: account }, { provider: { status: "unauthenticated" } }), { provider: { status: "unauthenticated" } });
+  cache.save("production", {});
+  assert.deepEqual(cache.read("production"), {});
+});
+
+test("Antigravity waits 2500 ms for one retry, preserves auth results and cancels before relaunch", async () => {
+  const waits = [], result = { command: { data: { fixture: true } } };
+  let calls = 0;
+  assert.equal(await antigravityProbe({}, async () => {
+    calls++; if (calls === 1) throw new Error("busy"); return result;
+  }, async ms => { waits.push(ms); }), result);
+  assert.deepEqual(waits, [2500]);
+  assert.equal(calls, 2);
+  assert.deepEqual(await antigravityProbe({}, async () => ({ interactionRequired: true }), () => assert.fail()), { interactionRequired: true });
+  const controller = new AbortController();
+  await assert.rejects(antigravityProbe({ signal: controller.signal }, async () => { throw new Error("busy"); },
+    async (ms, value, { signal }) => { controller.abort(); signal.throwIfAborted(); }), { name: "AbortError" });
+});
+
+test("export only accepts matching thread history and preserves roles, timestamps and source Markdown", () => {
+  const snapshot = { projection: { thread: { id: "one", title: "A\nTitle" }, messages: [
+    { role: "user", createdAt: 0, content: "Question?" },
+    { role: "assistant", content: [{ type: "text", text: "```js\nconsole.log(1)\n```" }] }
+  ] } };
+  assert.equal(historyMessages(snapshot, "two"), null);
+  const { title, messages } = historyMessages(snapshot, "one");
+  assert.equal(conversationMarkdown(title, messages), "# A Title\n\n## User · 1970-01-01T00:00:00.000Z\n\nQuestion?\n\n## Assistant\n\n```js\nconsole.log(1)\n```\n");
+});

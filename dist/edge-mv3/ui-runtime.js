@@ -808,6 +808,54 @@ function subagentBadge(instanceId, providers = []) {
 
 return { groupSubagents, groupExecutionChildren, subagentBadge };
 })();
+modules["src/adapters/quota-cache.mjs"] = (() => {
+const quotaCacheKey = "irisrail.quotas.cache.v1";
+
+const hasQuota = account => Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
+
+function staleQuotas(quotas, refreshFailed = false) {
+  return Object.fromEntries(Object.entries(quotas ?? {}).filter(([, account]) => hasQuota(account)).map(([id, account]) =>
+    [id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]));
+}
+
+function retainQuotas(previous, next) {
+  let result = next;
+  for (const [id, account] of Object.entries(next)) {
+    const old = previous?.[id];
+    if (!hasQuota(old) || !["idle", "loading", "unavailable", "failed"].includes(account.status)) continue;
+    if (result === next) result = { ...next };
+    result[id] = { ...account, ...old, status: "ready", stale: true,
+      refreshFailed: ["unavailable", "failed"].includes(account.status) };
+  }
+  return result;
+}
+
+const safe = value => typeof value === "string" && !value.includes("@") ? value : undefined;
+function quotaCache(storage) {
+  let environments;
+  try { environments = JSON.parse(storage.getItem(quotaCacheKey)) ?? {}; }
+  catch (error) { if (!(error instanceof SyntaxError)) throw error; environments = {}; }
+  return {
+    read(environmentId) { return staleQuotas(environments[environmentId], true); },
+    save(environmentId, quotas) {
+      const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => hasQuota(account)).map(([id, account]) => [
+        id, { plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits,
+          pools: Object.fromEntries(Object.entries(account.pools).map(([key, pool]) => [key, {
+            label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
+              windowDurationMins, modelIds }) => ({ id, kind, label: safe(label), usedPercent, remainingPercent, checkedAt, resetsAt,
+              windowDurationMins, modelIds }))
+          }])) }
+      ]));
+      if (JSON.stringify(environments[environmentId]) === JSON.stringify(accounts)) return;
+      environments = { ...environments, [environmentId]: accounts };
+      try { storage.setItem(quotaCacheKey, JSON.stringify(environments)); }
+      catch (error) { if (!["QuotaExceededError", "SecurityError"].includes(error.name)) throw error; }
+    }
+  };
+}
+
+return { quotaCacheKey, hasQuota, staleQuotas, retainQuotas, quotaCache };
+})();
 modules["src/adapters/native-menu.mjs"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
 
@@ -859,7 +907,7 @@ async function nativeRowAction(page, button, matches, stillCurrent) {
     for (const menu of doc.querySelectorAll(menuSelector)) {
       if (existing.has(menu)) continue;
       const item = [...menu.querySelectorAll('[role="menuitem"]:not([aria-disabled="true"], [data-disabled], :disabled)')]
-        .find(entry => matches(entry.textContent));
+        .find(entry => !entry.closest("[data-irisrail-menu]") && matches(entry.textContent));
       if (item) return item;
     }
   }, doc.body);
@@ -898,9 +946,76 @@ async function archiveInPalette(page, binding, stillCurrent) {
   return "chosen";
 }
 
-return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, archiveInPalette };
+function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
+  const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
+  let pending, extension;
+  function clear() { extension?.group.remove(); extension = null; }
+  function cancel() {
+    pending?.observer.disconnect(); page.clearTimeout(pending?.timeout); pending = null;
+  }
+  function sync() {
+    if (!extension) return;
+    const { menu, group, row, buttons } = extension;
+    if (!menu.isConnected || !menu.matches(menuSelector) || !row.isConnected || !group.isConnected) { clear(); return; }
+    const choices = options(row).filter(([name]) => name !== "unread" || ![...menu.querySelectorAll('[role="menuitem"]')]
+      .some(item => !group.contains(item) && unreadLabel(item.textContent)));
+    for (const [name, button] of buttons) {
+      const option = choices.find(([id]) => id === name);
+      button.hidden = !option;
+      if (option) {
+        const label = translate(option[1]);
+        if (button.textContent !== label) button.textContent = label;
+      }
+    }
+    group.hidden = !choices.length;
+  }
+  document.addEventListener("contextmenu", event => {
+    if (!event.isTrusted) return;
+    cancel(); clear();
+    const row = event.target.closest?.("li[data-thread-item]");
+    if (!row || !realRow(sidebar(), row) || !options(row).length) return;
+    const existing = new Set(document.querySelectorAll(menuSelector));
+    function attach(mutations = []) {
+      const menu = [...document.querySelectorAll(menuSelector)].find(node => node.getBoundingClientRect().width &&
+        (!existing.has(node) || mutations.some(record => record.target === node && record.attributeName === "data-state")));
+      if (!menu || !row.isConnected) return;
+      cancel();
+      const choices = options(row);
+      if (!choices.length) return;
+      const group = document.createElement("div");
+      group.dataset.irisrailMenu = "";
+      group.setAttribute("role", "group");
+      const buttons = new Map();
+      for (const [name, label] of choices) {
+        const button = document.createElement("button");
+        button.type = "button"; button.setAttribute("role", "menuitem");
+        button.textContent = translate(label);
+        button.addEventListener("click", click => {
+          click.stopPropagation();
+          menu.dispatchEvent(new page.KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+          if (menu.isConnected && menu.matches(menuSelector)) document.body.dispatchEvent(new page.PointerEvent("pointerdown", { bubbles: true }));
+          clear();
+          void act(name, row);
+        });
+        group.append(button); buttons.set(name, button);
+      }
+      menu.append(group);
+      extension = { row, menu, group, buttons };
+      sync();
+    }
+    const observer = new page.MutationObserver(attach);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-state", "hidden", "role"] });
+    pending = { observer, timeout: page.setTimeout(cancel, 700) };
+    page.queueMicrotask(() => { if (pending?.observer === observer) attach(); });
+  }, { capture: true, signal });
+  signal.addEventListener("abort", () => { cancel(); clear(); }, { once: true });
+  return sync;
+}
+
+return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, archiveInPalette, extendRowMenus };
 })();
 modules["src/adapters/snapshots.mjs"] = (() => {
+const { retainQuotas, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
 const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
 const { projectionMetrics } = modules["src/adapters/metrics.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
@@ -1052,6 +1167,14 @@ function httpReader(origin, fetcher, authorize = {}) {
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
+    async history(id, signal) {
+      const suffix = `/threads/${encodeURIComponent(id)}`;
+      try { return await get("/api/orchestration/v2" + suffix, signal); }
+      catch (error) {
+        if (error.status !== 404) throw error;
+        return get("/api/orchestration" + suffix, signal);
+      }
+    },
     detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
@@ -1064,7 +1187,7 @@ function applyOverview(state, frame) {
     state.shellOmitsIdleSubagents = false;
   } else if (frame.shellError && state.shell) state.shellSource = "cached";
   if (frame.config) state.config = frame.config;
-  if (Object.hasOwn(frame, "quotas")) state.quotas = frame.quotas;
+  if (Object.hasOwn(frame, "quotas")) state.quotas = retainQuotas(state.quotas, frame.quotas);
   if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;
   state.viewStatus = "ready";
 }
@@ -1074,7 +1197,7 @@ async function readLiveDetail(connection, ref, signal) {
   return threadData(await connection.detail(ref.threadId, signal), ref.threadId);
 }
 
-function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
+function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor, publish }) {
   let active, controller, stopStream, shellRequest, detailRequest, shellVersion = 0;
   function stopSelection() {
     controller?.abort();
@@ -1118,9 +1241,14 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
       }
       state.config = previous.config;
     }
-    if (!same && sameConnection) {
-      if (Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
-      if (Object.hasOwn(previous, "custom")) state.custom = previous.custom;
+    if (!same) {
+      if (sameConnection && Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
+      else {
+        const quotas = sameEnvironment && Object.hasOwn(previous, "quotas") ?
+          staleQuotas(previous.quotas, !connectionGeneration) : cachedQuotas?.(ref.environmentId);
+        if (quotas && Object.keys(quotas).length) state.quotas = quotas;
+      }
+      if (sameConnection && Object.hasOwn(previous, "custom")) state.custom = previous.custom;
     }
     let cached = {};
     const preload = (async () => {
@@ -1154,7 +1282,7 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
           applyOverview(state, frame);
           emit();
         }).catch(() => {
-          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; fail("shell"); }
+          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; if (state.quotas) state.quotas = staleQuotas(state.quotas, true); fail("shell"); }
         });
         const detail = ref.threadId && requestDetail(connection, state, signal, fail);
         await Promise.all([overview, detail, preload]);
@@ -1392,11 +1520,11 @@ const { applyConfig, createRpc } = modules["src/adapters/rpc.mjs"];
 
 function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
+  const transport = () => rpc ??= createRpc({ origin: page.location.origin, fetcher, Socket: page.WebSocket, credentials: "same-origin" });
   function subscribe() {
     if (!changed || closed || stream || Date.now() - lastAttempt < 10000) return;
     lastAttempt = Date.now();
-    rpc ??= createRpc({ origin: page.location.origin, fetcher, Socket: page.WebSocket, credentials: "same-origin" });
-    stream = rpc.request("subscribeServerConfig", { usageLimitSources: true }, event => {
+    stream = transport().request("subscribeServerConfig", { usageLimitSources: true }, event => {
       const next = applyConfig(live, event);
       if (next !== live) { live = next; changed(); }
     }).catch(() => {}).finally(() => { stream = null; });
@@ -1411,8 +1539,9 @@ function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
     }
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...reader, environmentId, limits: (detail, cached) => ({ config: live ?? cached }) };
+    return { ...reader, environmentId, fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
   };
+  resolve.verified = environmentId => identity === environmentId && !closed;
   resolve.close = () => { closed = true; rpc?.close(); };
   resolve.localEnvironment = () => ["localhost", "127.0.0.1", "[::1]"].includes(page.location.hostname) ? identity : null;
   return resolve;
@@ -1661,7 +1790,232 @@ function bindNotifications(page, signal, reveal) {
 
 return { notificationPermission, requestNotificationPermission, showNotification, deliverNotification, bindNotifications };
 })();
+modules["src/runtime/i18n.js"] = (() => {
+const english = {
+  "IrisRail 设置": "IrisRail settings", "IrisRail 设置分类": "IrisRail settings categories", "展开或折叠 IrisRail 设置": "Toggle IrisRail settings",
+  "关闭设置": "Close settings", "打开设置": "Open settings", "语言": "Language",
+  "完整增强": "Full", "专注极简": "Focus", "静默省电": "Power saver", "自定义": "Custom", "场景预设": "Preset",
+  "输入框底部": "Composer HUD", "选择要看的指标": "Choose which metrics to show",
+  "会话侧栏": "Sidebar", "调整会话列表": "Customize the conversation list",
+  "套餐配额": "Subscription quota", "查看账号与限额": "View accounts and limits",
+  "本机连接": "Local connection", "连接桌面环境": "Connect the desktop environment",
+  "显示底部仪表栏": "Show HUD", "在模型选择器旁查看当前会话的用量。": "Show current conversation usage next to the model picker.",
+  "显示套餐配额": "Show subscription quota", "跟随当前账号与模型，显示套餐的可用额度。": "Show the limits for the current account and model.",
+  "显示上下文占用": "Show context usage", "圆环表示本轮上下文已占用的比例。": "The ring shows how much of this turn’s context window is used.",
+  "显示输出速度 (TPS)": "Show output speed (TPS)", "显示每秒输出的 token 数，流式估算带有 ≈。": "Show output tokens per second. Live estimates are marked ≈.",
+  "显示缓存命中率": "Show cache hit rate", "显示累计输入中从缓存读取的比例。": "Show the share of input tokens read from cache.",
+  "显示关联子任务": "Show related subtasks", "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。": "Group delegated subtasks under their parent and open them in the right panel.",
+  "会话状态色条": "Conversation status colors", "用每行左侧的颜色区分运行、等待和完成。": "Distinguish running, waiting and completed conversations by color.",
+  "更多会话操作 (⋯)": "More conversation actions (⋯)",
+  "指向或聚焦会话时在右侧显示 ⋯ 按钮，展开可执行勾选的会话操作。": "Hover or focus a conversation to reveal ⋯ on the right. Open it to use the enabled actions.",
+  "显示拖动手柄，支持在分区内手动排序。": "Show the drag handle for manual ordering within a section.",
+  "在 ⋯ 菜单中显示归档按钮。": "Show Archive in the ⋯ menu.",
+  "在 ⋯ 和原生右键菜单中显示标为未读操作。": "Show Mark unread in the ⋯ and native context menus.",
+  "在 ⋯ 和原生右键菜单中显示 Markdown 下载操作。": "Show Export Markdown in the ⋯ and native context menus.",
+  "后台待处理与完成提醒": "Background alerts", "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。": "Send system notifications for approvals, replies and completion when the window is in the background.",
+  "隐藏本机设备名": "Hide the local device name", "收起本机会话的设备图标与名称，远端设备名照常显示。": "Hide the device icon and name for local conversations.",
+  "静息会话时间": "Idle conversation time", "上次运行总耗时": "Last run duration", "默认相对时间": "Relative time", "隐藏": "Hide",
+  "运行中计时与未读徽章始终由 T3 显示；子任务抽屉内始终显示各子任务耗时。": "T3 shows running timers and unread badges. The drawer shows subtask durations.",
+  "子任务展开方式": "Subtask expansion", "运行中自动预览": "Preview when running", "始终手动展开": "Always manual",
+  "有活跃子任务时预览最新一条。": "Preview the newest active subtask.",
+  "百分比显示方式": "Percentage display", "剩余百分比": "Percent remaining", "已用百分比": "Percent used", "同时应用到底栏和明细。": "Applies to the HUD and usage details.",
+  "底栏限额周期": "HUD Quota Period", "5h + 周": "5h + Weekly", "仅周限额": "Weekly Only", "自动预警": "Auto Alert",
+  "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。": "Weekly Only falls back to 5h. Auto Alert shows the period with the least remaining quota.",
+  "当前环境账号状态": "Current environment accounts", "按账号查看订阅状态与最近一次额度。": "See subscription status and the latest reading per account.",
+  "自定义 HTTP 配额源 URL": "Custom HTTP quota source URL", "自定义 HTTP 配额源（高级）": "Custom HTTP quota source (advanced)",
+  "保存": "Save", "已保存": "Saved", "立即刷新": "Refresh now",
+  "后台守护": "Background daemon", "负责本机配对和订阅额度读取。": "Handles local pairing and subscription quota.",
+  "T3 主窗口": "T3 main window", "显示桌面主窗口接入情况。": "Shows whether the desktop window is attached.",
+  "当前环境连接": "Environment connection", "连接后可读取账号额度、归档会话和标为未读。": "Connect to read quotas, archive conversations and mark them unread.",
+  "自定义配额源": "Custom quota source", "显示已配置 HTTP 源的读取状态。": "Shows the status of the configured HTTP source.",
+  "一键连接本机 T3 环境": "Connect to local T3", "已完成本机配对": "Local pairing complete",
+  "已就绪": "Ready", "已连接": "Connected", "连接中": "Connecting", "需重新连接": "Reconnect required",
+  "未启动": "Offline", "待连接": "Disconnected", "等待窗口": "Waiting for a window", "等待主窗口": "Waiting for the main window",
+  "等待启用": "Waiting to be enabled", "未配置": "Not configured", "已配置": "Configured", "读取失败": "Read failed",
+  "暂不可用": "Unavailable", "提示未显示": "Prompt unavailable", "自定义网关": "Custom gateway", "等待账号设置": "Waiting for account setup",
+  "未登录": "Signed out", "需登录验证": "Sign-in verification required", "等待读取": "Waiting to read", "正在读取": "Loading",
+  "请查看官方用量": "See official usage", "当前来源未提供额度": "No quota from this source", "等待数据": "Waiting for data",
+  "通过代理网关接入，不计入官方订阅限额": "This gateway is separate from official subscription quota.",
+  "查看 ChatGPT 用量": "View ChatGPT usage", "外部额度": "External quota", "Gemini 模型": "Gemini models", "Claude / GPT 模型": "Claude / GPT models",
+  "打开用量明细": "Open usage details", "用量明细": "Usage details", "刷新配额": "Refresh quota",
+  "上下文窗口": "Context window", "填入 /compact": "Insert /compact", "缓存快照": "Cached snapshot",
+  "会话快照": "Conversation snapshot", "已压缩": "Compacted", "压缩参考": "Compaction guide", "自动压缩阈值": "Auto-compaction threshold",
+  "系统与规则": "System and rules", "对话": "Conversation", "工具输出": "Tool output", "推理": "Reasoning",
+  "缓存读取": "Cache read", "其余输入": "Other input", "输出": "Output", "压缩后上下文": "Compacted context", "当前上下文": "Current context",
+  "总输入": "Total input", "未缓存输入": "Uncached input", "缓存写入": "Cache write", "按可见会话结构估算": "Estimated from visible messages",
+  "会话概览": "Conversation overview", "当前模型": "Current model", "缓存命中": "Cache hit rate", "缓存命中暂无数据": "Cache hit rate unavailable",
+  "吞吐速率": "Throughput", "输出速度暂无数据": "Output speed unavailable", "当前流式": "Live stream", "近期吞吐趋势": "Recent throughput",
+  "正在汇总…": "Syncing…", "模型额度池": "Model quota pool", "可用点数": "Available credits",
+  "充裕": "Healthy", "适中": "Moderate", "偏紧": "Low", "告急": "Critical", "等待重置": "Awaiting reset",
+  "5h 窗口": "5h window", "周额度": "Weekly quota", "周": "Week", "剩余": "Remaining", "已用": "Used", "缓存": "Cache",
+  "上次读数": "Last reading", "刚刚更新": "Just updated", "刚刚": "just now", "重试": "Retry", "过期配额": "Expired quota",
+  "会话操作": "Conversation actions", "更多会话操作": "More conversation actions", "归档会话": "Archive conversation",
+  "标为未读": "Mark unread", "拖动调整顺序": "Drag to reorder", "当前已是未读状态": "Already unread",
+  "当前会话暂无可标未读的完成回合": "No completed turn to mark unread", "会话运行中，完成后可标为未读": "Mark unread after the current run completes",
+  "运行中": "Running", "等待审批": "Approval needed", "等待输入": "Input needed", "需刷新鉴权": "Authentication required",
+  "完成未读": "Completed and unread", "失败": "Failed", "空闲": "Idle",
+  "未命名子任务": "Untitled subtask", "收起较早项": "Hide older items", "侧聊": "Side", "侧边聊天": "Side chat",
+  "在侧边聊天中提问": "Ask in side chat", "无法将引用填入侧栏输入框": "Could not insert the quote in the side chat",
+  "T3 未能打开子任务": "T3 could not open the subtask", "T3 未能打开提醒中的会话": "T3 could not open the conversation from the notification",
+  "已导出当前可见消息": "Exported the visible messages", "无法读取此会话的消息": "Could not read messages for this conversation",
+  "关闭提示": "Dismiss", "撤销": "Undo", "撤销归档": "Undo archive", "已归档会话": "Conversation archived", "已恢复会话": "Conversation restored",
+  "正在重连本机 T3，请稍候再试": "Reconnecting to local T3. Try again shortly.", "请先在 IrisRail 设置中连接本机 T3": "Connect to local T3 in IrisRail settings.",
+  "请在 T3 命令面板中选择归档会话": "Choose Archive thread in the T3 command palette.",
+  "此窗口暂时无法发送系统通知": "System notifications are unavailable in this window.",
+  "系统通知暂时无法投递": "Unable to deliver the system notification.",
+  "系统提醒暂时无法投递或打开会话": "Unable to deliver the notification or open the conversation.",
+  "系统通知权限已关闭，可在系统或浏览器设置中开启": "Enable notification permission in system or browser settings.",
+  "未找到当前会话输入框": "Could not find the conversation input.", "输入框已有草稿，请先清空或发送": "Clear or send the existing draft first.",
+  "输入框暂时无法填入 /compact": "Could not insert /compact.", "会话数据暂时无法读取": "Conversation data is temporarily unavailable.",
+  "窗口授权已过期，正在等待守护续期": "Window authorization expired. Waiting for the daemon to renew it.",
+  "守护请求未完成，请检查本机连接或配额源": "The daemon request failed. Check the local connection or quota source.",
+  "请先启用 IrisRail 本机守护": "Enable the IrisRail local daemon first.", "请先在 IrisRail 中配对此环境": "Pair this environment in IrisRail first.",
+  "隐私与宿主": "Privacy & Host", "本机隐私与会话维护": "Local privacy and conversation maintenance",
+  "拦截 T3 遥测": "Block T3 telemetry", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。": "Block telemetry requests from current desktop windows and opt out on future launches.",
+  "关闭后台 CLI 更新检查": "Disable background CLI update checks", "更新 T3 设置中的 CLI 自动检查开关。": "Update the automatic CLI check in T3 settings.",
+  "连接安全": "Connection security", "检查监听地址、外部中继开关和活跃的非本机配对。": "Check the listen address, relay setting and active external pairings.",
+  "仅本机回环": "Loopback only", "存在非回环监听": "Non-loopback listener", "监听地址待核实": "Listener unverified",
+  "外部中继已开启": "External relay enabled", "未开启外部中继": "External relay disabled", "配对状态待核实": "Pairings unverified", "无活跃外部配对": "No active external pairings",
+  "需要连接 IrisRail 本机守护": "Connect the IrisRail local daemon to use host controls.",
+  "历史残留清理与空间压缩": "Purge deleted data & compact storage",
+  "自动备份后清除已删除会话的本地缓存明细，并压缩回收磁盘空间。": "Back up the database, clear local data from deleted conversations, and reclaim disk space.",
+  "立即清理并压缩": "Clean & compact", "正在备份并清理…": "Backing up and cleaning…",
+  "正在安全备份数据库并清理软删除残留，请稍候…": "Backing up the database and clearing data from deleted conversations…",
+  "数据库正忙，请在空闲时再次压缩回收空间。": "The database is busy. Run compaction again when it is idle to reclaim space.",
+  "数据库压缩失败，请重试。": "Database compaction failed. Try again.",
+  "仍有已删会话正在运行，待会话结束后可清理其残留。": "Some deleted conversations are still running. Clean up their data after they finish.",
+  "当前无已删会话残留，数据库已是紧凑状态": "No deleted conversation data remains. The database is already compact.",
+  "清理未完成，请重试。": "Cleanup did not complete. Try again.",
+  "宿主设置刚刚发生变化，请重试": "Host settings changed. Try again.",
+  "宿主状态暂不可用": "Host status is temporarily unavailable.",
+  "导出 Markdown": "Export Markdown"
+};
+
+const patterns = [
+  [/⚠ 本次刷新失败 · 沿用 (.+?)缓存（已失效）/g, "⚠ Refresh failed · Cached from $1 (expired)"],
+  [/正在同步最新额度 · 当前显示 (.+?)读数/g, "Syncing latest quota · Reading from $1"],
+  [/关联子任务（(\d+)）/g, "Related subtasks ($1)"],
+  [/其中 (\d+) 个已产生用量/g, "$1 with usage data"],
+  [/(展开|收起) (\d+) 个关联子任务/g, (_, action, count) => (action === "展开" ? "Show " : "Hide ") + count + " related subtasks"],
+  [/，有运行中或待处理任务/g, ", active or pending"], [/，当前有选中项/g, ", contains the selected subtask"],
+  [/展开更早 (\d+) 条/g, "Show $1 older"], [/最近 (\d+) 个完成回合/g, "Last $1 completed turns"],
+  [/第 (\d+) 轮/g, "Turn $1"], [/ 输出 tokens/g, " output tokens"], [/峰值 /g, "Peak "], [/均值 /g, "Avg "],
+  [/\b(Pro|Plus|Team|Business|Enterprise|Free) 套餐/g, "$1 plan"],
+  [/可重置 (\d+) 次/g, "$1 resets available"], [/(\d+)分前/g, "$1m ago"],
+  [/本周期时间已过 (\d+%)/g, "$1 of period elapsed"], [/本周期时间剩余 (\d+%)/g, "$1 of period remaining"],
+  [/(\d+)月(\d+)日 /g, "$1/$2 "], [/重置于 /g, "Resets "],
+  [/本周期额度已用尽/g, "Period quota exhausted"],
+  [/按此速度，预计 (.+?) 用完/g, "Runs out around $1 at this pace"],
+  [/按此速度，重置前预计余 (\d+%)/g, "About $1 left at reset at this pace"],
+  [/已过 (\d+%)/g, "$1 elapsed"], [/节奏充裕/g, "On pace"],
+  [/预计提前耗尽/g, "Expected to run out early"], [/距重置 /g, "Until reset "], [/额度已耗尽/g, "Quota exhausted"],
+  [/立即刷新 /g, "Refresh "], [/上下文已用 /g, "Context used "],
+  [/归档「(.+?)」？/g, "Archive “$1”?"], [/(\d+) 个活跃外部配对/g, "$1 active external pairings"],
+  [/(\d+) 个待清理会话/g, (_, count) => `${count} conversation${count === "1" ? "" : "s"} pending cleanup`],
+  [/清理完成：已清除 (\d+) 个已删会话的 (\d+) 条明细，释放 ([\d.]+ MB)/g,
+    (_, threads, records, space) => `Removed ${records} record${records === "1" ? "" : "s"} from ${threads} deleted conversation${threads === "1" ? "" : "s"} and reclaimed ${space}`],
+  [/压缩完成：已回收 ([\d.]+ MB) 空闲空间/g, "Compaction reclaimed $1"],
+  [/已清除 (\d+) 条已删会话残留记录。/g, (_, count) => `Removed ${count} record${count === "1" ? "" : "s"} from deleted conversations. `]
+];
+
+function locale(document, choice) {
+  if (choice === "zh" || choice === "en") return choice;
+  let language = document.documentElement.lang;
+  if (!language) {
+    try {
+      const preference = JSON.parse(document.defaultView.localStorage.getItem("t3code:client-settings:v1"))?.language;
+      if (typeof preference === "string" && preference !== "auto") language = preference;
+    } catch (error) { if (!(error instanceof SyntaxError) && error.name !== "SecurityError") throw error; }
+  }
+  language ||= document.defaultView.navigator.language;
+  return /^zh(?:-|$)/i.test(language) ? "zh" : "en";
+}
+
+const states = new WeakMap();
+const phrases = Object.keys(english).sort((a, b) => b.length - a.length);
+const words = new RegExp(phrases.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+function englishText(value) {
+  if (!/[\u3400-\u9fff]/.test(value)) return value;
+  for (const [pattern, replacement] of patterns) value = value.replace(pattern, replacement);
+  return value.replace(words, part => english[part]).replaceAll("，", ", ");
+}
+function t(document, value) {
+  return states.get(document)?.language === "en" ? englishText(value) : value;
+}
+
+function localized(node, key, value, language, state) {
+  if (!value) return value;
+  const controls = state.originals.get(node) ?? new Map();
+  const previous = controls.get(key);
+  const original = previous?.rendered === value ? previous.original : value;
+  const rendered = language === "en" ? englishText(original) : original;
+  if (original !== rendered || previous) {
+    controls.set(key, { original, rendered });
+    state.originals.set(node, controls);
+  }
+  return rendered;
+}
+const attributes = ["title", "aria-label", "data-ir-tip"];
+function translate(node, state) {
+  if (node.nodeType === 3) {
+    if (node.parentElement?.closest('[translate="no"]')) return;
+    const value = localized(node, "text", node.data, state.language, state);
+    if (node.data !== value) node.data = value;
+    return;
+  }
+  if (node.nodeType === 1) {
+    if (node.closest('[translate="no"]')) return;
+    for (const key of attributes) {
+      const old = node.getAttribute(key), value = localized(node, key, old, state.language, state);
+      if (old !== value) node.setAttribute(key, value);
+    }
+  }
+  for (const child of node.childNodes) translate(child, state);
+}
+
+function localizeShadow(document, choice) {
+  let state = states.get(document);
+  if (!state) {
+    state = { originals: new WeakMap(), language: "zh" };
+    state.observer = new document.defaultView.MutationObserver(records => {
+      if (state.language !== "en") return;
+      for (const { type, target, addedNodes, attributeName } of records) {
+        if (type === "childList") for (const node of addedNodes) translate(node, state);
+        else if (type === "characterData") translate(target, state);
+        else {
+          const old = target.getAttribute(attributeName);
+          const value = localized(target, attributeName, old, state.language, state);
+          if (value !== old && !target.closest('[translate="no"]')) target.setAttribute(attributeName, value);
+        }
+      }
+    });
+    states.set(document, state);
+  }
+  const language = locale(document, choice);
+  if (state.language === language) return;
+  state.language = language;
+  for (const host of document.querySelectorAll("[data-irisrail-host]")) if (host.shadowRoot) translate(host.shadowRoot, state);
+}
+
+function translateSurface(document, shadow) {
+  const state = states.get(document);
+  if (state) translate(shadow, state);
+}
+
+function observeTranslations(document, shadow) {
+  states.get(document)?.observer.observe(shadow, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: attributes });
+}
+
+function stopTranslations(document) {
+  states.get(document)?.observer.disconnect();
+  states.delete(document);
+}
+
+return { locale, t, localizeShadow, translateSurface, observeTranslations, stopTranslations };
+})();
 modules["src/runtime/controls.js"] = (() => {
+const { observeTranslations } = modules["src/runtime/i18n.js"];
+
 function element(document, tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -1685,14 +2039,18 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(372px, calc(100vw - 16px)); max-height: min(70vh, 560px); padding: 14px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 8px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 6px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 8px 0; transform-origin: left center; }\n.ir-context-bar[data-animate=open] i { animation: ir-bar-enter 320ms cubic-bezier(.22, 1, .36, 1); }\n@keyframes ir-bar-enter { from { transform: scaleX(.15); opacity: .5; } to { transform: scaleX(1); opacity: 1; } }\n.ir-context-bar[data-streaming=true]::after {\n  content: \"\"; position: absolute; inset: 0; pointer-events: none;\n  background: linear-gradient(90deg, transparent, rgba(255,255,255,.22), transparent);\n  animation: ir-sheen 1.6s ease-in-out infinite;\n}\n@keyframes ir-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); transform-origin: left center; }\n.ir-context-bar i { transition: width 280ms cubic-bezier(.22, 1, .36, 1), opacity 160ms ease, filter 160ms ease; }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-thresholds { position: absolute; inset: 0; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: 0; border-inline-start: 1.5px solid #f59e0b; opacity: .72; pointer-events: auto; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true], [data-focus-tone] .ir-legend-item { opacity: .36; }\n[data-focus-tone=system] :is(.ir-context-bar [data-tone=system], .ir-legend-item[data-tone=system]),\n[data-focus-tone=dialogue] :is(.ir-context-bar [data-tone=dialogue], .ir-legend-item[data-tone=dialogue]),\n[data-focus-tone=tools] :is(.ir-context-bar [data-tone=tools], .ir-legend-item[data-tone=tools]),\n[data-focus-tone=reasoning] :is(.ir-context-bar [data-tone=reasoning], .ir-legend-item[data-tone=reasoning]),\n[data-focus-tone=cached] :is(.ir-context-bar [data-tone=cached], .ir-legend-item[data-tone=cached]),\n[data-focus-tone=input] :is(.ir-context-bar [data-tone=input], .ir-legend-item[data-tone=input]),\n[data-focus-tone=output] :is(.ir-context-bar [data-tone=output], .ir-legend-item[data-tone=output]),\n[data-focus-tone=compacted] :is(.ir-context-bar [data-tone=compacted], .ir-legend-item[data-tone=compacted]),\n[data-focus-tone=context] :is(.ir-context-bar [data-tone=context], .ir-legend-item[data-tone=context]) { opacity: 1; filter: brightness(1.1); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; cursor: default; transition: opacity 160ms ease; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-key-metrics { display: grid; gap: 4px; margin: 0; }\n.ir-key-metrics > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-key-metrics dt { color: var(--ir-dim); flex: none; }\n.ir-key-metrics dd { font-variant-numeric: tabular-nums; text-align: end; margin: 0; }\n.ir-key-metrics dd small { margin-inline-start: 5px; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-card .ir-pool-tabs { display: inline-flex; flex-wrap: nowrap; padding: 2px; margin-top: 8px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 3px 6px; margin: 8px 0 0; font-size: 11px; }\n.ir-token-grid dt { color: var(--ir-dim); }\n.ir-token-grid dd { text-align: end; margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; padding: 2px 8px;\n  border-radius: 999px; border: 1px solid var(--ir-line); background: var(--ir-soft); }\n.ir-settings-head[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-radius: 9px; }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(550px, calc(100vw - 24px)); max-height: min(80dvh, 680px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: inline-flex; position: relative; align-items: center; flex: 0 0 auto; }\n:host([data-irisrail-host=row]:not([data-has-pill])) { width: 0; min-height: 18px; margin-inline-start: calc(-1 * var(--ir-row-gap, 0px)); }\n.ir-subagent-pill {\n  display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; margin-inline-end: 3px;\n  min-height: 17px; font-size: 10px; white-space: nowrap; color: var(--ir-dim); background: var(--ir-soft);\n}\n.ir-subagent-pill[data-running=true]::after {\n  content: \"\"; width: 4px; height: 4px; border-radius: 50%; background: var(--color-blue-500, #3b82f6);\n}\n.ir-subagent-pill[data-active=true] { color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }\n:host([data-irisrail-host=subagents]) { display: block; min-width: 0; }\n.ir-subagents { margin: 1px 4px 4px 12px; padding: 1px 0 1px 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-subagent {\n  width: 100%; display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px; border-radius: 5px;\n  font-size: 11px; text-align: start;\n}\n.ir-subagent:focus-visible { outline-offset: -2px; }\n.ir-subagent[aria-current=true] { background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-subagent-status { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--ir-state); }\n.ir-subagent[data-status=idle] .ir-subagent-status { opacity: .45; }\n.ir-subagent-badge { flex: none; color: var(--ir-dim); border: 1px solid var(--ir-line); border-radius: 4px; padding-inline: 2px; font-size: 9px; }\n.ir-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-subagent-more { border-radius: 4px; padding: 2px 5px; font-size: 10px; color: var(--ir-dim); }\n.ir-row-actions { display: none; position: absolute; z-index: 12; inset-inline-end: 100%; top: 50%; transform: translateY(-50%);\n  align-items: center; gap: 1px; padding: 1px 2px; border: 1px solid var(--ir-line); border-radius: 999px;\n  background: var(--ir-glass); backdrop-filter: blur(12px); box-shadow: 0 2px 6px var(--ir-shadow);\n}\n.ir-row-actions::before { content: \"\"; position: absolute; inset: 0 100% 0 auto; width: 10px; pointer-events: none;\n  background: linear-gradient(90deg, transparent, var(--ir-glass)); border-radius: 999px 0 0 999px; }\n\n:host-context([data-sidebar-row]:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions,\n:host([data-actions=true][data-restore-focus]) .ir-row-actions { display: inline-flex; }\n.ir-row-actions .ir-icon { border-radius: 6px; }\n.ir-row-actions [data-action=grip]:not(:disabled) { cursor: grab; touch-action: none; }\n.ir-row-actions [data-action=grip]:active:not(:disabled) { cursor: grabbing; }\n.ir-row-actions [aria-haspopup=true] { display: none; }\n.ir-row-menu { padding: 3px; border-radius: 8px; }\n.ir-row-menu:popover-open { display: flex; }\n@container irisrail-row (max-width: 139px) {\n  .ir-subagent-pill { gap: 2px; padding-inline: 2px; margin-inline-end: 1px; }\n  .ir-row-actions [data-action]:not([data-action=grip]) { display: none; }\n  .ir-row-actions:has([data-action=archive]:not([hidden])) [aria-haspopup=true] { display: inline-grid; }\n}\n.ir-notice { position: fixed; z-index: 901; top: 52px; bottom: auto; left: 50%; transform: translateX(-50%); padding: 8px 12px;\n  border: 1px solid var(--ir-line); border-radius: 10px; background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card .ir-metric-title { justify-content: flex-start; flex-wrap: wrap; gap: 3px 8px; }\n.ir-spark-card .ir-note { margin-inline-start: auto; white-space: nowrap; }\n.ir-spark { width: 100%; height: 50px; margin-top: 3px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { display: block; min-height: 15px; color: var(--ir-dim); font-size: 10px; text-align: end; }\n.ir-child-usage b, .ir-spark-card b { font-variant-numeric: tabular-nums; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-context-bar[data-animate=open] i { animation: ir-bar-enter 320ms cubic-bezier(.22, 1, .36, 1); }\n@keyframes ir-bar-enter { from { transform: scaleX(.15); opacity: .5; } to { transform: scaleX(1); opacity: 1; } }\n.ir-context-bar[data-streaming=true]::after {\n  content: \"\"; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;\n  background: linear-gradient(90deg, transparent, rgba(255,255,255,.22), transparent) 0 / 200% 100%;\n  animation: ir-sheen 1.6s ease-in-out infinite;\n}\n[data-focus-tone] .ir-context-bar[data-streaming=true]::after { opacity: 0; }\n@keyframes ir-sheen { from { background-position: 200% 0; } to { background-position: 0 0; } }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); transform-origin: left center; }\n.ir-context-bar i { transition: width 280ms cubic-bezier(.22, 1, .36, 1), opacity 120ms ease, filter 120ms ease; }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .15; filter: saturate(.2); }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .35; }\n.ir-context-bar i[data-active=true][data-focused] { opacity: 1; filter: brightness(1.2) saturate(1.15);\n  box-shadow: 0 0 8px var(--ir-segment, var(--primary)), inset 0 0 0 1px rgb(255 255 255 / .55);\n  position: relative; z-index: 2; min-width: 3px; }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; transition: opacity 120ms ease; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; padding: 2px 8px;\n  border-radius: 999px; border: 1px solid var(--ir-line); background: var(--ir-soft); }\n.ir-settings-head[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: -4px 16px 8px 22px; border-inline-start: 1px solid var(--ir-line); }\n.ir-sub-settings .ir-setting-row { padding: 8px 0 8px 12px; }\n.ir-sub-settings[data-enabled=false] { opacity: .55; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: inline-flex; position: relative; align-items: center; flex: 0 0 auto; }\n:host([data-irisrail-host=row]:not([data-has-pill])) { width: 0; min-height: 18px; margin-inline-start: calc(-1 * var(--ir-row-gap, 0px)); }\n.ir-subagent-pill {\n  display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; margin-inline-end: 3px;\n  min-height: 17px; font-size: 10px; white-space: nowrap; color: var(--ir-dim); background: var(--ir-soft);\n}\n.ir-subagent-pill svg { width: 11px; height: 11px; }\n.ir-subagent-pill[data-running=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent);\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent); }\n.ir-subagent-pill[data-active=true] { color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }\n:host([data-irisrail-host=subagents]) { display: block; min-width: 0; }\n.ir-subagents { margin: 1px 4px 4px 12px; padding: 1px 0 1px 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-subagent {\n  width: 100%; display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px; border-radius: 5px;\n  font-size: 11px; text-align: start;\n}\n.ir-subagent:focus-visible { outline-offset: -2px; }\n.ir-subagent[aria-current=true] { background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-subagent-status { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--ir-state); }\n.ir-subagent[data-status=idle] .ir-subagent-status { opacity: .45; }\n.ir-subagent-badge { flex: none; color: var(--ir-dim); border: 1px solid var(--ir-line); border-radius: 4px; padding-inline: 2px; font-size: 9px; }\n.ir-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-subagent-more { border-radius: 4px; padding: 2px 5px; font-size: 10px; color: var(--ir-dim); }\n.ir-row-actions { display: none; position: absolute; z-index: 12; inset-inline-end: 100%; top: 50%; transform: translateY(-50%);\n  align-items: center; border-radius: 999px; background: var(--ir-glass); backdrop-filter: blur(12px);\n  box-shadow: inset 0 0 0 1px var(--ir-line), 0 2px 6px var(--ir-shadow);\n}\n:host-context([data-sidebar-row]:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions,\n:host-context([data-irisrail-dragging=true]):host([data-actions=true]) .ir-row-actions,\n:host([data-actions=true][data-restore-focus]) .ir-row-actions { display: inline-flex; }\n.ir-row-actions .ir-icon { border-radius: 6px; width: 20px; height: 20px; flex-basis: 20px; }\n.ir-row-actions [data-action=more] { order: 1; border-radius: 999px; }\n.ir-action-strip { display: flex; align-items: center; gap: 1px; max-width: 0; visibility: hidden; overflow: clip;\n  transition: max-width 140ms cubic-bezier(.22, 1, .36, 1), visibility 0s linear 140ms; }\n.ir-action-strip > button { flex: none; }\n.ir-row-actions[data-open=true] .ir-action-strip, .ir-action-strip:focus-within,\n.ir-row-actions:has([data-action=more]:focus-visible) .ir-action-strip,\n:host-context([data-irisrail-alt]) .ir-action-strip,\n:host-context([data-irisrail-dragging=true]) .ir-action-strip,\n:host([data-restore-focus]) .ir-action-strip {\n  max-width: 96px; padding-inline-start: 2px; visibility: visible; transition-delay: 0s;\n}\n.ir-row-actions [data-action=grip]:not(:disabled) { cursor: grab; touch-action: none; }\n.ir-row-actions [data-action=grip]:active:not(:disabled) { cursor: grabbing; }\n@container irisrail-row (max-width: 139px) {\n  .ir-subagent-pill { gap: 2px; padding-inline: 2px; margin-inline-end: 1px; }\n}\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; }\n.ir-settings-top > .ir-pills { flex: none; }\n.ir-settings-top > .ir-pills button { padding-inline: 5px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
+  observeTranslations(document, shadow);
   return { host, shadow };
 }
 
 const paths = {
+  branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
+  export: "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4",
+  chat: "M20 11a7 7 0 0 1-7 7H8l-4 3v-6a7 7 0 0 1 6-11h3a7 7 0 0 1 7 7ZM9 11h.01m4 0h.01m4 0h.01",
   archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
@@ -1715,10 +2073,17 @@ function icon(document, name) {
   if (name === "prism") svg.append(svgNode(document, "path", { d: "m11 17 4-7 6 1-6 10H5", class: "ir-prism-edge" }));
   return svg;
 }
-const tooltips = new WeakMap();
+const tooltips = new WeakMap(), tooltipLabels = new WeakMap();
 
 function tooltip(button, label) {
+  if (tooltipLabels.get(button) === label) return;
+  tooltipLabels.set(button, label);
   button.dataset.irTip = label;
+  const active = tooltips.get(button.getRootNode());
+  if (active?.owner === button) {
+    if (label) active.tip.textContent = label;
+    else { active.tip.hidePopover(); active.owner = null; }
+  }
   if (button.hasAttribute("data-ir-tip-bound")) return;
   button.dataset.irTipBound = "";
   button.removeAttribute("title");
@@ -1777,9 +2142,12 @@ function boxOf(node) {
 
 const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
-  status: "会话状态色条", actions: "悬停快捷操作", order: "允许调整会话顺序",
+  status: "会话状态色条", actions: "更多会话操作 (⋯)",
   subagents: "显示关联子任务", notify: "后台待处理与完成提醒",
   hideLocalMachine: "隐藏本机设备名"
+};
+const rowActionLabels = {
+  order: "拖动调整顺序", rowArchive: "归档会话", rowUnread: "标为未读", exportMarkdown: "导出 Markdown"
 };
 
 const statusLabels = {
@@ -1791,7 +2159,7 @@ function statusLabel(status, request) {
   return status === "waiting-approval" && request?.kind === "auth_refresh" ? "需刷新鉴权" : statusLabels[status];
 }
 
-return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, featureLabels, statusLabels, statusLabel };
+return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, featureLabels, rowActionLabels, statusLabels, statusLabel };
 })();
 modules["src/runtime/attention.js"] = (() => {
 const { isRunning } = modules["src/adapters/native-actions.mjs"];
@@ -1886,7 +2254,7 @@ const { isRunning } = modules["src/adapters/native-actions.mjs"];
 const { timeMs } = modules["src/adapters/metrics.mjs"];
 const { folderVisualOrder, manualSection } = modules["src/adapters/order.mjs"];
 const { subagentBadge } = modules["src/adapters/subagents.mjs"];
-const { shadowHost, element, iconButton, statusLabel, tooltip } = modules["src/runtime/controls.js"];
+const { shadowHost, element, icon, iconButton, statusLabel, tooltip } = modules["src/runtime/controls.js"];
 const { canMarkUnread, isUnread, rowStatus } = modules["src/runtime/attention.js"];
 
 function formatDuration(milliseconds) {
@@ -2094,7 +2462,9 @@ function rowDrag(page, sidebar, currentGroup, commit) {
   let drag;
   function cancel() {
     if (!drag) return;
-    const { events, handle, pointer } = drag;
+    const { events, handle, pointer, row, animation } = drag;
+    page.cancelAnimationFrame(animation);
+    delete row.dataset.irisrailDragging;
     drag = null;
     events.abort();
     line.remove();
@@ -2115,20 +2485,40 @@ function rowDrag(page, sidebar, currentGroup, commit) {
   function place(event) {
     if (!validate()) return;
     const area = drag.side.getBoundingClientRect();
-    if (event.clientX < area.left || event.clientX >= area.right) { cancel(); return; }
+    const { clientX: x, clientY: y } = event;
+    const { scroll } = drag;
+    if (x < area.left - 120 || x > area.right + 160) { drag.to = drag.from; line.remove(); return; }
     const boxes = drag.group.rows.map(row => row.getBoundingClientRect());
-    const y = event.clientY, last = boxes.at(-1);
-    if (y < boxes[0].top || y >= last.bottom) { drag.to = drag.from; line.remove(); return; }
-    const before = drag.group.rows.findIndex((row, index) => {
-      const head = row.querySelector(slots.button)?.getBoundingClientRect() ?? boxes[index];
-      return y < (head.top + head.bottom) / 2;
+    const last = boxes.at(-1);
+    const pointedRow = page.document.elementFromPoint(x, y)?.closest("li[data-thread-item]");
+    const otherGroup = pointedRow && !drag.group.rows.includes(pointedRow) && currentGroup(pointedRow);
+    if (otherGroup || y < boxes[0].top - 96 || y > last.bottom + 96) { drag.to = drag.from; line.remove(); }
+    else {
+      const before = drag.group.rows.findIndex((row, index) => {
+        const head = row.querySelector(slots.button)?.getBoundingClientRect() ?? boxes[index];
+        return y < (head.top + head.bottom) / 2;
+      });
+      const slot = before < 0 ? boxes.length : before;
+      drag.to = slot - Number(slot > drag.from);
+      if (drag.to === drag.from) line.remove();
+      else {
+        const box = boxes[slot] ?? last;
+        const edge = before < 0 ? box.bottom : box.top;
+        Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
+        if (!line.isConnected) drag.side.append(line);
+      }
+    }
+    if (!scroll || event.type === "pointerup") return;
+    const bounds = scroll.getBoundingClientRect(), edge = 28;
+    if (x < bounds.left || x >= bounds.right) return;
+    const speed = y < bounds.top + edge ? -Math.min(edge, bounds.top + edge - y) :
+      Math.min(edge, Math.max(0, y - bounds.bottom + edge));
+    if (!speed || y < bounds.top - 96 || y > bounds.bottom + 96) return;
+    drag.animation = page.requestAnimationFrame(() => {
+      const previous = scroll.scrollTop;
+      scroll.scrollTop += Math.sign(speed) * Math.ceil(Math.abs(speed) / 3);
+      if (scroll.scrollTop !== previous) place(event);
     });
-    const slot = before < 0 ? boxes.length : before;
-    drag.to = slot - Number(slot > drag.from);
-    if (drag.to === drag.from) { line.remove(); return; }
-    const box = boxes[slot] ?? last;
-    Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${before < 0 ? box.bottom : box.top}px` });
-    if (!line.isConnected) drag.side.append(line);
   }
   return {
     start(event, row) {
@@ -2141,9 +2531,15 @@ function rowDrag(page, sidebar, currentGroup, commit) {
       const from = group.rows.indexOf(row);
       drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, children: [...group.list.children],
         ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
+      for (let node = group.list; node && drag.side.contains(node); node = node.parentElement) {
+        if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(page.getComputedStyle(node).overflowY)) {
+          drag.scroll = node; break;
+        }
+      }
+      row.dataset.irisrailDragging = "true";
       handle.setPointerCapture(pointer);
       const on = (type, run) => page.addEventListener(type, run, { capture: true, signal: events.signal });
-      on("pointermove", move => { if (move.pointerId === pointer) { move.stopPropagation(); place(move); } });
+      on("pointermove", move => { if (move.pointerId === pointer) { move.stopPropagation(); page.cancelAnimationFrame(drag.animation); place(move); } });
       on("pointerup", up => {
         if (up.pointerId !== pointer) return;
         up.stopPropagation();
@@ -2154,7 +2550,7 @@ function rowDrag(page, sidebar, currentGroup, commit) {
       });
       on("pointercancel", event => { if (event.pointerId === pointer) cancel(); });
       on("keydown", event => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); cancel(); } });
-      on("blur", cancel);
+      on("blur", event => { if (event.target === page) cancel(); });
       handle.addEventListener("lostpointercapture", cancel, { signal: events.signal });
     },
     validate, cancel
@@ -2172,8 +2568,9 @@ function sharedClock(tick, timers = globalThis) {
 const newestSubagents = 6;
 
 function subagentDrawers(document, open, redraw) {
-  const expandedParents = new Set(), showAll = new Set(), entries = new Map();
-  let groups = new Map(), activeChild;
+  const expandedParents = new Set(), showAll = new Set(), entries = new Map(), suppressed = new Set();
+  let groups = new Map(), previews = new Map(), activeChild;
+  const active = thread => ["running", "waiting-input", "waiting-approval"].includes(rowStatus(thread));
   function remove(row, entry) {
     entry.listeners.abort();
     entry.host.remove();
@@ -2213,6 +2610,7 @@ function subagentDrawers(document, open, redraw) {
     const dot = element(document, "span", "ir-subagent-status");
     const badge = element(document, "span", "ir-subagent-badge");
     const title = element(document, "span", "ir-subagent-title");
+    title.translate = false;
     const elapsed = element(document, "span", "ir-elapsed");
     button.append(dot, badge, title, elapsed);
     return { button, dot, badge, title, elapsed };
@@ -2226,6 +2624,7 @@ function subagentDrawers(document, open, redraw) {
       const opening = !expandedParents.delete(key);
       const revealEarlier = opening && children.findIndex(child => child.key === activeChild) >= newestSubagents;
       if (opening) expandedParents.add(key);
+      else if (children.some(({ thread }) => active(thread))) suppressed.add(key);
       if (revealEarlier) showAll.add(key); else showAll.delete(key);
       redraw();
       if (revealEarlier) entries.get(row)?.children.get(activeChild)?.button.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -2235,29 +2634,38 @@ function subagentDrawers(document, open, redraw) {
       if (!children?.length) return null;
       return {
         count: children.length, expanded: expandedParents.has(key),
-        running: children.some(({ thread }) => ["running", "waiting-input", "waiting-approval"].includes(rowStatus(thread))),
+        running: children.some(({ thread }) => active(thread)),
         active: !expandedParents.has(key) && children.some(child => child.key === activeChild)
       };
     },
-    render(rows, nextGroups, currentChild, providers, now) {
+    render(rows, nextGroups, currentChild, providers, now, expand) {
       groups = nextGroups;
       activeChild = currentChild;
+      previews = new Map();
+      for (const [key, children] of groups) {
+        const latest = children.find(({ thread }) => active(thread));
+        if (expand === "running" && latest && !suppressed.has(key)) previews.set(key, latest);
+      }
+      for (const key of suppressed) if (!groups.get(key)?.some(({ thread }) => active(thread))) suppressed.delete(key);
+      const open = key => expandedParents.has(key) || previews.has(key);
       const visible = new Set(rows), parents = new Set(rows.map(row => row.dataset.threadItem));
       for (const key of expandedParents) if (!groups.has(key) || !parents.has(key)) {
         expandedParents.delete(key); showAll.delete(key);
       }
       for (const [row, entry] of entries) {
-        if (!visible.has(row) || entry.parentKey !== row.dataset.threadItem || !expandedParents.has(entry.parentKey)) remove(row, entry);
+        if (!visible.has(row) || entry.parentKey !== row.dataset.threadItem || !open(entry.parentKey)) remove(row, entry);
       }
       let running = false;
       for (const row of rows) {
         const key = row.dataset.threadItem;
-        if (!expandedParents.has(key)) continue;
+        if (!open(key)) continue;
         const entry = entries.get(row) ?? make(row, key);
         entries.set(row, entry);
         if (entry.host.parentNode !== row) row.append(entry.host);
         const children = groups.get(key), all = showAll.has(key), overflow = children.length - newestSubagents;
-        const shown = all ? children : children.slice(0, newestSubagents);
+        const preview = !expandedParents.has(key);
+        setRowAttribute(entry.host, "data-preview", preview && "true");
+        const shown = preview ? [previews.get(key)] : all ? children : children.slice(0, newestSubagents);
         const keys = new Set(shown.map(child => child.key));
         for (const [id, ui] of entry.children) if (!keys.has(id)) {
           ui.button.remove();
@@ -2275,7 +2683,7 @@ function subagentDrawers(document, open, redraw) {
           setRowAttribute(ui.button, "aria-current", id === activeChild && "true");
           ui.dot.title = label;
           ui.dot.setAttribute("aria-label", label);
-          const badge = thread.relationshipToParent === "side_chat" ? { text: "追问", name: "侧栏追问" } : subagentBadge(thread.providerInstanceId, catalog);
+          const badge = thread.relationshipToParent === "side_chat" ? { text: "侧聊", name: "侧边聊天" } : subagentBadge(thread.providerInstanceId, catalog);
           ui.badge.hidden = !badge;
           setText(ui.badge, badge?.text ?? "");
           ui.badge.title = badge?.name ?? "";
@@ -2285,10 +2693,10 @@ function subagentDrawers(document, open, redraw) {
           setText(ui.elapsed, duration(thread, now));
           ui.elapsed.hidden = !ui.elapsed.textContent;
         }
-        entry.more.hidden = overflow <= 0;
+        entry.more.hidden = preview || overflow <= 0;
         entry.more.setAttribute("aria-expanded", String(all));
         setText(entry.more, all ? "收起较早项" : `展开更早 ${overflow} 条`);
-        if (!running && shown.some(({ thread }) => isRunning(thread)) &&
+        if (!running && shown.some(({ thread }) => active(thread)) &&
             entry.host.checkVisibility({ visibilityProperty: true })) running = true;
       }
       return running;
@@ -2308,25 +2716,40 @@ function rowTools(document, act, startDrag, toggleSubagents) {
     const { host, shadow } = shadowHost(document, "row");
     const tools = element(document, "div", "ir-row-actions");
     tools.setAttribute("role", "toolbar"); tools.setAttribute("aria-label", "会话操作");
-    const overflow = element(document, "div", "ir-row-menu"); overflow.popover = "auto"; overflow.setAttribute("role", "group");
-    const more = iconButton(document, "more", "更多会话操作", () => {
-      if (overflow.matches(":popover-open")) { overflow.hidePopover(); return; }
-      overflow.showPopover();
-      const box = more.getBoundingClientRect();
-      overflow.style.left = `${Math.max(4, box.right - overflow.offsetWidth)}px`; overflow.style.top = `${box.bottom + 2}px`;
-      overflow.querySelector("button:not([hidden]):not(:disabled)")?.focus();
+    const strip = element(document, "div", "ir-action-strip");
+    const page = document.defaultView;
+    let timer, pinned = false;
+    const setOpen = open => {
+      page.clearTimeout(timer);
+      setRowAttribute(tools, "data-open", open && "true");
+      more.setAttribute("aria-expanded", String(open));
+    };
+    const more = iconButton(document, "more", "更多会话操作", event => {
+      pinned = !pinned;
+      setOpen(pinned);
+      if (event.detail === 0 && pinned) strip.querySelector("button:not([hidden]):not(:disabled)")?.focus();
     });
-    more.setAttribute("aria-haspopup", "true");
-    overflow.addEventListener("toggle", () => more.setAttribute("aria-expanded", String(overflow.matches(":popover-open"))));
+    more.dataset.action = "more";
+    more.setAttribute("aria-expanded", "false");
+    tools.addEventListener("pointerenter", () => setOpen(true));
+    tools.addEventListener("pointerleave", () => {
+      if (!pinned) timer = page.setTimeout(() => setOpen(strip.matches(":focus-within")), 120);
+    });
+    tools.addEventListener("focusout", () => page.queueMicrotask(() => {
+      if (!pinned && !tools.matches(":hover, :focus-within")) setOpen(false);
+    }));
+    tools.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !row.dataset.irisrailDragging) {
+        event.preventDefault(); more.focus(); pinned = false; setOpen(false);
+      }
+    });
+    const listeners = new AbortController(), { signal } = listeners;
+    row.addEventListener("pointerleave", () => { pinned = false; setOpen(false); }, { signal });
     const buttons = new Map();
-    for (const [name, label] of [["archive", "归档会话"], ["unread", "标为未读"]]) {
-      const makeButton = () => iconButton(document, name, label, () => {
-        if (overflow.matches(":popover-open")) overflow.hidePopover();
-        void act(name, row);
-      });
-      const button = makeButton(), compact = makeButton();
-      button.dataset.action = compact.dataset.action = name;
-      tools.append(button); overflow.append(compact); buttons.set(name, [button, compact]);
+    for (const [name, label] of [["archive", "归档会话"], ["unread", "标为未读"], ["export", "导出 Markdown"]]) {
+      const button = iconButton(document, name, label, () => { pinned = false; setOpen(false); void act(name, row); });
+      button.dataset.action = name;
+      strip.append(button); buttons.set(name, button);
     }
     for (const type of ["click", "dblclick", "pointerdown", "keydown", "contextmenu"]) host.addEventListener(type, event => event.stopPropagation());
     const grip = iconButton(document, "grip", "拖动调整顺序", event => event.preventDefault());
@@ -2346,10 +2769,14 @@ function rowTools(document, act, startDrag, toggleSubagents) {
     });
     grip.dataset.action = "grip";
     grip.tabIndex = -1;
-    tools.prepend(grip);
-    tools.append(more);
-    shadow.append(tools, overflow);
-    return { host, tools, more, buttons, grip };
+    strip.prepend(grip);
+    tools.append(more, strip);
+    shadow.append(tools);
+    return { host, tools, buttons, grip, setAvailable(available) {
+      host.dataset.actions = String(available);
+      tools.hidden = !available;
+      if (!available && (pinned || tools.dataset.open)) { pinned = false; setOpen(false); }
+    }, close() { listeners.abort(); page.clearTimeout(timer); host.remove(); } };
   }
   function removePill(entry) {
     entry?.pillListeners?.abort();
@@ -2358,10 +2785,14 @@ function rowTools(document, act, startDrag, toggleSubagents) {
   }
   return {
     render(rows, threads, flags, options, subagents) {
+      if (pendingFocus && (!flags.actions || !flags.order)) {
+        delete pendingFocus.host.dataset.restoreFocus;
+        pendingFocus = undefined;
+      }
       const visible = new Set(rows);
       for (const [row, entry] of entries) if (!visible.has(row)) {
         removePill(entry);
-        entry.host.remove();
+        entry.close();
         entries.delete(row);
       }
       for (const row of rows) {
@@ -2372,9 +2803,9 @@ function rowTools(document, act, startDrag, toggleSubagents) {
         const fallback = button?.matches(folderKind + ", " + slimKind) &&
           (first?.matches("div.flex, div.items-center, div.contents") ? first : button);
         const children = flags.subagents && subagents(row.dataset.threadItem);
-        if ((!slot && !fallback) || (!flags.actions && !flags.order && !children)) {
+        if ((!slot && !fallback) || (!flags.actions && !children)) {
           removePill(entry);
-          entry?.host.remove();
+          entry?.close();
           entries.delete(row);
           continue;
         }
@@ -2397,8 +2828,9 @@ function rowTools(document, act, startDrag, toggleSubagents) {
           }
           const { count, expanded, running, active } = children;
           const label = `${expanded ? "收起" : "展开"} ${count} 个关联子任务${running ? "，有运行中或待处理任务" : ""}${active ? "，当前有选中项" : ""}`;
-          const value = `${expanded ? "▾" : "▸"} ${count}`;
-          if (ui.pill.textContent !== value) ui.pill.textContent = value;
+          if (ui.pill.textContent !== String(count)) {
+            ui.pill.replaceChildren(icon(document, "branch"), document.createTextNode(count));
+          }
           tooltip(ui.pill, label);
           ui.pill.setAttribute("aria-label", label);
           ui.pill.setAttribute("aria-expanded", String(expanded));
@@ -2407,28 +2839,16 @@ function rowTools(document, act, startDrag, toggleSubagents) {
         } else removePill(ui);
         setRowAttribute(ui.host, "data-has-pill", children && "true");
         const settings = options(row, thread);
-        ui.host.dataset.actions = String(!!(flags.actions || settings.order));
-        ui.grip.hidden = !settings.order;
+        ui.grip.hidden = !flags.actions || !flags.order || !settings.order;
         ui.grip.disabled = !settings.canMove("up") && !settings.canMove("down");
         ui.grip.tabIndex = ui.grip.disabled ? -1 : 0;
-        if (pendingFocus?.key === key) {
-          const focused = document.activeElement;
-          if (focused && ![document.body, ui.host, pendingFocus.host].includes(focused)) {
-            delete pendingFocus.host.dataset.restoreFocus;
-            pendingFocus = undefined;
-          } else if (!ui.grip.disabled) {
-            ui.host.dataset.restoreFocus = "";
-            ui.grip.focus({ preventScroll: true });
-            delete ui.host.dataset.restoreFocus;
-            delete pendingFocus.host.dataset.restoreFocus;
-            pendingFocus = undefined;
-          }
-        }
         const renderedState = row.dataset.irisrailState;
         const alreadyUnread = renderedState ? renderedState === "completed-unread" : isUnread(thread);
         const running = isRunning(thread) || renderedState === "running";
-        for (const [name, pair] of ui.buttons) for (const item of pair) {
-          item.hidden = !flags.actions;
+        const enabled = { archive: flags.rowArchive, unread: flags.rowUnread, export: flags.exportMarkdown };
+        for (const [name, item] of ui.buttons) {
+          item.hidden = !flags.actions || !enabled[name];
+          if (name === "export") { item.disabled = settings.busy; continue; }
           item.disabled = settings.busy || (name === "archive" ? (!thread && !settings.connectFirst) || running :
             running || (settings.paired && !canMarkUnread(thread, renderedState)));
           if (name === "unread") {
@@ -2436,10 +2856,24 @@ function rowTools(document, act, startDrag, toggleSubagents) {
               settings.paired && !canMarkUnread(thread, renderedState) ? "当前会话暂无可标未读的完成回合" : "标为未读");
           }
         }
+        ui.setAvailable([ui.grip, ...ui.buttons.values()].some(button => !button.hidden && !button.disabled));
+        if (pendingFocus?.key === key) {
+          const focused = document.activeElement;
+          if (focused && ![document.body, ui.host, pendingFocus.host].includes(focused)) {
+            delete pendingFocus.host.dataset.restoreFocus;
+            pendingFocus = undefined;
+          } else if (!ui.grip.hidden && !ui.grip.disabled) {
+            ui.host.dataset.restoreFocus = "";
+            ui.grip.focus({ preventScroll: true });
+            delete ui.host.dataset.restoreFocus;
+            delete pendingFocus.host.dataset.restoreFocus;
+            pendingFocus = undefined;
+          }
+        }
       }
     },
     dispose() {
-      for (const entry of entries.values()) { removePill(entry); entry.host.remove(); }
+      for (const entry of entries.values()) { removePill(entry); entry.close(); }
       entries.clear();
     }
   };
@@ -2516,31 +2950,38 @@ function notificationTracker(deliver) {
 return { notificationTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "0.7.0";
+const version = "0.8.0";
 return { version };
 })();
 modules["src/runtime/settings.js"] = (() => {
-const { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } = modules["src/runtime/controls.js"];
+const { element, control, icon, iconButton, shadowHost, featureLabels, rowActionLabels, loadValue } = modules["src/runtime/controls.js"];
+const { translateSurface } = modules["src/runtime/i18n.js"];
 const { version } = modules["src/version.mjs"];
 
 const storageKey = "irisrail.settings.v1";
-const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), notify: false };
+const rowActionDefaults = { order: true, rowArchive: true, rowUnread: true, exportMarkdown: false };
+const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults, notify: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
   "完整增强": { ...basic, idleTime: "duration", powerSave: false },
   "专注极简": { ...basic, actions: false, order: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
-  "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), idleTime: "relative", powerSave: true }
+  "静默省电": { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, false])),
+    ...rowActionDefaults, order: false, idleTime: "relative", powerSave: true }
 };
 function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary" };
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto", subagentExpand: "running" };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (stored && !Object.hasOwn(saved, "idleTime")) {
       result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
     }
-    if (["fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) storage.setItem(storageKey, JSON.stringify(result));
+    const legacyExport = stored && !Object.hasOwn(saved, "rowArchive") && saved.exportMarkdown === true;
+    if (legacyExport) result.exportMarkdown = false;
+    if (legacyExport || ["fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
+      storage.setItem(storageKey, JSON.stringify(result));
+    }
     return withIdleFlags(result);
   };
   let value = read();
@@ -2591,13 +3032,17 @@ function choiceGroup(document, label, options, choose, role = "radiogroup") {
     });
   } };
 }
-const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接"];
+const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
   subagents: "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。",
   status: "用每行左侧的颜色区分运行、等待和完成。",
-  actions: "指向或聚焦会话时显示归档与标为未读按钮。", order: "在支持手动排序的分区内移动会话。",
+  actions: "指向或聚焦会话时在右侧显示 ⋯ 按钮，展开可执行勾选的会话操作。",
+  order: "显示拖动手柄，支持在分区内手动排序。",
+  rowArchive: "在 ⋯ 菜单中显示归档按钮。",
+  rowUnread: "在 ⋯ 和原生右键菜单中显示标为未读操作。",
+  exportMarkdown: "在 ⋯ 和原生右键菜单中显示 Markdown 下载操作。",
   notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
   hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
@@ -2616,6 +3061,9 @@ function settingsCard(document, store, actions, prefix) {
   head.className = "ir-settings-head";
   const summary = element(document, "span", "ir-preset-name");
   head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`), summary, icon(document, "chevron"));
+  const language = choiceGroup(document, "语言", [["auto", "Auto"], ["zh", "中文"], ["en", "EN"]], lang => store.set({ lang }));
+  const top = element(document, "header", "ir-settings-top");
+  top.append(head, language.group);
   head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
@@ -2627,31 +3075,49 @@ function settingsCard(document, store, actions, prefix) {
     return panel;
   });
   const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
-  const descriptions = ["选择要看的指标", "调整会话列表", "查看账号与限额", "连接桌面环境"];
+  const descriptions = ["选择要看的指标", "调整会话列表", "查看账号与限额", "连接桌面环境", "本机隐私与会话维护"];
   tabBar.buttons.forEach((button, index) => {
     button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id);
     const copy = element(document, "span", "ir-setting-copy");
     copy.append(element(document, "span", "ir-setting-label", tabs[index]), element(document, "small", "ir-setting-hint", descriptions[index]));
     button.replaceChildren(copy);
   });
-  function select(index) { tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; }); }
+  function select(index) {
+    tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
+    if (index === 4) void inspectHost();
+  }
   select(0);
   const syncers = [];
-  function row(index, label, hint, widget) {
+  function settingRow(parent, label, hint, widget) {
     const line = element(document, "div", "ir-setting-row");
     const copy = element(document, "span", "ir-setting-copy");
     copy.append(element(document, "span", "ir-setting-label", label), element(document, "span", "ir-setting-hint", hint));
-    line.append(copy, widget); panels[index].append(line);
+    line.append(copy, widget); parent.append(line);
+    return line;
   }
-  for (const [key, label] of Object.entries(featureLabels)) {
+  const row = (index, label, hint, widget) => settingRow(panels[index], label, hint, widget);
+  function feature(parent, key, label, nested = false) {
     const toggle = control(document, "", label, () => {
       const value = !store.get()[key];
       use(key, value);
       if (key === "notify" && value) actions.enableNotifications();
     });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
-    toggle.append(element(document, "span")); row(["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1, label, hints[key], toggle);
-    syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
+    toggle.append(element(document, "span")); settingRow(parent, label, hints[key], toggle);
+    syncers.push(flags => {
+      toggle.setAttribute("aria-checked", String(flags[key]));
+      if (nested) toggle.disabled = !flags.actions;
+    });
+  }
+  for (const [key, label] of Object.entries(featureLabels)) {
+    const parent = panels[["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1];
+    feature(parent, key, label);
+    if (key === "actions") {
+      const sub = element(document, "div", "ir-sub-settings");
+      parent.append(sub);
+      for (const [name, text] of Object.entries(rowActionLabels)) feature(sub, name, text, true);
+      syncers.push(flags => { sub.dataset.enabled = String(!!flags.actions); });
+    }
   }
   const idleTime = choiceGroup(document, "静息会话时间", [
     ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
@@ -2660,8 +3126,12 @@ function settingsCard(document, store, actions, prefix) {
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
-  const windows = choiceGroup(document, "底部配额窗口", [["both", "5h + 周双显"], ["primary", "仅主窗口"]], value => use("quotaWindow", value));
-  row(2, "底部配额窗口", "主窗口优先显示周限额。", windows.group); syncers.push(flags => windows.sync(flags.quotaWindow));
+  const expand = choiceGroup(document, "子任务展开方式", [["running", "运行中自动预览"], ["manual", "始终手动展开"]], value => use("subagentExpand", value));
+  row(1, "子任务展开方式", "有活跃子任务时预览最新一条。", expand.group);
+  const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
+    ["urgent", "自动预警"]], value => use("quotaWindow", value));
+  row(2, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
+  syncers.push(flags => { windows.sync(flags.quotaWindow); expand.sync(flags.subagentExpand); language.sync(flags.lang); });
   const accounts = element(document, "div", "ir-accounts");
   row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
   let accountSignature;
@@ -2710,7 +3180,91 @@ function settingsCard(document, store, actions, prefix) {
     finally { pairing = false; sync(); }
   });
   pair.prepend(icon(document, "bolt")); pair.classList.add("ir-connect"); panels[3].append(pair, message);
-  body.append(preset.group, tabBar.group, ...panels); card.append(head, body);
+  const hostStatus = element(document, "span", "ir-service-state");
+  const diskStatus = element(document, "small", "ir-note");
+  const hostMessage = element(document, "output", "ir-host-callout");
+  hostMessage.setAttribute("aria-live", "polite");
+  hostMessage.hidden = true;
+  let host, hostBusy = false, cleaning = false, connected;
+  const mb = size => (size / 1048576).toFixed(1) + " MB";
+  function showHostMessage(message, tone) {
+    hostMessage.hidden = false;
+    hostMessage.dataset.tone = tone;
+    hostMessage.textContent = message;
+  }
+  function cleanupMessage({ removed, removedThreads, releasedBytes, deferredCompaction, compactionFailed }) {
+    if (deferredCompaction) return [removed
+      ? `✓ 已清除 ${removed} 条已删会话残留记录。数据库正忙，请在空闲时再次压缩回收空间。`
+      : "数据库正忙，请在空闲时再次压缩回收空间。", "warning"];
+    if (compactionFailed) return [removed ? `✓ 已清除 ${removed} 条已删会话残留记录。数据库压缩失败，请重试。`
+      : "数据库压缩失败，请重试。", "warning"];
+    if (removed) return [`✓ 清理完成：已清除 ${removedThreads} 个已删会话的 ${removed} 条明细，释放 ${mb(releasedBytes)}`, "success"];
+    if (releasedBytes) return [`✓ 压缩完成：已回收 ${mb(releasedBytes)} 空闲空间`, "success"];
+    if (host.deletedThreads) return ["仍有已删会话正在运行，待会话结束后可清理其残留。", "warning"];
+    return ["✓ 当前无已删会话残留，数据库已是紧凑状态", "success"];
+  }
+  async function inspectHost(body) {
+    if (hostBusy || !actions.hostConnected()) return;
+    hostBusy = true;
+    cleaning = body?.clean === true;
+    if (cleaning) showHostMessage("正在安全备份数据库并清理软删除残留，请稍候…", "busy");
+    sync();
+    try {
+      host = await actions.hostPrivacy(body);
+      if (cleaning) {
+        const [message, tone] = cleanupMessage(host.cleanup);
+        showHostMessage(message, tone);
+        actions.notify(message, null, card.closest("dialog[open]"));
+      }
+    } catch (error) {
+      const message = cleaning ? "清理未完成，请重试。" : error.code === "host_settings_changed"
+        ? "宿主设置刚刚发生变化，请重试" : "宿主状态暂不可用";
+      showHostMessage(message, "warning");
+      if (cleaning) actions.notify(message, null, card.closest("dialog[open]"));
+    } finally { hostBusy = cleaning = false; sync(); }
+  }
+  function hostSwitch(key, label, hint) {
+    const toggle = control(document, "", label, () => inspectHost({ [key]: !host?.[key] }));
+    toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
+    toggle.append(element(document, "span")); row(4, label, hint, toggle);
+    syncers.push(() => {
+      toggle.disabled = hostBusy || !actions.hostConnected() || !host;
+      toggle.setAttribute("aria-checked", String(host?.[key] === true));
+    });
+  }
+  hostSwitch("blockTelemetry", "拦截 T3 遥测", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。");
+  hostSwitch("disableProviderUpdateChecks", "关闭后台 CLI 更新检查", "更新 T3 设置中的 CLI 自动检查开关。");
+  row(4, "连接安全", "检查监听地址、外部中继开关和活跃的非本机配对。", hostStatus);
+  const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
+  const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }));
+  const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");
+  spinner.setAttribute("hidden", "");
+  clean.removeAttribute("title");
+  clean.append(spinner, cleanText);
+  const maintenance = element(document, "div", "ir-host-maintenance");
+  maintenance.append(clean, diskStatus);
+  row(4, "历史残留清理与空间压缩", "自动备份后清除已删除会话的本地缓存明细，并压缩回收磁盘空间。", maintenance).append(hostMessage);
+  syncers.push(() => {
+    const next = actions.hostConnected();
+    if (connected !== next) {
+      connected = next;
+      host = null;
+      if (connected && !panels[4].hidden && card.isConnected) document.defaultView.queueMicrotask(() => inspectHost());
+    }
+    const status = !connected ? "需要连接 IrisRail 本机守护" : !host ? "等待数据" :
+      [host.loopbackOnly === true ? "仅本机回环" : host.loopbackOnly === false ? "存在非回环监听" : "监听地址待核实",
+        host.linkedEnvironmentsEnabled ? "外部中继已开启" : "未开启外部中继",
+        host.externalPairs == null ? "配对状态待核实" : host.externalPairs ? `${host.externalPairs} 个活跃外部配对` : "无活跃外部配对"].join(" · ");
+    hostStatus.textContent = status;
+    clean.disabled = hostBusy || !connected || host?.deletedThreads == null;
+    clean.setAttribute("aria-busy", String(cleaning));
+    clean.setAttribute("aria-label", cleaning ? busyLabel : cleanLabel);
+    cleanText.textContent = cleaning ? busyLabel : cleanLabel;
+    spinner.toggleAttribute("hidden", !cleaning);
+    diskStatus.textContent = host?.databaseBytes != null && host.deletedThreads != null
+      ? `${mb(host.databaseBytes)} · ${host.deletedThreads} 个待清理会话` : "";
+  });
+  body.append(preset.group, tabBar.group, ...panels); card.append(top, body);
   function sync() {
     const flags = store.get(), status = actions.status();
     summary.textContent = store.label(); preset.sync(store.label());
@@ -2722,7 +3276,7 @@ function settingsCard(document, store, actions, prefix) {
     save.disabled = status.daemon !== "ready";
   }
   sync();
-  return { card, sync };
+  return { card, sync, inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
 }
 
 function createSettings(document, store, actions) {
@@ -2748,16 +3302,20 @@ function createSettings(document, store, actions) {
   return { sync, mount(page) {
     const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
     const column = /^\/settings\/appearance\/?$/.test(route) && document.querySelector("[data-settings-page-scroll] #appearance-interface")?.parentElement;
-    if (column && column.lastElementChild !== embed.host) column.append(embed.host);
+    if (column && column.lastElementChild !== embed.host) {
+      column.append(embed.host);
+      translateSurface(document, embed.shadow);
+    }
     else if (!column && embed.host.isConnected) embed.host.remove();
-  }, open(button) { trigger = button; sync(); if (!dialog.open) dialog.showModal(); close.focus(); },
+  }, open(button) { trigger = button; sync(); if (!dialog.open) { dialog.showModal(); modal.inspect(); } close.focus(); },
   dispose() { if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
 }
 
 return { settingsStore, choiceGroup, proxyQuotaNote, quotaStatusText, createSettings };
 })();
 modules["src/runtime/composer.js"] = (() => {
-const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
+const { translateSurface } = modules["src/runtime/i18n.js"];
+const { element, control, icon, iconButton, svgNode, shadowHost, boxOf, tooltip } = modules["src/runtime/controls.js"];
 const { modelDisplay } = modules["src/adapters/selection.mjs"];
 const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
 const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
@@ -2818,8 +3376,8 @@ function ring(document, value) {
 }
 
 function sparkline(document, points, average) {
-  const width = 320, height = 50, edge = 4;
-  const svg = svgNode(document, "svg", { viewBox: "0 0 320 50", height, class: "ir-spark", role: "img",
+  const width = 320, height = 40, edge = 4;
+  const svg = svgNode(document, "svg", { viewBox: `0 0 ${width} ${height}`, height, class: "ir-spark", role: "img",
     "aria-label": "近期吞吐趋势" });
   const max = Math.max(1e-6, ...points.map(point => point.value));
   const coordinates = points.map((point, index) => [edge + (width - edge * 2) * index / (points.length - 1),
@@ -2832,7 +3390,7 @@ function sparkline(document, points, average) {
   }
   const defs = svgNode(document, "defs", {}), gradient = svgNode(document, "linearGradient", { id: "ir-spark-fill", x2: 0, y2: 1 });
   for (const [offset, opacity] of [[0, .25], [1, 0]]) gradient.append(svgNode(document, "stop", { offset, "stop-color": "currentColor", "stop-opacity": opacity }));
-  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + " 50 L " + startX + " 50 Z", fill: "url(#ir-spark-fill)" }));
+  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + ` ${height} L ${startX} ${height} Z`, fill: "url(#ir-spark-fill)" }));
   if (average != null) {
     const y = height - edge - (height - edge * 2) * average / max;
     svg.append(svgNode(document, "line", { x1: edge, y1: y, x2: width - edge, y2: y, class: "ir-spark-mean" }));
@@ -2889,27 +3447,56 @@ function createComposer(document, actions) {
   const contextCounts = element(document, "span", "ir-metric-value");
   contextTotals.append(contextPercent, contextCounts);
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
-  contextBar.setAttribute("role", "img");
-  const contextFills = new Map(Object.keys(segmentLabels).map(kind => {
-    const fill = element(document, "i");
-    fill.dataset.tone = kind;
-    fill.style.width = "0%";
-    fill.addEventListener("pointerenter", () => { contextSection.node.dataset.focusTone = kind; });
-    fill.addEventListener("pointerleave", () => { delete contextSection.node.dataset.focusTone; });
-    contextBar.append(fill);
-    return [kind, fill];
-  }));
-  const thresholds = element(document, "div", "ir-thresholds");
-  contextBar.append(thresholds);
+  contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
+  const segments = new Map(Object.keys(segmentLabels).map(kind => {
+    const fill = element(document, "i"), item = element(document, "span", "ir-legend-item");
+    const label = document.createTextNode("");
+    const dot = element(document, "i");
+    item.append(dot, label);
+    item.dataset.tone = kind;
+    item.tabIndex = 0;
+    fill.dataset.tone = kind;
+    fill.setAttribute("aria-hidden", "true");
+    fill.style.width = "0%";
+    for (const node of [fill, item]) {
+      node.addEventListener("pointerenter", () => focusContext(kind));
+      node.addEventListener("pointerleave", () => focusContext());
+    }
+    item.addEventListener("focus", () => focusContext(kind));
+    item.addEventListener("blur", () => focusContext());
+    contextBar.append(fill);
+    legend.append(item);
+    return [kind, { fill, item, label }];
+  }));
+  function focusContext(kind) {
+    const section = contextSection.node, previous = segments.get(section.dataset.focusTone);
+    previous?.fill.removeAttribute("data-focused");
+    previous?.item.removeAttribute("data-focused");
+    if (kind) {
+      const { fill, item } = segments.get(kind);
+      section.dataset.focusTone = kind;
+      fill.dataset.focused = item.dataset.focused = "true";
+    } else delete section.dataset.focusTone;
+  }
+  const thresholds = element(document, "div", "ir-thresholds");
+  const ticks = ["guide", "auto"].map(kind => {
+    const tick = element(document, "span", "ir-threshold");
+    tick.dataset.kind = kind;
+    tick.tabIndex = 0;
+    thresholds.append(tick);
+    return tick;
+  });
+  contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
   contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
-  const metrics = element(document, "dl", "ir-metric-section ir-key-metrics");
-  content.append(metrics);
+  const overview = section("会话概览");
+  overview.badge.hidden = true;
+  const metrics = element(document, "dl", "ir-kv-list");
+  overview.node.append(metrics);
   const spark = element(document, "section", "ir-metric-section ir-spark-card");
-  const childrenSection = element(document, "section", "ir-metric-section ir-child-usage");
-  content.append(spark, childrenSection);
-  let sparkSignature, childSignature;
+  content.append(spark);
+  let sparkSignature, overviewSignature;
   const quotaSection = section("");
   quotaSection.node.classList.add("ir-quota-card");
   const poolChoices = [["gemini", "Gemini"], ["claude-gpt", "Claude/GPT"]];
@@ -2919,15 +3506,22 @@ function createComposer(document, actions) {
     positionPanel();
   }, "tablist");
   poolTabs.group.classList.add("ir-pool-tabs");
+  const quotaBanner = element(document, "div", "ir-quota-banner");
+  const quotaNotice = element(document, "span");
+  const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
+  quotaBanner.append(quotaNotice, retry);
   const quotaBody = element(document, "div", "ir-quota-body"), quotaStamp = element(document, "small", "ir-note");
+  const quotaMeta = element(document, "div", "ir-quota-meta");
   quotaBody.id = "ir-quota-pools";
   poolTabs.buttons.forEach((button, index) => {
     button.id = `ir-quota-pool-${index}`;
     button.setAttribute("aria-controls", quotaBody.id);
   });
-  quotaSection.node.append(poolTabs.group, quotaBody, quotaStamp);
+  quotaMeta.append(poolTabs.group);
+  quotaSection.node.append(quotaBanner, quotaMeta, quotaBody, quotaStamp);
   const watched = new Set();
   const resize = new page.ResizeObserver(() => layout());
+  resize.observe(panel);
   function watch(nodes) {
     for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
     for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
@@ -2953,7 +3547,7 @@ function createComposer(document, actions) {
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
     } else {
       if (panel.matches(":popover-open")) panel.hidePopover();
-      delete contextSection.node.dataset.focusTone;
+      focusContext();
       clearInterval(timer);
     }
     summary.setAttribute("aria-expanded", String(yes));
@@ -2987,7 +3581,7 @@ function createComposer(document, actions) {
       (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
-    legend.replaceChildren();
+    legend.hidden = !context?.segments?.length;
     if (context) {
       const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
       contextCounts.textContent = text(contextCount);
@@ -2997,33 +3591,30 @@ function createComposer(document, actions) {
       if (percent != null) {
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
         contextBar.dataset.streaming = String(frame?.detail?.turn?.status === "running");
-        const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
-        for (const [kind, fill] of contextFills) {
-          const amount = segmentTokens.get(kind) ?? 0;
-          const width = context.usedTokens ? percent * amount / context.usedTokens : 0;
-          fill.style.width = `${width}%`;
-          fill.dataset.active = String(width > 0);
-          fill.title = amount > 0 ? `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${tokens(amount)} tokens` : "";
-        }
-        const marks = context.autoCompactThreshold == null ? [65, 80] : [context.autoCompactThreshold];
-        thresholds.replaceChildren(...marks.map(mark => {
-          const tick = element(document, "span", "ir-threshold");
+        const auto = context.autoCompactThreshold ?? 80;
+        for (const [index, mark] of [65, auto].entries()) {
+          const tick = ticks[index];
           tick.style.left = `${mark}%`;
-          tick.title = `${context.autoCompactThreshold == null ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
-          return tick;
-        }));
+          tick.hidden = index === 0 && mark === auto;
+          const label = `${index === 0 ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
+          tick.setAttribute("aria-label", label);
+          tooltip(tick, label);
+        }
       }
-      for (const { kind, tokens: amount } of context.segments ?? []) {
+      const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
+      for (const [kind, { fill, item, label }] of segments) {
+        const amount = segmentTokens.get(kind) ?? 0;
+        const width = percent != null && context.usedTokens ? percent * amount / context.usedTokens : 0;
+        fill.style.width = `${width}%`;
+        fill.dataset.active = String(width > 0);
+        item.hidden = !amount;
+        if (!amount && contextSection.node.dataset.focusTone === kind) focusContext();
+        const prefix = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}`;
         const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
-        const item = element(document, "span", "ir-legend-item", `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${compact(amount)}`);
-        const dot = element(document, "i");
-        dot.dataset.tone = kind;
-        item.dataset.tone = kind;
-        item.prepend(dot);
-        item.title = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}`;
-        item.addEventListener("pointerenter", () => { contextSection.node.dataset.focusTone = kind; });
-        item.addEventListener("pointerleave", () => { delete contextSection.node.dataset.focusTone; });
-        legend.append(item);
+        const text = amount ? prefix + compact(amount) : "";
+        if (label.data !== text) label.data = text;
+        tooltip(fill, width ? `${prefix}${tokens(amount)} tokens` : "");
+        tooltip(item, amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "");
       }
     }
     tokenGrid.replaceChildren();
@@ -3032,16 +3623,19 @@ function createComposer(document, actions) {
         ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
         const amount = element(document, "dd", "", value == null ? "—" : compact(value));
         if (value != null) amount.title = tokens(value);
-        tokenGrid.append(element(document, "dt", "", name), amount);
+        const stat = element(document, "div");
+        stat.append(element(document, "dt", "", name), amount); tokenGrid.append(stat);
       }
     }
   }
   function renderQuota() {
-    const { frame, selection, flags = {}, managed } = model;
+    const { frame, selection, flags = {}, managed, refreshing } = model;
     const { account, label, status, windows, pool, poolKey, otherPool } = subscriptionView(frame, selection, managed, manualPool);
     quotaBody.replaceChildren();
     quotaStamp.textContent = "";
-    poolTabs.group.hidden = !otherPool;
+    quotaMeta.hidden = !otherPool;
+    const stampParent = otherPool ? quotaMeta : quotaSection.node;
+    if (quotaStamp.parentNode !== stampParent) stampParent.append(quotaStamp);
     if (otherPool) {
       poolTabs.sync(poolKey);
       quotaBody.setAttribute("role", "tabpanel");
@@ -3055,16 +3649,31 @@ function createComposer(document, actions) {
     const [healthText, healthTone] = quotaHealth(windows);
     quotaSection.badge.textContent = healthText;
     quotaSection.badge.dataset.tone = healthTone;
-    if (account?.stale || windows.length) quotaStamp.textContent = observed(account?.checkedAt ?? windows[0]?.checkedAt, account?.stale);
+    const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
+    const pending = refreshing || account?.refreshing;
+    const failed = !pending && account?.refreshFailed;
+    quotaBanner.hidden = !windows.length || (!failed && !pending);
+    quotaBanner.dataset.failed = String(!!failed);
+    retry.hidden = !failed;
+    retry.disabled = !frame?.canRetryQuota;
+    if (!quotaBanner.hidden) {
+      const age = observed(checkedAt).replace("刚刚更新", "刚刚") || "上次读数";
+      quotaNotice.textContent = failed ? `⚠ 本次刷新失败 · 沿用 ${age}缓存（已失效）` :
+        `正在同步最新额度 · 当前显示 ${age}读数`;
+    } else if (account?.stale || windows.length) quotaStamp.textContent = observed(checkedAt, account?.stale);
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
     const ordered = [...windows].sort((a, b) => Number(windowKind(b) === "five") - Number(windowKind(a) === "five"));
-    const now = Date.now();
+    const now = Date.now(), cards = element(document, "div", "ir-quota-windows");
+    cards.dataset.dual = String(ordered.length > 1);
+    if (ordered.length) quotaBody.append(cards);
     for (const item of ordered) {
       const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
       const pace = quotaPace(item, now, flags.quotaMode, account?.stale || item.stale);
       const line = element(document, "div", "ir-quota-line");
       line.dataset.warning = warning(item.remainingPercent);
-      const reading = element(document, "b", "", `${mode} ${pct(percent)}${reset ? ` · ${reset}` : ""}`);
+      const card = element(document, "div", "ir-quota-window");
+      cards.append(card);
+      const reading = element(document, "b", "", `${mode} ${pct(percent)}`);
       line.append(element(document, "span", "", kind === "week" ? "周额度" : kind === "five" ? "5h 窗口" : item.label), reading);
       const track = element(document, "div", "ir-bar");
       track.setAttribute("role", "img");
@@ -3079,14 +3688,15 @@ function createComposer(document, actions) {
         tick.title = pace.tick.title;
         track.append(tick);
       }
-      quotaBody.append(line, track);
+      card.append(line, track);
       if (pace.text) {
         const note = element(document, "small", "ir-quota-pace", pace.text);
+        if (reset) note.title = reset === "等待重置" ? reset : `距重置 ${reset}`;
         if (pace.tone) note.dataset.tone = pace.tone;
-        quotaBody.append(note);
+        card.append(note);
       }
       const note = [item.account, item.source].filter(Boolean).join(" · ");
-      if (note) quotaBody.append(element(document, "small", "ir-note", note));
+      if (note) card.append(element(document, "small", "ir-note", note));
     }
     if (account?.creditsBalance != null) {
       const line = element(document, "div", "ir-quota-line");
@@ -3109,19 +3719,32 @@ function createComposer(document, actions) {
   }
   function detail() {
     renderContext();
-    metrics.replaceChildren();
     const { frame, selection, breakdown, tps, flags, children } = model;
     const draft = selection?.isDraft;
-    for (const [label, text] of [
+    const rows = [
       ["当前模型", modelDisplay(selection, frame?.config)],
       ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? (draft ? "" : "—") : pct(breakdown.cacheRate))]
-    ]) {
-      if (!text) continue;
-      const line = element(document, "div");
-      line.append(element(document, "dt", "", label), element(document, "dd", "", text));
-      metrics.append(line);
+    ];
+    const overviewKey = JSON.stringify([rows, children]);
+    if (overviewSignature !== overviewKey) {
+      overviewSignature = overviewKey;
+      metrics.replaceChildren();
+      if (children) rows.push([`关联子任务（${children.count}）`,
+        children.syncing ? "正在汇总…" : children.total == null ? "—" : compact(children.total) + " tokens",
+        !children.syncing && children.cacheRate != null ? " · 缓存 " + pct(children.cacheRate) : "", true]);
+      for (const [label, text, note, childRow] of rows) {
+        if (!text) continue;
+        const line = element(document, "div", "ir-kv-row"), value = element(document, "dd", "ir-kv-value", text);
+        if (note) value.append(element(document, "small", "ir-kv-sub", note));
+        if (childRow) {
+          line.classList.add("ir-child-usage");
+          line.title = children.reported < children.count ? `其中 ${children.reported} 个已产生用量` : "";
+        }
+        line.append(element(document, "dt", "ir-kv-label", label), value);
+        metrics.append(line);
+      }
+      overview.node.hidden = !metrics.childElementCount;
     }
-    metrics.hidden = !metrics.childElementCount;
     spark.hidden = !flags?.tps || draft;
     if (!spark.hidden) {
       const history = frame?.detail?.tpsHistory ?? [];
@@ -3131,25 +3754,14 @@ function createComposer(document, actions) {
       if (sparkSignature !== signature) {
         sparkSignature = signature;
         const head = element(document, "div", "ir-metric-title");
-        head.append(element(document, "strong", "", "吞吐速率"),
-          element(document, "b", "", displayedTps ? formatTps(displayedTps) : "—"));
-        if (peakTps != null) head.append(element(document, "small", "ir-note",
+        const copy = element(document, "div", "ir-spark-heading");
+        copy.append(element(document, "strong", "", "吞吐速率"));
+        if (peakTps != null) copy.append(element(document, "small", "ir-note",
           "峰值 " + formatTps({ value: peakTps }) + " · 均值 " + formatTps({ value: avgTps })));
+        head.append(copy, element(document, "b", "ir-kv-value", displayedTps ? formatTps(displayedTps) : "—"));
         spark.replaceChildren(head);
         if (points.length >= 2) spark.append(...sparkline(document, points, avgTps));
       }
-    }
-    childrenSection.hidden = !children;
-    const signature = JSON.stringify(children);
-    if (children && childSignature !== signature) {
-      childSignature = signature;
-      const head = element(document, "div", "ir-metric-title");
-      head.append(element(document, "strong", "", "关联子任务（" + children.count + " 个）"));
-      if (children.total != null) head.append(element(document, "b", "", compact(children.total) + " tokens"));
-      const note = [children.cacheRate != null ? "缓存 " + pct(children.cacheRate) : "",
-        children.reported < children.count ? "已读取用量 " + children.reported + "/" + children.count : ""].filter(Boolean).join(" · ");
-      childrenSection.replaceChildren(head);
-      if (note) childrenSection.append(element(document, "small", "ir-note", note));
     }
     renderQuota();
   }
@@ -3159,7 +3771,10 @@ function createComposer(document, actions) {
     controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
     footer = match;
     if (!controls) { open(false); host.remove(); watch([]); return; }
-    if (controls.nextElementSibling !== host) controls.after(host);
+    if (controls.nextElementSibling !== host) {
+      controls.after(host);
+      translateSurface(document, shadow);
+    }
     watch([group, controls, ...[...group.children].filter(node => node !== host && node !== controls), ...controls.children]);
     layout();
   }
@@ -3198,10 +3813,13 @@ function createComposer(document, actions) {
     const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
     const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
     if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
-    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children };
-    reload.disabled = !account || status === "proxy" || refreshing;
+    const canRefresh = !!account && status !== "proxy" && !refreshing && !!frame?.canRefreshQuota;
+    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children, refreshing };
+    reload.disabled = !canRefresh;
     reload.setAttribute("aria-busy", String(!!refreshing));
-    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : [five, week]).filter(item => flags.quota && item);
+    const urgent = five && week ? five.remainingPercent < week.remainingPercent ? five : week : week ?? five;
+    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : flags.quotaWindow === "urgent" ? [urgent] : [five, week])
+      .filter(item => flags.quota && item);
     const quotaLabel = flags.quota && managed && !quotas.length &&
       ["loading", "failed", "unavailable", "reconnect", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
     const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
@@ -3209,13 +3827,19 @@ function createComposer(document, actions) {
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
     const speed = flags.tps && (tpsText || (realSession ? "— tok/s" : ""));
     const percent = flags.context ? context?.usedPercent : null;
-    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode]);
+    const stale = account?.refreshFailed && !refreshing;
+    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode, stale]);
     if (signature !== next) {
       signature = next; parts = [];
       if (flags.hud) {
         if (quotaLabel) parts.push(part("quota-status", "", quotaLabel));
         for (const item of quotas) {
           const key = windowKind(item), node = part(key, key === "week" ? "周" : "5h", pct(percentOf(item, flags)));
+          if (stale) {
+            const dot = element(document, "i", "ir-stale-dot");
+            dot.title = "过期配额";
+            node.append(dot);
+          }
           node.dataset.warning = warning(item.remainingPercent); parts.push(node);
         }
         if (cache) parts.push(part("cache", "缓存", cache));
@@ -3254,8 +3878,11 @@ function desktopClient(page, changed) {
         credentials: "omit", cache: "no-store", redirect: "error", signal: lifetime,
         headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (!reply.ok) throw Object.assign(new Error(reply.status === 401 ?
-        "窗口授权已过期，正在等待守护续期" : "守护请求未完成，请检查本机连接或配额源"), { status: reply.status });
+      if (!reply.ok) {
+        const code = path === "host-privacy" && (await reply.json().catch(() => null))?.error;
+        throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
+          "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
+      }
       return reply.json();
     }
     try { return await send(usedKey); }
@@ -3326,6 +3953,7 @@ function desktopClient(page, changed) {
     connection(environmentId) {
       if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
+        history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
     close() { stopped = true; key = null; probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }
@@ -3333,6 +3961,68 @@ function desktopClient(page, changed) {
 }
 
 return { desktopClient };
+})();
+modules["src/adapters/markdown.mjs"] = (() => {
+const titleText = value => value?.replace(/\s+/g, " ").trim() || "Conversation";
+
+function historyMessages(snapshot, threadId) {
+  const { projection } = snapshot ?? {};
+  if (projection?.thread?.id !== threadId || !Array.isArray(projection.messages)) return null;
+  return { title: projection.thread.title, messages: projection.messages.flatMap(message => {
+    const text = message.content ?? message.text;
+    const content = typeof text === "string" ? text : Array.isArray(text) ?
+      text.filter(part => typeof part.text === "string").map(part => part.text).join("\n\n") : "";
+    return content.trim() ? [{ role: message.role, time: message.createdAt, content }] : [];
+  }) };
+}
+
+function conversationMarkdown(title, messages) {
+  const headings = { user: "User", assistant: "Assistant", system: "System", tool: "Tool" };
+  return [`# ${titleText(title)}`, ...messages.map(({ role, time, content }) => {
+    const at = new Date(time ?? NaN);
+    return `## ${headings[role] ?? "Message"}${Number.isFinite(at.getTime()) ? " · " + at.toISOString() : ""}\n\n${content.trim()}`;
+  })].join("\n\n") + "\n";
+}
+
+function visibleMarkdown(node) {
+  const copy = node.cloneNode(true);
+  for (const item of copy.querySelectorAll("button, [role=button], [aria-hidden=true], [hidden], svg")) item.remove();
+  for (const pre of copy.querySelectorAll("pre")) {
+    const code = pre.querySelector("code"), text = code?.textContent ?? pre.textContent;
+    const language = /\blanguage-([\w+-]+)\b/.exec(code?.className ?? "")?.[1] ?? "";
+    const fence = "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map(match => match[0].length + 1)));
+    pre.replaceWith(copy.ownerDocument.createTextNode("\n\n" + fence + language + "\n" + text.trimEnd() + "\n" + fence + "\n\n"));
+  }
+  for (const heading of copy.querySelectorAll("h1,h2,h3,h4,h5,h6")) heading.prepend("#".repeat(Number(heading.tagName[1])) + " ");
+  for (const line of copy.querySelectorAll("p,li,blockquote,br,h1,h2,h3,h4,h5,h6")) {
+    if (line.matches("li,blockquote")) line.prepend(line.matches("li") ? "- " : "> ");
+    line.after("\n");
+  }
+  return copy.textContent.trim();
+}
+
+function visibleMessages(timelines) {
+  const seen = new Set();
+  return timelines.flatMap(timeline => [...timeline.querySelectorAll("[data-message-id]")].flatMap(node => {
+    const id = node.dataset.messageId;
+    if (seen.has(id) || node.closest("[hidden], [inert]")) return [];
+    const content = visibleMarkdown(node);
+    if (!content) return [];
+    seen.add(id);
+    return [{ role: node.dataset.messageRole, time: node.querySelector("time")?.dateTime ?? node.dataset.createdAt, content }];
+  }));
+}
+
+function downloadMarkdown(page, title, messages) {
+  const url = page.URL.createObjectURL(new page.Blob([conversationMarkdown(title, messages)], { type: "text/markdown;charset=utf-8" }));
+  const link = page.document.createElement("a");
+  link.download = titleText(title).replace(/[\\/:*?"<>|\x00-\x1f]/g, "-").slice(0, 100) + ".md";
+  link.href = url;
+  link.click();
+  page.setTimeout(() => page.URL.revokeObjectURL(url), 1000);
+}
+
+return { historyMessages, conversationMarkdown, visibleMessages, downloadMarkdown };
 })();
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
@@ -3342,21 +4032,25 @@ const { groupExecutionChildren, groupSubagents } = modules["src/adapters/subagen
 const { createSnapshotTracker, readLiveDetail } = modules["src/adapters/snapshots.mjs"];
 const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
 const { activeOrderKey, planReorder, reorderItems, saveFolderOrder } = modules["src/adapters/order.mjs"];
-const { isRunning, actionClient, archiveThread } = modules["src/adapters/native-actions.mjs"];
-const { archiveInPalette, archiveLabel, nativeRowAction, unreadLabel } = modules["src/adapters/native-menu.mjs"];
+const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/adapters/native-actions.mjs"];
+const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, unreadLabel } = modules["src/adapters/native-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
 const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } = modules["src/runtime/rows.js"];
-const { element, control, loadValue, shadowHost, boxOf } = modules["src/runtime/controls.js"];
+const { element, control, icon, loadValue, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { attentionRows, canMarkUnread, rowStatus } = modules["src/runtime/attention.js"];
 const { notificationTracker } = modules["src/runtime/notifications.js"];
 const { createComposer } = modules["src/runtime/composer.js"];
 const { createSettings, settingsStore } = modules["src/runtime/settings.js"];
+const { localizeShadow, stopTranslations, t } = modules["src/runtime/i18n.js"];
 const { desktopClient } = modules["src/runtime/desktop-client.js"];
 
 const { version } = modules["src/version.mjs"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);\n}\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 3px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]) { --ir-row-tint: 16%; }\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before { visibility: hidden; }\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul[data-irisrail-ordered] { display: flex; flex-direction: column; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\n\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button:not(:first-child)) { position: relative; }\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0 > button:not(:first-child) {\n  position: absolute; inset-inline-end: 0; inset-block: 0; align-content: center;\n}\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button[class~=\"group-any-hover/sidebar-row:static\"]) {\n  padding-inline-end: 28px;\n}\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
+const { quotaCache, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
+const { downloadMarkdown, historyMessages, visibleMessages } = modules["src/adapters/markdown.mjs"];
+
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);\n}\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 3px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]) { --ir-row-tint: 16%; }\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before { visibility: hidden; }\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul[data-irisrail-ordered] { display: flex; flex-direction: column; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\n\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button:not(:first-child)) { position: relative; }\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0 > button:not(:first-child) {\n  position: absolute; inset-inline-end: 0; inset-block: 0; align-content: center;\n}\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button[class~=\"group-any-hover/sidebar-row:static\"]) {\n  padding-inline-end: 28px;\n}\n\nli[data-irisrail-dragging=true] > [data-sidebar-row] { background-color: color-mix(in srgb, var(--primary) 12%, transparent); }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
 const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
 const folderOrderKey = "irisrail.folderOrder.v1";
@@ -3384,8 +4078,9 @@ function install(page = window, desktop) {
   const desktopWindow = !!desktop || page.location.protocol === "t3code:";
   const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
   const busy = new Set(), textMeter = createTextTpsMeter(), childDetails = new Map();
-  const settings = settingsStore(storage);
+  const settings = settingsStore(storage), recentQuotas = quotaCache(storage);
   let flags = settings.get();
+  localizeShadow(document, flags.lang);
   let threads = new Map(), subagents = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
@@ -3412,6 +4107,11 @@ function install(page = window, desktop) {
     page.clearTimeout(noticeTimer);
     noticeTimer = undefined;
     notice.hidden = true;
+    if (notice.hasAttribute("popover")) {
+      notice.hidePopover();
+      notice.removeAttribute("popover");
+      notices.shadow.append(notice);
+    }
     undoAction = null;
   }
   function clearNotice() { if (!undoAction) hideNotice(); }
@@ -3427,7 +4127,7 @@ function install(page = window, desktop) {
   }
   for (const event of ["pointerenter", "focusin"]) notice.addEventListener(event, pauseNotice);
   for (const event of ["pointerleave", "focusout"]) notice.addEventListener(event, () => page.queueMicrotask(resumeNotice));
-  function notify(message, undo) {
+  function notify(message, undo, dialog) {
     page.clearTimeout(noticeTimer); noticeTimer = undefined;
     undoAction = undo ?? null;
     noticeRemaining = undoAction ? 8000 : 4000;
@@ -3440,6 +4140,15 @@ function install(page = window, desktop) {
     notice.append(control(document, "×", "关闭提示", hideNotice));
     notice.dataset.pulse = String(++pulse % 2);
     notice.hidden = false;
+    if (dialog) {
+      if (notice.parentNode !== dialog) dialog.append(notice);
+      notice.popover = "manual";
+      if (!notice.matches(":popover-open")) notice.showPopover();
+    } else if (notice.hasAttribute("popover")) {
+      notice.hidePopover();
+      notice.removeAttribute("popover");
+      notices.shadow.append(notice);
+    }
     resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
@@ -3481,7 +4190,7 @@ function install(page = window, desktop) {
       if (permission === "unavailable") notify("此窗口暂时无法发送系统通知");
     }, subscriptions.signal);
   }
-  const refreshing = new Set();
+  const refreshing = new Set(), refreshFailures = new Set();
   const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
   function quotaState(id, selected = selectedModel(current())) {
     if (!desktop) return;
@@ -3498,12 +4207,18 @@ function install(page = window, desktop) {
   }
   async function refreshQuota(instanceId) {
     const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
-    if (!instanceId || !connection(environmentId) || refreshing.has(key)) return;
-    refreshing.add(key); render();
+    if (!instanceId || !desktop || refreshing.has(key)) return;
+    refreshing.add(key); refreshFailures.delete(key); render();
     try {
+      if (!connection(environmentId)) {
+        await desktop.wake?.();
+        if (!connection(environmentId)) {
+          refreshFailures.add(key); notifyDesktopUnavailable(); return;
+        }
+      }
       await desktop.request("refresh-quota", { environmentId, instanceId });
       refresh(true);
-    } catch (error) { notify(error.message); }
+    } catch (error) { refreshFailures.add(key); notify(error.message); }
     finally { refreshing.delete(key); render(); }
   }
   const center = createSettings(document, settings, {
@@ -3517,16 +4232,27 @@ function install(page = window, desktop) {
         label: provider.displayName ?? provider.instanceId, refreshable: false,
         status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
     },
-    refreshQuota, enableNotifications, pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    refreshQuota, enableNotifications, notify,
+    hostConnected: () => desktop?.status().daemon === "ready",
+    hostPrivacy: body => desktop.request("host-privacy", body),
+    pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
-  const hud = createComposer(document, { refreshQuota, notify, onOpen: () => render(), settings: button => center.open(button) });
+  const hud = createComposer(document, { refreshQuota, notify,
+    onOpen: () => render(), settings: button => center.open(button) });
   const ordering = sidebarOrdering(), optimistic = new Map();
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
   const drawers = subagentDrawers(document, right.open, render);
   const tools = rowTools(document, act, drag.start, drawers.toggle);
+  const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
+    if (!flags.actions) return [];
+    const key = row.dataset.threadItem, thread = threads.get(key), ref = splitKey(key);
+    const canUnread = flags.rowUnread && !isRunning(thread) &&
+      (connection(ref?.environmentId) ? canMarkUnread(thread, row.dataset.irisrailState) : !desktopWindow);
+    return [...(canUnread ? [["unread", "标为未读"]] : []), ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
+  }, act, value => t(document, value), subscriptions.signal);
 
   function layout() {
     const prefs = preferences(), side = sidebar();
@@ -3534,7 +4260,7 @@ function install(page = window, desktop) {
   }
   function sortableGroup(row) {
     const group = groups.get(row);
-    if (!row.isConnected || !group || group.rows.length < 2) return null;
+    if (!flags.actions || !flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
     if (group.name.startsWith("folder:")) return group;
     return !optimistic.has(group.name) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
   }
@@ -3674,9 +4400,11 @@ function install(page = window, desktop) {
       "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
   }
   async function act(action, row) {
-    if (!row?.isConnected || row.closest("[inert]")) return;
+    if (!flags.actions || !row?.isConnected || row.closest("[inert]") ||
+      (action === "archive" && !flags.rowArchive) || (action === "unread" && !flags.rowUnread)) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
+    if (action === "export") { await exportThread(ref); return; }
     if (action === "up" || action === "down") {
       const index = groups.get(row)?.rows.indexOf(row);
       if (index !== undefined) await reorder(row, index + (action === "up" ? -1 : 1));
@@ -3720,7 +4448,7 @@ function install(page = window, desktop) {
         }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
-          confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
+          confirm: title => page.confirm(t(document, `归档「${title}」？`)), href: () => page.location.href, current,
           dispatch: dispatchReliable, undo: undo => { clearNotice(); notify("已归档会话", undo); },
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
@@ -3748,19 +4476,74 @@ function install(page = window, desktop) {
     if (watch.pending || !account || ["idle", "unavailable", "unauthenticated", "interactionRequired"].includes(account.status) || account.stale) refresh(true);
   }
   const followup = shadowHost(document, "followup");
-  const followupButton = control(document, "💬 侧栏追问", "侧栏追问", openFollowup);
+  const followupLabel = "在侧边聊天中提问";
+  const followupButton = control(document, followupLabel, followupLabel, openFollowup);
+  followupButton.prepend(icon(document, "chat"));
   followupButton.classList.add("ir-followup");
   followup.host.hidden = true;
   followup.shadow.append(followupButton); root.append(followup.host);
-  let quote;
+  let quote, quoteNative, followupBusy, requestedSide;
+  const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
+  const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
   function mainTimelines() {
     return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
   }
-  function hideFollowup() { quote = null; followup.host.hidden = true; }
+  async function exportThread(ref) {
+    if (!flags.exportMarkdown || !ref?.threadId || !ref.environmentId) return;
+    const title = threads.get(ref.environmentId + ":" + ref.threadId)?.title;
+    let history, unavailable;
+    try {
+      const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(15000)]);
+      const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+      if (link?.history) history = historyMessages(await link.history(ref.threadId, signal), ref.threadId);
+    } catch (error) { unavailable = error; }
+    if (disposed) return;
+    if (!history && sameRef(ref, current())) {
+      const messages = visibleMessages(mainTimelines());
+      if (messages.length) {
+        history = { title, messages };
+        notify("已导出当前可见消息");
+      }
+    }
+    if (history) downloadMarkdown(page, history.title ?? title, history.messages);
+    else notify(unavailable?.message ?? "无法读取此会话的消息");
+  }
+  function hideFollowup() {
+    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null; followup.host.hidden = true;
+  }
+  function positionQuote() {
+    if (!quote) return;
+    const rect = quote.range.getBoundingClientRect();
+    if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= page.innerHeight) { hideFollowup(); return; }
+    const native = [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
+      .find(node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true }));
+    if (native !== quoteNative) {
+      quoteResize.disconnect(); quoteMutation.disconnect();
+      if (native) {
+        quoteResize.observe(native);
+        quoteMutation.observe(native, { attributes: true, attributeFilter: ["style"] });
+      }
+      quoteNative = native;
+    }
+    const style = followupButton.style;
+    if (native) {
+      const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
+      Object.assign(style, { height: box.height + "px", borderRadius: css.borderRadius, zIndex: css.zIndex,
+        backdropFilter: css.backdropFilter, background: css.backgroundColor, borderColor: css.borderColor, color: css.color });
+      const width = followupButton.offsetWidth;
+      style.left = Math.max(4, box.right + width + 8 <= page.innerWidth ? box.right + 4 : box.left - width - 4) + "px";
+      style.top = box.top + "px";
+    } else {
+      style.cssText = "";
+      const { offsetHeight: height, offsetWidth: width } = followupButton;
+      style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
+      style.top = (rect.top >= height + 12 ? rect.top - height - 6 : Math.min(page.innerHeight - height - 6, rect.bottom + 6)) + "px";
+    }
+  }
   function quoteAllowed(ref) {
     const key = ref?.threadId && ref.environmentId + ":" + ref.threadId, thread = threads.get(key);
     return flags.subagents && thread && !childKeys.has(key) &&
-      !["subagent", "side_chat", "workflow_step"].includes(thread.relationshipToParent) && !!connection(ref.environmentId);
+      !["subagent", "side_chat", "workflow_step"].includes(thread.relationshipToParent) && (!!connection(ref.environmentId) || sameOrigin.verified(ref.environmentId));
   }
   function updateFollowup() {
     const ref = current(), selected = page.getSelection();
@@ -3777,87 +4560,127 @@ function install(page = window, desktop) {
     if (length < 2 || length > 1600) { hideFollowup(); return; }
     const box = range.getBoundingClientRect();
     if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
-    quote = { text, ref };
+    quote = { text, ref, range: range.cloneRange() };
     followup.host.hidden = false;
-    const { offsetHeight: height, offsetWidth: width } = followupButton;
-    followupButton.style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (box.left + box.right - width) / 2)) + "px";
-    followupButton.style.top = (box.top >= height + 12 ? box.top - height - 6 : Math.min(page.innerHeight - height - 6, box.bottom + 6)) + "px";
+    positionQuote();
+  }
+  function sidePane(target) {
+    return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
+      node.dataset.sideChatPane === target && !node.closest("[inert]") && boxOf(node));
   }
   async function fillFollowup(ref, target, text) {
-    const deadline = Date.now() + 2500, expected = ref.environmentId + ":" + target;
+    const deadline = Date.now() + 2500;
     while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
-      const active = right.active(ref);
-      const pane = [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
-        !node.closest("[inert]") && boxOf(node) && (active === expected || node.dataset.sideChatPane === target));
-      const input = [...(pane?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
+      const pane = sidePane(target);
+      const composer = pane?.querySelector(`[data-workspace-area="composer"], ${slots.composer}`) ?? pane;
+      const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
         boxOf(node) && !node.closest("[inert]") && !node.disabled && !node.readOnly);
       if (input) {
         const textarea = input.tagName === "TEXTAREA";
-        if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
-            input.querySelector('[contenteditable="false"],img')) return;
+        const existing = (textarea ? input.value : input.textContent).replaceAll("\u200b", "");
+        const separator = existing.trim() || input.querySelector('[contenteditable="false"],img')
+          ? existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n" : "";
         input.focus();
         const content = text.split(/\r?\n/).map(line => "> " + line).join("\n") + "\n\n";
         if (textarea) {
-          Object.getOwnPropertyDescriptor(page.HTMLTextAreaElement.prototype, "value").set.call(input, content);
-          input.setSelectionRange(content.length, content.length);
+          const next = existing + separator + content;
+          Object.getOwnPropertyDescriptor(page.HTMLTextAreaElement.prototype, "value").set.call(input, next);
+          input.setSelectionRange(next.length, next.length);
           input.dispatchEvent(new page.InputEvent("input", { bubbles: true, inputType: "insertText", data: content }));
         } else {
           page.getSelection().selectAllChildren(input);
           page.getSelection().collapseToEnd();
-          if (!document.execCommand("insertText", false, content)) notify("无法将引用填入侧栏输入框");
+          if (!document.execCommand("insertText", false, separator + content)) notify("无法将引用填入侧栏输入框");
         }
         return;
       }
       await new Promise(resolve => page.setTimeout(resolve, 50));
     }
+    if (!disposed && flags.subagents && sameRef(ref, current())) notify("无法将引用填入侧栏输入框");
   }
   async function openFollowup() {
-    if (!quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
+    if (followupBusy || !quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
     const { ref, text } = quote;
     hideFollowup();
     page.getSelection().removeAllRanges();
-    const target = page.crypto.randomUUID();
+    followupBusy = true;
     try {
-      await dispatchReliable(ref, "thread.fork", { sideChat: true, targetThreadId: target,
-        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") });
+      const children = subagents.get(ref.environmentId + ":" + ref.threadId);
+      const existing = children?.find(child => child.thread.relationshipToParent === "side_chat" && sidePane(child.thread.id));
+      const resumed = existing?.thread.id ?? (requestedSide && sameRef(requestedSide.ref, ref) &&
+        sidePane(requestedSide.target) ? requestedSide.target : undefined);
+      if (resumed) { await fillFollowup(ref, resumed, text); return; }
+      const target = page.crypto.randomUUID();
+      const options = { sideChat: true, targetThreadId: target,
+        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") };
+      if (connection(ref.environmentId)) await dispatchReliable(ref, "thread.fork", options);
+      else {
+        const link = await sameOrigin(ref.environmentId, subscriptions.signal);
+        if (!link || !sameRef(ref, current())) return;
+        await link.fork(buildCommand("thread.fork", ref.threadId, options));
+      }
       clearNotice(); refresh(true);
       if (sameRef(ref, current()) && flags.subagents) {
+        requestedSide = { ref, target };
         right.open(ref.environmentId, ref.threadId, target, false);
         await fillFollowup(ref, target, text);
       }
     } catch (error) { notify(error.message); }
+    finally { followupBusy = false; }
   }
   followupButton.addEventListener("pointerdown", event => event.preventDefault());
 
+  const childQueue = [];
+  let childInFlight = 0;
+  function pumpChildren() {
+    while (childInFlight < 4 && childQueue.length) {
+      const { childKey, entry, ref, threadId, generation } = childQueue.shift();
+      if (disposed || childDetails.get(childKey) !== entry || !hud.isOpen() || !sameRef(current(), ref) ||
+          connectionGeneration(ref.environmentId) !== generation) {
+        if (childDetails.get(childKey) === entry) childDetails.delete(childKey);
+        continue;
+      }
+      childInFlight++;
+      const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(10000)]);
+      Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
+        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, { environmentId: ref.environmentId, threadId }, signal);
+      }).then(detail => {
+        if (detail) { entry.breakdown = detail.breakdown; entry.complete = true; }
+        else entry.retryAt = Date.now() + 1500;
+      }, () => { entry.retryAt = Date.now() + 1500; }).finally(() => {
+        childInFlight--; entry.pending = false;
+        pumpChildren();
+        if (!disposed && childDetails.get(childKey) === entry && hud.isOpen() && sameRef(current(), ref)) render();
+      });
+    }
+  }
   function syncChildDetails(ref) {
     const key = ref?.threadId && ref.environmentId + ":" + ref.threadId;
     if (!key || !hud.isOpen()) return null;
-    const children = executionChildren.get(key)?.slice(0, 20);
+    const children = executionChildren.get(key);
     if (!children?.length) return null;
     const generation = connectionGeneration(ref.environmentId), now = Date.now();
-    let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false;
+    let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false, syncing = false;
     for (const { key: childKey, thread } of children) {
-      const signature = JSON.stringify([generation, thread.id, thread.latestRunCompletedAt, thread.updatedAt]);
+      const running = isRunning(thread);
+      const signature = JSON.stringify([generation, thread.latestRunId, thread.latestRunCompletedAt, thread.updatedAt]);
       let entry = childDetails.get(childKey);
-      if (entry?.signature !== signature || entry.retryAt <= now) {
-        entry = { signature };
+      if (!entry?.pending && (entry?.signature !== signature || entry.retryAt <= now) &&
+          !(entry?.complete && !running && !entry.running && entry.runId === thread.latestRunId &&
+            entry.completedAt === thread.latestRunCompletedAt)) {
+        entry = { signature, pending: true, running, runId: thread.latestRunId, completedAt: thread.latestRunCompletedAt,
+          breakdown: entry?.breakdown };
         childDetails.set(childKey, entry);
-        const childRef = { environmentId: ref.environmentId, threadId: thread.id }, { signal } = subscriptions;
-        const target = entry;
-        Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
-          if (link?.environmentId === ref.environmentId) return readLiveDetail(link, childRef, signal);
-        }).then(detail => {
-          if (!detail) { target.retryAt = Date.now() + 1500; return; }
-          target.breakdown = detail.breakdown;
-          if (!disposed && childDetails.get(childKey) === target && hud.isOpen() && sameRef(current(), ref)) render();
-        }, () => { target.retryAt = Date.now() + 1500; });
+        childQueue.push({ childKey, entry, ref, threadId: thread.id, generation });
       }
+      syncing ||= entry.pending;
       const usage = entry.breakdown;
       if (!usage) continue;
       reported++; input += usage.input; cached += usage.cached;
       if (usage.total != null) { total += usage.total; knownTotal = true; }
     }
-    return { count: children.length, reported, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
+    pumpChildren();
+    return { count: children.length, reported, syncing, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
   }
   function isCurrentTurn(thread) {
     if (!officialTurn || !thread || !isRunning(thread)) return true;
@@ -3907,18 +4730,23 @@ function install(page = window, desktop) {
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
+    groups = ordering.render(flags.actions && flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
       (list, name) => optimistic.get(name)?.list === list ? optimistic.get(name) : null);
     drag.validate();
-    const sameConnection = visible?.connectionGeneration === connectionGeneration(ref?.environmentId);
-    const hudFrame = desktop ? { ...visible, quotas: sameConnection ? visible?.quotas : {}, quotaState: quotaState(ref?.environmentId ?? accountEnvironment(), selected) } : visible;
+    const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
+    const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
+    const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
+    const hudFrame = desktop ? { ...visible, quotas: account && refreshFailures.has(refreshKey) ?
+      { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
+      quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
     hud.render(hudFrame,
       selected, isCurrentTurn(thread) && tps && (!tps.estimated || now - officialAt < 2000) ? tps : textTps, flags, !!desktop,
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
     center.sync();
+    syncMenu();
     const rows = realRows(side), activeChild = childKeys.has(key) ? key : right.active(ref);
     const childRunning = drawers.render(rows, flags.subagents ? subagents : new Map(), activeChild,
-      id => frames.get(id)?.config?.providers, now);
+      id => frames.get(id)?.config?.providers, now, flags.subagentExpand);
     tools.render(rows, threads, flags, row => {
       const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
       const group = groups.get(row), sortable = sortableGroup(row), index = group?.rows.indexOf(row);
@@ -3957,6 +4785,9 @@ function install(page = window, desktop) {
     if (frame.connectionGeneration === previous?.connectionGeneration && !Object.hasOwn(frame, "quotas") &&
         Object.hasOwn(previous, "quotas")) frame = { ...frame, quotas: previous.quotas };
     frames.set(environmentId, frame);
+    if (frame.connectionGeneration && frame.viewStatus === "ready" && Object.hasOwn(frame, "quotas")) {
+      recentQuotas.save(environmentId, frame.quotas);
+    }
     collectThreads();
     notifications.accept(frame, { enabled: flags.notify, background: document.hidden || !document.hasFocus(), nativeMode: preferences().notificationMode });
     reconcileOrder(frame);
@@ -4001,7 +4832,7 @@ function install(page = window, desktop) {
     if (removed) { collectThreads(); render(); }
     for (const id of environments) {
       if (!watches.has(id)) watches.set(id, {
-        tracker: createSnapshotTracker({ connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
+        tracker: createSnapshotTracker({ cachedQuotas: desktop && recentQuotas.read, connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
       });
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
@@ -4031,21 +4862,30 @@ function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
-    if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host]") || (record.type === "childList" &&
+    if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&
       [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;
     pendingFrame = page.requestAnimationFrame(() => {
       pendingFrame = 0;
       if (disposed) return;
-      visibleSettings(document, observedPreferences); mount(); render();
+      visibleSettings(document, observedPreferences); mount(); render(); if (quote) positionQuote();
       if (page.location.href !== lastHref) refresh(true);
+      else if (!desktop && !flags.powerSave && lastRefresh + 15000 <= Date.now()) refresh(false);
     });
   }
   const observer = new page.MutationObserver(hostChanged);
+  const localeObserver = new page.MutationObserver(() => {
+    localizeShadow(document, flags.lang);
+    if (quote) page.queueMicrotask(positionQuote);
+  });
+  localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
+  const alt = event => setAlt(event.altKey);
+  function setAlt(active) { document.documentElement.toggleAttribute("data-irisrail-alt", active); }
+  on(page, "keydown", alt, true); on(page, "keyup", alt, true); on(page, "blur", () => setAlt(false));
   on(document, "scroll", hud.layout, true);
   on(document, "wheel", () => { wheelAt = Date.now(); }, true);
   on(document, "selectionchange", updateFollowup);
@@ -4054,6 +4894,8 @@ function install(page = window, desktop) {
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
+    localizeShadow(document, flags.lang);
+    if (quote) page.queueMicrotask(positionQuote);
     right.enable(flags.subagents, render);
     center.sync();
     render();
@@ -4073,16 +4915,15 @@ function install(page = window, desktop) {
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
-  const poll = page.setInterval(() => { if (!flags.powerSave || flags.notify) refresh(false); }, 15000);
   function dispose() {
     if (activeRoot === root) activeRoot = null;
-    disposed = true; clock(false); hideNotice(); observer.disconnect(); subscriptions.abort();
-    page.cancelAnimationFrame(pendingFrame); page.clearInterval(poll);
+    disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
+    page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
     desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
+    hideFollowup(); setAlt(false); drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:state", () => { render(); refresh(true); });

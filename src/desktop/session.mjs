@@ -278,6 +278,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       restorePending = false; reset("disconnected");
       return saved;
     },
+    origin: () => record?.origin,
     status: () => ({ connection: state, environmentId: record?.environmentId ?? null,
       ...(connectionGeneration && { connectionGeneration, shellRevision }) }),
     async pair(expected) {
@@ -315,6 +316,14 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       const publicConfig = config && { ...config, providers: config.providers.map(({ usageLimits, ...provider }) => provider),
         usageLimitSources: sources(config.usageLimitSources) };
       return { shell, ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
+    },
+    async history({ environmentId, threadId }) {
+      ensure(environmentId);
+      if (typeof threadId !== "string" || !threadId) throw new Error("invalid_thread");
+      const epoch = connectionGeneration;
+      const snapshot = await authorized(reader.history(threadId, AbortSignal.timeout(12000)));
+      if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+      return snapshot;
     },
     async refreshQuota({ environmentId, instanceId }) {
       ensure(environmentId);

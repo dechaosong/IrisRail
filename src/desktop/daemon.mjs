@@ -4,6 +4,8 @@ import { chmod, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promise
 import { join } from "node:path";
 import { discovery, followWindow, watchTargets } from "./cdp.mjs";
 import { stateDir, dockIdentity, promptDock, relaunch } from "./macos.mjs";
+import { createHostPrivacy } from "./host-privacy.mjs";
+import { t3StateDir } from "./quota-probes.mjs";
 import { createSession } from "./session.mjs";
 import { controlApi, revisions, windowCredentials } from "./control.mjs";
 import { quotaSource } from "./source.mjs";
@@ -58,7 +60,7 @@ async function openIpc(dir, handle) {
 }
 
 export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity,
-  prompt = promptDock, reopen = relaunch, follow = followWindow, observeTargets = watchTargets, sessionOptions, fetchSource, pollMs = 2500, managementKey } = {}) {
+  prompt = promptDock, reopen = relaunch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey } = {}) {
   const revision = revisions(), keys = windowCredentials(), windows = new Map();
   const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, prompting, lastPrompt, desktop = "waiting";
@@ -91,7 +93,12 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     if (info.uid !== process.getuid()) throw new Error("IrisRail 目录所有者不匹配");
     if ((info.mode & 0o077) !== 0) await chmod(dir, 0o700);
     sources = await quotaSource(dir, http.address().port, revision.change, fetchSource);
-    controller = controlApi({ keys, revision, status, session, sources });
+    const privacy = await createHostPrivacy({ dir, stateDir: sessionOptions?.stateDir ?? t3StateDir, ...privacyOptions,
+      origin: session.origin, telemetry: async blocked => {
+        await scanning;
+        await Promise.all([...windows.values()].map(window => window.setTelemetry(blocked)));
+      }, changed: revision.change });
+    controller = controlApi({ keys, revision, status, session, sources, privacy });
     const promptFile = join(dir, "prompted-process");
     lastPrompt = await readFile(promptFile, "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return null; });
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
@@ -115,7 +122,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
           lastPrompt = process;
           await writeFile(promptFile, process, { mode: 0o600 });
           prompting = Promise.resolve().then(() => prompt()).then(async yes => {
-            if (yes && !stopped) { await reopen(process); if (!stopped) void tick(); }
+            if (yes && !stopped) { await reopen(process, { blockTelemetry: privacy.telemetry() }); if (!stopped) void tick(); }
           }).catch(() => setDesktop("prompt-failed")).finally(() => { prompting = null; });
         }
         return;
@@ -131,7 +138,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const key = `${found.port}/${target.id}`;
         if (windows.has(key) || stopped) continue;
         try {
-          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status,
+          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status, telemetry: privacy.telemetry(),
             closed: () => { if (windows.delete(key)) revision.change(); } });
           windows.set(key, window); revision.change();
         } catch { keys.revoke(target.id); }

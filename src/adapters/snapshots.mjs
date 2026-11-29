@@ -1,3 +1,4 @@
+import { retainQuotas, staleQuotas } from "./quota-cache.mjs";
 import { modelSlug, reasoningEffort } from "./selection.mjs";
 import { projectionMetrics } from "./metrics.mjs";
 import { paletteBinding } from "./native-menu.mjs";
@@ -149,6 +150,14 @@ export function httpReader(origin, fetcher, authorize = {}) {
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
+    async history(id, signal) {
+      const suffix = `/threads/${encodeURIComponent(id)}`;
+      try { return await get("/api/orchestration/v2" + suffix, signal); }
+      catch (error) {
+        if (error.status !== 404) throw error;
+        return get("/api/orchestration" + suffix, signal);
+      }
+    },
     detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
@@ -161,7 +170,7 @@ function applyOverview(state, frame) {
     state.shellOmitsIdleSubagents = false;
   } else if (frame.shellError && state.shell) state.shellSource = "cached";
   if (frame.config) state.config = frame.config;
-  if (Object.hasOwn(frame, "quotas")) state.quotas = frame.quotas;
+  if (Object.hasOwn(frame, "quotas")) state.quotas = retainQuotas(state.quotas, frame.quotas);
   if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;
   state.viewStatus = "ready";
 }
@@ -171,7 +180,7 @@ export async function readLiveDetail(connection, ref, signal) {
   return threadData(await connection.detail(ref.threadId, signal), ref.threadId);
 }
 
-export function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
+export function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor, publish }) {
   let active, controller, stopStream, shellRequest, detailRequest, shellVersion = 0;
   function stopSelection() {
     controller?.abort();
@@ -215,9 +224,14 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
       }
       state.config = previous.config;
     }
-    if (!same && sameConnection) {
-      if (Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
-      if (Object.hasOwn(previous, "custom")) state.custom = previous.custom;
+    if (!same) {
+      if (sameConnection && Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
+      else {
+        const quotas = sameEnvironment && Object.hasOwn(previous, "quotas") ?
+          staleQuotas(previous.quotas, !connectionGeneration) : cachedQuotas?.(ref.environmentId);
+        if (quotas && Object.keys(quotas).length) state.quotas = quotas;
+      }
+      if (sameConnection && Object.hasOwn(previous, "custom")) state.custom = previous.custom;
     }
     let cached = {};
     const preload = (async () => {
@@ -251,7 +265,7 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
           applyOverview(state, frame);
           emit();
         }).catch(() => {
-          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; fail("shell"); }
+          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; if (state.quotas) state.quotas = staleQuotas(state.quotas, true); fail("shell"); }
         });
         const detail = ref.threadId && requestDetail(connection, state, signal, fail);
         await Promise.all([overview, detail, preload]);

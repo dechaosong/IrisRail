@@ -50,3 +50,8 @@ li[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: re
 :is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0:has(> button[class~="group-any-hover/sidebar-row:static"]) {
   padding-inline-end: 28px;
 }
+
+li[data-irisrail-dragging=true] > [data-sidebar-row] { background-color: color-mix(in srgb, var(--primary) 12%, transparent); }
+[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }
+[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }
+[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }

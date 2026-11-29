@@ -54,9 +54,10 @@ test("Codex single flight, success TTL, stale failure backoff and proxy invalida
   assert.deepEqual(one.pools.default.windows.map(item => item.remainingPercent), [63, 89]);
   assert.equal(one.pools.default.windows[1].resetsAt, "2030-01-01T00:00:00.000Z");
   assert.doesNotMatch(JSON.stringify(one), /@|fixture\/shadow|account|email/i);
-  time += 119999; assert.deepEqual((await service.view("codex")).codex, one); assert.equal(probe.mock.callCount(), 1);
+  time += 299999; assert.deepEqual((await service.view("codex")).codex, one); assert.equal(probe.mock.callCount(), 1);
   time++; gate = Promise.withResolvers(); assert.equal((await service.view("codex")).codex.stale, true);
   gate.reject(new Error("fixture")); await next();
+  assert.deepEqual((await service.view()).codex, { ...one, stale: true, refreshFailed: true });
   time += 59999; assert.equal((await service.view("codex")).codex.stale, true); assert.equal(probe.mock.callCount(), 2);
   time++; gate = Promise.withResolvers(); await service.view("codex"); await next(); assert.equal(probe.mock.callCount(), 3);
   settings = { ...settings, codex: { proxy: true } };
@@ -110,6 +111,8 @@ test("the actual stdio probes run only fixture binaries, select isolated homes a
   await writeFile(join(home, ".gemini", "fixture-global-quota.json"), '{"remaining":99}');
   await writeFile(join(paths, "active.json"), '{"releaseId":"fixture"}');
   const profile = id => join(stateDir, "providers", "antigravity", createHash("sha256").update(id).digest("hex"), "antigravity-acp");
+  await mkdir(profile("file-auth"), { recursive: true });
+  await writeFile(join(profile("file-auth"), "antigravity-oauth-token"), "fixture-token", { mode: 0o600 });
   const originalHome = process.env.HOME;
   process.env.HOME = home;
   t.after(() => { if (originalHome == null) delete process.env.HOME; else process.env.HOME = originalHome; });
@@ -117,7 +120,6 @@ test("the actual stdio probes run only fixture binaries, select isolated homes a
 const assert = require("node:assert/strict");
 assert.equal(process.cwd(), require("node:fs").realpathSync(${JSON.stringify(tmpdir())}));
 assert.equal(process.env.HOME, ${JSON.stringify(home)});
-for (const name of ["SSH_CONNECTION","AGY_ACP_FORCE_FILE_STORAGE","AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]) assert.equal(process.env[name], undefined);
 assert.equal(process.env.AGY_CLI_DISABLE_AUTO_UPDATE, "true"); assert.equal(process.env.AGY_CLI_NONINTERACTIVE_HEADLESS, "true");
 const fs = require("node:fs"), path = require("node:path"), child = require("node:child_process");
 const blockers = process.env.PATH.split(path.delimiter)[0];
@@ -137,12 +139,21 @@ process.stdin.resume().on("end", () => {
   if (!process.argv.some(arg => arg.startsWith("--gemini_dir="))) {
     console.log(require("node:fs").readFileSync(require("node:path").join(process.env.HOME, ".gemini", "fixture-global-quota.json"), "utf8")); return;
   }
+  const passedDir = process.argv[2].slice("--gemini_dir=".length);
+  if (process.env.AGY_ACP_FORCE_FILE_STORAGE === "1") {
+    assert.equal(process.env.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
+    assert.equal(fs.realpathSync(path.join(passedDir, "antigravity-cli")), fs.realpathSync(${JSON.stringify(profile("file-auth"))}));
+    console.log(${JSON.stringify(JSON.stringify(agy("file-auth", 0.77)))});
+    return;
+  }
+  for (const name of ["SSH_CONNECTION","AGY_ACP_FORCE_FILE_STORAGE","AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]) assert.equal(process.env[name], undefined);
   if (process.argv[2] === ${JSON.stringify(`--gemini_dir=${profile("empty")}`)}) { process.stderr.write("Authentication required"); process.exitCode = 1; return; }
   assert.equal(process.argv[2], ${JSON.stringify(`--gemini_dir=${profile("first")}`)});
   console.log(${JSON.stringify(JSON.stringify(agy("first")))});
 });
 `, { mode: 0o700 });
   assert.equal(antigravityQuota(await antigravityProbe({ instanceId: "first", stateDir, toolsDir })).pools.gemini.windows[0].remainingPercent, 43);
+  assert.equal(antigravityQuota(await antigravityProbe({ instanceId: "file-auth", stateDir, toolsDir })).pools.gemini.windows[0].remainingPercent, 77);
   assert.deepEqual(await antigravityProbe({ instanceId: "empty", stateDir, toolsDir }), { unauthenticated: true });
   assert.deepEqual(await antigravityProbe({ instanceId: "browser", stateDir, toolsDir }), { interactionRequired: true });
   const binary = join(dir, "codex");
@@ -152,7 +163,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]); assert.equal(process.en
 let index = 0; const order = ["initialize","initialized","account/read","account/rateLimits/read"];
 createInterface({input:process.stdin}).on("line", line => {
   const request = JSON.parse(line); assert.equal(request.method, order[index++]);
-  if (request.id === 1) assert.equal(request.params.clientInfo.version, "0.7.0");
+  if (request.id === 1) assert.equal(request.params.clientInfo.version, "0.8.0");
   const result = request.id === 2 ? {account:{type:"chatgpt",email:${JSON.stringify(email)},planType:"plus"}} :
     request.id === 3 ? ${JSON.stringify(limits)} : {};
   if (request.id) console.log(JSON.stringify({id:request.id,result}));
@@ -390,7 +401,7 @@ test("disk quota cache writes private sanitized data, restores immediately, and 
   const reader = open({ quotaCacheFile, codexProbe: refreshGate });
   assert.deepEqual((await reader.view()).codex, { ...JSON.parse(JSON.stringify(ready)), stale: true });
   assert.equal(refreshGate.mock.callCount(), 0);
-  assert.deepEqual((await reader.view("codex")).codex, { ...JSON.parse(JSON.stringify(ready)), stale: true });
+  assert.deepEqual((await reader.view("codex")).codex, { ...JSON.parse(JSON.stringify(ready)), stale: true, refreshing: true });
   await next();
   assert.equal(refreshGate.mock.callCount(), 1);
   gate.resolve(reply);

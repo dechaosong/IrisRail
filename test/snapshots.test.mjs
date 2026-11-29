@@ -212,7 +212,7 @@ test("snapshots whitelist model metadata and pass the active instance with same-
   tracker.stop();
 });
 
-test("only a matching connection generation carries quotas through a preload without a quota table", async () => {
+test("a new connection keeps stale quotas through preload until an authoritative account result", async () => {
   const frames = [];
   const ready = { codex: { status: "ready", pools: { default: { windows: [{ usedPercent: 10 }] } } } };
   let managed = { quotas: ready };
@@ -234,7 +234,8 @@ test("only a matching connection generation carries quotas through a preload wit
   managed = { quotas: { codex: { status: "externalUsage" } } };
   preload = frames.length;
   await tracker.select(ref, "reconnected");
-  assert.equal(Object.hasOwn(frames[preload], "quotas"), false);
+  assert.equal(frames[preload].quotas.codex.stale, true);
+  assert.equal(frames[preload].quotas.codex.pools, ready.codex.pools);
   assert.deepEqual(frames.at(-1).quotas, managed.quotas);
   tracker.stop();
 });

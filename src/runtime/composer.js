@@ -1,4 +1,5 @@
-import { element, control, icon, iconButton, svgNode, shadowHost, boxOf } from "./controls.js";
+import { translateSurface } from "./i18n.js";
+import { element, control, icon, iconButton, svgNode, shadowHost, boxOf, tooltip } from "./controls.js";
 import { modelDisplay } from "../adapters/selection.mjs";
 import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
 import { formatTps, subscriptionView } from "../adapters/metrics.mjs";
@@ -59,8 +60,8 @@ function ring(document, value) {
 }
 
 function sparkline(document, points, average) {
-  const width = 320, height = 50, edge = 4;
-  const svg = svgNode(document, "svg", { viewBox: "0 0 320 50", height, class: "ir-spark", role: "img",
+  const width = 320, height = 40, edge = 4;
+  const svg = svgNode(document, "svg", { viewBox: `0 0 ${width} ${height}`, height, class: "ir-spark", role: "img",
     "aria-label": "近期吞吐趋势" });
   const max = Math.max(1e-6, ...points.map(point => point.value));
   const coordinates = points.map((point, index) => [edge + (width - edge * 2) * index / (points.length - 1),
@@ -73,7 +74,7 @@ function sparkline(document, points, average) {
   }
   const defs = svgNode(document, "defs", {}), gradient = svgNode(document, "linearGradient", { id: "ir-spark-fill", x2: 0, y2: 1 });
   for (const [offset, opacity] of [[0, .25], [1, 0]]) gradient.append(svgNode(document, "stop", { offset, "stop-color": "currentColor", "stop-opacity": opacity }));
-  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + " 50 L " + startX + " 50 Z", fill: "url(#ir-spark-fill)" }));
+  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + ` ${height} L ${startX} ${height} Z`, fill: "url(#ir-spark-fill)" }));
   if (average != null) {
     const y = height - edge - (height - edge * 2) * average / max;
     svg.append(svgNode(document, "line", { x1: edge, y1: y, x2: width - edge, y2: y, class: "ir-spark-mean" }));
@@ -130,27 +131,56 @@ export function createComposer(document, actions) {
   const contextCounts = element(document, "span", "ir-metric-value");
   contextTotals.append(contextPercent, contextCounts);
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
-  contextBar.setAttribute("role", "img");
-  const contextFills = new Map(Object.keys(segmentLabels).map(kind => {
-    const fill = element(document, "i");
-    fill.dataset.tone = kind;
-    fill.style.width = "0%";
-    fill.addEventListener("pointerenter", () => { contextSection.node.dataset.focusTone = kind; });
-    fill.addEventListener("pointerleave", () => { delete contextSection.node.dataset.focusTone; });
-    contextBar.append(fill);
-    return [kind, fill];
-  }));
-  const thresholds = element(document, "div", "ir-thresholds");
-  contextBar.append(thresholds);
+  contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
+  const segments = new Map(Object.keys(segmentLabels).map(kind => {
+    const fill = element(document, "i"), item = element(document, "span", "ir-legend-item");
+    const label = document.createTextNode("");
+    const dot = element(document, "i");
+    item.append(dot, label);
+    item.dataset.tone = kind;
+    item.tabIndex = 0;
+    fill.dataset.tone = kind;
+    fill.setAttribute("aria-hidden", "true");
+    fill.style.width = "0%";
+    for (const node of [fill, item]) {
+      node.addEventListener("pointerenter", () => focusContext(kind));
+      node.addEventListener("pointerleave", () => focusContext());
+    }
+    item.addEventListener("focus", () => focusContext(kind));
+    item.addEventListener("blur", () => focusContext());
+    contextBar.append(fill);
+    legend.append(item);
+    return [kind, { fill, item, label }];
+  }));
+  function focusContext(kind) {
+    const section = contextSection.node, previous = segments.get(section.dataset.focusTone);
+    previous?.fill.removeAttribute("data-focused");
+    previous?.item.removeAttribute("data-focused");
+    if (kind) {
+      const { fill, item } = segments.get(kind);
+      section.dataset.focusTone = kind;
+      fill.dataset.focused = item.dataset.focused = "true";
+    } else delete section.dataset.focusTone;
+  }
+  const thresholds = element(document, "div", "ir-thresholds");
+  const ticks = ["guide", "auto"].map(kind => {
+    const tick = element(document, "span", "ir-threshold");
+    tick.dataset.kind = kind;
+    tick.tabIndex = 0;
+    thresholds.append(tick);
+    return tick;
+  });
+  contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
   contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
-  const metrics = element(document, "dl", "ir-metric-section ir-key-metrics");
-  content.append(metrics);
+  const overview = section("会话概览");
+  overview.badge.hidden = true;
+  const metrics = element(document, "dl", "ir-kv-list");
+  overview.node.append(metrics);
   const spark = element(document, "section", "ir-metric-section ir-spark-card");
-  const childrenSection = element(document, "section", "ir-metric-section ir-child-usage");
-  content.append(spark, childrenSection);
-  let sparkSignature, childSignature;
+  content.append(spark);
+  let sparkSignature, overviewSignature;
   const quotaSection = section("");
   quotaSection.node.classList.add("ir-quota-card");
   const poolChoices = [["gemini", "Gemini"], ["claude-gpt", "Claude/GPT"]];
@@ -160,15 +190,22 @@ export function createComposer(document, actions) {
     positionPanel();
   }, "tablist");
   poolTabs.group.classList.add("ir-pool-tabs");
+  const quotaBanner = element(document, "div", "ir-quota-banner");
+  const quotaNotice = element(document, "span");
+  const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
+  quotaBanner.append(quotaNotice, retry);
   const quotaBody = element(document, "div", "ir-quota-body"), quotaStamp = element(document, "small", "ir-note");
+  const quotaMeta = element(document, "div", "ir-quota-meta");
   quotaBody.id = "ir-quota-pools";
   poolTabs.buttons.forEach((button, index) => {
     button.id = `ir-quota-pool-${index}`;
     button.setAttribute("aria-controls", quotaBody.id);
   });
-  quotaSection.node.append(poolTabs.group, quotaBody, quotaStamp);
+  quotaMeta.append(poolTabs.group);
+  quotaSection.node.append(quotaBanner, quotaMeta, quotaBody, quotaStamp);
   const watched = new Set();
   const resize = new page.ResizeObserver(() => layout());
+  resize.observe(panel);
   function watch(nodes) {
     for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
     for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
@@ -194,7 +231,7 @@ export function createComposer(document, actions) {
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
     } else {
       if (panel.matches(":popover-open")) panel.hidePopover();
-      delete contextSection.node.dataset.focusTone;
+      focusContext();
       clearInterval(timer);
     }
     summary.setAttribute("aria-expanded", String(yes));
@@ -228,7 +265,7 @@ export function createComposer(document, actions) {
       (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
-    legend.replaceChildren();
+    legend.hidden = !context?.segments?.length;
     if (context) {
       const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
       contextCounts.textContent = text(contextCount);
@@ -238,33 +275,30 @@ export function createComposer(document, actions) {
       if (percent != null) {
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
         contextBar.dataset.streaming = String(frame?.detail?.turn?.status === "running");
-        const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
-        for (const [kind, fill] of contextFills) {
-          const amount = segmentTokens.get(kind) ?? 0;
-          const width = context.usedTokens ? percent * amount / context.usedTokens : 0;
-          fill.style.width = `${width}%`;
-          fill.dataset.active = String(width > 0);
-          fill.title = amount > 0 ? `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${tokens(amount)} tokens` : "";
-        }
-        const marks = context.autoCompactThreshold == null ? [65, 80] : [context.autoCompactThreshold];
-        thresholds.replaceChildren(...marks.map(mark => {
-          const tick = element(document, "span", "ir-threshold");
+        const auto = context.autoCompactThreshold ?? 80;
+        for (const [index, mark] of [65, auto].entries()) {
+          const tick = ticks[index];
           tick.style.left = `${mark}%`;
-          tick.title = `${context.autoCompactThreshold == null ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
-          return tick;
-        }));
+          tick.hidden = index === 0 && mark === auto;
+          const label = `${index === 0 ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
+          tick.setAttribute("aria-label", label);
+          tooltip(tick, label);
+        }
       }
-      for (const { kind, tokens: amount } of context.segments ?? []) {
+      const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
+      for (const [kind, { fill, item, label }] of segments) {
+        const amount = segmentTokens.get(kind) ?? 0;
+        const width = percent != null && context.usedTokens ? percent * amount / context.usedTokens : 0;
+        fill.style.width = `${width}%`;
+        fill.dataset.active = String(width > 0);
+        item.hidden = !amount;
+        if (!amount && contextSection.node.dataset.focusTone === kind) focusContext();
+        const prefix = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}`;
         const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
-        const item = element(document, "span", "ir-legend-item", `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${compact(amount)}`);
-        const dot = element(document, "i");
-        dot.dataset.tone = kind;
-        item.dataset.tone = kind;
-        item.prepend(dot);
-        item.title = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}`;
-        item.addEventListener("pointerenter", () => { contextSection.node.dataset.focusTone = kind; });
-        item.addEventListener("pointerleave", () => { delete contextSection.node.dataset.focusTone; });
-        legend.append(item);
+        const text = amount ? prefix + compact(amount) : "";
+        if (label.data !== text) label.data = text;
+        tooltip(fill, width ? `${prefix}${tokens(amount)} tokens` : "");
+        tooltip(item, amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "");
       }
     }
     tokenGrid.replaceChildren();
@@ -273,16 +307,19 @@ export function createComposer(document, actions) {
         ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
         const amount = element(document, "dd", "", value == null ? "—" : compact(value));
         if (value != null) amount.title = tokens(value);
-        tokenGrid.append(element(document, "dt", "", name), amount);
+        const stat = element(document, "div");
+        stat.append(element(document, "dt", "", name), amount); tokenGrid.append(stat);
       }
     }
   }
   function renderQuota() {
-    const { frame, selection, flags = {}, managed } = model;
+    const { frame, selection, flags = {}, managed, refreshing } = model;
     const { account, label, status, windows, pool, poolKey, otherPool } = subscriptionView(frame, selection, managed, manualPool);
     quotaBody.replaceChildren();
     quotaStamp.textContent = "";
-    poolTabs.group.hidden = !otherPool;
+    quotaMeta.hidden = !otherPool;
+    const stampParent = otherPool ? quotaMeta : quotaSection.node;
+    if (quotaStamp.parentNode !== stampParent) stampParent.append(quotaStamp);
     if (otherPool) {
       poolTabs.sync(poolKey);
       quotaBody.setAttribute("role", "tabpanel");
@@ -296,16 +333,31 @@ export function createComposer(document, actions) {
     const [healthText, healthTone] = quotaHealth(windows);
     quotaSection.badge.textContent = healthText;
     quotaSection.badge.dataset.tone = healthTone;
-    if (account?.stale || windows.length) quotaStamp.textContent = observed(account?.checkedAt ?? windows[0]?.checkedAt, account?.stale);
+    const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
+    const pending = refreshing || account?.refreshing;
+    const failed = !pending && account?.refreshFailed;
+    quotaBanner.hidden = !windows.length || (!failed && !pending);
+    quotaBanner.dataset.failed = String(!!failed);
+    retry.hidden = !failed;
+    retry.disabled = !frame?.canRetryQuota;
+    if (!quotaBanner.hidden) {
+      const age = observed(checkedAt).replace("刚刚更新", "刚刚") || "上次读数";
+      quotaNotice.textContent = failed ? `⚠ 本次刷新失败 · 沿用 ${age}缓存（已失效）` :
+        `正在同步最新额度 · 当前显示 ${age}读数`;
+    } else if (account?.stale || windows.length) quotaStamp.textContent = observed(checkedAt, account?.stale);
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
     const ordered = [...windows].sort((a, b) => Number(windowKind(b) === "five") - Number(windowKind(a) === "five"));
-    const now = Date.now();
+    const now = Date.now(), cards = element(document, "div", "ir-quota-windows");
+    cards.dataset.dual = String(ordered.length > 1);
+    if (ordered.length) quotaBody.append(cards);
     for (const item of ordered) {
       const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
       const pace = quotaPace(item, now, flags.quotaMode, account?.stale || item.stale);
       const line = element(document, "div", "ir-quota-line");
       line.dataset.warning = warning(item.remainingPercent);
-      const reading = element(document, "b", "", `${mode} ${pct(percent)}${reset ? ` · ${reset}` : ""}`);
+      const card = element(document, "div", "ir-quota-window");
+      cards.append(card);
+      const reading = element(document, "b", "", `${mode} ${pct(percent)}`);
       line.append(element(document, "span", "", kind === "week" ? "周额度" : kind === "five" ? "5h 窗口" : item.label), reading);
       const track = element(document, "div", "ir-bar");
       track.setAttribute("role", "img");
@@ -320,14 +372,15 @@ export function createComposer(document, actions) {
         tick.title = pace.tick.title;
         track.append(tick);
       }
-      quotaBody.append(line, track);
+      card.append(line, track);
       if (pace.text) {
         const note = element(document, "small", "ir-quota-pace", pace.text);
+        if (reset) note.title = reset === "等待重置" ? reset : `距重置 ${reset}`;
         if (pace.tone) note.dataset.tone = pace.tone;
-        quotaBody.append(note);
+        card.append(note);
       }
       const note = [item.account, item.source].filter(Boolean).join(" · ");
-      if (note) quotaBody.append(element(document, "small", "ir-note", note));
+      if (note) card.append(element(document, "small", "ir-note", note));
     }
     if (account?.creditsBalance != null) {
       const line = element(document, "div", "ir-quota-line");
@@ -350,19 +403,32 @@ export function createComposer(document, actions) {
   }
   function detail() {
     renderContext();
-    metrics.replaceChildren();
     const { frame, selection, breakdown, tps, flags, children } = model;
     const draft = selection?.isDraft;
-    for (const [label, text] of [
+    const rows = [
       ["当前模型", modelDisplay(selection, frame?.config)],
       ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? (draft ? "" : "—") : pct(breakdown.cacheRate))]
-    ]) {
-      if (!text) continue;
-      const line = element(document, "div");
-      line.append(element(document, "dt", "", label), element(document, "dd", "", text));
-      metrics.append(line);
+    ];
+    const overviewKey = JSON.stringify([rows, children]);
+    if (overviewSignature !== overviewKey) {
+      overviewSignature = overviewKey;
+      metrics.replaceChildren();
+      if (children) rows.push([`关联子任务（${children.count}）`,
+        children.syncing ? "正在汇总…" : children.total == null ? "—" : compact(children.total) + " tokens",
+        !children.syncing && children.cacheRate != null ? " · 缓存 " + pct(children.cacheRate) : "", true]);
+      for (const [label, text, note, childRow] of rows) {
+        if (!text) continue;
+        const line = element(document, "div", "ir-kv-row"), value = element(document, "dd", "ir-kv-value", text);
+        if (note) value.append(element(document, "small", "ir-kv-sub", note));
+        if (childRow) {
+          line.classList.add("ir-child-usage");
+          line.title = children.reported < children.count ? `其中 ${children.reported} 个已产生用量` : "";
+        }
+        line.append(element(document, "dt", "ir-kv-label", label), value);
+        metrics.append(line);
+      }
+      overview.node.hidden = !metrics.childElementCount;
     }
-    metrics.hidden = !metrics.childElementCount;
     spark.hidden = !flags?.tps || draft;
     if (!spark.hidden) {
       const history = frame?.detail?.tpsHistory ?? [];
@@ -372,25 +438,14 @@ export function createComposer(document, actions) {
       if (sparkSignature !== signature) {
         sparkSignature = signature;
         const head = element(document, "div", "ir-metric-title");
-        head.append(element(document, "strong", "", "吞吐速率"),
-          element(document, "b", "", displayedTps ? formatTps(displayedTps) : "—"));
-        if (peakTps != null) head.append(element(document, "small", "ir-note",
+        const copy = element(document, "div", "ir-spark-heading");
+        copy.append(element(document, "strong", "", "吞吐速率"));
+        if (peakTps != null) copy.append(element(document, "small", "ir-note",
           "峰值 " + formatTps({ value: peakTps }) + " · 均值 " + formatTps({ value: avgTps })));
+        head.append(copy, element(document, "b", "ir-kv-value", displayedTps ? formatTps(displayedTps) : "—"));
         spark.replaceChildren(head);
         if (points.length >= 2) spark.append(...sparkline(document, points, avgTps));
       }
-    }
-    childrenSection.hidden = !children;
-    const signature = JSON.stringify(children);
-    if (children && childSignature !== signature) {
-      childSignature = signature;
-      const head = element(document, "div", "ir-metric-title");
-      head.append(element(document, "strong", "", "关联子任务（" + children.count + " 个）"));
-      if (children.total != null) head.append(element(document, "b", "", compact(children.total) + " tokens"));
-      const note = [children.cacheRate != null ? "缓存 " + pct(children.cacheRate) : "",
-        children.reported < children.count ? "已读取用量 " + children.reported + "/" + children.count : ""].filter(Boolean).join(" · ");
-      childrenSection.replaceChildren(head);
-      if (note) childrenSection.append(element(document, "small", "ir-note", note));
     }
     renderQuota();
   }
@@ -400,7 +455,10 @@ export function createComposer(document, actions) {
     controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
     footer = match;
     if (!controls) { open(false); host.remove(); watch([]); return; }
-    if (controls.nextElementSibling !== host) controls.after(host);
+    if (controls.nextElementSibling !== host) {
+      controls.after(host);
+      translateSurface(document, shadow);
+    }
     watch([group, controls, ...[...group.children].filter(node => node !== host && node !== controls), ...controls.children]);
     layout();
   }
@@ -439,10 +497,13 @@ export function createComposer(document, actions) {
     const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
     const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
     if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
-    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children };
-    reload.disabled = !account || status === "proxy" || refreshing;
+    const canRefresh = !!account && status !== "proxy" && !refreshing && !!frame?.canRefreshQuota;
+    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children, refreshing };
+    reload.disabled = !canRefresh;
     reload.setAttribute("aria-busy", String(!!refreshing));
-    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : [five, week]).filter(item => flags.quota && item);
+    const urgent = five && week ? five.remainingPercent < week.remainingPercent ? five : week : week ?? five;
+    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : flags.quotaWindow === "urgent" ? [urgent] : [five, week])
+      .filter(item => flags.quota && item);
     const quotaLabel = flags.quota && managed && !quotas.length &&
       ["loading", "failed", "unavailable", "reconnect", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
     const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
@@ -450,13 +511,19 @@ export function createComposer(document, actions) {
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
     const speed = flags.tps && (tpsText || (realSession ? "— tok/s" : ""));
     const percent = flags.context ? context?.usedPercent : null;
-    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode]);
+    const stale = account?.refreshFailed && !refreshing;
+    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode, stale]);
     if (signature !== next) {
       signature = next; parts = [];
       if (flags.hud) {
         if (quotaLabel) parts.push(part("quota-status", "", quotaLabel));
         for (const item of quotas) {
           const key = windowKind(item), node = part(key, key === "week" ? "周" : "5h", pct(percentOf(item, flags)));
+          if (stale) {
+            const dot = element(document, "i", "ir-stale-dot");
+            dot.title = "过期配额";
+            node.append(dot);
+          }
           node.dataset.warning = warning(item.remainingPercent); parts.push(node);
         }
         if (cache) parts.push(part("cache", "缓存", cache));

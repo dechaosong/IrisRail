@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
+import { access, mkdir, readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ export async function withEdge(t, url, run, { extension } = {}) {
     "--disable-sync", ...extensions, "--disable-component-update", "--no-first-run", "--no-default-browser-check",
     "--disable-breakpad", "--use-mock-keychain", `--user-data-dir=${join(dir, "profile")}`, "about:blank"],
   { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
-  const pending = new Map();
+  const pending = new Map(), downloadNames = new Map(), completedDownloads = new Set();
   let sequence = 0, buffer = "", failure;
   function fail(error) {
     failure = error;
@@ -44,6 +44,10 @@ export async function withEdge(t, url, run, { extension } = {}) {
     buffer = messages.pop();
     for (const text of messages) {
       const message = JSON.parse(text), request = pending.get(message.id);
+      if (message.method === "Browser.downloadWillBegin") downloadNames.set(message.params.guid, message.params.suggestedFilename);
+      if (message.method === "Browser.downloadProgress" && message.params.state === "completed") {
+        completedDownloads.add(downloadNames.get(message.params.guid));
+      }
       if (!request) continue;
       pending.delete(message.id);
       if (message.error) request.reject(new Error(message.error.message));
@@ -99,10 +103,36 @@ export async function withEdge(t, url, run, { extension } = {}) {
     const navigation = await send("Page.navigate", { url });
     if (navigation.errorText) throw new Error(navigation.errorText);
     await waitFor("合成页面加载", url => location.href === url && document.readyState === "complete", url);
-    await run({ evaluate, waitFor, resize,
-      mouse: (type, x, y) => send("Input.dispatchMouseEvent", { type, x, y,
-        button: type === "mouseMoved" ? "none" : "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 }),
-      hover: (selector, host) => pointer(selector, host, false),
+    const downloads = join(dir, "downloads");
+    let leftDown = false;
+    await run({ evaluate, waitFor, resize, send,
+      async enableDownloads() {
+        await mkdir(downloads);
+        await call("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads, eventsEnabled: true });
+      },
+      async downloaded(name) {
+        const until = Date.now() + 5000;
+        do {
+          if (completedDownloads.has(name)) return readFile(join(downloads, name), "utf8");
+          await delay(20);
+        } while (Date.now() < until);
+        throw new Error(`Waiting for the download ${name}`);
+      },
+      async contextmenu(selector) {
+        const [x, y] = await evaluate(selector => {
+          const box = document.querySelector(selector).getBoundingClientRect();
+          return [box.left + box.width / 2, box.top + box.height / 2];
+        }, selector);
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await send("Input.dispatchMouseEvent", { type, x, y, button: "right", clickCount: 1 });
+        }
+      },
+      mouse(type, x, y) {
+        if (type !== "mouseMoved") leftDown = type === "mousePressed";
+        return send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" ? "none" : "left",
+          buttons: Number(leftDown), ...(type !== "mouseMoved" && { clickCount: 1 }) });
+      },
+      hover: (selector, host, offset) => pointer(selector, host, false, offset),
       click: (selector, host, offset) => pointer(selector, host, true, offset),
       async press(key, modifiers = 0) {
         const codes = { " ": 32, Enter: 13, Escape: 27, ArrowRight: 39, ArrowLeft: 37, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, Tab: 9 };

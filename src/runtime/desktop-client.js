@@ -13,8 +13,11 @@ export function desktopClient(page, changed) {
         credentials: "omit", cache: "no-store", redirect: "error", signal: lifetime,
         headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      if (!reply.ok) throw Object.assign(new Error(reply.status === 401 ?
-        "窗口授权已过期，正在等待守护续期" : "守护请求未完成，请检查本机连接或配额源"), { status: reply.status });
+      if (!reply.ok) {
+        const code = path === "host-privacy" && (await reply.json().catch(() => null))?.error;
+        throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
+          "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
+      }
       return reply.json();
     }
     try { return await send(usedKey); }
@@ -85,6 +88,7 @@ export function desktopClient(page, changed) {
     connection(environmentId) {
       if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
+        history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
     close() { stopped = true; key = null; probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }

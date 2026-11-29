@@ -48,7 +48,7 @@ export async function nativeRowAction(page, button, matches, stillCurrent) {
     for (const menu of doc.querySelectorAll(menuSelector)) {
       if (existing.has(menu)) continue;
       const item = [...menu.querySelectorAll('[role="menuitem"]:not([aria-disabled="true"], [data-disabled], :disabled)')]
-        .find(entry => matches(entry.textContent));
+        .find(entry => !entry.closest("[data-irisrail-menu]") && matches(entry.textContent));
       if (item) return item;
     }
   }, doc.body);
@@ -85,4 +85,70 @@ export async function archiveInPalette(page, binding, stillCurrent) {
   if (!item) return "menu";
   item.click();
   return "chosen";
+}
+
+export function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
+  const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
+  let pending, extension;
+  function clear() { extension?.group.remove(); extension = null; }
+  function cancel() {
+    pending?.observer.disconnect(); page.clearTimeout(pending?.timeout); pending = null;
+  }
+  function sync() {
+    if (!extension) return;
+    const { menu, group, row, buttons } = extension;
+    if (!menu.isConnected || !menu.matches(menuSelector) || !row.isConnected || !group.isConnected) { clear(); return; }
+    const choices = options(row).filter(([name]) => name !== "unread" || ![...menu.querySelectorAll('[role="menuitem"]')]
+      .some(item => !group.contains(item) && unreadLabel(item.textContent)));
+    for (const [name, button] of buttons) {
+      const option = choices.find(([id]) => id === name);
+      button.hidden = !option;
+      if (option) {
+        const label = translate(option[1]);
+        if (button.textContent !== label) button.textContent = label;
+      }
+    }
+    group.hidden = !choices.length;
+  }
+  document.addEventListener("contextmenu", event => {
+    if (!event.isTrusted) return;
+    cancel(); clear();
+    const row = event.target.closest?.("li[data-thread-item]");
+    if (!row || !realRow(sidebar(), row) || !options(row).length) return;
+    const existing = new Set(document.querySelectorAll(menuSelector));
+    function attach(mutations = []) {
+      const menu = [...document.querySelectorAll(menuSelector)].find(node => node.getBoundingClientRect().width &&
+        (!existing.has(node) || mutations.some(record => record.target === node && record.attributeName === "data-state")));
+      if (!menu || !row.isConnected) return;
+      cancel();
+      const choices = options(row);
+      if (!choices.length) return;
+      const group = document.createElement("div");
+      group.dataset.irisrailMenu = "";
+      group.setAttribute("role", "group");
+      const buttons = new Map();
+      for (const [name, label] of choices) {
+        const button = document.createElement("button");
+        button.type = "button"; button.setAttribute("role", "menuitem");
+        button.textContent = translate(label);
+        button.addEventListener("click", click => {
+          click.stopPropagation();
+          menu.dispatchEvent(new page.KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+          if (menu.isConnected && menu.matches(menuSelector)) document.body.dispatchEvent(new page.PointerEvent("pointerdown", { bubbles: true }));
+          clear();
+          void act(name, row);
+        });
+        group.append(button); buttons.set(name, button);
+      }
+      menu.append(group);
+      extension = { row, menu, group, buttons };
+      sync();
+    }
+    const observer = new page.MutationObserver(attach);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-state", "hidden", "role"] });
+    pending = { observer, timeout: page.setTimeout(cancel, 700) };
+    page.queueMicrotask(() => { if (pending?.observer === observer) attach(); });
+  }, { capture: true, signal });
+  signal.addEventListener("abort", () => { cancel(); clear(); }, { once: true });
+  return sync;
 }

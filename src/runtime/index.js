@@ -5,19 +5,23 @@ import { groupExecutionChildren, groupSubagents } from "../adapters/subagents.mj
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
-import { isRunning, actionClient, archiveThread } from "../adapters/native-actions.mjs";
-import { archiveInPalette, archiveLabel, nativeRowAction, unreadLabel } from "../adapters/native-menu.mjs";
+import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
+import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, unreadLabel } from "../adapters/native-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } from "../adapters/metrics.mjs";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } from "./rows.js";
-import { element, control, loadValue, shadowHost, boxOf } from "./controls.js";
+import { element, control, icon, loadValue, shadowHost, boxOf } from "./controls.js";
 import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
 import { createComposer } from "./composer.js";
 import { createSettings, settingsStore } from "./settings.js";
+import { localizeShadow, stopTranslations, t } from "./i18n.js";
 import { desktopClient } from "./desktop-client.js";
 
 import { version } from "../version.mjs";
+
+import { quotaCache, staleQuotas } from "../adapters/quota-cache.mjs";
+import { downloadMarkdown, historyMessages, visibleMessages } from "../adapters/markdown.mjs";
 
 const rowCss = "__IRISRAIL_ROWS_CSS__";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
@@ -47,8 +51,9 @@ export function install(page = window, desktop) {
   const desktopWindow = !!desktop || page.location.protocol === "t3code:";
   const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
   const busy = new Set(), textMeter = createTextTpsMeter(), childDetails = new Map();
-  const settings = settingsStore(storage);
+  const settings = settingsStore(storage), recentQuotas = quotaCache(storage);
   let flags = settings.get();
+  localizeShadow(document, flags.lang);
   let threads = new Map(), subagents = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
@@ -75,6 +80,11 @@ export function install(page = window, desktop) {
     page.clearTimeout(noticeTimer);
     noticeTimer = undefined;
     notice.hidden = true;
+    if (notice.hasAttribute("popover")) {
+      notice.hidePopover();
+      notice.removeAttribute("popover");
+      notices.shadow.append(notice);
+    }
     undoAction = null;
   }
   function clearNotice() { if (!undoAction) hideNotice(); }
@@ -90,7 +100,7 @@ export function install(page = window, desktop) {
   }
   for (const event of ["pointerenter", "focusin"]) notice.addEventListener(event, pauseNotice);
   for (const event of ["pointerleave", "focusout"]) notice.addEventListener(event, () => page.queueMicrotask(resumeNotice));
-  function notify(message, undo) {
+  function notify(message, undo, dialog) {
     page.clearTimeout(noticeTimer); noticeTimer = undefined;
     undoAction = undo ?? null;
     noticeRemaining = undoAction ? 8000 : 4000;
@@ -103,6 +113,15 @@ export function install(page = window, desktop) {
     notice.append(control(document, "×", "关闭提示", hideNotice));
     notice.dataset.pulse = String(++pulse % 2);
     notice.hidden = false;
+    if (dialog) {
+      if (notice.parentNode !== dialog) dialog.append(notice);
+      notice.popover = "manual";
+      if (!notice.matches(":popover-open")) notice.showPopover();
+    } else if (notice.hasAttribute("popover")) {
+      notice.hidePopover();
+      notice.removeAttribute("popover");
+      notices.shadow.append(notice);
+    }
     resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
@@ -144,7 +163,7 @@ export function install(page = window, desktop) {
       if (permission === "unavailable") notify("此窗口暂时无法发送系统通知");
     }, subscriptions.signal);
   }
-  const refreshing = new Set();
+  const refreshing = new Set(), refreshFailures = new Set();
   const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
   function quotaState(id, selected = selectedModel(current())) {
     if (!desktop) return;
@@ -161,12 +180,18 @@ export function install(page = window, desktop) {
   }
   async function refreshQuota(instanceId) {
     const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
-    if (!instanceId || !connection(environmentId) || refreshing.has(key)) return;
-    refreshing.add(key); render();
+    if (!instanceId || !desktop || refreshing.has(key)) return;
+    refreshing.add(key); refreshFailures.delete(key); render();
     try {
+      if (!connection(environmentId)) {
+        await desktop.wake?.();
+        if (!connection(environmentId)) {
+          refreshFailures.add(key); notifyDesktopUnavailable(); return;
+        }
+      }
       await desktop.request("refresh-quota", { environmentId, instanceId });
       refresh(true);
-    } catch (error) { notify(error.message); }
+    } catch (error) { refreshFailures.add(key); notify(error.message); }
     finally { refreshing.delete(key); render(); }
   }
   const center = createSettings(document, settings, {
@@ -180,16 +205,27 @@ export function install(page = window, desktop) {
         label: provider.displayName ?? provider.instanceId, refreshable: false,
         status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
     },
-    refreshQuota, enableNotifications, pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    refreshQuota, enableNotifications, notify,
+    hostConnected: () => desktop?.status().daemon === "ready",
+    hostPrivacy: body => desktop.request("host-privacy", body),
+    pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
-  const hud = createComposer(document, { refreshQuota, notify, onOpen: () => render(), settings: button => center.open(button) });
+  const hud = createComposer(document, { refreshQuota, notify,
+    onOpen: () => render(), settings: button => center.open(button) });
   const ordering = sidebarOrdering(), optimistic = new Map();
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
   const drawers = subagentDrawers(document, right.open, render);
   const tools = rowTools(document, act, drag.start, drawers.toggle);
+  const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
+    if (!flags.actions) return [];
+    const key = row.dataset.threadItem, thread = threads.get(key), ref = splitKey(key);
+    const canUnread = flags.rowUnread && !isRunning(thread) &&
+      (connection(ref?.environmentId) ? canMarkUnread(thread, row.dataset.irisrailState) : !desktopWindow);
+    return [...(canUnread ? [["unread", "标为未读"]] : []), ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
+  }, act, value => t(document, value), subscriptions.signal);
 
   function layout() {
     const prefs = preferences(), side = sidebar();
@@ -197,7 +233,7 @@ export function install(page = window, desktop) {
   }
   function sortableGroup(row) {
     const group = groups.get(row);
-    if (!row.isConnected || !group || group.rows.length < 2) return null;
+    if (!flags.actions || !flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
     if (group.name.startsWith("folder:")) return group;
     return !optimistic.has(group.name) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
   }
@@ -337,9 +373,11 @@ export function install(page = window, desktop) {
       "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
   }
   async function act(action, row) {
-    if (!row?.isConnected || row.closest("[inert]")) return;
+    if (!flags.actions || !row?.isConnected || row.closest("[inert]") ||
+      (action === "archive" && !flags.rowArchive) || (action === "unread" && !flags.rowUnread)) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
+    if (action === "export") { await exportThread(ref); return; }
     if (action === "up" || action === "down") {
       const index = groups.get(row)?.rows.indexOf(row);
       if (index !== undefined) await reorder(row, index + (action === "up" ? -1 : 1));
@@ -383,7 +421,7 @@ export function install(page = window, desktop) {
         }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
-          confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
+          confirm: title => page.confirm(t(document, `归档「${title}」？`)), href: () => page.location.href, current,
           dispatch: dispatchReliable, undo: undo => { clearNotice(); notify("已归档会话", undo); },
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
@@ -411,19 +449,74 @@ export function install(page = window, desktop) {
     if (watch.pending || !account || ["idle", "unavailable", "unauthenticated", "interactionRequired"].includes(account.status) || account.stale) refresh(true);
   }
   const followup = shadowHost(document, "followup");
-  const followupButton = control(document, "💬 侧栏追问", "侧栏追问", openFollowup);
+  const followupLabel = "在侧边聊天中提问";
+  const followupButton = control(document, followupLabel, followupLabel, openFollowup);
+  followupButton.prepend(icon(document, "chat"));
   followupButton.classList.add("ir-followup");
   followup.host.hidden = true;
   followup.shadow.append(followupButton); root.append(followup.host);
-  let quote;
+  let quote, quoteNative, followupBusy, requestedSide;
+  const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
+  const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
   function mainTimelines() {
     return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
   }
-  function hideFollowup() { quote = null; followup.host.hidden = true; }
+  async function exportThread(ref) {
+    if (!flags.exportMarkdown || !ref?.threadId || !ref.environmentId) return;
+    const title = threads.get(ref.environmentId + ":" + ref.threadId)?.title;
+    let history, unavailable;
+    try {
+      const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(15000)]);
+      const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+      if (link?.history) history = historyMessages(await link.history(ref.threadId, signal), ref.threadId);
+    } catch (error) { unavailable = error; }
+    if (disposed) return;
+    if (!history && sameRef(ref, current())) {
+      const messages = visibleMessages(mainTimelines());
+      if (messages.length) {
+        history = { title, messages };
+        notify("已导出当前可见消息");
+      }
+    }
+    if (history) downloadMarkdown(page, history.title ?? title, history.messages);
+    else notify(unavailable?.message ?? "无法读取此会话的消息");
+  }
+  function hideFollowup() {
+    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null; followup.host.hidden = true;
+  }
+  function positionQuote() {
+    if (!quote) return;
+    const rect = quote.range.getBoundingClientRect();
+    if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= page.innerHeight) { hideFollowup(); return; }
+    const native = [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
+      .find(node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true }));
+    if (native !== quoteNative) {
+      quoteResize.disconnect(); quoteMutation.disconnect();
+      if (native) {
+        quoteResize.observe(native);
+        quoteMutation.observe(native, { attributes: true, attributeFilter: ["style"] });
+      }
+      quoteNative = native;
+    }
+    const style = followupButton.style;
+    if (native) {
+      const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
+      Object.assign(style, { height: box.height + "px", borderRadius: css.borderRadius, zIndex: css.zIndex,
+        backdropFilter: css.backdropFilter, background: css.backgroundColor, borderColor: css.borderColor, color: css.color });
+      const width = followupButton.offsetWidth;
+      style.left = Math.max(4, box.right + width + 8 <= page.innerWidth ? box.right + 4 : box.left - width - 4) + "px";
+      style.top = box.top + "px";
+    } else {
+      style.cssText = "";
+      const { offsetHeight: height, offsetWidth: width } = followupButton;
+      style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
+      style.top = (rect.top >= height + 12 ? rect.top - height - 6 : Math.min(page.innerHeight - height - 6, rect.bottom + 6)) + "px";
+    }
+  }
   function quoteAllowed(ref) {
     const key = ref?.threadId && ref.environmentId + ":" + ref.threadId, thread = threads.get(key);
     return flags.subagents && thread && !childKeys.has(key) &&
-      !["subagent", "side_chat", "workflow_step"].includes(thread.relationshipToParent) && !!connection(ref.environmentId);
+      !["subagent", "side_chat", "workflow_step"].includes(thread.relationshipToParent) && (!!connection(ref.environmentId) || sameOrigin.verified(ref.environmentId));
   }
   function updateFollowup() {
     const ref = current(), selected = page.getSelection();
@@ -440,87 +533,127 @@ export function install(page = window, desktop) {
     if (length < 2 || length > 1600) { hideFollowup(); return; }
     const box = range.getBoundingClientRect();
     if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
-    quote = { text, ref };
+    quote = { text, ref, range: range.cloneRange() };
     followup.host.hidden = false;
-    const { offsetHeight: height, offsetWidth: width } = followupButton;
-    followupButton.style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (box.left + box.right - width) / 2)) + "px";
-    followupButton.style.top = (box.top >= height + 12 ? box.top - height - 6 : Math.min(page.innerHeight - height - 6, box.bottom + 6)) + "px";
+    positionQuote();
+  }
+  function sidePane(target) {
+    return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
+      node.dataset.sideChatPane === target && !node.closest("[inert]") && boxOf(node));
   }
   async function fillFollowup(ref, target, text) {
-    const deadline = Date.now() + 2500, expected = ref.environmentId + ":" + target;
+    const deadline = Date.now() + 2500;
     while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
-      const active = right.active(ref);
-      const pane = [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
-        !node.closest("[inert]") && boxOf(node) && (active === expected || node.dataset.sideChatPane === target));
-      const input = [...(pane?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
+      const pane = sidePane(target);
+      const composer = pane?.querySelector(`[data-workspace-area="composer"], ${slots.composer}`) ?? pane;
+      const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
         boxOf(node) && !node.closest("[inert]") && !node.disabled && !node.readOnly);
       if (input) {
         const textarea = input.tagName === "TEXTAREA";
-        if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
-            input.querySelector('[contenteditable="false"],img')) return;
+        const existing = (textarea ? input.value : input.textContent).replaceAll("\u200b", "");
+        const separator = existing.trim() || input.querySelector('[contenteditable="false"],img')
+          ? existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n" : "";
         input.focus();
         const content = text.split(/\r?\n/).map(line => "> " + line).join("\n") + "\n\n";
         if (textarea) {
-          Object.getOwnPropertyDescriptor(page.HTMLTextAreaElement.prototype, "value").set.call(input, content);
-          input.setSelectionRange(content.length, content.length);
+          const next = existing + separator + content;
+          Object.getOwnPropertyDescriptor(page.HTMLTextAreaElement.prototype, "value").set.call(input, next);
+          input.setSelectionRange(next.length, next.length);
           input.dispatchEvent(new page.InputEvent("input", { bubbles: true, inputType: "insertText", data: content }));
         } else {
           page.getSelection().selectAllChildren(input);
           page.getSelection().collapseToEnd();
-          if (!document.execCommand("insertText", false, content)) notify("无法将引用填入侧栏输入框");
+          if (!document.execCommand("insertText", false, separator + content)) notify("无法将引用填入侧栏输入框");
         }
         return;
       }
       await new Promise(resolve => page.setTimeout(resolve, 50));
     }
+    if (!disposed && flags.subagents && sameRef(ref, current())) notify("无法将引用填入侧栏输入框");
   }
   async function openFollowup() {
-    if (!quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
+    if (followupBusy || !quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
     const { ref, text } = quote;
     hideFollowup();
     page.getSelection().removeAllRanges();
-    const target = page.crypto.randomUUID();
+    followupBusy = true;
     try {
-      await dispatchReliable(ref, "thread.fork", { sideChat: true, targetThreadId: target,
-        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") });
+      const children = subagents.get(ref.environmentId + ":" + ref.threadId);
+      const existing = children?.find(child => child.thread.relationshipToParent === "side_chat" && sidePane(child.thread.id));
+      const resumed = existing?.thread.id ?? (requestedSide && sameRef(requestedSide.ref, ref) &&
+        sidePane(requestedSide.target) ? requestedSide.target : undefined);
+      if (resumed) { await fillFollowup(ref, resumed, text); return; }
+      const target = page.crypto.randomUUID();
+      const options = { sideChat: true, targetThreadId: target,
+        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") };
+      if (connection(ref.environmentId)) await dispatchReliable(ref, "thread.fork", options);
+      else {
+        const link = await sameOrigin(ref.environmentId, subscriptions.signal);
+        if (!link || !sameRef(ref, current())) return;
+        await link.fork(buildCommand("thread.fork", ref.threadId, options));
+      }
       clearNotice(); refresh(true);
       if (sameRef(ref, current()) && flags.subagents) {
+        requestedSide = { ref, target };
         right.open(ref.environmentId, ref.threadId, target, false);
         await fillFollowup(ref, target, text);
       }
     } catch (error) { notify(error.message); }
+    finally { followupBusy = false; }
   }
   followupButton.addEventListener("pointerdown", event => event.preventDefault());
 
+  const childQueue = [];
+  let childInFlight = 0;
+  function pumpChildren() {
+    while (childInFlight < 4 && childQueue.length) {
+      const { childKey, entry, ref, threadId, generation } = childQueue.shift();
+      if (disposed || childDetails.get(childKey) !== entry || !hud.isOpen() || !sameRef(current(), ref) ||
+          connectionGeneration(ref.environmentId) !== generation) {
+        if (childDetails.get(childKey) === entry) childDetails.delete(childKey);
+        continue;
+      }
+      childInFlight++;
+      const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(10000)]);
+      Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
+        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, { environmentId: ref.environmentId, threadId }, signal);
+      }).then(detail => {
+        if (detail) { entry.breakdown = detail.breakdown; entry.complete = true; }
+        else entry.retryAt = Date.now() + 1500;
+      }, () => { entry.retryAt = Date.now() + 1500; }).finally(() => {
+        childInFlight--; entry.pending = false;
+        pumpChildren();
+        if (!disposed && childDetails.get(childKey) === entry && hud.isOpen() && sameRef(current(), ref)) render();
+      });
+    }
+  }
   function syncChildDetails(ref) {
     const key = ref?.threadId && ref.environmentId + ":" + ref.threadId;
     if (!key || !hud.isOpen()) return null;
-    const children = executionChildren.get(key)?.slice(0, 20);
+    const children = executionChildren.get(key);
     if (!children?.length) return null;
     const generation = connectionGeneration(ref.environmentId), now = Date.now();
-    let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false;
+    let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false, syncing = false;
     for (const { key: childKey, thread } of children) {
-      const signature = JSON.stringify([generation, thread.id, thread.latestRunCompletedAt, thread.updatedAt]);
+      const running = isRunning(thread);
+      const signature = JSON.stringify([generation, thread.latestRunId, thread.latestRunCompletedAt, thread.updatedAt]);
       let entry = childDetails.get(childKey);
-      if (entry?.signature !== signature || entry.retryAt <= now) {
-        entry = { signature };
+      if (!entry?.pending && (entry?.signature !== signature || entry.retryAt <= now) &&
+          !(entry?.complete && !running && !entry.running && entry.runId === thread.latestRunId &&
+            entry.completedAt === thread.latestRunCompletedAt)) {
+        entry = { signature, pending: true, running, runId: thread.latestRunId, completedAt: thread.latestRunCompletedAt,
+          breakdown: entry?.breakdown };
         childDetails.set(childKey, entry);
-        const childRef = { environmentId: ref.environmentId, threadId: thread.id }, { signal } = subscriptions;
-        const target = entry;
-        Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
-          if (link?.environmentId === ref.environmentId) return readLiveDetail(link, childRef, signal);
-        }).then(detail => {
-          if (!detail) { target.retryAt = Date.now() + 1500; return; }
-          target.breakdown = detail.breakdown;
-          if (!disposed && childDetails.get(childKey) === target && hud.isOpen() && sameRef(current(), ref)) render();
-        }, () => { target.retryAt = Date.now() + 1500; });
+        childQueue.push({ childKey, entry, ref, threadId: thread.id, generation });
       }
+      syncing ||= entry.pending;
       const usage = entry.breakdown;
       if (!usage) continue;
       reported++; input += usage.input; cached += usage.cached;
       if (usage.total != null) { total += usage.total; knownTotal = true; }
     }
-    return { count: children.length, reported, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
+    pumpChildren();
+    return { count: children.length, reported, syncing, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
   }
   function isCurrentTurn(thread) {
     if (!officialTurn || !thread || !isRunning(thread)) return true;
@@ -570,18 +703,23 @@ export function install(page = window, desktop) {
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
+    groups = ordering.render(flags.actions && flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
       (list, name) => optimistic.get(name)?.list === list ? optimistic.get(name) : null);
     drag.validate();
-    const sameConnection = visible?.connectionGeneration === connectionGeneration(ref?.environmentId);
-    const hudFrame = desktop ? { ...visible, quotas: sameConnection ? visible?.quotas : {}, quotaState: quotaState(ref?.environmentId ?? accountEnvironment(), selected) } : visible;
+    const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
+    const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
+    const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
+    const hudFrame = desktop ? { ...visible, quotas: account && refreshFailures.has(refreshKey) ?
+      { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
+      quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
     hud.render(hudFrame,
       selected, isCurrentTurn(thread) && tps && (!tps.estimated || now - officialAt < 2000) ? tps : textTps, flags, !!desktop,
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
     center.sync();
+    syncMenu();
     const rows = realRows(side), activeChild = childKeys.has(key) ? key : right.active(ref);
     const childRunning = drawers.render(rows, flags.subagents ? subagents : new Map(), activeChild,
-      id => frames.get(id)?.config?.providers, now);
+      id => frames.get(id)?.config?.providers, now, flags.subagentExpand);
     tools.render(rows, threads, flags, row => {
       const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
       const group = groups.get(row), sortable = sortableGroup(row), index = group?.rows.indexOf(row);
@@ -620,6 +758,9 @@ export function install(page = window, desktop) {
     if (frame.connectionGeneration === previous?.connectionGeneration && !Object.hasOwn(frame, "quotas") &&
         Object.hasOwn(previous, "quotas")) frame = { ...frame, quotas: previous.quotas };
     frames.set(environmentId, frame);
+    if (frame.connectionGeneration && frame.viewStatus === "ready" && Object.hasOwn(frame, "quotas")) {
+      recentQuotas.save(environmentId, frame.quotas);
+    }
     collectThreads();
     notifications.accept(frame, { enabled: flags.notify, background: document.hidden || !document.hasFocus(), nativeMode: preferences().notificationMode });
     reconcileOrder(frame);
@@ -664,7 +805,7 @@ export function install(page = window, desktop) {
     if (removed) { collectThreads(); render(); }
     for (const id of environments) {
       if (!watches.has(id)) watches.set(id, {
-        tracker: createSnapshotTracker({ connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
+        tracker: createSnapshotTracker({ cachedQuotas: desktop && recentQuotas.read, connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
       });
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
@@ -694,21 +835,30 @@ export function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
-    if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host]") || (record.type === "childList" &&
+    if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&
       [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;
     pendingFrame = page.requestAnimationFrame(() => {
       pendingFrame = 0;
       if (disposed) return;
-      visibleSettings(document, observedPreferences); mount(); render();
+      visibleSettings(document, observedPreferences); mount(); render(); if (quote) positionQuote();
       if (page.location.href !== lastHref) refresh(true);
+      else if (!desktop && !flags.powerSave && lastRefresh + 15000 <= Date.now()) refresh(false);
     });
   }
   const observer = new page.MutationObserver(hostChanged);
+  const localeObserver = new page.MutationObserver(() => {
+    localizeShadow(document, flags.lang);
+    if (quote) page.queueMicrotask(positionQuote);
+  });
+  localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
+  const alt = event => setAlt(event.altKey);
+  function setAlt(active) { document.documentElement.toggleAttribute("data-irisrail-alt", active); }
+  on(page, "keydown", alt, true); on(page, "keyup", alt, true); on(page, "blur", () => setAlt(false));
   on(document, "scroll", hud.layout, true);
   on(document, "wheel", () => { wheelAt = Date.now(); }, true);
   on(document, "selectionchange", updateFollowup);
@@ -717,6 +867,8 @@ export function install(page = window, desktop) {
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
+    localizeShadow(document, flags.lang);
+    if (quote) page.queueMicrotask(positionQuote);
     right.enable(flags.subagents, render);
     center.sync();
     render();
@@ -736,16 +888,15 @@ export function install(page = window, desktop) {
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
-  const poll = page.setInterval(() => { if (!flags.powerSave || flags.notify) refresh(false); }, 15000);
   function dispose() {
     if (activeRoot === root) activeRoot = null;
-    disposed = true; clock(false); hideNotice(); observer.disconnect(); subscriptions.abort();
-    page.cancelAnimationFrame(pendingFrame); page.clearInterval(poll);
+    disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
+    page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
     desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
+    hideFollowup(); setAlt(false); drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:state", () => { render(); refresh(true); });
