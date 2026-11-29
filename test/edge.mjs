@@ -16,12 +16,13 @@ export async function servePage(t, handler) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-export async function withEdge(t, url, run) {
+export async function withEdge(t, url, run, { extension } = {}) {
   const dir = await temporary(t);
   const edge = process.env.IRISRAIL_TEST_EDGE ?? "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
   await access(edge, constants.X_OK).catch(() => { throw new Error("需要 Microsoft Edge 可执行文件，可用 IRISRAIL_TEST_EDGE 指定路径"); });
+  const extensions = extension ? [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] : ["--disable-extensions"];
   const child = spawn(edge, ["--headless=new", "--remote-debugging-pipe", "--disable-gpu", "--disable-background-networking",
-    "--disable-sync", "--disable-extensions", "--disable-component-update", "--no-first-run", "--no-default-browser-check",
+    "--disable-sync", ...extensions, "--disable-component-update", "--no-first-run", "--no-default-browser-check",
     "--disable-breakpad", "--use-mock-keychain", `--user-data-dir=${join(dir, "profile")}`, "about:blank"],
   { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   const pending = new Map();
@@ -98,12 +99,16 @@ export async function withEdge(t, url, run) {
     const navigation = await send("Page.navigate", { url });
     if (navigation.errorText) throw new Error(navigation.errorText);
     await waitFor("合成页面加载", url => location.href === url && document.readyState === "complete", url);
-    await run({ evaluate, waitFor, resize, hover: (selector, host) => pointer(selector, host, false),
+    await run({ evaluate, waitFor, resize,
+      mouse: (type, x, y) => send("Input.dispatchMouseEvent", { type, x, y,
+        button: type === "mouseMoved" ? "none" : "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 }),
+      hover: (selector, host) => pointer(selector, host, false),
       click: (selector, host, offset) => pointer(selector, host, true, offset),
-      async press(key) {
-        const codes = { " ": 32, Enter: 13, Escape: 27, ArrowRight: 39, ArrowLeft: 37, Home: 36, End: 35, Tab: 9 };
-        for (const type of ["rawKeyDown", "keyUp"]) await send("Input.dispatchKeyEvent", {
-          type, key, code: key === " " ? "Space" : key, windowsVirtualKeyCode: codes[key]
+      async press(key, modifiers = 0) {
+        const codes = { " ": 32, Enter: 13, Escape: 27, ArrowRight: 39, ArrowLeft: 37, ArrowUp: 38, ArrowDown: 40, Home: 36, End: 35, Tab: 9 };
+        for (const type of [key === "Enter" ? "keyDown" : "rawKeyDown", "keyUp"]) await send("Input.dispatchKeyEvent", {
+          type, key, modifiers, code: key === " " ? "Space" : key, windowsVirtualKeyCode: codes[key],
+          ...(key === "Enter" && type === "keyDown" && { text: "\r" })
         });
       } });
   } finally {

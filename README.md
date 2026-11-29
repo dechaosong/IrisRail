@@ -1,74 +1,135 @@
 # IrisRail
 
-IrisRail 0.3.0 在 T3 Code 输入框旁显示当前账号的订阅额度、上下文占用和输出速度，在侧栏提供快捷归档、耗时和收藏。桌面、Edge MV3 和 Userscript 共用同一个界面运行时，跟随 T3 的字体和深浅色主题。适配基线为 T3 Code Beta 0.1.13，协议版本为 2。
+**简体中文** | [English](README_EN.md)
 
-## 安装与启用
+![Version 0.7.0](https://img.shields.io/badge/version-0.7.0-315fce)
+[![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![Node 22.13+](https://img.shields.io/badge/Node-%3E%3D22.13-43853d)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Web-606775)
+![T3 baseline Beta 0.1.13](https://img.shields.io/badge/T3%20baseline-Beta%200.1.13-6243ad)
 
-需要 Node.js 22.13 或更高版本。项目没有 npm 依赖，仓库已包含分发产物。在 macOS 上运行：
+> **T3 Code 非官方社区增强插件 · Unofficial community enhancement for T3 Code.**
+> 适配基线为 T3 Code Beta 0.1.13，使用编排协议 2。
+
+IrisRail 在模型选择器旁显示会话和账号用量，并把常用操作放到 T3 侧栏。桌面端、Edge MV3 和 Userscript 共用一个界面运行时，跟随 T3 的浅色与深色主题。
+
+## 功能与平台
+
+| 功能 | macOS 桌面守护 | Edge MV3 | Userscript |
+| --- | --- | --- | --- |
+| 会话状态、耗时、快捷操作与抽屉 | ✓ | ✓ | ✓ |
+| 上下文、缓存命中率与流式 TPS | ✓ | ✓ | ✓ |
+| 在 T3 原生右栏打开关联会话 | ✓ | ✓ | 宿主导航可用时支持 |
+| T3 同源配额 | ✓ | ✓ | ✓ |
+| 本机 Codex、Antigravity 额度探测与磁盘缓存 | ✓ | | |
+| 主会话划词创建侧栏追问 | 已配对时支持 | | |
+| 后台通知 | ✓ | 需浏览器授权 | 需浏览器授权 |
+
+Edge MV3 和 Userscript 支持可运行相应浏览器或脚本管理器的平台。桌面守护目前支持 macOS。
+
+### 输入框底部仪表栏
+
+仪表栏显示额度、缓存命中率、输出速度和上下文占用。新草稿从 **◔ 0%** 开始。空间收紧时，依次收起输出速度、缓存和次要额度窗口，给 T3 按钮留出空间。
+
+- **双池额度与上次读数。** Codex 跟随当前 ChatGPT 订阅实例。Antigravity 根据模型选择 Gemini 或 Claude/GPT 池，明细可查看双池。底栏默认显示主额度窗口，优先周额度，也可同时显示 5h 和周额度。桌面磁盘缓存让首个配额响应直接带上次读数，等待上游查询的时间为 0 ms，后台随后静默更新。
+- **流式 TPS 和近期吞吐。** 有官方流式计数时用 token 增量估算，否则从可见会话正文估算，读数带 **≈**。回合结束后按官方输出 token 和耗时计算均值。明细折线显示最多 12 个已完成的主回合及可用的当前流式点。悬停可查对应轮次的吞吐和输出 token。
+- **上下文与缓存。** 明细展示 token 数、上下文构成、压缩阈值和累计输入缓存命中率。运行中的主会话以至少 1.5 秒的间隔轻量刷新详情。达到压缩阈值时，可用 **填入 /compact** 将命令填入空白输入框，再自行发送。
+- **关联子任务用量。** 打开明细后按需查询前 20 个关联执行子线程，并汇总已有读数的总 token 与按输入 token 加权的缓存命中率。
+
+### 侧栏与追问
+
+- 悬停或聚焦置顶卡片、文件夹行、平铺行，右侧毛玻璃浮层提供拖动、归档和标为未读。标题与项目名保留原有宽度，T3 原生操作仍可点击。支持手动排序的分区可在拖动手柄上按 **Alt+↑/↓**。
+- 点 **▸ N** 展开正式委派任务和侧栏追问。普通点击在 T3 原生右栏打开，**⌘/Ctrl+点击**或中键可在主区全宽打开。已配对桌面环境中，选中主会话正文的 2–1600 个字符，点 **💬 侧栏追问**即可新建分支，并将引用填入空白右栏输入框。
+- 会话色条标记运行、审批、输入或计划确认、失败及已完成未读。后台提醒可通知需要处理或刚刚完成的会话，并避开 T3 已覆盖的提醒。
+- 归档遵循 T3 的确认设置。配对环境归档后，顶部提示保留八秒撤销时间，悬停或聚焦时暂停计时。
+
+## 安装、启用与卸载
+
+克隆项目即可取得分发产物。CLI 与本地开发需要 **Node.js 22.13+**。
 
 ```sh
+git clone https://github.com/dechaosong/IrisRail.git
+cd IrisRail
 node bin/irisrail.mjs enable
 node bin/irisrail.mjs status
 ```
 
-`enable` 安装并启动当前用户的登录项。守护优先恢复有效授权，需要新授权时调用官方 `t3 pair`。多个桌面窗口和 CLI 同时请求配对会共用一次授权交换。登录项使用当前 Node 与 CLI 的绝对路径，移动项目后请重新执行 `enable`。T3 服务启动后，可在设置的「本机连接」中点击「一键连接本机 T3 环境」。守护在线时，`status` 显示主窗口数量、连接的环境和配额源状态。守护离线时，该命令显示 T3 进程是否运行。
+macOS 上，`enable` 安装当前用户的 LaunchAgent 并启动守护。需要新授权时会使用官方 `t3 pair`，也可在「本机连接」里发起。T3 未开启本机调试时会提示重新打开，确认前请保存工作。移动项目或 Node 可执行文件后，重新运行 `enable` 更新安装路径。
 
-从 Dock 正常启动的 T3 若尚未开启本机调试，会出现「一键启用 / 暂不」提示。选择启用时请先保存工作，IrisRail 等待 T3 正常退出后重新打开。选择「暂不」会记住这次进程的 PID 和启动时间。已经开启调试的主窗口可原位加载，`⌘R` 后由桌面客户端在新文档建立时自动注册。
+- 安装 **Edge 扩展**时打开 `edge://extensions`，启用开发人员模式，加载解压缩目录 `dist/edge-mv3/`。自托管站点可在扩展选项里授权。
+- 安装 **Userscript** 时，在脚本管理器中导入 `dist/irisrail.user.js`。使用自托管地址时可调整 `@match`。
+- **卸载**时，macOS 运行 `node bin/irisrail.mjs disable`，在 T3 的 **Settings → Access** 撤销 IrisRail 配对。浏览器端在扩展或脚本管理器中移除后刷新 T3。
 
-```sh
-node bin/irisrail.mjs disable
-```
+### CLI 命令
 
-`disable` 停止并移除 IrisRail 登录项。如需撤销已签发的授权，请在 T3 的 Settings → Access 中移除 IrisRail。升级自 0.1.0 时，按原顺序使用 `irisrail.starred.v1`，沿用 `irisrail.rail.open.v1` 和 `irisrail.settings.v1`。此前手动选用独立主题的用户，可在 T3 外观页选回喜欢的主题。
+在仓库里使用 `node bin/irisrail.mjs`，也可使用已安装的 `irisrail` 命令。
 
-| 其他 CLI 命令 | 用途 |
+| 命令 | 用途 |
 | --- | --- |
-| `irisrail daemon [--port PORT]` | 在前台运行守护，默认监听 `127.0.0.1:47331`。 |
-| `irisrail daemon render-plist [--output FILE]` | 打印 macOS 登录项配置，或写入指定的新文件。 |
-| `irisrail launch` | 在 T3 已退出时，以本机调试端口启动它。 |
-| `irisrail attach` | 为已开启调试的桌面主窗口加载当前文档的界面。跨刷新注册和窗口授权由 `daemon` 提供。 |
-| `irisrail quota-server [--port PORT] [--config FILE] [--management-key KEY]` | 独立运行 HTTP 配额服务，默认端口为 `47331`。 |
-| `irisrail --help`、`irisrail -h`、`irisrail --version` | 查看命令或版本。 |
+| `irisrail enable` | 安装并启动当前用户的 macOS 登录项，配对本机 T3。 |
+| `irisrail disable` | 停止并移除登录项。 |
+| `irisrail status` | 查看守护、窗口、连接和配额源状态。 |
+| `irisrail daemon [--port PORT]` | 前台运行守护，端口默认为 47331。 |
+| `irisrail daemon render-plist [--output FILE]` | 打印 macOS 登录项配置或写入指定的新文件。 |
+| `irisrail launch` | 在 T3 已退出时，用本机回环调试端口打开 T3。 |
+| `irisrail attach` | 为已验证的调试主窗口加载当前文档的界面。 |
+| `irisrail quota-server [--port PORT] [--config FILE] [--management-key KEY]` | 独立提供 HTTP 配额，端口默认为 47331。 |
+| `irisrail --version` | 显示版本。 |
+| `irisrail --help`、`irisrail -h` | 显示帮助。 |
 
-## 界面
+## 设置
 
-- 仪表位于模型选择器与语音、停止或发送按钮之间。宽窗可显示 `5h 63% · 周 43% · 缓存 84.4% · 58 tok/s · ◔ 35%`。宽度收紧时依次收起输出速度、缓存和 5h 窗口，最后保留上下文环或主配额窗口，给宿主按钮留出空间。
-- 点击仪表查看额度重置时间、点数及当前对话的 token 构成。上下文用 `488k / 1,049k tokens` 等紧凑格式表示，悬停可见精确值。占用达到 65% 时，「填入 /compact」可把命令放入空白输入框，完成后由用户发送。输出速度按主回合输出 token 数除以耗时计算，运行中的增量估算带 `≈`。
-- 明细右上角可刷新当前账号或打开设置。Settings → Appearance 底部提供同一套配置。完整增强默认开启 TPS，静默省电按需刷新。升级时沿用原有收藏和显示偏好，移除旧预算，TPS 按当前预设初始化。
-- 收藏位于侧栏会话滚动区上方，支持折叠、跳转、拖拽和按钮调序。宿主已有运行时长时，侧栏只显示一份。只显示「运行中」时补充秒级计时。会话完成后显示本轮总耗时。「隐藏本机设备名」只折叠本机卡片上的设备图标和名称。
-- 在配对的桌面环境中，点击卡片或文件夹会话的归档图标会直接派发一次归档，遵循 T3 的归档确认开关。成功后可撤销。归档当前会话后优先转到原项目草稿，其次使用同项目相邻会话或新建入口。操作期间已切换页面时保留用户的位置。运行中的会话不可归档。
+从用量明细的齿轮或 **T3 Settings → Appearance** 打开设置。先选择「完整增强」「专注极简」或「静默省电」，再按需调整。偏好保存在 `irisrail.settings.v1`。
 
-## 套餐配额
+| 分类 | 设置 |
+| --- | --- |
+| 输入框底部 | 仪表栏、套餐配额、上下文、TPS、缓存命中率。 |
+| 会话侧栏 | 状态色条、快捷操作、手动排序、关联子任务与追问、后台提醒、本机设备名。 |
+| 静息会话时间 | 上次运行总耗时、默认相对时间、隐藏。完整增强默认显示耗时，其余两种预设默认显示相对时间。T3 继续显示运行中计时和未读徽章，抽屉保留各条目的耗时。 |
+| 套餐配额 | 剩余或已用百分比、单窗口或双窗口、按账号刷新、自定义 HTTP 源。 |
+| 本机连接 | 守护、主窗口、T3 配对和配额源状态。 |
 
-配额跟随输入框中当前选择的账号和模型，适用于新草稿以及切换模型后尚未发消息的会话。底部可双显 5h 和周额度，或仅显示主窗口。默认显示剩余百分比，可切为已用百分比。剩余 20% 及以下显示琥珀色，5% 及以下显示红色。
+## 自定义 HTTP 配额源
 
-- **Codex** 使用已登录 ChatGPT 实例的官方窗口。宿主缺少窗口或点数时，守护通过该实例的 `codex app-server` 读取账号与限额。能核对的账号身份必须一致，冲突时提供官方用量入口。自定义模型供应商、端点和 API Key 实例显示为代理账号。
-- **Antigravity** 通过 T3 托管的 CLI 和当前实例专属的 `--gemini_dir` 查询 `/usage`。Gemini 与 Orchestrator 使用 Gemini 池，模型名以 `claude` 或 `gpt` 开头时切换到 Claude / GPT 池。明细同时列出同账号另一池的余量。
-- **刷新** 按环境和实例合并并发查询。有效读数缓存 90 秒，失败退避 20 秒。后台刷新期间显示带时间标记的上次成功读数，完成后通知已打开的桌面窗口。「套餐配额」页也可查看各账号状态或立即刷新。
-
-其他已绑定实例的窗口可由 T3 的用量提供方或自定义 HTTP 源提供。会话缓存命中率取累计缓存读取除以累计总输入。
-
-## HTTP 配额源与授权
-
-在「套餐配额」中展开「自定义 HTTP 配额源（高级）」并保存完整的 HTTP(S) 地址。留空并保存可停用。守护验证上游的 HTTP Quota Source v1 响应，可在 T3 的 Settings → Providers → Usage providers 添加 `http://127.0.0.1:47331/quota.json`。以下响应为单个账号提供周额度。
+在已配对桌面的「套餐配额 → 自定义 HTTP 配额源（高级）」输入完整 HTTP(S) 地址，留空保存可停用。IrisRail 校验 **Quota Source v1** JSON 响应。也可在 T3 的 **Settings → Providers → Usage providers** 添加守护提供的 `http://127.0.0.1:47331/quota.json`。
 
 ```json
-{"version":1,"accounts":[{"id":"work","label":"工作账户","providerInstanceId":"work-codex","windows":[
-  {"id":"week","label":"Weekly","kind":"weekly","usedPercent":41,"resetsAt":"2026-12-01T00:00:00Z"}
-]}]}
+{
+  "version": 1,
+  "accounts": [{
+    "id": "work",
+    "label": "工作账户",
+    "providerInstanceId": "work-codex",
+    "windows": [{
+      "id": "week",
+      "label": "Weekly",
+      "kind": "weekly",
+      "usedPercent": 41,
+      "resetsAt": "2026-12-01T00:00:00Z"
+    }]
+  }]
+}
 ```
 
-独立服务仍支持 `irisrail quota-server --config ./quota.json --port 47332`，配置也可指定 `stateFile` 或本机采集模块 `provider`。`IRISRAIL_MANAGEMENT_KEY` 可保护兼容 GET 端点 `/quota.json` 和 `/healthz`。配额 JSON 须小于 1 MiB。
+`kind` 可取 `session`、`weekly`、`monthly`、`other`，百分比范围为 0–100。可选的 `resetsAt` 是 UTC ISO-8601 时间。提供实例级额度时，`providerInstanceId` 应与 T3 实例匹配。响应大小上限为 1 MiB。
 
-官方 `t3 pair` 请求 `orchestration:read`、`orchestration:operate` 和 `diagnostics:read`。守护核对本机回环环境、协议、授权范围和过期时间，并持有 Keychain 中的授权。每次创建文档均重新验证顶层主框架，在专属隔离世界下发短期窗口凭据。管理端同时验证 Host、桌面 Origin 和窗口请求头，写入只接收 JSON。CLI 通过用户私有 Unix socket 工作。外部 HTTP 源地址保存在用户专属的 IrisRail 应用支持目录中，界面仅回显源站。
+独立服务接受配额 JSON 文件，也可用配置指定一个 `stateFile` 或导出 `collect` 的本机 `provider` 模块。可设置 `IRISRAIL_MANAGEMENT_KEY`，通过 bearer token 保护兼容的 GET 端点 `/quota.json` 和 `/healthz`。
 
-## Web 与构建
+## 性能、隐私与安全
 
-Edge 在 `edge://extensions` 中加载 `dist/edge-mv3/`，自托管站点可从扩展选项单独授权。Userscript 使用 `dist/irisrail.user.js`。Web 窗口从同源 T3 读取会话快照和宿主提供的配额。实例 CLI 探针和一键配对由已授权的本机桌面守护提供。
+- 零第三方 npm 依赖、零 IrisRail 遥测。用修订号长轮询和可见性控制降低后台开销，稳定常驻空闲以 0% CPU 为目标。静默省电模式进一步延后后台刷新。
+- 桌面控制服务和调试通信走 `127.0.0.1` 回环。T3、本机供应商 CLI 或主动配置的 HTTP 配额源可能访问外部服务。Web 运行时读取 T3 同源数据。
+- 桌面配对授权保存在 macOS 钥匙串。CLI 通过用户私有 Unix socket 控制守护。桌面 HTTP 接口校验 Origin 和已验证主文档的短期窗口凭据。轮换时新旧凭据最多重叠 15 秒，关窗或导航离开会吊销凭据。
+- 应用支持目录里的 `quota-cache.json` 权限为 `0600`，保留七天内的额度窗口、套餐、点数与检查时间。按散列查找实例，配对授权留在钥匙串。
+
+## 本地开发与测试
 
 ```sh
+npm run build
 npm run check
-npm pack
+git diff --check
 ```
 
-构建生成 `dist/ui-runtime.js`、`dist/edge-mv3/` 和 `dist/irisrail.user.js`。测试使用合成 T3 页面和服务、内存授权存储、临时 Unix socket 和独立的 Edge 配置目录。浏览器测试通过管道向单独启动的 Edge 发送鼠标和键盘输入。扩展的站点授权操作使用模拟的 MV3 API。`npm run check` 需要真实的 Microsoft Edge 可执行文件，默认使用 macOS 的安装路径，可用 `IRISRAIL_TEST_EDGE` 指定路径。
+构建写入 `dist/ui-runtime.js`、`dist/edge-mv3/` 和 `dist/irisrail.user.js`。测试使用合成 T3 服务及页面、临时状态目录和独立配置的无头 Microsoft Edge。如果自动检测找不到 Edge，可用环境变量 `IRISRAIL_TEST_EDGE` 指定可执行文件。
+
+IrisRail 使用 [MIT 许可证](LICENSE)。

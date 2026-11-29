@@ -9,6 +9,15 @@ export function archiveLabel(value) {
   return Object.values(labels).includes(value.trim());
 }
 
+const unreadLabels = new Set([
+  "Mark unread", "标为未读", "Als ungelesen markieren", "Marcar como no leído", "Marquer comme non lu",
+  "未読にする", "읽지 않음으로 표시", "Marcar como não lida", "Отметить непрочитанным", "Markera som oläst"
+]);
+
+export function unreadLabel(value) {
+  return unreadLabels.has(value.trim());
+}
+
 export function paletteBinding(rules) {
   const bindings = (rules ?? []).filter(({ shortcut }) => shortcut?.key?.toLowerCase() === "k" &&
     !shortcut.shiftKey && !shortcut.altKey && (shortcut.modKey || shortcut.ctrlKey || shortcut.metaKey));
@@ -22,8 +31,30 @@ function awaitControl(page, find, container) {
     const observer = new page.MutationObserver(() => { const node = find(); if (node) finish(node); });
     const timer = page.setTimeout(() => finish(null), 650);
     function finish(node) { observer.disconnect(); page.clearTimeout(timer); resolve(node); }
-    observer.observe(container, { childList: true, subtree: true, characterData: true });
+    observer.observe(container, { childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ["role", "data-context-menu", "aria-disabled", "data-disabled", "hidden"] });
   });
+}
+
+export async function nativeRowAction(page, button, matches, stillCurrent) {
+  if (!button || !stillCurrent()) return false;
+  const doc = page.document, menuSelector = '[data-context-menu="true"][role="menu"]';
+  const existing = new Set(doc.querySelectorAll(menuSelector));
+  const rect = button.getBoundingClientRect();
+  button.dispatchEvent(new page.MouseEvent("contextmenu", {
+    bubbles: true, cancelable: true, button: 2, clientX: rect.left + 10, clientY: rect.top + 8
+  }));
+  const item = await awaitControl(page, () => {
+    for (const menu of doc.querySelectorAll(menuSelector)) {
+      if (existing.has(menu)) continue;
+      const item = [...menu.querySelectorAll('[role="menuitem"]:not([aria-disabled="true"], [data-disabled], :disabled)')]
+        .find(entry => matches(entry.textContent));
+      if (item) return item;
+    }
+  }, doc.body);
+  if (!item?.isConnected || !stillCurrent()) return false;
+  item.click();
+  return true;
 }
 
 export async function archiveInPalette(page, binding, stillCurrent) {

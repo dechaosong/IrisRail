@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { homedir } from "node:os";
@@ -5,7 +6,7 @@ import { join } from "node:path";
 import { access } from "node:fs/promises";
 import { buildCommand } from "../adapters/native-actions.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
-import { httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
+import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
 
 const execute = promisify(execFile);
@@ -66,19 +67,34 @@ export function parseLocalPair(text) {
 }
 
 export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket,
-  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir } = {}) {
-  let record, reader, rpc, config, quotas, pairing, timer, reconnect, routingReady = false, generation = 0, state = "disconnected";
-  const views = new Map();
+  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile } = {}) {
+  let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
+  let configLive, liveShell, shellLive, fallback, shellRevision = 0;
+  let restoring, restorePending = true;
+  const retries = new Set(), details = new Map();
   function reset(nextState) {
     generation++;
-    clearTimeout(timer); clearTimeout(reconnect);
+    clearTimeout(timer);
+    for (const retry of retries) clearTimeout(retry);
+    retries.clear();
     rpc?.close();
     quotas?.close();
     record = reader = rpc = config = quotas = null;
-    routingReady = false;
-    views.clear();
+    connectionGeneration = null;
+    configLive = shellLive = false;
+    liveShell = fallback = null;
+    details.clear();
     state = nextState;
     changed();
+  }
+  const rejected = error => error?.code === "ENVIRONMENT_MISMATCH" || [401, 403].includes(error?.status);
+  async function authorized(operation) {
+    const epoch = generation;
+    try { return await operation; }
+    catch (error) {
+      if (generation === epoch && rejected(error)) reset("reconnect");
+      throw error;
+    }
   }
   function transport(value) {
     return createRpc({ origin: value.origin, headers: { Authorization: `Bearer ${value.token}` }, fetcher, Socket });
@@ -90,23 +106,35 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     const headers = { Authorization: `Bearer ${value.token}` };
     reader = httpReader(value.origin, fetcher, { headers, credentials: "omit" });
     rpc = upstream;
-    quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir });
-    const stream = () => {
-      if (generation !== epoch) return;
-      rpc.request("subscribeServerConfig", { usageLimitSources: true }, event => {
+    connectionGeneration = randomUUID();
+    quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile });
+    let validation;
+    function follow(tag, payload, receive, lost) {
+      let streamId = 0;
+      async function stream(reconnecting = false) {
         if (generation !== epoch) return;
-        if (quotas.update(event)) routingReady = false;
-        const next = applyConfig(config, event);
-        if (next !== config || state !== "connected") { config = next; state = "connected"; changed(); }
-      }).then(() => retry(), retry);
-    };
-    function retry(error) {
-      if (generation !== epoch) return;
-      if ([401, 403].includes(error?.status)) { reset("reconnect"); return; }
-      state = "connecting";
-      changed();
-      reconnect = setTimeout(stream, 2500);
-      reconnect.unref?.();
+        const id = ++streamId;
+        try {
+          if (reconnecting) {
+            validation ??= descriptor(value.origin, value.environmentId).finally(() => { validation = null; });
+            await validation;
+          }
+          if (generation !== epoch) return;
+          await upstream.request(tag, payload, event => {
+            if (generation === epoch && streamId === id) receive(event);
+          });
+        } catch (error) {
+          if (generation !== epoch) return;
+          if (rejected(error)) { reset("reconnect"); return; }
+        }
+        if (generation !== epoch) return;
+        streamId++;
+        lost();
+        const retry = setTimeout(() => { retries.delete(retry); void stream(true); }, 2500);
+        retries.add(retry);
+        retry.unref?.();
+      }
+      void stream();
     }
     function expire() {
       if (generation !== epoch) return;
@@ -115,21 +143,84 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       timer = setTimeout(expire, Math.min(remaining, 2147483647));
       timer.unref?.();
     }
-    expire(); stream();
+    expire();
+    follow("subscribeServerConfig", { usageLimitSources: true }, event => {
+      if (quotas.update(event)) void quotas.readRouting();
+      const next = applyConfig(config, event), wasLive = configLive;
+      if (event.type === "snapshot") configLive = true;
+      if (next !== config || wasLive !== configLive) {
+        config = next;
+        state = "connected";
+        changed();
+      }
+    }, () => {
+      if (configLive) { configLive = false; changed(); }
+    });
+    let shellNotice = false, afterSequence;
+    function shellChanged() {
+      fallback = null;
+      if (shellNotice) return;
+      shellNotice = true;
+      queueMicrotask(() => {
+        shellNotice = false;
+        if (generation === epoch) { shellRevision++; changed(); }
+      });
+    }
+    function loseShell() {
+      const wasLive = shellLive;
+      shellLive = false;
+      liveShell = null;
+      afterSequence = undefined;
+      if (wasLive) shellChanged();
+    }
+    follow("orchestration.subscribeShell", { requestCompletionMarker: true }, event => {
+      if (event.kind === "snapshot-required") { loseShell(); return; }
+      if (event.kind === "synchronized") {
+        if (liveShell && !shellLive) { shellLive = true; shellChanged(); }
+        return;
+      }
+      const next = applyShellEvent(liveShell, event, afterSequence);
+      if (next === liveShell) return;
+      liveShell = next;
+      if (event.kind === "snapshot" && event.resolvedRepositoryIdentityRoots === undefined) afterSequence = next.sequence;
+      if (Number.isSafeInteger(event.sequence)) afterSequence = event.sequence;
+      if (shellLive) shellChanged();
+    }, loseShell);
   }
   async function descriptor(origin, expected) {
     const result = await httpReader(origin, fetcher, { credentials: "omit" }).descriptor(AbortSignal.timeout(5000));
-    if (result.orchestrationProtocolVersion !== 2 || !result.environmentId || (expected && expected !== result.environmentId)) {
-      throw new Error("本机环境身份或协议不匹配");
+    if (result?.orchestrationProtocolVersion !== 2 || typeof result.environmentId !== "string" || !result.environmentId || (expected && expected !== result.environmentId)) {
+      throw Object.assign(new Error("本机环境身份或协议不匹配"), { code: "ENVIRONMENT_MISMATCH" });
     }
     return result.environmentId;
   }
-  async function restore() {
-    const saved = await store.get();
-    if (!saved) return;
-    if (!(saved.expiresAt > now())) { reset("reconnect"); return; }
-    await descriptor(saved.origin, saved.environmentId);
-    start(saved);
+  function restore() {
+    if (restoring) return restoring;
+    if (!restorePending || record || pairing) return Promise.resolve();
+    const epoch = generation;
+    restoring = (async () => {
+      const saved = await store.get();
+      if (generation !== epoch) return;
+      if (!saved) { restorePending = false; return; }
+      const origin = URL.parse(saved.origin);
+      if (!Number.isFinite(saved.expiresAt) || saved.expiresAt <= now() || !saved.environmentId || !saved.token ||
+          origin?.origin !== saved.origin || !["http:", "https:"].includes(origin?.protocol) || !loopbackHosts.includes(origin.hostname)) {
+        restorePending = false;
+        reset("reconnect");
+        return;
+      }
+      await descriptor(saved.origin, saved.environmentId);
+      if (generation !== epoch) return;
+      restorePending = false;
+      if (saved.expiresAt <= now()) reset("reconnect");
+      else start(saved);
+    })().catch(error => {
+      if (generation === epoch && rejected(error)) {
+        restorePending = false;
+        reset("reconnect");
+      }
+    }).finally(() => { restoring = null; });
+    return restoring;
   }
   async function issue(expected) {
     const { origin, code } = parseLocalPair(await runPair());
@@ -150,27 +241,47 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     const upstream = transport(value);
     try { await upstream.ready(); await store.set(value); }
     catch (error) { upstream.close(); throw error; }
+    restorePending = false;
     start(value, upstream);
     return environmentId;
   }
   function ensure(id) {
     if (!record || record.expiresAt <= now() || !id || id !== record.environmentId) throw new Error("请连接此会话所属的本机环境");
   }
-  async function snapshot(ref) {
-    const cached = views.get(ref.threadId);
-    if (cached && now() - cached.at < 4500) return cached.promise;
-    const signal = AbortSignal.timeout(5000);
-    const promise = Promise.all([reader.shell(new URLSearchParams(), signal).then(shellData),
-      ref.threadId ? reader.detail(ref.threadId, signal).then(value => threadData(value, ref.threadId)) : null])
-      .then(([shell, detail]) => ({ shell, detail }));
-    views.clear();
-    views.set(ref.threadId, { at: now(), promise });
+  function readShell() {
+    if (shellLive) return liveShell;
+    if (fallback && now() - fallback.at < 4500) return fallback.promise;
+    const promise = authorized(reader.shell(new URLSearchParams(), AbortSignal.timeout(5000))).then(snapshot => {
+      const shell = shellData(snapshot);
+      if (!shell) throw new Error("不兼容的 shell 快照");
+      return shell;
+    }).catch(error => {
+      if (fallback?.promise === promise) fallback = null;
+      throw error;
+    });
+    fallback = { at: now(), promise };
     return promise;
   }
+  function readDetail(id) {
+    if (!id) return null;
+    if (!details.has(id)) {
+      const pending = authorized(reader.detail(id, AbortSignal.timeout(8000))).then(value => threadData(value, id)).finally(() => {
+        if (details.get(id) === pending) details.delete(id);
+      });
+      details.set(id, pending);
+    }
+    return details.get(id);
+  }
   return {
-    restore, close: () => reset("disconnected"),
-    status: () => ({ connection: state, environmentId: record?.environmentId ?? null }),
+    restore, close() {
+      const saved = quotas?.flushCache();
+      restorePending = false; reset("disconnected");
+      return saved;
+    },
+    status: () => ({ connection: state, environmentId: record?.environmentId ?? null,
+      ...(connectionGeneration && { connectionGeneration, shellRevision }) }),
     async pair(expected) {
+      if (restoring) await restoring;
       if (record && record.expiresAt > now()) { ensure(expected ?? record.environmentId); return record.environmentId; }
       if (!pairing) pairing = issue(expected).finally(() => { pairing = null; });
       const id = await pairing;
@@ -179,18 +290,31 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     },
     async view(ref, custom = []) {
       ensure(ref.environmentId);
-      const epoch = generation;
-      const reading = quotas.view(), conversation = snapshot(ref);
-      const [{ shell, detail }, result] = await Promise.all([conversation, routingReady ? reading : Promise.race([reading, conversation.then(() => null)])]);
-      if (generation !== epoch) throw new Error("环境连接已更换");
-      if (result) routingReady = true;
-      else void reading.then(() => { if (generation === epoch && !routingReady) { routingReady = true; changed(); } });
-      const accounts = result ?? {};
-      const eligible = id => accounts[id] && !["proxy", "unverified", "unauthenticated", "externalUsage"].includes(accounts[id].status);
+      const epoch = connectionGeneration;
+      if (ref.detailOnly === true) {
+        const detail = await readDetail(ref.threadId);
+        if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+        return { detail };
+      }
+      if (ref.shellOnly !== true) void quotas.readRouting();
+      let initialShell, shellError = false;
+      try { initialShell = await readShell(); }
+      catch (error) {
+        if (ref.shellOnly === true || rejected(error)) throw error;
+        shellError = true;
+      }
+      if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+      const shell = shellLive ? liveShell : initialShell;
+      if (ref.shellOnly === true) return { shell };
+      const activeInstance = ref.instanceId ?? shell?.threads?.find(item => item.id === ref.threadId)?.providerInstanceId;
+      await quotas.cacheReady();
+      if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+      const accounts = quotas.snapshot(activeInstance, !configLive);
+      const eligible = id => accounts[id] && !["proxy", "unverified", "unauthenticated", "interactionRequired", "externalUsage"].includes(accounts[id].status);
       const sources = list => list.map(source => ({ ...source, quotaAccounts: source.quotaAccounts.filter(account => eligible(account.providerInstanceId)) }));
       const publicConfig = config && { ...config, providers: config.providers.map(({ usageLimits, ...provider }) => provider),
         usageLimitSources: sources(config.usageLimitSources) };
-      return { shell, detail, config: publicConfig, custom: sources(custom), quotas: accounts };
+      return { shell, ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
     },
     async refreshQuota({ environmentId, instanceId }) {
       ensure(environmentId);
@@ -198,9 +322,20 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     },
     async command({ environmentId, command }) {
       ensure(environmentId);
-      const value = buildCommand(command.type, command.threadId, command.orderKey, command.commandId);
-      await rpc.request("orchestration.dispatchCommand", value);
-      views.clear();
+      const fork = command.type === "thread.fork";
+      const threadId = fork ? command.sourceThreadId : command.threadId;
+      const value = buildCommand(command.type, threadId, fork ? command : command.orderKey, command.commandId);
+      await authorized(rpc.request("orchestration.dispatchCommand", value));
+      if (command.type === "thread.mark-unread" && liveShell) {
+        liveShell = { ...liveShell, threads: liveShell.threads.map(thread => {
+          if (thread.id !== command.threadId) return thread;
+          const completed = Date.parse(thread.latestRunCompletedAt ?? "");
+          return { ...thread, lastVisitedAt: Number.isFinite(completed) ? new Date(completed - 1).toISOString() :
+            typeof thread.latestRunCompletedAt === "number" ? thread.latestRunCompletedAt - 1 : null };
+        }) };
+      }
+      fallback = null;
+      details.delete(threadId);
       return { ok: true };
     }
   };

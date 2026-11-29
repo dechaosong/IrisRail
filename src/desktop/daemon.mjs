@@ -1,8 +1,9 @@
+import { version } from "../version.mjs";
 import net from "node:net";
 import { chmod, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { discovery, followWindow, watchTargets } from "./cdp.mjs";
-import { stateDir, processIdentity, promptDock, relaunch } from "./macos.mjs";
+import { stateDir, dockIdentity, promptDock, relaunch } from "./macos.mjs";
 import { createSession } from "./session.mjs";
 import { controlApi, revisions, windowCredentials } from "./control.mjs";
 import { quotaSource } from "./source.mjs";
@@ -56,24 +57,31 @@ async function openIpc(dir, handle) {
   return ipc;
 }
 
-export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = processIdentity,
+export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity,
   prompt = promptDock, reopen = relaunch, follow = followWindow, observeTargets = watchTargets, sessionOptions, fetchSource, pollMs = 2500, managementKey } = {}) {
   const revision = revisions(), keys = windowCredentials(), windows = new Map();
-  const session = createSession({ ...sessionOptions, changed: revision.change });
+  const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, prompting, lastPrompt, desktop = "waiting";
-  const status = () => ({ service: "irisrail", version: "0.3.0", daemon: "ready", desktop, windows: windows.size,
+  const status = () => ({ service: "irisrail", version, daemon: "ready", desktop, windows: windows.size,
     ...session.status(), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => sources.read(),
     controller: (...args) => controller(...args) });
   const endpoint = `http://127.0.0.1:${http.address().port}`;
+  async function clearWindows() {
+    keys.clear();
+    browser?.close(); browser = null; browserAddress = null;
+    const active = [...windows.values()];
+    windows.clear();
+    if (active.length) revision.change();
+    await Promise.allSettled(active.map(window => window.close()));
+  }
   async function close() {
     if (stopped) return;
     stopped = true; clearInterval(interval);
     revision.change();
     await scanning?.catch(() => {});
-    browser?.close();
-    await Promise.allSettled([...windows.values()].map(window => window.close()));
-    session.close();
+    await session.close();
+    await clearWindows();
     http.closeAllConnections();
     await Promise.all([http, ipc].filter(Boolean).map(server => new Promise(resolve => server.close(resolve))));
   }
@@ -88,7 +96,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     lastPrompt = await readFile(promptFile, "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return null; });
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
       .map(name => readFile(new URL("../../dist/" + name, import.meta.url), "utf8")));
-    const restored = session.restore().catch(() => {});
+    const restored = session.restore();
     ipc = await openIpc(dir, async operation => {
       if (operation === "status") return status();
       if (operation === "pair") { await restored; await session.pair(); return status(); }
@@ -100,13 +108,15 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       try { found = await discover(); }
       catch (error) {
         if (error.code !== "ENOENT") { setDesktop("unavailable"); return; }
+        await clearWindows();
         const process = await identity();
         setDesktop(process ? "dock" : "waiting");
         if (process && process !== lastPrompt && !prompting && !stopped) {
           lastPrompt = process;
           await writeFile(promptFile, process, { mode: 0o600 });
-          prompting = Promise.resolve().then(prompt).then(yes => { if (yes && !stopped) return reopen(process); })
-            .catch(() => setDesktop("prompt-failed")).finally(() => { prompting = null; });
+          prompting = Promise.resolve().then(() => prompt()).then(async yes => {
+            if (yes && !stopped) { await reopen(process); if (!stopped) void tick(); }
+          }).catch(() => setDesktop("prompt-failed")).finally(() => { prompting = null; });
         }
         return;
       }
@@ -121,19 +131,22 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const key = `${found.port}/${target.id}`;
         if (windows.has(key) || stopped) continue;
         try {
-          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint,
+          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status,
             closed: () => { if (windows.delete(key)) revision.change(); } });
           windows.set(key, window); revision.change();
         } catch { keys.revoke(target.id); }
       }
       setDesktop(windows.size ? "connected" : "waiting-window");
     }
-    function tick() {
-      if (!scanning && !stopped) scanning = scan().catch(() => setDesktop("unavailable")).finally(() => { scanning = null; });
+    function tick(restore = true) {
+      if (!scanning && !stopped) {
+        if (restore) void session.restore();
+        scanning = scan().catch(() => setDesktop("unavailable")).finally(() => { scanning = null; });
+      }
       return scanning;
     }
     await restored;
-    await tick();
+    await tick(false);
     interval = setInterval(tick, pollMs);
     return { close, status, tick, port: http.address().port };
   } catch (error) { await close(); throw error; }

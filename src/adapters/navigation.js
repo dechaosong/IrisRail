@@ -1,5 +1,6 @@
 import { slots, splitKey, realRows } from "./selectors.js";
 import { composerRoute } from "./selection.mjs";
+import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "./right-panel.mjs";
 
 export function routeRef(href) {
   const route = composerRoute(href);
@@ -13,7 +14,8 @@ export function sameRef(left, right) {
 export async function navigateThread(key, page = window) {
   const ref = splitKey(key);
   if (!ref) throw new Error("无效的会话标识");
-  const row = realRows(page.document.querySelector(slots.sidebar)).find(item => item.dataset.threadItem === key);
+  const row = realRows(page.document.querySelector(slots.sidebar)).find(item =>
+    item.dataset.threadItem === key && item.checkVisibility?.({ visibilityProperty: true }) !== false);
   const button = row?.querySelector(slots.button);
   if (button) return button.click();
   if (page.__TSR_ROUTER__?.navigate) {
@@ -21,6 +23,106 @@ export async function navigateThread(key, page = window) {
   }
   const request = new page.CustomEvent("irisrail:navigate:v1", { detail: JSON.stringify(ref), cancelable: true });
   if (page.document.dispatchEvent(request)) throw new Error("T3 路由尚未就绪，请展开会话所在分区");
+}
+
+export function navigateChecked(key, page, lifetime) {
+  const ref = splitKey(key);
+  if (sameRef(ref, routeRef(page.location.href))) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController(), { signal } = controller;
+    const finish = error => {
+      controller.abort();
+      page.clearTimeout(timer);
+      if (error) reject(error); else resolve();
+    };
+    const arrived = () => { if (sameRef(ref, routeRef(page.location.href))) finish(); };
+    const failed = () => finish(new Error("T3 未切换到目标会话，请展开会话所在分区后重试"));
+    const timer = page.setTimeout(failed, 900);
+    lifetime?.addEventListener("abort", () => finish(lifetime.reason), { signal });
+    for (const name of ["popstate", "hashchange"]) page.addEventListener(name, arrived, { signal });
+    page.navigation?.addEventListener("currententrychange", arrived, { signal });
+    page.document.addEventListener("irisrail:navigate-failed:v1", event => {
+      if (event.detail === JSON.stringify(ref)) failed();
+    }, { signal });
+    if (lifetime?.aborted) finish(lifetime.reason);
+    else void navigateThread(key, page).then(arrived, finish);
+  });
+}
+
+export function navigateRightThread(ref, parent, page, signal) {
+  const key = `${ref.environmentId}:${ref.threadId}`;
+  if (!parent) return navigateThread(key, page);
+  if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate({ to: "/$environmentId/$threadId", params: ref });
+  return navigateChecked(key, page, signal);
+}
+
+let rightRequestId = 0;
+
+export function subagentNavigation(page, notify) {
+  const document = page.document, access = rightPanelAccess(page);
+  let listeners, stopDirect, bridged, latest;
+  const requests = rightThreadRequests({
+    discover: access.discover, current: () => routeRef(page.location.href),
+    navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
+  });
+  function bridge(enabled) {
+    return !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.observe, {
+      detail: enabled ? "start" : "stop", cancelable: true
+    }));
+  }
+  const isolated = !!page[Symbol.for("irisrail.isolated.v2")] || !!globalThis.chrome?.runtime?.id;
+  function connect() {
+    if (!page.__TSR_ROUTER__?.navigate) {
+      stopDirect?.(); stopDirect = null;
+      bridged = bridge(true);
+    }
+    if (!bridged && !isolated && !stopDirect) stopDirect = access.observe();
+  }
+  function complete(requestId, status) {
+    if (!listeners || requestId !== latest) return;
+    if (status === "failed") notify("T3 未能打开子任务");
+  }
+  return {
+    enable(enabled, render) {
+      if (!!enabled === !!listeners) return;
+      if (!enabled) {
+        listeners.abort(); listeners = null;
+        requests.cancel();
+        stopDirect?.(); stopDirect = null;
+        if (bridged) bridge(false);
+        bridged = false;
+        return;
+      }
+      listeners = new AbortController();
+      const { signal } = listeners;
+      document.addEventListener(rightThreadEvents.change, render, { signal });
+      document.addEventListener(rightThreadEvents.ready, connect, { signal });
+      document.addEventListener(rightThreadEvents.result, event => {
+        try { const { requestId, status } = JSON.parse(event.detail); complete(requestId, status); } catch {}
+      }, { signal });
+      connect();
+    },
+    active(ref) {
+      if (!ref?.threadId) return null;
+      try {
+        const raw = document.documentElement.dataset.irisrailRightThread;
+        if (!raw) return null;
+        const entry = JSON.parse(raw);
+        if (entry.environmentId === ref.environmentId && entry.parentThreadId === ref.threadId &&
+            typeof entry.childThreadId === "string") return `${entry.environmentId}:${entry.childThreadId}`;
+      } catch {}
+      return null;
+    },
+    open(environmentId, parentThreadId, childThreadId, fullWidth) {
+      if (!listeners) return;
+      latest = ++rightRequestId;
+      const request = { requestId: latest, environmentId, parentThreadId, childThreadId, fullWidth };
+      if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
+        detail: JSON.stringify(request), cancelable: true
+      }))) return;
+      void requests.open(request).then(status => complete(request.requestId, status));
+    }
+  };
 }
 
 export function projectDraftButton(ref, projectId, page, project) {

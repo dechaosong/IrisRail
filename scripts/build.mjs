@@ -17,6 +17,7 @@ async function bundle(path) {
   const id = relative(root, path);
   if (modules.has(id)) return id;
   let body = await readFile(path, "utf8");
+  if (id === "src/version.mjs") body = `export const version = ${JSON.stringify(version)};`;
   const dependencies = [...body.matchAll(imports)];
   for (const match of dependencies) {
     const dependency = await bundle(resolve(dirname(path), match[2]));

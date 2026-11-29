@@ -45,29 +45,73 @@ export function manualSection(thread, layout) {
   return "active";
 }
 
+export function reorderItems(items, from, to) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from === to ||
+      from < 0 || to < 0 || from >= items.length || to >= items.length) return items;
+  const ordered = items.slice();
+  ordered.splice(to, 0, ...ordered.splice(from, 1));
+  return ordered;
+}
+
+function orderAnchors(ordered, keys, excluded) {
+  const tails = [], previous = [];
+  for (const [index, id] of ordered.entries()) {
+    const key = keys.get(id);
+    if (index === excluded || !validOrderKey(key)) continue;
+    let start = 0, end = tails.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (keys.get(ordered[tails[middle]]) < key) start = middle + 1;
+      else end = middle;
+    }
+    previous[index] = tails[start - 1];
+    tails[start] = index;
+  }
+  const anchors = [];
+  for (let index = tails.at(-1); index !== undefined; index = previous[index]) anchors.push(index);
+  return anchors.reverse();
+}
+
+export function planReorder(ids, from, to, keys) {
+  const ordered = reorderItems(ids, from, to);
+  if (ordered === ids) return [];
+  const visible = new Set(ids);
+  const reserved = new Set([...keys].filter(([id, key]) => !visible.has(id) && key).map(([, key]) => key));
+
+  // Preserve as many existing keys as possible. Prefer moving only the requested row when both plans preserve the same number.
+  const stationary = orderAnchors(ordered, keys, to), all = orderAnchors(ordered, keys);
+  const anchors = all.length > stationary.length ? all : stationary;
+  anchors.push(ordered.length);
+  const changes = [];
+  let start = 0, lower;
+  for (const anchor of anchors) {
+    const upper = keys.get(ordered[anchor]);
+    for (; start < anchor; start++) {
+      let key = orderKeyBetween(lower, upper);
+      while (reserved.has(key)) key = orderKeyBetween(key, upper);
+      const id = ordered[start];
+      if (keys.get(id) !== key) changes.push({ id, orderKey: key });
+      lower = key;
+    }
+    start = anchor + 1;
+    lower = upper;
+  }
+  return changes;
+}
+
 export function planMove(ids, moved, direction, keys) {
   const from = ids.indexOf(moved);
-  const to = from + direction;
-  if (Math.abs(direction) !== 1 || from < 0 || to < 0 || to >= ids.length) return [];
-  const ordered = ids.slice();
-  [ordered[from], ordered[to]] = [ordered[to], ordered[from]];
-  const visible = new Set(ordered);
-  const reserved = new Set([...keys].filter(([id, key]) => !visible.has(id) && key).map(([, key]) => key));
-  const before = ordered[to - 1], after = ordered[to + 1];
-  if ((!before || keys.get(before)) && (!after || keys.get(after))) {
-    let key = orderKeyBetween(keys.get(before), keys.get(after));
-    while (key && reserved.has(key)) key = orderKeyBetween(key, keys.get(after));
-    if (key) return [{ id: moved, orderKey: key }];
-  }
-  const count = ordered.length + reserved.size;
-  let width = 2;
-  while (26 ** width <= (count + 1) * 2) width++;
-  const step = 26 ** width / (count + 1);
-  const spread = [];
-  for (let index = 1; spread.length < ordered.length; index++) {
-    const value = Math.round(index * step);
-    const key = digits(value + Number(value % 26 === 0), width);
-    if (!reserved.has(key)) spread.push(key);
-  }
-  return ordered.flatMap((id, index) => keys.get(id) === spread[index] ? [] : [{ id, orderKey: spread[index] }]);
+  return Math.abs(direction) === 1 ? planReorder(ids, from, from + direction, keys) : [];
+}
+
+export function folderVisualOrder(visible, saved) {
+  const visibleSet = new Set(visible), savedSet = new Set(saved);
+  return visible.filter(id => !savedSet.has(id)).concat(saved.filter(id => visibleSet.has(id)));
+}
+
+export function saveFolderOrder(visible, saved, ordered) {
+  const visibleSet = new Set(visible), savedSet = new Set(saved);
+  const slots = visible.filter(id => !savedSet.has(id)).concat(saved);
+  let index = 0;
+  return slots.map(id => visibleSet.has(id) ? ordered[index++] : id);
 }

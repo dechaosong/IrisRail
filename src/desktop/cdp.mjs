@@ -1,3 +1,4 @@
+import { version } from "../version.mjs";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -8,12 +9,21 @@ export const appPath = "/Applications/T3 Code (Beta).app";
 export const defaultPortFile = join(homedir(), "Library/Application Support/t3code-v2/DevToolsActivePort");
 
 export async function discovery({ portFile = defaultPortFile, fetcher = fetch } = {}) {
-  const { port, browser } = portRecord(await readFile(portFile, "utf8"));
+  const inactive = () => Object.assign(new Error("当前无活跃调试端口"), { code: "ENOENT" });
+  const record = await readFile(portFile, "utf8").catch(error => {
+    if (error.code === "ENOENT") throw inactive();
+    throw new Error("无法读取调试端口文件");
+  });
+  const { port, browser } = portRecord(record);
   const origin = `http://127.0.0.1:${port}`;
   const read = async path => {
-    const result = await fetcher(origin + path, { redirect: "error", signal: AbortSignal.timeout(1800) });
-    if (!result.ok) throw new Error("调试端点未就绪");
-    return result.json();
+    try {
+      const result = await fetcher(origin + path, { redirect: "error", signal: AbortSignal.timeout(1800) });
+      if (result.ok) return await result.json();
+    } catch (error) {
+      if (error?.code === "ECONNREFUSED" || error?.cause?.code === "ECONNREFUSED") throw inactive();
+    }
+    throw new Error("调试端点不可用");
   };
   const version = await read("/json/version");
   if (!localSocket(version.webSocketDebuggerUrl, port, browser)) throw new Error("DevToolsActivePort 与运行实例不匹配");
@@ -74,7 +84,7 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
     const expression = `(() => {
       if (!(${guard}) || !(${host})) return "detected";
       ${runtime ?? ""}
-      return document.querySelector('body > #irisrail-root[data-version="0.3.0"]') ? "hud-ready" : "window-found";
+      return document.querySelector('body > #irisrail-root[data-version="${version}"]') ? "hud-ready" : "window-found";
     })()`;
     const result = await client.call("Runtime.evaluate", { expression, returnByValue: true });
     if (result.exceptionDetails) throw new Error("IrisRail 运行时初始化失败");
@@ -85,10 +95,10 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
 const world = "IrisRail.v3";
 const pageGuard = `window === window.top && !window.opener && !window.matchMedia?.("(display-mode: picture-in-picture)").matches && (${appUrl})(location.href)`;
 
-export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, Socket = WebSocket, closed = () => {} }) {
+export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, status, Socket = WebSocket, closed = () => {} }) {
   const id = target.id;
   if (!mainTarget(target) || !localSocket(target.webSocketDebuggerUrl, port, `/devtools/page/${id}`)) throw new Error("窗口不符合主窗口策略");
-  let client, stopped = false, context = null, preloaded = false, epoch = 0, rotation, scheduled;
+  let client, stopped = false, context = null, preloaded = false, epoch = 0, rotation, retry, scheduled;
   const scripts = [];
   const guarded = code => `(() => { if (!(${pageGuard})) return; ${code}\n})()`;
   const bundleKey = `irisrail.bundle.${createHash("sha256").update(runtime).digest("hex").slice(0, 12)}`;
@@ -115,23 +125,26 @@ if (!globalThis[bundle]) {
     if (method === "Page.domContentEventFired" ||
         (method === "Runtime.executionContextCreated" && params.context?.auxData?.isDefault)) schedule();
   }
-  async function verify() {
+  async function verify(readFrame = false) {
     const { targetInfo } = await client.call("Target.getTargetInfo");
     if (!mainTarget(targetInfo) || targetInfo.targetId !== id) return false;
     const result = await client.call("Runtime.evaluate", { expression: `!!(${pageGuard} && window.desktopBridge)`, returnByValue: true });
-    return result.result?.value === true;
+    if (result.exceptionDetails || typeof result.result?.value !== "boolean") throw new Error("无法验证桌面主窗口");
+    if (!result.result.value || !readFrame) return result.result.value;
+    const { frameTree: { frame } } = await client.call("Page.getFrameTree");
+    return !frame.parentId && appUrl(frame.url) ? frame : false;
   }
   let authorizing;
   async function authorize() {
     if (authorizing) return authorizing;
     const version = epoch;
     const run = async () => {
-      if (!await verify()) { keys.revoke(id); return; }
-      const { frameTree } = await client.call("Page.getFrameTree");
-      if (frameTree.frame.parentId || !appUrl(frameTree.frame.url)) return;
+      const frame = await verify(true);
+      if (version !== epoch || stopped) return;
+      if (frame === false) { keys.revoke(id); return; }
       let initialized = context !== null, needsBootstrap = !initialized || preloaded;
       if (!initialized) {
-        const { executionContextId } = await client.call("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: world });
+        const { executionContextId } = await client.call("Page.createIsolatedWorld", { frameId: frame.id, worldName: world });
         if (version !== epoch || stopped) return;
         context = executionContextId;
       } else if (preloaded) {
@@ -141,17 +154,18 @@ if (!globalThis[bundle]) {
       if (needsBootstrap) await evaluate(bootstrap);
       if (version !== epoch || stopped) return;
       const credential = keys.issue(id);
-      try {
-        const delivered = await evaluate(guarded(`return globalThis[Symbol.for("irisrail.desktop.v2")]?.(${JSON.stringify(endpoint)},${JSON.stringify(credential)}) === true;`));
-        if (delivered.result?.value !== true) { context = null; keys.revoke(id); }
-      } catch (error) { context = null; keys.revoke(id); throw error; }
+      const delivered = await evaluate(guarded(`return globalThis[Symbol.for("irisrail.desktop.v2")]?.(${JSON.stringify(endpoint)},${JSON.stringify(credential)},${JSON.stringify(status?.())}) === true;`));
+      if (delivered.result?.value !== true && version === epoch) {
+        context = null;
+        throw new Error("窗口授权未送达");
+      }
     };
     authorizing = run().finally(() => { authorizing = null; if (version !== epoch) schedule(); });
     return authorizing;
   }
   function end() {
     if (stopped) return;
-    stopped = true; invalidate(); clearInterval(rotation); clearTimeout(scheduled); closed();
+    stopped = true; invalidate(); clearInterval(rotation); clearTimeout(retry); clearTimeout(scheduled); closed();
   }
   client = await openPage(`ws://127.0.0.1:${port}/devtools/page/${id}`, Socket, event, end);
   try {
@@ -164,7 +178,14 @@ if (!globalThis[bundle]) {
     if (navigationBridge) await client.call("Runtime.evaluate", { expression: guarded(navigationBridge) });
     await client.call("Runtime.enable");
     await authorize();
-    rotation = setInterval(() => { void authorize().catch(() => keys.revoke(id)); }, 40000);
+    rotation = setInterval(() => {
+      void authorize().catch(() => {
+        if (!stopped && !retry) {
+          retry = setTimeout(() => { retry = null; if (!stopped) void authorize().catch(() => {}); }, 1500);
+          retry.unref?.();
+        }
+      });
+    }, 40000);
     rotation.unref?.();
     return { async close() {
       end();

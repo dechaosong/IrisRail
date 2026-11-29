@@ -1,24 +1,42 @@
 import { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } from "./controls.js";
+import { version } from "../version.mjs";
 
 const storageKey = "irisrail.settings.v1";
-const basic = Object.fromEntries(Object.keys(featureLabels).map(key => [key, true]));
+const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), notify: false };
+const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
-  "完整增强": { ...basic, powerSave: false },
-  "专注极简": { ...basic, actions: false, order: false, duration: false, cache: false, tps: false, powerSave: false },
-  "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), rail: true, powerSave: true }
+  "完整增强": { ...basic, idleTime: "duration", powerSave: false },
+  "专注极简": { ...basic, actions: false, order: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
+  "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), idleTime: "relative", powerSave: true }
 };
 export function settingsStore(storage) {
   const read = () => {
-    const saved = loadValue(storage, storageKey, {}), preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "both" };
+    const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
+    const preset = presets[saved.preset] ?? presets["完整增强"];
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary" };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
-    if (["fiveBudget", "weekBudget", "tpm"].some(key => Object.hasOwn(saved, key))) storage.setItem(storageKey, JSON.stringify(result));
-    return result;
+    if (stored && !Object.hasOwn(saved, "idleTime")) {
+      result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
+    }
+    if (["fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) storage.setItem(storageKey, JSON.stringify(result));
+    return withIdleFlags(result);
   };
   let value = read();
   const listeners = new Set();
   function publish(next) { value = next; for (const callback of listeners) callback(value); }
-  function set(patch) { const next = { ...read(), ...patch }; storage.setItem(storageKey, JSON.stringify(next)); publish(next); }
+  function set(patch) {
+    const { duration, hideNativeTimestamp, ...fields } = patch;
+    const next = { ...read(), ...fields };
+    if (!Object.hasOwn(fields, "idleTime")) {
+      if (duration === true) next.idleTime = "duration";
+      else if (hideNativeTimestamp === true) next.idleTime = "hidden";
+      else if ((duration === false && next.idleTime === "duration") ||
+          (hideNativeTimestamp === false && next.idleTime === "hidden")) next.idleTime = "relative";
+    }
+    const { duration: derivedDuration, hideNativeTimestamp: derivedHidden, ...saved } = withIdleFlags(next);
+    storage.setItem(storageKey, JSON.stringify(saved));
+    publish({ ...saved, duration: derivedDuration, hideNativeTimestamp: derivedHidden });
+  }
   return { get: () => value, set, reload: () => publish(read()), listen: callback => listeners.add(callback),
     preset(name) { set({ ...presets[name], preset: name }); },
     label() {
@@ -28,7 +46,7 @@ export function settingsStore(storage) {
   };
 }
 
-function choiceGroup(document, label, options, choose, role = "radiogroup") {
+export function choiceGroup(document, label, options, choose, role = "radiogroup") {
   const group = element(document, "div", role === "tablist" ? "ir-tabs" : "ir-pills");
   group.setAttribute("role", role); group.setAttribute("aria-label", label);
   const buttons = options.map(([value, text], index) => {
@@ -55,21 +73,27 @@ const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接"]
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
-  status: "用每行左侧的颜色区分运行、等待和完成。", duration: "补充运行计时，完成后显示本轮总耗时。",
-  actions: "指向或聚焦会话时显示操作按钮。", order: "在支持手动排序的分区内移动会话。",
-  rail: "在侧栏滚动区上方集中查看收藏的会话。", hideLocalMachine: "收起本机卡片的设备图标与名称，远端设备名照常显示。"
+  subagents: "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。",
+  status: "用每行左侧的颜色区分运行、等待和完成。",
+  actions: "指向或聚焦会话时显示归档与标为未读按钮。", order: "在支持手动排序的分区内移动会话。",
+  notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
+  hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
-  proxy: "代理账号", unverified: "等待账号设置", unauthenticated: "未登录", loading: "正在读取", externalUsage: "请查看官方用量" };
+  proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
+  idle: "等待读取", loading: "正在读取", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
+
+export const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
+export function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
 
 function settingsCard(document, store, actions, prefix) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = control(document, "", "展开或折叠 IrisRail 设置", () => { body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden)); });
   head.className = "ir-settings-head";
   const summary = element(document, "span", "ir-preset-name");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", "v0.3.0"), summary, icon(document, "chevron"));
+  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`), summary, icon(document, "chevron"));
   head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
@@ -98,11 +122,20 @@ function settingsCard(document, store, actions, prefix) {
     line.append(copy, widget); panels[index].append(line);
   }
   for (const [key, label] of Object.entries(featureLabels)) {
-    const toggle = control(document, "", label, () => use(key, !store.get()[key]));
+    const toggle = control(document, "", label, () => {
+      const value = !store.get()[key];
+      use(key, value);
+      if (key === "notify" && value) actions.enableNotifications();
+    });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
     toggle.append(element(document, "span")); row(["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1, label, hints[key], toggle);
     syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
   }
+  const idleTime = choiceGroup(document, "静息会话时间", [
+    ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
+  ], value => use("idleTime", value));
+  row(1, "静息会话时间", "运行中计时与未读徽章始终由 T3 显示；子任务抽屉内始终显示各子任务耗时。", idleTime.group);
+  syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
   const windows = choiceGroup(document, "底部配额窗口", [["both", "5h + 周双显"], ["primary", "仅主窗口"]], value => use("quotaWindow", value));
@@ -111,14 +144,18 @@ function settingsCard(document, store, actions, prefix) {
   row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
   let accountSignature;
   syncers.push(() => {
-    const list = actions.accounts(), signature = JSON.stringify(list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing]));
+    const { state, list } = actions.accounts();
+    const signature = JSON.stringify([state, list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing, item.refreshable])]);
     if (signature === accountSignature) return;
     accountSignature = signature; accounts.replaceChildren();
-    if (!list.length) accounts.textContent = "等待本机环境的账号信息";
+    if (!list.length) accounts.textContent = quotaStatusText(state);
     for (const account of list) {
       const line = element(document, "div", "ir-account");
-      line.append(element(document, "span", "", `${account.label} · ${account.stale ? "上次读数" : stateText[account.status] ?? "等待数据"}`));
-      if (account.status !== "proxy") {
+      const copy = element(document, "span", "ir-setting-copy");
+      copy.append(element(document, "span", "", account.label));
+      if (account.status === "proxy") copy.append(element(document, "small", "ir-note", proxyQuotaNote));
+      line.append(copy, element(document, "span", "ir-source", account.stale ? "上次读数" : quotaStatusText(account.status)));
+      if (account.status !== "proxy" && account.refreshable !== false) {
         const button = control(document, "立即刷新", `立即刷新 ${account.label}`, () => actions.refreshQuota(account.instanceId));
         button.disabled = account.refreshing; line.append(button);
       }
@@ -140,7 +177,7 @@ function settingsCard(document, store, actions, prefix) {
     catch (error) { result.textContent = error.message; } finally { save.disabled = false; }
   });
   const statusNodes = [["后台守护", "负责本机配对和订阅额度读取。"], ["T3 主窗口", "显示桌面主窗口接入情况。"],
-    ["当前环境连接", "连接后可读取账号额度和执行快捷归档。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
+    ["当前环境连接", "连接后可读取账号额度、归档会话和标为未读。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
     const text = element(document, "span", "ir-service-state"); row(3, label, hint, text); return text;
   });
   const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");

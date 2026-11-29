@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSnapshotTracker, databaseName, readCache, httpReader } from "../src/adapters/snapshots.mjs";
+import { createSnapshotTracker, databaseName, readCache, httpReader, shellData, applyShellEvent, threadData, configData } from "../src/adapters/snapshots.mjs";
 import { sameOriginConnection } from "../src/adapters/connections.mjs";
 import { bounded, shell, sample, next } from "./fixtures.mjs";
 
@@ -162,6 +162,7 @@ test("HTTP readers send protocol 2, escape IDs and do not use another environmen
   await reader.shell(new URLSearchParams());
   await reader.detail("a:b/c");
   assert.equal(calls.at(-1)[0].pathname, "/api/orchestration/threads/a%3Ab%2Fc/bounded");
+  assert.equal(calls.at(-1)[0].search, "?deferWork=1");
   assert.ok(calls.every(([, init]) => init.redirect === "error" && init.credentials === "same-origin" && init.headers["x-t3-orchestration-protocol"] === "2"));
   const local = sameOriginConnection({ location: new URL("t3code://app/") }, get);
   assert.equal(await local("a"), null);
@@ -190,4 +191,345 @@ test("incompatible bounded snapshots and a failed refresh retain the correctly s
   assert.equal(frames.at(-1).detailSource, "cached");
   assert.match(frames.at(-1).error, /不匹配/);
   tracker.stop();
+});
+
+test("snapshots whitelist model metadata and pass the active instance with same-thread view requests", async () => {
+  const row = sample(), detail = bounded();
+  row.modelSelection.options = { thought_level: "high", launchArgs: "--token fixture-secret" };
+  detail.projection.thread.modelSelection.options = [{ id: "effort", value: "xhigh" }, { id: "token", value: "fixture-secret" }];
+  const summary = shellData(shell(row)).threads[0], conversation = threadData(detail, ref.threadId);
+  const config = configData({ providers: [{ instanceId: "demo-primary", models: [{ slug: "m1", name: "GPT-6.2 Sol", endpoint: "fixture-secret" },
+    { slug: "other", name: "person@fixture.invalid" }], auth: { email: "person@fixture.invalid" } }] });
+  assert.equal(summary.effort, "high"); assert.equal(conversation.effort, "xhigh");
+  assert.deepEqual(config.providers[0].models, [{ slug: "m1", name: "GPT-6.2 Sol" }]);
+  assert.doesNotMatch(JSON.stringify([summary, conversation, config]), /fixture-secret|fixture.invalid|launchArgs/);
+  const requests = [], frames = [];
+  const tracker = createSnapshotTracker({ cache: () => ({}), publish: state => frames.push(state),
+    connectionFor: () => ({ environmentId: "a", view: target => { requests.push(target); return target.detailOnly ? { detail: conversation } : {}; } }) });
+  for (const instanceId of ["codex", "agy"]) await tracker.select({ ...ref, instanceId });
+  assert.deepEqual(requests.filter(target => target.includeDetail === false).map(target => target.instanceId), ["codex", "agy"]);
+  assert.equal(frames.at(-1).ref.instanceId, "agy");
+  tracker.stop();
+});
+
+test("only a matching connection generation carries quotas through a preload without a quota table", async () => {
+  const frames = [];
+  const ready = { codex: { status: "ready", pools: { default: { windows: [{ usedPercent: 10 }] } } } };
+  let managed = { quotas: ready };
+  const tracker = createSnapshotTracker({ cache: () => ({ config: { providers: [] } }), publish: frame => frames.push(frame),
+    connectionFor: environmentId => ({ environmentId, view: target => target.detailOnly ? { detail: {} } : managed }) });
+  await tracker.select(ref, "first");
+  assert.equal(Object.hasOwn(frames[0], "quotas"), false);
+  assert.equal(frames.at(-1).quotas, ready);
+  managed = {};
+  await tracker.select({ ...ref, threadId: "second" }, "first");
+  assert.equal(frames.at(-1).quotas, ready);
+  managed = { quotas: {} };
+  let preload = frames.length;
+  await tracker.select(ref, "first");
+  assert.equal(frames[preload].quotas, ready);
+  assert.deepEqual(frames.at(-1).quotas, {});
+  managed = { quotas: ready };
+  await tracker.select(ref, "first");
+  managed = { quotas: { codex: { status: "externalUsage" } } };
+  preload = frames.length;
+  await tracker.select(ref, "reconnected");
+  assert.equal(Object.hasOwn(frames[preload], "quotas"), false);
+  assert.deepEqual(frames.at(-1).quotas, managed.quotas);
+  tracker.stop();
+});
+
+test("paired overview recovers quotas and cached detail independently of a stalled detail request", async () => {
+  const frames = [], detail = Promise.withResolvers(), started = Promise.withResolvers();
+  const ready = { "demo-primary": { status: "ready" } };
+  let overview = { config: { providers: [] }, custom: [], quotas: ready, shellError: true };
+  const tracker = createSnapshotTracker({
+    cache: () => readCache(ref, factory()), publish: frame => frames.push(frame),
+    connectionFor: environmentId => ({ environmentId, view(target) {
+      if (!target.detailOnly) return overview;
+      started.resolve();
+      return detail.promise;
+    } })
+  });
+  const pending = tracker.select(ref, "first");
+  await started.promise;
+  await next();
+  assert.equal(frames.at(-1).shellSource, "cached");
+  assert.equal(frames.at(-1).detailSource, "cached");
+  assert.equal(frames.at(-1).viewStatus, "ready");
+  assert.equal(frames.at(-1).quotas, ready);
+  assert.deepEqual(frames.at(-1).custom, []);
+  overview = { shell: shellData(shell(sample(), 9)), quotas: { "demo-primary": { status: "loading" } } };
+  await tracker.refreshShell("a", "first");
+  assert.equal(frames.at(-1).shell.sequence, 9);
+  assert.equal(frames.at(-1).quotas, overview.quotas);
+  detail.reject(new DOMException("Fixture timeout", "TimeoutError"));
+  await pending;
+  assert.equal(frames.at(-1).detailSource, "cached");
+  assert.equal(frames.at(-1).detail.sequence, 7);
+  assert.equal(frames.at(-1).viewStatus, "ready");
+  tracker.stop();
+});
+
+test("shell retains only the ownership and request fields needed for a child attention rollup", () => {
+  const row = shellData(shell({ ...sample("child"),
+    lineage: { relationshipToParent: "fork", parentThreadId: "root", workflowStep: true },
+    delegatedFrom: { environmentId: "a", threadId: "root", title: "private parent title" },
+    interactionMode: "plan", hasActionableProposedPlan: true, updatedAt: 500,
+    pendingRuntimeRequest: { id: "request", kind: "user_input", blocking: false, userOnly: true, createdAt: 400, text: "private question" }
+  })).threads[0];
+  assert.equal(row.relationshipToParent, "workflow_step");
+  assert.equal(row.parentThreadId, "root");
+  assert.equal(row.updatedAt, 500);
+  assert.equal(row.interactionMode, "plan");
+  assert.equal(row.hasActionableProposedPlan, true);
+  assert.deepEqual(row.delegatedFrom, { environmentId: "a", threadId: "root" });
+  assert.deepEqual(row.pendingRuntimeRequest, { id: "request", kind: "user_input", blocking: false, userOnly: true, createdAt: 400 });
+});
+
+test("a delayed IndexedDB cache cannot delay a paired overview or replace newer live details", async () => {
+  const frames = [], cached = Promise.withResolvers();
+  const live = threadData(bounded(), ref.threadId), config = { providers: [{ instanceId: "live" }] };
+  const tracker = createSnapshotTracker({ cache: () => cached.promise, publish: frame => frames.push(frame),
+    connectionFor: environmentId => ({ environmentId, view: target => target.detailOnly ? { detail: live } :
+      { shell: shellData(shell()), config, quotas: {} } }) });
+  const active = tracker.select(ref, "first");
+  await next();
+  assert.equal(frames.at(-1).shellSource, "live");
+  assert.equal(frames.at(-1).detailSource, "live");
+  assert.deepEqual(frames.at(-1).quotas, {});
+  cached.resolve({ detail: { ...live, sequence: 100 }, config: { providers: [{ instanceId: "cache" }] } });
+  await active;
+  assert.equal(frames.at(-1).detail, live);
+  assert.equal(frames.at(-1).config, config);
+  tracker.stop();
+});
+
+test("HTTP, IDB and stream events retain prompt timing and child lineage with native kind precedence", async () => {
+  const root = sample("root");
+  const prompt = { latestUserAuthoredMessageAt: "2026-10-31T23:59:00Z", latestRunRequestedAt: "2026-10-31T23:59:59Z" };
+  const child = { ...sample("child"), ...prompt, creationSource: "mcp", rootThreadId: "old-root", relationshipToParent: "fork",
+    lineage: { rootThreadId: "root", parentThreadId: "parent", relationshipToParent: "subagent" } };
+  const missing = { ...sample("missing"), relationshipToParent: "subagent", parentThreadId: "root" };
+  const side = { ...child, id: "side", lineage: { ...child.lineage, sideChat: true, workflowStep: true } };
+  const step = { ...child, id: "step", lineage: { ...child.lineage, workflowStep: true } };
+  const snapshot = { ...shell(root), threads: [root, child, missing, side, step] };
+  const http = httpReader("https://example.test", async () => Response.json(snapshot));
+  const live = shellData(await http.shell(new URLSearchParams()));
+  const cached = await readCache(ref, factory({ ...records, shell: { ...records.shell, snapshot } }));
+  assert.deepEqual(cached.shell, live);
+  assert.equal(live.threads[1].latestUserAuthoredMessageAt, prompt.latestUserAuthoredMessageAt);
+  assert.equal(live.threads[1].latestRunRequestedAt, prompt.latestRunRequestedAt);
+  let streamed = shellData(shell(root));
+  for (const [index, thread] of snapshot.threads.slice(1).entries()) {
+    streamed = applyShellEvent(streamed, { kind: "thread.updated", location: "active", sequence: streamed.sequence + 1, thread });
+    assert.deepEqual(streamed.threads.at(-1), live.threads[index + 1]);
+  }
+  assert.deepEqual(live.threads.map(({ id, creationSource, rootThreadId, relationshipToParent }) =>
+    [id, creationSource, rootThreadId, relationshipToParent]), [
+    ["root", undefined, null, undefined], ["child", "mcp", "root", "subagent"],
+    ["missing", undefined, null, "subagent"], ["side", "mcp", "root", "side_chat"], ["step", "mcp", "root", "workflow_step"]
+  ]);
+});
+
+test("omitted idle children use cached preview and uncropped snapshots and subscriptions for initial and gap recovery", async () => {
+  const callbacks = [], queries = [], frames = [], root = sample("root");
+  const child = { ...sample("completed-mcp"), relationshipToParent: "subagent", creationSource: "mcp", parentThreadId: root.id };
+  const origin = { serverVersion: "1", databaseMigration: 9, snapshotAt: Date.now(), omitIdleSubagents: true, omitOlderSettled: true };
+  const snapshotGate = Promise.withResolvers();
+  const tracker = createSnapshotTracker({
+    cache: () => readCache(ref, factory({ ...records, shell: { ...records.shell, snapshot: shell(root), origin } })),
+    publish: frame => frames.push(frame),
+    connectionFor: () => ({
+      environmentId: "a", version: "1", migration: 9, detail: async () => bounded(),
+      async shell(query) {
+        queries.push(query.toString());
+        if (queries.length === 1) await snapshotGate.promise;
+        return { ...shell(root, 20 + queries.length), threads: [root, child] };
+      },
+      subscribe(sequence, receive, fail, signal, omissions) {
+        callbacks.push({ sequence, receive, omissions });
+        return () => {};
+      }
+    })
+  });
+  const pending = tracker.select(ref);
+  await next();
+  assert.deepEqual(frames.at(-1).shell.threads.map(thread => thread.id), ["root"]);
+  assert.equal(frames.at(-1).shellSource, "cached");
+  snapshotGate.resolve();
+  await pending;
+  assert.deepEqual(frames.at(-1).shell.threads.map(thread => thread.id), ["root", "completed-mcp"]);
+  callbacks[0].receive({ kind: "snapshot-required" });
+  await next();
+  assert.deepEqual(queries, ["", ""]);
+  assert.deepEqual(callbacks.map(({ sequence, omissions }) => [sequence, omissions]), [[21, {}], [22, {}]]);
+  assert.equal(frames.at(-1).shellSource, "live");
+  assert.equal(frames.at(-1).shell.threads[1].creationSource, "mcp");
+  tracker.stop();
+});
+
+test("full idle-child cache preserves resumeFrom and the existing older-settled omission", async () => {
+  const calls = [], subscriptions = [];
+  const tracker = createSnapshotTracker({
+    cache: () => readCache(ref, factory({ ...records, shell: { ...records.shell, origin: {
+      serverVersion: "1", databaseMigration: 9, snapshotAt: Date.now(), omitOlderSettled: true
+    } } })),
+    publish() {},
+    connectionFor: () => ({
+      environmentId: "a", version: "1", migration: 9, detail: async () => bounded(),
+      async shell(query) {
+        calls.push(query.toString());
+        return query.has("resumeFrom") ? { resumable: true } : shell(sample(), 10);
+      },
+      subscribe(sequence, receive, fail, signal, omissions) {
+        subscriptions.push({ sequence, receive, omissions });
+        return () => {};
+      }
+    })
+  });
+  await tracker.select(ref);
+  subscriptions[0].receive({ kind: "snapshot-required" });
+  await next();
+  assert.deepEqual(calls, ["omitOlderSettled=1&resumeFrom=3", "omitOlderSettled=1"]);
+  assert.deepEqual(subscriptions.map(({ sequence, omissions }) => [sequence, omissions]),
+    [[3, { omitOlderSettled: true }], [10, { omitOlderSettled: true }]]);
+  tracker.stop();
+});
+
+test("a legacy cache without origin metadata loads a full shell on a subscribable connection", async () => {
+  const queries = [], subscriptions = [];
+  const tracker = createSnapshotTracker({
+    cache: () => readCache(ref, factory()),
+    publish() {},
+    connectionFor: () => ({
+      environmentId: "a", detail: async () => bounded(),
+      async shell(query) { queries.push(query.toString()); return shell(sample(), 10); },
+      subscribe(sequence, receive, fail, signal, omissions) {
+        subscriptions.push([sequence, omissions]);
+        return () => {};
+      }
+    })
+  });
+  await tracker.select(ref);
+  assert.deepEqual(queries, [""]);
+  assert.deepEqual(subscriptions, [[10, {}]]);
+  tracker.stop();
+});
+
+test("uncropped live shell survives thread switches, transient errors and reconnects when IndexedDB omits idle subagents", async () => {
+  const root = sample("garden-journal"), other = sample("other");
+  const children = Array.from({ length: 6 }, (_, index) => ({
+    ...sample(`sub-${index + 1}`), creationSource: "mcp", relationshipToParent: "subagent",
+    rootThreadId: root.id, parentThreadId: root.id, status: index === 0 ? "failed" : "completed"
+  }));
+  const fullShell = shellData({ ...shell(root, 40), threads: [root, other, ...children] });
+  let cachedSequence = 50;
+  const origin = { serverVersion: "0.1.13", databaseMigration: 119, snapshotAt: Date.now(), omitIdleSubagents: true, omitOlderSettled: true };
+  const frames = [];
+  let viewGate = Promise.withResolvers(), failView = false, connected = true;
+  const subagentCounts = list => list.map(frame =>
+    frame.shell?.threads.filter(thread => thread.relationshipToParent === "subagent").length);
+  const tracker = createSnapshotTracker({
+    cache: target => readCache(target, factory({
+      ...records,
+      shell: { ...records.shell, origin, snapshot: { ...shell(root, cachedSequence), threads: [root, other, children[0]] } },
+      thread: { ...records.thread, threadId: target.threadId ?? "garden-journal", snapshot: bounded(target.threadId ?? "garden-journal") }
+    })),
+    publish: frame => frames.push(frame),
+    connectionFor: environmentId => connected ? {
+      environmentId,
+      async view(target) {
+        if (target.detailOnly) return { detail: threadData(bounded(target.threadId), target.threadId) };
+        await viewGate.promise;
+        if (failView) throw new Error("transient failure");
+        return { shell: fullShell, config: { providers: [] }, quotas: {} };
+      }
+    } : null
+  });
+
+  const initial = tracker.select({ environmentId: "a", threadId: "garden-journal" }, "gen-1");
+  await next();
+  assert.equal(frames.at(-1).shellOmitsIdleSubagents, true);
+  assert.equal(frames.at(-1).shellSource, "cached");
+  viewGate.resolve();
+  await initial;
+  assert.equal(frames.at(-1).shellOmitsIdleSubagents, false);
+  assert.equal(subagentCounts([frames.at(-1)])[0], 6);
+
+  frames.length = 0;
+  cachedSequence = 65;
+  viewGate = Promise.withResolvers();
+  const switched = tracker.select({ environmentId: "a", threadId: "other" }, "gen-1");
+  await next();
+  assert.equal(frames.at(-1).shellOmitsIdleSubagents, false);
+  assert.equal(subagentCounts([frames.at(-1)])[0], 6);
+  viewGate.resolve();
+  await switched;
+  assert.ok(subagentCounts(frames).every(count => count === 6));
+
+  frames.length = 0;
+  cachedSequence = 80;
+  connected = false;
+  await tracker.select({ environmentId: "a", threadId: null }, null);
+  assert.ok(frames.every(frame => !frame.shellOmitsIdleSubagents));
+  assert.ok(subagentCounts(frames).every(count => count === 6));
+
+  frames.length = 0;
+  connected = true;
+  failView = true;
+  viewGate = Promise.withResolvers();
+  viewGate.resolve();
+  await tracker.select({ environmentId: "a", threadId: "garden-journal" }, "gen-2");
+  failView = false;
+  viewGate = Promise.withResolvers();
+  const reconnected = tracker.select({ environmentId: "a", threadId: "garden-journal" }, "gen-2");
+  await next();
+  assert.equal(subagentCounts([frames.at(-1)])[0], 6);
+  viewGate.resolve();
+  await reconnected;
+  assert.ok(frames.every(frame => !frame.shellOmitsIdleSubagents));
+  assert.ok(subagentCounts(frames).every(count => count === 6));
+  tracker.stop();
+});
+
+test("detail ticks coalesce and use only bounded detail on desktop and Web", async () => {
+  for (const mode of ["desktop", "web"]) {
+    const reads = { cache: 0, shell: 0, detail: 0 }, frames = [];
+    let detail = bounded(), delayed;
+    const request = () => { reads.detail++; return delayed?.promise ?? Promise.resolve(detail); };
+    const link = mode === "desktop" ? { environmentId: "a", async view(view) {
+      if (view.detailOnly) return { detail: threadData(await request(), view.threadId) };
+      reads.shell++; return { shell: shellData(shell()) };
+    } } : { environmentId: "a", async shell() { reads.shell++; return shell(); }, detail: request };
+    const tracker = createSnapshotTracker({ cache: async () => { reads.cache++; return {}; }, connectionFor: () => link,
+      publish: frame => frames.push(frame) });
+    await tracker.select(ref, "generation");
+    detail = { ...bounded(), snapshotSequence: 8 };
+    delayed = Promise.withResolvers();
+    const one = tracker.refreshDetail(ref, "generation"), two = tracker.refreshDetail(ref, "generation");
+    await next();
+    assert.deepEqual(reads, { cache: 1, shell: 1, detail: 2 });
+    delayed.resolve(detail);
+    await Promise.all([one, two]);
+    assert.equal(frames.at(-1).detail.sequence, 8);
+    assert.equal(frames.at(-1).detailSource, "live");
+    delayed = Promise.withResolvers();
+    const stale = tracker.refreshDetail(ref, "generation");
+    await next();
+    tracker.stop();
+    delayed.resolve({ ...detail, snapshotSequence: 9 });
+    await stale;
+    assert.equal(frames.at(-1).detail.sequence, 8);
+  }
+});
+
+test("model config retains only positive integer context capacities", () => {
+  const { providers } = configData({ providers: [{ instanceId: "one", models: [
+    { slug: "m1", name: "One", contextWindowTokens: 1048576, maxContextTokens: 500000, extra: 1 },
+    { slug: "m2", name: "Two", contextWindowTokens: 0, maxContextTokens: 5.75 }
+  ] }] });
+  assert.deepEqual(providers[0].models, [
+    { slug: "m1", name: "One", contextWindowTokens: 1048576, maxContextTokens: 500000 }, { slug: "m2", name: "Two" }
+  ]);
 });

@@ -42,6 +42,21 @@ test("DevToolsActivePort and loopback sockets must point to the same running bro
   await assert.rejects(discovery({ portFile: file, fetcher: () => Response.json({ webSocketDebuggerUrl: "ws://localhost:9222/devtools/browser/stale" }) }), /不匹配/);
 });
 
+test("discovery distinguishes a missing or refused port from malformed records and timeouts", async t => {
+  const portFile = join(await temporary(t), "DevToolsActivePort");
+  const unavailable = { code: "ENOENT", message: "当前无活跃调试端口" };
+  await assert.rejects(discovery({ portFile }), unavailable);
+  await writeFile(portFile, "9222\n/devtools/browser/fixture\n");
+  for (const error of [Object.assign(new Error("fixture-secret"), { code: "ECONNREFUSED" }),
+    new TypeError("request failed", { cause: { code: "ECONNREFUSED" } })]) {
+    await assert.rejects(discovery({ portFile, fetcher: () => { throw error; } }), unavailable);
+  }
+  await assert.rejects(discovery({ portFile, fetcher: () => { throw new DOMException("fixture-secret", "TimeoutError"); } }),
+    error => error.code !== "ENOENT" && error.message === "调试端点不可用");
+  await writeFile(portFile, "fixture-secret");
+  await assert.rejects(discovery({ portFile }), { message: "DevToolsActivePort 内容无效" });
+});
+
 test("CDP rechecks target identity and location at evaluation time before executing the fixed runtime", async () => {
   let liveHref = target.url, opener = null, topLevel = true, popup = false;
   const state = { installed: false };
@@ -76,19 +91,21 @@ test("CDP rechecks target identity and location at evaluation time before execut
   assert.equal(await inspectWindow(target, 9222, runtime, Socket), "hud-ready");
 });
 
-test("daemon grants only the isolated main document a window credential and revokes it on navigation", { timeout: 5000 }, async () => {
+test("daemon grants only the isolated main document a window credential and revokes it on navigation", { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const keys = windowCredentials(), delivered = [], scripts = new Map();
   const endpoint = "http://127.0.0.1:12345";
-  let peer, documentId = 0, main, isolated, verified, received;
+  let peer, documentId = 0, main, isolated, frameOverride, rejectVerify;
+  const status = () => ({ daemon: "ready", connection: "connected", revision: 7 });
   function documentAt(href) {
     documentId++;
-    verified = Promise.withResolvers(); received = Promise.withResolvers();
     const window = { desktopBridge: {}, opener: null }; window.top = window;
     const bindings = { window, location: { href }, URL };
     main = vm.createContext({ ...bindings });
-    isolated = vm.createContext({ ...bindings, record(address, key) {
+    isolated = vm.createContext({ ...bindings, record(address, key, initialStatus) {
       assert.equal(address, endpoint);
-      delivered.push(key); received.resolve(); return true;
+      assert.equal(JSON.stringify(initialStatus), JSON.stringify(status()));
+      delivered.push(key); return true;
     } });
   }
   function navigate(href) {
@@ -102,9 +119,15 @@ test("daemon grants only the isolated main document a window credential and revo
       const { id, method, params } = JSON.parse(text);
       const url = main.location.href;
       let result = {};
+      if (rejectVerify && method === "Target.getTargetInfo") {
+        rejectVerify = false;
+        return;
+      }
       switch (method) {
-        case "Target.getTargetInfo": result = { targetInfo: { ...target, targetId: target.id, url } }; verified.resolve(); break;
-        case "Page.getFrameTree": result = { frameTree: { frame: { id: "main", url } } }; break;
+        case "Target.getTargetInfo": result = { targetInfo: { ...target, targetId: target.id, url } }; break;
+        case "Page.getFrameTree":
+          result = { frameTree: { frame: { id: "main", url, ...frameOverride } } };
+          break;
         case "Page.createIsolatedWorld": assert.equal(params.frameId, "main"); result = { executionContextId: documentId }; break;
         case "Page.addScriptToEvaluateOnNewDocument": scripts.set(String(id), params); result = { identifier: String(id) }; break;
         case "Page.removeScriptToEvaluateOnNewDocument": scripts.delete(params.identifier); break;
@@ -122,22 +145,42 @@ test("daemon grants only the isolated main document a window credential and revo
   }
   documentAt(target.url);
   const runtime = 'globalThis[Symbol.for("irisrail.desktop.v2")] = record;';
-  const follower = await followWindow({ target, port: 9222, keys, endpoint, runtime, navigationBridge: "void 0;", Socket });
+  const follower = await followWindow({ target, port: 9222, keys, endpoint, status, runtime, navigationBridge: "void 0;", Socket });
   try {
     assert.deepEqual([...scripts.values()].map(script => script.worldName), ["IrisRail.v3", undefined]);
     assert.equal(main[Symbol.for("irisrail.desktop.v2")], undefined);
     assert.equal(delivered.length, 1);
     assert.ok(keys.valid(delivered[0]));
+    rejectVerify = true;
+    t.mock.timers.tick(40000);
+    await next();
+    t.mock.timers.tick(5000);
+    await next();
+    assert.equal(delivered.length, 1);
+    assert.ok(keys.valid(delivered[0]));
+    t.mock.timers.tick(1500);
+    await next();
+    assert.equal(delivered.length, 2, "rotation retry delivers a credential");
+    assert.ok(keys.valid(delivered[0]) && keys.valid(delivered[1]));
     navigate("https://ordinary.example/");
     assert.equal(keys.valid(delivered[0]), false);
-    await verified.promise; await next();
-    assert.equal(delivered.length, 1);
-    navigate(target.url);
-    await received.promise;
+    assert.equal(keys.valid(delivered[1]), false);
+    t.mock.timers.tick(1);
+    await next();
     assert.equal(delivered.length, 2);
-    assert.ok(keys.valid(delivered[1]) && !keys.valid(delivered[0]));
+    navigate(target.url);
+    t.mock.timers.tick(1);
+    await next();
+    assert.equal(delivered.length, 3, "a valid new document receives a credential");
+    assert.ok(keys.valid(delivered[2]) && !keys.valid(delivered[0]));
+    frameOverride = { parentId: "auxiliary" };
+    peer.message({ method: "Page.domContentEventFired" });
+    t.mock.timers.tick(1);
+    await next();
+    assert.equal(keys.valid(delivered[2]), false);
+    assert.equal(delivered.length, 3);
   } finally { await follower.close(); }
-  assert.equal(keys.valid(delivered[1]), false);
+  assert.equal(keys.valid(delivered[2]), false);
   assert.equal(scripts.size, 0);
 });
 
@@ -151,7 +194,14 @@ test("three bundles contain the identical runtime and valid scoped packaging", a
   for (const script of [runtime, edge, user, bridge, options]) assert.doesNotThrow(() => new vm.Script(script));
   const extension = JSON.parse(manifest);
   assert.equal(extension.manifest_version, 3);
-  assert.equal(extension.version, "0.3.0");
+  assert.equal(extension.version, "0.7.0");
+  assert.equal((await import("../src/version.mjs")).version, extension.version);
+  assert.match(runtime, /const version = "0\.7\.0"/);
+  assert.match(user, /@version\s+0\.7\.0/);
+  for (const script of [runtime, bridge]) {
+    assert.match(script, /src\/adapters\/right-panel\.mjs/);
+    assert.match(script, /irisrail:open-right-thread-result:v1/);
+  }
   assert.deepEqual(extension.content_scripts.map(item => item.world), ["MAIN", "ISOLATED"]);
   assert.ok(extension.content_scripts.every(item => !item.all_frames && !item.matches.includes("<all_urls>")));
   for (const item of extension.content_scripts) for (const file of item.js) assert.ok((await stat(join(root, "dist/edge-mv3", file))).isFile());
@@ -173,7 +223,7 @@ test("CLI version, commands and daemon plist use only the fixture directory", as
   const plist = (await invoke("daemon", "render-plist")).stdout;
   assert.match(plist, /<string>daemon<\/string>/);
   assert.match(plist, /<key>KeepAlive<\/key><true\/>/);
-  assert.doesNotMatch(plist, /\{\{|killall|launchctl/);
+  assert.doesNotMatch(plist, /ELECTRON_RUN_AS_NODE|\{\{|killall|launchctl/);
   await invoke("daemon", "render-plist", "--output", file);
   assert.equal(await readFile(file, "utf8"), plist);
   await assert.rejects(invoke("daemon", "render-plist", "--output", file), /EEXIST/);

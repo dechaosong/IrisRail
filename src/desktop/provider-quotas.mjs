@@ -1,8 +1,11 @@
-import { dirname, join } from "node:path";
-import { accountKey, antigravityProbe, codexProbe, readRoutes, t3StateDir } from "./quota-probes.mjs";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { accountKey, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir } from "./quota-probes.mjs";
 import { windowKind } from "../adapters/usage.mjs";
 
-const successTtl = 90000, failureTtl = 20000;
+const successTtl = 120000, failureTtl = 60000, probeTtl = 5000;
 const clamp = value => Math.min(100, Math.max(0, value));
 const number = value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)) ? Number(value) : null;
 const safeLabel = value => typeof value === "string" && !value.includes("@") ? value.trim() : "";
@@ -21,7 +24,7 @@ function quotaWindow(key, used, reset) {
 
 function planLabel(value) {
   const name = /\b(pro(?:max)?|plus|team|business|enterprise|free)\b/i.exec(safeLabel(value))?.[1].toLowerCase();
-  if (!name) return safeLabel(value);
+  if (!name) return "";
   return `${name === "promax" ? "Pro" : name[0].toUpperCase() + name.slice(1)} 套餐`;
 }
 
@@ -30,11 +33,14 @@ function creditsOf(limits) {
   const balance = credits?.hasCredits ? number(credits.balance) : null;
   const resets = (limits?.rateLimitResetCredits ?? limits?.resetCredits)?.availableCount;
   return { ...(balance != null && { creditsBalance: Math.round(balance * 100) / 100 }),
-    ...(Number.isSafeInteger(resets) && resets > 0 && { resetCredits: resets }) };
+    ...(Number.isSafeInteger(resets) && resets >= 0 && { resetCredits: resets }) };
 }
 
-export function codexQuota(provider, response) {
-  if (response?.unauthenticated || (provider.account && response?.account?.key && provider.account !== response.account.key)) {
+export function codexQuota(provider, response, loopbackBridge = false) {
+  if (response?.unauthenticated) return { status: "unauthenticated" };
+  if (response?.interactionRequired) return { status: "interactionRequired" };
+  if (loopbackBridge && (!provider.account || !response?.account?.key)) return { status: "unverified" };
+  if (provider.account && response?.account?.key && provider.account !== response.account.key) {
     return { status: "externalUsage", externalUsage };
   }
   const limits = response?.limits?.rateLimitsByLimitId?.codex ?? response?.limits?.rateLimits;
@@ -42,15 +48,16 @@ export function codexQuota(provider, response) {
     const key = item && windowKind(item);
     return key && number(item.usedPercent) != null ? [quotaWindow(key, Number(item.usedPercent), item.resetsAt)] : [];
   });
-  const windows = provider.windows.length ? provider.windows : probed;
+  const windows = !loopbackBridge && provider.windows.length ? provider.windows : probed;
   const plan = planLabel(provider.plan === "ChatGPT" ? "" : provider.plan) || planLabel(limits?.planType ?? response?.account?.planType);
-  const credits = { ...creditsOf(limits), ...provider.credits };
+  const credits = { ...creditsOf(limits), ...(!loopbackBridge && provider.credits) };
   return windows.length || credits.creditsBalance != null ? { status: "ready", plan, pools: { default: { windows } }, ...credits } :
     { status: "externalUsage", externalUsage };
 }
 
 export function antigravityQuota(packet) {
   if (packet?.unauthenticated) return { status: "unauthenticated" };
+  if (packet?.interactionRequired) return { status: "interactionRequired" };
   let usage = packet?.command?.data ?? packet?.structured_output ?? packet?.result ?? packet;
   if (typeof usage === "string") usage = JSON.parse(usage);
   const report = usage?.data ?? usage, quota = report?.quota ?? report?.quotas ?? report;
@@ -81,86 +88,198 @@ function providerInfo(raw) {
     windows, credits: creditsOf(raw.usageLimits), checkedAt: raw.usageLimits?.checkedAt };
 }
 
+const blocked = status => status === "unauthenticated" || status === "interactionRequired";
+const authentication = provider => [provider.driver, provider.auth, provider.type, provider.account, provider.enabled, provider.home, provider.shadowHome];
+
+const maxDiskAge = 7 * 86400000;
+const diskWrites = new Map();
+
+function quotaDisk(file, now) {
+  const report = error => console.warn("IrisRail：额度缓存不可用", error.code ?? error.name);
+  const recent = entry => Date.parse(entry?.checkedAt) > now() - maxDiskAge && Date.parse(entry.checkedAt) <= now();
+  async function read() {
+    try { return Object.fromEntries(Object.entries(JSON.parse(await readFile(file, "utf8"))).filter(([, value]) => recent(value))); }
+    catch (error) { if (error.code !== "ENOENT") report(error); return {}; }
+  }
+  let records = {};
+  const ready = read().then(value => { records = value; });
+  return { ready, get(key) { return recent(records[key]) ? records[key] : undefined; }, save(key, result) {
+    const { pools, plan, creditsBalance, resetCredits, checkedAt } = result;
+    const safePools = Object.fromEntries(Object.entries(pools).map(([id, { label, windows }]) => [id, {
+      label, windows: windows.map(({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }) =>
+        ({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }))
+    }]));
+    const value = { pools: safePools, plan, creditsBalance, resetCredits, checkedAt };
+    records[key] = value;
+    const task = (diskWrites.get(file) ?? Promise.resolve()).then(async () => {
+      const next = { ...await read(), [key]: value }, temp = file + "." + randomUUID();
+      try {
+        await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
+        await rename(temp, file);
+      } catch (error) {
+        await rm(temp, { force: true });
+        throw error;
+      }
+    }).catch(report).finally(() => { if (diskWrites.get(file) === task) diskWrites.delete(file); });
+    diskWrites.set(file, task);
+  }, flush: () => diskWrites.get(file) };
+}
+
 export function createProviderQuotas({ environmentId, stateDir = t3StateDir, toolsDir = join(dirname(stateDir), "tools"), settingsReader = readRoutes,
-  codexProbe: probeCodex = codexProbe, antigravityProbe: probeAntigravity = antigravityProbe, now = Date.now, changed = () => {} }) {
-  const providers = new Map(), entries = new Map(), refreshes = new Map();
+  codexProbe: probeCodex = codexProbe, antigravityProbe: probeAntigravity, now = Date.now, changed = () => {}, quotaCacheFile }) {
+  const providers = new Map(), entries = new Map(), refreshes = new Map(), probes = new Map();
+  const lifetime = new AbortController();
+  const routes = new Map();
   let reading, closed = false;
-  function discard(id) { entries.get(id)?.controller?.abort(); entries.delete(id); }
+  const disk = quotaCacheFile && quotaDisk(quotaCacheFile, now);
+  async function sharedCodex(provider, route, signal) {
+    const instanceId = provider.instanceId;
+    const home = resolve(route.shadowHome || provider.shadowHome || route.home || provider.home || join(homedir(), ".codex"));
+    const binary = probeCodex === codexProbe ? await codexBinary(route.binary, toolsDir) : route.binary;
+    signal.throwIfAborted();
+    const key = JSON.stringify([binary, home]);
+    for (const [id, probe] of probes) if (probe.expires <= now()) probes.delete(id);
+    if (!probes.has(key)) {
+      const probe = { expires: Infinity };
+      probe.promise = Promise.resolve().then(() => probeCodex({ environmentId, instanceId, toolsDir, binary, home,
+        signal: lifetime.signal })).then(value => { probe.expires = now() + probeTtl; return value; }, error => {
+        probes.delete(key);
+        throw error;
+      });
+      probes.set(key, probe);
+    }
+    return probes.get(key).promise;
+  }
+  function discard(id) {
+    if (!entries.has(id)) return;
+    entries.get(id).controller?.abort();
+    entries.delete(id);
+    refreshes.delete(id);
+  }
   function update(event) {
     const raw = event.type === "snapshot" ? event.config?.providers : event.payload?.providers;
     if (!Array.isArray(raw)) return;
     let modified = false;
     if (event.type !== "providerStatusDeltas") {
       const ids = new Set(raw.map(item => item.instanceId));
-      for (const id of providers.keys()) if (!ids.has(id)) { discard(id); providers.delete(id); modified = true; }
+      for (const id of providers.keys()) if (!ids.has(id)) { discard(id); providers.delete(id); routes.delete(id); modified = true; }
     }
     for (const item of raw) {
       const next = providerInfo(item), id = next.instanceId;
-      if (JSON.stringify(providers.get(id)) !== JSON.stringify(next)) { discard(id); providers.set(id, next); modified = true; }
+      const previous = providers.get(id);
+      if (JSON.stringify(previous) === JSON.stringify(next)) continue;
+      if (!previous || JSON.stringify(authentication(previous)) !== JSON.stringify(authentication(next))) discard(id);
+      if (previous?.driver !== next.driver) routes.delete(id);
+      providers.set(id, next);
+      modified = true;
     }
     return modified;
   }
-  async function routes() {
-    const ids = [...providers.values()].filter(provider => provider.driver === "codex").map(provider => provider.instanceId);
-    if (!ids.length) return {};
-    reading ??= Promise.resolve().then(() => settingsReader(ids, stateDir)).catch(() => null).finally(() => { reading = null; });
+  function readRouting() {
+    const codexIds = () => [...providers.values()].filter(provider => provider.driver === "codex").map(provider => provider.instanceId);
+    if (reading) return reading;
+    const ids = codexIds();
+    if (!ids.length || closed) return Promise.resolve();
+    reading = Promise.resolve().then(() => settingsReader(ids, stateDir)).then(next => {
+      if (!next || closed) return;
+      const current = new Set(codexIds());
+      let modified = false;
+      for (const id of ids) {
+        if (!current.has(id)) continue;
+        const route = next[id];
+        if (JSON.stringify(routes.get(id)) === JSON.stringify(route)) continue;
+        if (routes.has(id)) discard(id);
+        if (route) routes.set(id, route); else routes.delete(id);
+        modified = true;
+      }
+      if (modified) changed();
+    }, () => {}).finally(() => { reading = null; });
     return reading;
   }
-  function prepare(provider, route, force) {
+  function prepare(provider, route, demand, force = false) {
     const { instanceId, driver, label } = provider;
     const base = { instanceId, driver, label };
+    const agy = driver === "antigravity" || driver === "antigravity-acp";
+    const codex = driver === "codex" && provider.enabled && provider.auth === "authenticated" && provider.type === "chatgpt";
     let entry = entries.get(instanceId);
     const signature = JSON.stringify(route);
-    if (entry?.signature !== signature) { discard(instanceId); entry = null; }
+    if (entry && entry.signature !== signature) { discard(instanceId); entry = null; }
     const restricted = route?.proxy || ["apiKey", "customEndpoint"].includes(provider.type) || driver === "magpie" ? "proxy" :
-      !provider.enabled || provider.auth === "unauthenticated" ? "unauthenticated" :
-      driver === "codex" && (!route || provider.auth !== "authenticated" || provider.type !== "chatgpt") ? "unverified" : null;
+      !provider.enabled || (provider.auth === "unauthenticated" && !agy) ? "unauthenticated" :
+      provider.auth === "interactionRequired" ? "interactionRequired" :
+      driver === "codex" && (!route || !codex || (route.loopbackBridge && !provider.account)) ? "unverified" : null;
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
+    const native = !route?.loopbackBridge && provider.windows.length ? { ...base, status: "ready", plan: planLabel(provider.plan),
+      checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
+    const load = agy ? async signal => antigravityQuota(await antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal }, probeAntigravity)) :
+      codex && (route.loopbackBridge || !native || native.creditsBalance == null || entry?.pending || force) ?
+        async signal => {
+          const response = await sharedCodex(provider, route, signal);
+          return codexQuota(providers.get(instanceId) ?? provider, response, route.loopbackBridge);
+        } : null;
+    const loggedOut = provider.auth === "unauthenticated";
+    const diskKey = disk && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
+    const fallback = loggedOut ? { ...base, status: "unauthenticated" } :
+      native ?? { ...base, status: load ? "idle" : "unavailable" };
     if (!entry) {
-      const native = provider.windows.length ? { ...base, status: "ready", plan: planLabel(provider.plan),
-        checkedAt: provider.checkedAt ?? new Date(now()).toISOString(), pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
-      entry = { signature, value: native ?? { ...base, status: "loading" }, expires: 0 };
+      const cached = !loggedOut && load && disk?.get(diskKey);
+      entry = { signature, value: cached ? { ...base, ...cached, status: "ready", stale: true } : fallback, expires: 0 };
       entries.set(instanceId, entry);
-      const codex = driver === "codex" && provider.auth === "authenticated" && provider.type === "chatgpt";
-      const agy = driver === "antigravity" || driver === "antigravity-acp";
-      if (codex && (!native || native.creditsBalance == null)) {
-        entry.load = async signal => codexQuota(provider, await probeCodex({ environmentId, instanceId, toolsDir, signal,
-          binary: route.binary, home: route.shadowHome || provider.shadowHome || route.home || provider.home }));
-      } else if (agy) {
-        entry.load = async signal => antigravityQuota(await probeAntigravity({ environmentId, instanceId, toolsDir, stateDir, signal }));
-      } else if (!native) entry.value = { ...base, status: "unavailable" };
+    } else if (!entry.pending && (!entry.expires || !load) &&
+        (entry.value.status === "idle" || (entry.value.status === "ready" && fallback.status === "ready"))) {
+      entry.value = fallback;
+    } else if (native && ["idle", "loading"].includes(entry.value.status)) {
+      entry.value = { ...native, ...(entry.pending && { stale: true }) };
+    } else if (codex && native && entry.value.status === "ready") {
+      entry.value = { ...entry.value, ...base, ...(native.checkedAt && { checkedAt: native.checkedAt }), pools: native.pools, ...provider.credits };
+    } else if (entry.value.label !== label) {
+      entry.value = { ...entry.value, label };
     }
-    if (!entry.load || entry.pending || (!force && entry.expires > now())) return entry;
-    if (entry.value.status === "ready" && entry.expires) entry.value = { ...entry.value, stale: true };
+    const expired = entry.expires && entry.expires <= now();
+    if (expired && entry.value.status === "ready" && !entry.value.stale) entry.value = { ...entry.value, stale: true };
+    if (!demand || !load || entry.pending || (!force && (loggedOut || entry.expires > now()))) return entry;
+    if (entry.value.status === "ready" && !entry.value.stale) entry.value = { ...entry.value, stale: true };
+    else if (entry.value.status === "idle") entry.value = { ...base, status: "loading" };
     entry.controller = new AbortController();
     const signal = entry.controller.signal;
-    entry.pending = Promise.resolve().then(() => entry.load(signal)).then(result => {
+    entry.pending = Promise.resolve().then(() => { signal.throwIfAborted(); return load(signal); }).then(result => {
       if (signal.aborted) return;
       entry.value = { ...base, ...result, checkedAt: new Date(now()).toISOString() };
       entry.expires = now() + (result.status === "ready" ? successTtl : failureTtl);
+      if (result.status === "ready") disk?.save(diskKey, entry.value);
     }, () => {
       if (signal.aborted) return;
-      entry.value = entry.value.status === "ready" ? { ...entry.value, stale: true } : { ...base, status: "unavailable" };
+      if (entry.value.status === "ready") entry.value = { ...entry.value, stale: true };
+      else if (!blocked(entry.value.status)) entry.value = { ...base, status: "unavailable" };
       entry.expires = now() + failureTtl;
     }).finally(() => { entry.pending = null; if (!signal.aborted) changed(); });
     return entry;
   }
-  const routeFor = (provider, routes) => provider.driver === "codex" ? routes?.[provider.instanceId] : {};
+  const routeFor = provider => provider.driver === "codex" ? routes.get(provider.instanceId) : {};
   async function refresh(id) {
     const current = entries.get(id), running = current?.pending;
-    const settings = await routes(), provider = providers.get(id);
+    await Promise.all([readRouting(), disk?.ready]);
+    const provider = providers.get(id);
     if (closed || !provider) throw new Error("当前环境没有此账号");
-    const entry = prepare(provider, routeFor(provider, settings), !running || entries.get(id) !== current);
+    const entry = prepare(provider, routeFor(provider), true, !running || entries.get(id) !== current);
     await entry.pending;
-    if (closed || providers.get(id) !== provider || entry.controller?.signal.aborted) throw new Error("账号配置已更换");
+    if (closed || (providers.get(id) !== provider && entries.get(id) !== entry) || entry.controller?.signal.aborted) throw new Error("账号配置已更换");
     return entry.value;
   }
-  return { update, async view() {
-    const settings = await routes();
-    return closed ? {} : Object.fromEntries([...providers.values()].map(provider =>
-      [provider.instanceId, prepare(provider, routeFor(provider, settings), false).value]));
+  function snapshot(activeInstanceId, stale = false) {
+    return closed ? {} : Object.fromEntries([...providers.values()].map(provider => {
+      const { value } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
+      return [provider.instanceId, stale && value.status === "ready" ? { ...value, stale: true } : value];
+    }));
+  }
+  return { update, snapshot, readRouting, cacheReady: () => disk?.ready, flushCache: () => disk?.flush(), async view(activeInstanceId) {
+    await Promise.all([readRouting(), disk?.ready]);
+    return snapshot(activeInstanceId);
   }, refresh(id) {
-    if (!refreshes.has(id)) refreshes.set(id, refresh(id).finally(() => refreshes.delete(id)));
+    if (!refreshes.has(id)) {
+      const task = refresh(id).finally(() => { if (refreshes.get(id) === task) refreshes.delete(id); });
+      refreshes.set(id, task);
+    }
     return refreshes.get(id);
-  }, close() { closed = true; for (const id of entries.keys()) discard(id); providers.clear(); } };
+  }, close() { closed = true; lifetime.abort(); probes.clear(); for (const id of entries.keys()) discard(id); providers.clear(); } };
 }

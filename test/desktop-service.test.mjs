@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { localRequest, startDaemon } from "../src/desktop/daemon.mjs";
+import { dockIdentity, guiEnv, launch, launchAgent, parseAppProcesses, processIdentity, relaunch } from "../src/desktop/macos.mjs";
 import { windowHeader } from "../src/desktop/control.mjs";
 import { createSession, parseLocalPair, scopes } from "../src/desktop/session.mjs";
-import { bounded, next, quota, shell, temporary } from "./fixtures.mjs";
+import { bounded, next, quota, sample, shell, temporary } from "./fixtures.mjs";
 
 const origin = "http://127.0.0.1:31234";
 const pairOutput = `Pairing URL: ${origin}/pair#token=fixture-bootstrap\n`;
@@ -17,6 +18,7 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
   const store = { value: null, get() { return this.value; }, set(value) { this.value = structuredClone(value); } };
   const runPair = t.mock.fn(async () => pairOutput);
   const requests = [], frames = [];
+  let peer, ticketStatus = 200;
   const fetcher = async (url, options) => {
     assert.equal(url.origin, origin);
     assert.equal(options.credentials, "omit");
@@ -31,13 +33,17 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
     }
     assert.equal(options.headers.Authorization, `Bearer ${grant.access_token}`);
     assert.equal(options.headers["x-t3-orchestration-protocol"], "2");
-    if (url.pathname === "/api/auth/websocket-ticket") return Response.json({ ticket: "fixture-ticket" });
+    if (url.pathname === "/api/auth/websocket-ticket") return Response.json({ ticket: "fixture-ticket" }, { status: ticketStatus });
     if (url.pathname === "/api/orchestration/shell") return Response.json(shell());
-    if (url.pathname === "/api/orchestration/threads/thread%3A1/bounded") return Response.json(bounded());
+    if (url.pathname === "/api/orchestration/threads/thread%3A1/bounded") {
+      assert.equal(url.search, "?deferWork=1");
+      return Response.json(bounded());
+    }
     assert.fail(`unexpected fixture path ${url.pathname}`);
   };
   class Socket {
     constructor(address) {
+      peer = this;
       const url = new URL(address);
       assert.equal(url.origin, origin.replace("http:", "ws:"));
       assert.equal(url.pathname, "/ws");
@@ -48,6 +54,10 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
       const frame = JSON.parse(text);
       if (frame._tag === "Ack") return;
       frames.push(frame);
+      if (frame.tag === "orchestration.subscribeShell") {
+        assert.deepEqual(frame.payload, { requestCompletionMarker: true });
+        return;
+      }
       const subscription = frame.tag === "subscribeServerConfig";
       if (subscription) assert.deepEqual(frame.payload, { usageLimitSources: true });
       else assert.equal(frame.tag, "orchestration.dispatchCommand");
@@ -59,9 +69,20 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
   }
   let time = 0;
   const unexpectedProbe = () => assert.fail("unexpected provider probe");
+  function send(target, tag, reply) {
+    const subscription = frames.findLast(frame => frame.tag === tag);
+    target.onmessage({ data: JSON.stringify({ requestId: subscription.id, ...reply }) });
+  }
   return { options: { store, runPair, fetcher, Socket, now: () => time, settingsReader: async () => ({}),
     codexProbe: unexpectedProbe, antigravityProbe: unexpectedProbe }, descriptor, grant, store, runPair, requests, frames,
-    advance: ms => { time += ms; } };
+    advance: ms => { time += ms; },
+    rejectTickets: status => { ticketStatus = status; },
+    disconnect() { const old = peer; peer.close(); return old; },
+    shell(...values) { send(peer, "orchestration.subscribeShell", { _tag: "Chunk", values }); },
+    oldShell(old, ...values) { send(old, "orchestration.subscribeShell", { _tag: "Chunk", values }); },
+    update(event) {
+      send(peer, "subscribeServerConfig", { _tag: "Chunk", values: [event] });
+    } };
 }
 
 test("concurrent session pair calls share one official exchange and keep commands scoped to the environment", async t => {
@@ -75,7 +96,9 @@ test("concurrent session pair calls share one official exchange and keep command
   assert.deepEqual(await Promise.all(same), ["a", "a"]);
   await different;
   await next();
-  assert.deepEqual(session.status(), { connection: "connected", environmentId: "a" });
+  assert.equal(session.status().connection, "connected");
+  assert.equal(session.status().environmentId, "a");
+  assert.ok(session.status().connectionGeneration);
   assert.equal(await session.pair("a"), "a");
   assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
   assert.equal(env.runPair.mock.callCount(), 1);
@@ -83,7 +106,11 @@ test("concurrent session pair calls share one official exchange and keep command
   const [first, second] = await Promise.all([session.view(ref), session.view(ref)]);
   assert.deepEqual(first, second);
   assert.equal(first.shell.threads[0].id, ref.threadId);
-  assert.equal(first.detail.providerInstanceId, "demo-primary");
+  assert.equal(first.detail, undefined);
+  const details = await Promise.all([session.view({ ...ref, detailOnly: true }), session.view({ ...ref, detailOnly: true })]);
+  assert.deepEqual(details[0], details[1]);
+  assert.equal(details[0].detail.providerInstanceId, "demo-primary");
+  assert.equal(env.requests.filter(path => path.endsWith("/bounded")).length, 1);
   assert.equal(env.requests.filter(path => path === "/api/orchestration/shell").length, 1);
   const command = { type: "thread.pin", threadId: ref.threadId, commandId: "fixture-command" };
   await assert.rejects(session.command({ environmentId: "other", command }), /本机环境/);
@@ -100,6 +127,19 @@ test("concurrent session pair calls share one official exchange and keep command
   await restarted.restore();
   assert.deepEqual(restarted.status(), { connection: "reconnect", environmentId: null });
   assert.equal(env.requests.length, count);
+});
+
+test("a paired Side Chat fork stays scoped and reconstructs the supported native command", async t => {
+  const env = environment(t), session = createSession(env.options);
+  t.after(session.close);
+  await session.pair("a");
+  const command = { type: "thread.fork", commandId: "fixture-fork", sourceThreadId: "thread:1",
+    targetThreadId: "child", title: "Quote", sideChat: true, createdBy: "user", creationSource: "web",
+    sourcePoint: { type: "latest_stable" } };
+  await assert.rejects(session.command({ environmentId: "foreign", command }), /本机环境/);
+  await assert.rejects(session.command({ environmentId: "a", command: { ...command, sideChat: false } }), /无效的侧栏追问/);
+  assert.deepEqual(await session.command({ environmentId: "a", command }), { ok: true });
+  assert.deepEqual(env.frames.filter(frame => frame.tag === "orchestration.dispatchCommand").map(frame => frame.payload), [command]);
 });
 
 test("pair accepts loopback bootstrap URLs and checks identity, protocol, scopes and expiry before saving", async t => {
@@ -144,7 +184,7 @@ test("paired view returns before a probe, revision wakes two windows, and refres
   const seenRefresh = Promise.withResolvers(); let routeReads = 0;
   const probe = t.mock.fn(() => gate.promise);
   const options = { ...env.options, codexProbe: probe, settingsReader: () => {
-    if (++routeReads >= 2) seenRefresh.resolve();
+    if (++routeReads >= 3) seenRefresh.resolve();
     return { codex: {}, "sample-proxy": { proxy: true } };
   } };
   const keys = [];
@@ -155,8 +195,11 @@ test("paired view returns before a probe, revision wakes two windows, and refres
     headers: { origin: "t3code://app", [windowHeader]: keys[index], "content-type": "application/json" }, ...(body && { body: JSON.stringify(body) }) });
   const ref = { environmentId: "a", instanceId: "codex" };
   await request("pair", { environmentId: "a" });
-  const cold = await (await request("view", { environmentId: "a", threadId: null })).json();
-  assert.equal(cold.detail, null); assert.equal(cold.quotas.codex.status, "loading"); assert.equal(cold.quotas["sample-proxy"].status, "proxy");
+  const idle = await (await request("view", { environmentId: "a", threadId: null })).json();
+  assert.equal(idle.quotas.codex.status, "idle");
+  assert.equal(probe.mock.callCount(), 0);
+  const cold = await (await request("view", { ...ref, threadId: null })).json();
+  assert.equal(cold.detail, undefined); assert.equal(cold.quotas.codex.status, "loading"); assert.equal(cold.quotas["sample-proxy"].status, "proxy");
   assert.equal(probe.mock.callCount(), 1); assert.doesNotMatch(JSON.stringify(cold), /@|fixture-access/);
   const revision = (await (await request("status")).json()).revision;
   const changes = [0, 1].map(index => request(`changes?after=${revision}`, null, index));
@@ -179,7 +222,7 @@ test("a cold view returns the conversation while settings routing is still block
   const session = createSession({ ...env.options, changed, settingsReader: () => settings.promise, codexProbe: probe });
   t.after(session.close); await session.pair("a"); await next();
   const before = changed.mock.callCount(), ref = { environmentId: "a", threadId: "thread:1" };
-  const cold = await session.view(ref); assert.equal(cold.detail.sequence, 7); assert.deepEqual(cold.quotas, {});
+  const cold = await session.view(ref); assert.equal((await session.view({ ...ref, detailOnly: true })).detail.sequence, 7); assert.equal(cold.quotas.named.status, "unverified"); assert.equal(cold.quotas.named.pools, undefined);
   assert.doesNotMatch(JSON.stringify(cold.config), /usedPercent/);
   settings.resolve({ named: { proxy: true } }); await next();
   assert.ok(changed.mock.callCount() > before); assert.equal((await session.view(ref)).quotas.named.status, "proxy");
@@ -224,7 +267,7 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   daemon = await startDaemon(options);
   await next();
   const status = await localRequest(dir, "status");
-  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.3.0", "connected", "connected", "a", 2]);
+  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.7.0", "connected", "connected", "a", 2]);
   assert.deepEqual(status.source, { state: "configured", origin: "https://quota.example" });
   assert.doesNotMatch(JSON.stringify(status), /fixture-access|fixture-bootstrap|account=fixture/);
   assert.equal((await post("pair", left, {})).status, 401);
@@ -260,4 +303,383 @@ test("daemon remembers a declined Dock prompt across restart and recognizes a ne
   assert.equal(prompt.mock.callCount(), 2);
   assert.deepEqual(reopen.mock.calls[0].arguments, [processId]);
   assert.equal(env.runPair.mock.callCount(), 0);
+});
+
+test("daemon detects lost debugging ports, revokes every window, and attaches after T3 returns", async t => {
+  const dir = await temporary(t), env = environment(t);
+  let available = true, processId = "fixture-process", credential;
+  const identity = t.mock.fn(() => processId), observe = t.mock.fn(async () => ({ close: closeBrowser }));
+  const closeBrowser = t.mock.fn(), closeWindow = t.mock.fn();
+  const daemon = await startDaemon({ ...daemonOptions(dir, env.options), identity, observeTargets: observe, prompt: () => false,
+    discover: async () => {
+      if (!available) throw Object.assign(new Error("fixture"), { code: "ENOENT" });
+      return { port: 1234, browserSocket: "ws://127.0.0.1:1234/devtools/browser/fixture", targets: [{ id: "one" }] };
+    },
+    follow: async ({ target, keys }) => {
+      credential = keys.issue(target.id);
+      return { close: closeWindow };
+    }
+  });
+  t.after(daemon.close);
+  const status = key => fetch(`http://127.0.0.1:${daemon.port}/v1/status`, { headers: { [windowHeader]: key } });
+  const old = credential;
+  assert.equal((await status(old)).status, 200);
+  available = false;
+  await daemon.tick();
+  assert.deepEqual([daemon.status().desktop, daemon.status().windows], ["dock", 0]);
+  assert.equal((await status(old)).status, 401);
+  assert.equal(closeBrowser.mock.callCount(), 1); assert.equal(closeWindow.mock.callCount(), 1);
+  processId = null;
+  await daemon.tick();
+  assert.equal(daemon.status().desktop, "waiting");
+  available = true;
+  await daemon.tick();
+  assert.deepEqual([daemon.status().desktop, daemon.status().windows], ["connected", 1]);
+  assert.notEqual(credential, old); assert.equal(observe.mock.callCount(), 2);
+  assert.equal((await status(credential)).status, 200);
+  assert.equal(env.runPair.mock.callCount(), 0);
+});
+
+test("daemon retries a saved grant after refusal and timeout, with one descriptor request in flight", async t => {
+  const dir = await temporary(t), env = environment(t);
+  env.store.value = { origin, environmentId: "a", token: env.grant.access_token, expiresAt: 900000 };
+  const gate = Promise.withResolvers();
+  let attempts = 0;
+  const fetcher = async (url, options) => {
+    if (url.pathname === "/.well-known/t3/environment") {
+      const attempt = attempts++;
+      if (!attempt) throw new TypeError("fixture-secret", { cause: { code: "ECONNREFUSED" } });
+      if (attempt === 1) throw new DOMException("fixture-secret", "TimeoutError");
+      await gate.promise;
+    }
+    return env.options.fetcher(url, options);
+  };
+  const daemon = await startDaemon(daemonOptions(dir, { ...env.options, fetcher }));
+  t.after(() => { gate.resolve(); return daemon.close(); });
+  assert.equal(daemon.status().connection, "disconnected");
+  await daemon.tick();
+  await next();
+  await daemon.tick();
+  await next();
+  await daemon.tick();
+  assert.equal(attempts, 3);
+  gate.resolve();
+  await next();
+  assert.equal(daemon.status().connection, "connected");
+  assert.equal(daemon.status().environmentId, "a");
+  assert.equal(env.runPair.mock.callCount(), 0);
+});
+
+test("restoration stops on descriptor mismatch and does not exchange the saved grant", async t => {
+  const env = environment(t);
+  env.store.value = { origin, environmentId: "wrong", token: env.grant.access_token, expiresAt: 900000 };
+  const session = createSession(env.options);
+  t.after(session.close);
+  await session.restore();
+  await session.restore();
+  assert.deepEqual(session.status(), { connection: "reconnect", environmentId: null });
+  assert.deepEqual(env.requests, ["/.well-known/t3/environment"]);
+});
+
+test("macos process inspection ignores wrapped Node and helper children and suppresses Dock prompts for debugging launches", async () => {
+  const psMainAndWrappedChildren = [
+    "31024 40979 Sat Nov 28 22:29:08 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) --require /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/desktop/dist-electron/compileCache.cjs /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs --bootstrap-fd 3",
+    "31897 31210 Sat Nov 28 22:29:16 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs acp-mcp-bridge",
+    "40979     1 Sat Nov  8 22:29:07 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)",
+    "40992 40979 Sat Nov  8 22:29:08 2026     /Applications/T3 Code (Beta).app/Contents/Frameworks/T3 Code (Beta) Helper.app/Contents/MacOS/T3 Code (Beta) Helper --type=gpu-process",
+    "41096 31024 Sat Nov  8 22:29:09 2026     /Applications/T3 Code (Beta).app/Contents/Resources/resource-monitor/t3-resource-monitor"
+  ].join("\n");
+  const parsed = parseAppProcesses(psMainAndWrappedChildren);
+  assert.equal(parsed.main?.identity, "40979|Sat Nov  8 22:29:07 2026");
+  assert.equal(parsed.main?.debugging, false);
+  assert.equal(parsed.related.length, 4);
+
+  const execDock = async () => ({ stdout: psMainAndWrappedChildren });
+  assert.equal(await processIdentity({ exec: execDock, platform: "darwin" }), "40979|Sat Nov  8 22:29:07 2026");
+  assert.equal(await dockIdentity({ exec: execDock, platform: "darwin" }), "40979|Sat Nov  8 22:29:07 2026");
+
+  const psOrphanedServerAfterQuit = [
+    "31024     1 Sat Nov 28 22:29:08 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) --require /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/desktop/dist-electron/compileCache.cjs /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs --bootstrap-fd 3",
+    "31897 31210 Sat Nov 28 22:29:16 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs acp-mcp-bridge"
+  ].join("\n");
+  assert.equal(await processIdentity({ exec: async () => ({ stdout: psOrphanedServerAfterQuit }), platform: "darwin" }), null);
+
+  const psDebuggingMain = "50001     1 Sat Nov 28 22:40:00 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) --remote-debugging-port=0\n";
+  const execDebugging = async () => ({ stdout: psDebuggingMain });
+  assert.equal(await processIdentity({ exec: execDebugging, platform: "darwin" }), "50001|Sat Nov 28 22:40:00 2026");
+  assert.equal(await dockIdentity({ exec: execDebugging, platform: "darwin" }), null);
+});
+
+test("relaunch strips ELECTRON_RUN_AS_NODE, waits for backend child teardown, and retries if the first open exits early", async () => {
+  const pollutedEnv = {
+    HOME: "/Users/fixture",
+    PATH: "/usr/bin:/bin",
+    SSH_AUTH_SOCK: "/tmp/fixture.sock",
+    ELECTRON_RUN_AS_NODE: "1",
+    ELECTRON_NO_ASAR: "1",
+    NODE_OPTIONS: "--inspect",
+    NODE_EXTRA_CA_CERTS: "/tmp/ca.pem",
+    NODE_REPL_EXTERNAL_MODULE: "/tmp/repl.js",
+    T3_ACP_MCP_NODE: "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"
+  };
+  assert.deepEqual(guiEnv(pollutedEnv), { HOME: "/Users/fixture", PATH: "/usr/bin:/bin", SSH_AUTH_SOCK: "/tmp/fixture.sock" });
+
+  const openCalls = [];
+  await launch({ env: pollutedEnv, exec: async (file, args, options) => { openCalls.push({ file, args, env: options.env }); } });
+  assert.equal(openCalls.length, 1);
+  assert.equal(openCalls[0].env.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(openCalls[0].env.T3_ACP_MCP_NODE, undefined);
+  assert.equal(openCalls[0].env.HOME, "/Users/fixture");
+
+  const targetId = "40979|Sat Nov 28 22:29:07 2026";
+  const mainLine = "40979     1 Sat Nov 28 22:29:07 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)";
+  const serverChild = "41024     1 Sat Nov 28 22:29:08 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) --require /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/desktop/dist-electron/compileCache.cjs /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs --bootstrap-fd 3";
+  const bridgeChild = "41897 41210 Sat Nov 28 22:29:16 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) /Applications/T3 Code (Beta).app/Contents/Resources/app.asar/apps/server/dist/bin.mjs acp-mcp-bridge";
+  const relaunchedLine = "50002     1 Sat Nov 28 22:40:05 2026     /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta) --remote-debugging-port=0";
+
+  let stage = "running", launches = 0, quitSeen = false, childAliveAtLaunch = false;
+  const events = [];
+  const exec = async (file, args, options) => {
+    if (file === "/bin/ps") {
+      if (stage === "running") return { stdout: `${mainLine}\n${serverChild}\n` };
+      if (stage === "quitting-main") { stage = "quitting-server"; return { stdout: `${mainLine}\n${serverChild}\n` }; }
+      if (stage === "quitting-server") { stage = "bridge-only"; return { stdout: `${serverChild}\n${bridgeChild}\n` }; }
+      if (stage === "bridge-only") return { stdout: `${bridgeChild}\n` };
+      if (stage === "first-launch-died") return { stdout: "" };
+      if (stage === "second-launch-up") return { stdout: `${relaunchedLine}\n` };
+    }
+    if (file === "/usr/bin/osascript") {
+      quitSeen = true;
+      assert.equal(options.env.ELECTRON_RUN_AS_NODE, undefined);
+      stage = "quitting-main";
+      events.push("quit");
+      return { stdout: "" };
+    }
+    if (file === "/usr/bin/open") {
+      launches++;
+      assert.equal(options.env.ELECTRON_RUN_AS_NODE, undefined);
+      if (stage === "quitting-server" || stage === "quitting-main") childAliveAtLaunch = true;
+      stage = launches === 1 ? "first-launch-died" : "second-launch-up";
+      events.push(`open:${launches}`);
+      return { stdout: "" };
+    }
+    assert.fail(`unexpected command ${file} ${args.join(" ")}`);
+  };
+  const discover = async () => {
+    if (stage === "second-launch-up") return { port: 52879, targets: [] };
+    throw Object.assign(new Error("not ready"), { code: "ENOENT" });
+  };
+  const ok = await relaunch(targetId, { exec, wait: async () => {}, discover, env: pollutedEnv, platform: "darwin" });
+  assert.equal(ok, true);
+  assert.equal(quitSeen, true);
+  assert.equal(childAliveAtLaunch, false);
+  assert.deepEqual(events, ["quit", "open:1", "open:2"]);
+
+  // Abort without launching if user manually opened another T3 instance during shutdown
+  let abortedPhase = 0;
+  const manualOk = await relaunch(targetId, {
+    env: pollutedEnv,
+    platform: "darwin",
+    wait: async () => {},
+    discover: async () => { throw Object.assign(new Error("no port"), { code: "ENOENT" }); },
+    exec: async file => {
+      if (file === "/bin/ps") {
+        abortedPhase++;
+        return { stdout: abortedPhase === 1 ? mainLine : relaunchedLine };
+      }
+      if (file === "/usr/bin/osascript") return { stdout: "" };
+      assert.fail(`should not invoke ${file}`);
+    }
+  });
+  assert.equal(manualOk, false);
+});
+
+test("launchAgent waits for bootout teardown and retries transient EIO bootstrap when updating plist", async t => {
+  const dir = await temporary(t);
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(join(dir, "io.github.dechaosong.irisrail.plist"), "stale-plist");
+  let printCount = 0, bootstrapAttempts = 0;
+  const calls = [];
+  await launchAgent("enable", {
+    dir,
+    uid: 501,
+    wait: async () => {},
+    env: { HOME: "/Users/fixture", ELECTRON_RUN_AS_NODE: "1" },
+    exec: async (file, args, options) => {
+      assert.equal(file, "/bin/launchctl");
+      assert.equal(options.env.ELECTRON_RUN_AS_NODE, undefined);
+      calls.push(args[0]);
+      if (args[0] === "print") {
+        printCount++;
+        if (printCount <= 2) return { stdout: "running" };
+        throw Object.assign(new Error("not found"), { code: 113 });
+      }
+      if (args[0] === "bootout") return { stdout: "" };
+      if (args[0] === "bootstrap") {
+        if (++bootstrapAttempts === 1) throw Object.assign(new Error("Bootstrap failed: 5: Input/output error"), { code: 5 });
+        return { stdout: "" };
+      }
+      assert.fail(`unexpected launchctl ${args.join(" ")}`);
+    }
+  });
+  assert.deepEqual(calls, ["print", "bootout", "print", "print", "bootstrap", "bootstrap"]);
+});
+
+test("warm views retain routable authenticated readings during blocked routing rereads and remove authoritative accounts", async t => {
+  const provider = { instanceId: "codex", driver: "codex",
+    auth: { type: "chatgpt", status: "authenticated", email: "first@fixture.invalid" },
+    usageLimits: { windows: [{ kind: "weekly", id: "week", usedPercent: 12 }] } };
+  const env = environment(t, [provider]);
+  let routes = { codex: {} };
+  const session = createSession({ ...env.options, settingsReader: () => routes });
+  t.after(session.close);
+  await session.pair("a"); await next();
+  const ref = { environmentId: "a", instanceId: "unknown" };
+  const initial = await session.view(ref);
+  assert.equal(initial.quotas.codex.pools.default.windows[0].remainingPercent, 88);
+  const gate = Promise.withResolvers();
+  routes = gate.promise;
+  env.update({ type: "providerStatusDeltas", payload: { providers: [{ ...provider, usageLimits: {
+    windows: [{ kind: "weekly", id: "week", usedPercent: 13 }] } }] } });
+  assert.equal((await session.view(ref)).quotas.codex.pools.default.windows[0].remainingPercent, 87);
+  env.update({ type: "providerStatusDeltas", payload: { providers: [{ ...provider, auth: { ...provider.auth, status: "unauthenticated" } }] } });
+  assert.equal((await session.view(ref)).quotas.codex.status, "unauthenticated");
+  env.update({ type: "providerStatuses", payload: { providers: [] } });
+  assert.deepEqual((await session.view(ref)).quotas, {});
+  gate.resolve({ codex: {} }); await next();
+  assert.deepEqual((await session.view(ref)).quotas, {});
+});
+
+test("a paired config stream reconnect retains ready quotas and the connection generation until an authoritative replacement", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const providers = [{ instanceId: "codex", driver: "codex", auth: { type: "chatgpt", status: "authenticated" },
+    usageLimits: { windows: [{ kind: "weekly", id: "week", usedPercent: 12 }] } }];
+  const env = environment(t, providers);
+  const session = createSession({ ...env.options, settingsReader: async () => ({ codex: {} }) });
+  t.after(session.close);
+  await session.pair("a"); await next();
+  const ref = { environmentId: "a", instanceId: "unknown" }, generation = session.status().connectionGeneration;
+  const initial = (await session.view(ref)).quotas.codex;
+  assert.equal(initial.status, "ready");
+  env.disconnect();
+  await next();
+  assert.equal(session.status().connection, "connected");
+  assert.equal(session.status().connectionGeneration, generation);
+  assert.deepEqual((await session.view(ref)).quotas.codex, { ...initial, stale: true });
+  t.mock.timers.tick(2500); await next();
+  assert.equal(env.frames.filter(frame => frame.tag === "subscribeServerConfig").length, 2);
+  assert.deepEqual((await session.view(ref)).quotas.codex, initial);
+  providers.length = 0;
+  env.disconnect(); await next();
+  t.mock.timers.tick(2500); await next();
+  assert.equal(session.status().connectionGeneration, generation);
+  assert.deepEqual((await session.view(ref)).quotas, {});
+});
+
+test("a rejected websocket ticket or changed environment identity invalidates the paired generation", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const cause of [401, 403, "mismatch"]) {
+    const env = environment(t), session = createSession(env.options);
+    try {
+      await session.pair("a"); await next();
+      env.disconnect(); await next();
+      assert.equal(session.status().connection, "connected");
+      if (cause === "mismatch") env.descriptor.environmentId = "other";
+      else env.rejectTickets(cause);
+      t.mock.timers.tick(2500); await next();
+      assert.deepEqual(session.status(), { connection: "reconnect", environmentId: null });
+    } finally { session.close(); }
+  }
+});
+
+test("Shell stream publishes synchronized snapshots, project supplements and real-time row deltas, and isolates old sockets", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const env = environment(t), changed = t.mock.fn();
+  const session = createSession({ ...env.options, changed });
+  t.after(session.close);
+  await session.pair("a"); await next();
+  const ref = { environmentId: "a", shellOnly: true };
+  const first = sample(), second = sample("other");
+  const projects = [{ id: "project", workspaceRoot: "/fixture/project" }, { id: "second", workspaceRoot: "/fixture/second" }];
+  const snapshot = { ...shell(first, 8), threads: [first, second], projects };
+  env.shell({ kind: "snapshot", snapshot });
+  assert.equal((await session.view(ref)).shell.sequence, 3);
+  const calls = changed.mock.callCount();
+  env.shell({ kind: "snapshot", resolvedRepositoryIdentityRoots: [projects[0].workspaceRoot],
+    snapshot: { ...snapshot, threads: [], projects: [projects[0]] } }, { kind: "synchronized" });
+  await next();
+  assert.equal(changed.mock.callCount(), calls + 1);
+  const synchronized = (await session.view(ref)).shell;
+  assert.deepEqual(synchronized.threads.map(row => row.id), [first.id, second.id]);
+  assert.deepEqual(synchronized.projects, projects);
+  assert.equal(env.requests.filter(path => path === "/api/orchestration/shell").length, 1);
+
+  const lastVisitedAt = "2026-11-01T00:03:00Z", pinnedAt = "2026-11-01T00:04:00Z";
+  env.shell({ kind: "thread.updated", location: "active", sequence: 9, thread: { ...first, lastVisitedAt, pinnedAt } });
+  let live = (await session.view(ref)).shell;
+  assert.equal(live.threads.find(row => row.id === first.id).lastVisitedAt, lastVisitedAt);
+  assert.equal(live.threads.find(row => row.id === first.id).pinnedAt, pinnedAt);
+  env.shell({ kind: "thread.updated", location: "active", sequence: 10, thread: { ...first, lastVisitedAt: null, pinnedAt } });
+  assert.equal((await session.view(ref)).shell.threads.find(row => row.id === first.id).lastVisitedAt, null);
+  env.shell({ kind: "thread.updated", location: "archived", sequence: 11, thread: { ...first, archivedAt: pinnedAt } },
+    { kind: "thread.removed", location: "active", sequence: 12, threadId: second.id },
+    { kind: "project.updated", sequence: 13, project: { ...projects[0], workspaceRoot: "/fixture/renamed" } },
+    { kind: "project.removed", sequence: 14, projectId: "second" });
+  live = (await session.view(ref)).shell;
+  assert.deepEqual(live.threads, []);
+  assert.deepEqual(live.projects, [{ id: "project", workspaceRoot: "/fixture/renamed" }]);
+  const old = env.disconnect(); await next();
+  assert.equal((await session.view(ref)).shell.sequence, 3);
+  t.mock.timers.tick(2500); await next();
+  env.oldShell(old, { kind: "snapshot", snapshot }, { kind: "synchronized" });
+  assert.equal((await session.view(ref)).shell.sequence, 3);
+  env.shell({ kind: "snapshot", snapshot: { ...snapshot, snapshotSequence: 15 } }, { kind: "synchronized" });
+  assert.equal((await session.view(ref)).shell.sequence, 15);
+  assert.equal(env.requests.filter(path => path === "/api/orchestration/shell").length, 2);
+});
+
+test("/v1/view serves config, custom sources and quotas during stalled detail and a failed shell read", { timeout: 5000 }, async t => {
+  const env = environment(t);
+  const waiting = Promise.withResolvers(), started = Promise.withResolvers();
+  t.after(() => waiting.resolve());
+  const timeout = AbortSignal.timeout;
+  const timeouts = [];
+  t.mock.method(AbortSignal, "timeout", ms => { timeouts.push(ms); return timeout(ms); });
+  let shellStatus = 503, credential;
+  const fetcher = async (url, options) => {
+    if (url.pathname.endsWith("/bounded")) {
+      assert.equal(url.search, "?deferWork=1");
+      assert.ok(options.signal instanceof AbortSignal);
+      started.resolve();
+      await waiting.promise;
+      throw new DOMException("Fixture detail timeout", "TimeoutError");
+    }
+    if (url.pathname.endsWith("/shell") && shellStatus) return new Response(null, { status: shellStatus });
+    return env.options.fetcher(url, options);
+  };
+  const daemon = await startDaemon({ ...daemonOptions(await temporary(t), { ...env.options, fetcher }),
+    discover: async () => ({ port: 1234, targets: [{ id: "one" }] }),
+    follow: async ({ target, keys }) => { credential = keys.issue(target.id); return { close: () => keys.revoke(target.id) }; } });
+  t.after(daemon.close);
+  const request = (name, body) => fetch(`http://127.0.0.1:${daemon.port}/v1/${name}`, { method: "POST",
+    headers: { origin: "t3code://app", [windowHeader]: credential, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const ref = { environmentId: "a", threadId: "thread:1" };
+  assert.ok((await request("pair", ref)).ok);
+  const detail = request("view", { ...ref, detailOnly: true });
+  await started.promise;
+  assert.ok(timeouts.includes(8000));
+  const overview = await (await request("view", { ...ref, includeDetail: false })).json();
+  assert.equal(overview.shellError, true);
+  assert.equal(overview.detail, undefined);
+  assert.ok(overview.config.providers.some(provider => provider.instanceId === "demo-primary"));
+  assert.deepEqual(overview.custom, []);
+  assert.ok(Object.hasOwn(overview, "quotas"));
+  shellStatus = 0;
+  assert.equal((await (await request("view", ref)).json()).shell.sequence, 3);
+  waiting.resolve();
+  assert.equal((await detail).status, 503);
+  shellStatus = 403;
+  env.advance(5000);
+  assert.equal((await request("view", ref)).status, 503);
+  assert.equal(daemon.status().connection, "reconnect");
 });

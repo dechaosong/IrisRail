@@ -50,6 +50,7 @@ export function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers
         if (!closed) disconnected(error);
       };
       peer.onmessage = message => {
+        if (socket !== peer) return;
         try {
           const payload = JSON.parse(typeof message.data === "string" ? message.data : new TextDecoder().decode(message.data));
           for (const frame of Array.isArray(payload) ? payload : [payload]) {

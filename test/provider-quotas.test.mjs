@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { access, copyFile, mkdir, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { accountKey, antigravityProbe, codexProbe, instanceRoute, readRoutes } from "../src/desktop/quota-probes.mjs";
@@ -33,7 +33,7 @@ test("settings project only routing fields and detect quoted overrides, API keys
     normal: { environment: { OPENAI_BASE_URL: "https://api.openai.com/v1", CODEX_HOME: "/fixture/env-home", UNRELATED: "discard-me" } } };
   await writeFile(join(dir, "settings.json"), JSON.stringify({ providerInstances: instances }));
   const routes = await readRoutes(Object.keys(instances), dir);
-  assert.deepEqual(Object.values(routes).map(item => item.proxy), [false, true, true, true, false]);
+  assert.deepEqual(Object.values(routes).map(item => item.proxy), [false, true, false, true, false]);
   assert.equal(routes.normal.home, "/fixture/env-home"); assert.equal(routes.official.binary, "/fixture/codex");
   assert.doesNotMatch(JSON.stringify(routes), /discard-me|launchArgs|BASE_URL|fixture.invalid/);
 });
@@ -45,7 +45,8 @@ test("Codex single flight, success TTL, stale failure backoff and proxy invalida
   const service = createProviderQuotas({ environmentId: "local", now: () => time, changed, settingsReader: () => settings, codexProbe: probe });
   t.after(service.close);
   service.update({ type: "snapshot", config: { providers: [codex, { ...codex, instanceId: "sample-proxy" }] } });
-  const cold = await service.view(); assert.equal(cold.codex.status, "loading"); assert.equal(cold["sample-proxy"].status, "proxy");
+  const idle = await service.view(); assert.equal(idle.codex.status, "idle"); assert.equal(idle["sample-proxy"].status, "proxy");
+  const cold = await service.view("codex"); assert.equal(cold.codex.status, "loading");
   const reads = [service.refresh("codex"), service.refresh("codex")]; await next(); assert.equal(probe.mock.callCount(), 1);
   gate.resolve(reply);
   const [one, two] = await Promise.all(reads); assert.deepEqual(one, two);
@@ -53,14 +54,14 @@ test("Codex single flight, success TTL, stale failure backoff and proxy invalida
   assert.deepEqual(one.pools.default.windows.map(item => item.remainingPercent), [63, 89]);
   assert.equal(one.pools.default.windows[1].resetsAt, "2030-01-01T00:00:00.000Z");
   assert.doesNotMatch(JSON.stringify(one), /@|fixture\/shadow|account|email/i);
-  time += 89999; assert.deepEqual((await service.view()).codex, one); assert.equal(probe.mock.callCount(), 1);
-  time++; gate = Promise.withResolvers(); assert.equal((await service.view()).codex.stale, true);
+  time += 119999; assert.deepEqual((await service.view("codex")).codex, one); assert.equal(probe.mock.callCount(), 1);
+  time++; gate = Promise.withResolvers(); assert.equal((await service.view("codex")).codex.stale, true);
   gate.reject(new Error("fixture")); await next();
-  time += 19999; assert.equal((await service.view()).codex.stale, true); assert.equal(probe.mock.callCount(), 2);
-  time++; gate = Promise.withResolvers(); await service.view(); assert.equal(probe.mock.callCount(), 3);
+  time += 59999; assert.equal((await service.view("codex")).codex.stale, true); assert.equal(probe.mock.callCount(), 2);
+  time++; gate = Promise.withResolvers(); await service.view("codex"); await next(); assert.equal(probe.mock.callCount(), 3);
   settings = { ...settings, codex: { proxy: true } };
   assert.equal((await service.view()).codex.status, "proxy"); gate.resolve(reply); await next();
-  assert.equal((await service.refresh("codex")).pools, undefined); assert.equal(changed.mock.callCount(), 2);
+  assert.equal((await service.refresh("codex")).pools, undefined); assert.equal(changed.mock.callCount(), 4);
   await assert.rejects(service.refresh("missing"), /没有此账号/);
 });
 
@@ -71,7 +72,7 @@ test("native Codex windows render immediately, identity conflicts erase all loca
   t.after(service.close);
   service.update({ type: "snapshot", config: { providers: [{ ...codex, usageLimits: { windows: [native] } },
     ...["apiKey", "customEndpoint"].map(type => ({ ...codex, instanceId: type, auth: { ...codex.auth, type } }))] } });
-  const first = await service.view(); assert.equal(first.codex.pools.default.windows[0].remainingPercent, 96);
+  const first = await service.view("codex"); assert.equal(first.codex.pools.default.windows[0].remainingPercent, 96);
   await next(); const conflict = (await service.view()).codex;
   assert.equal(conflict.status, "externalUsage"); assert.ok(conflict.externalUsage.url); assert.equal(conflict.pools, undefined);
   assert.equal(conflict.creditsBalance, undefined); assert.equal(first.apiKey.status, "proxy"); assert.equal(first.customEndpoint.status, "proxy");
@@ -86,7 +87,8 @@ test("Antigravity buckets and unauthenticated profiles remain scoped to each env
     service.update({ type: "snapshot", config: { providers: ids.map(instanceId => ({ instanceId, name: `Name_${instanceId}`, driver: "antigravity" })) } });
     t.after(service.close); return service;
   });
-  await Promise.all(services.map(service => service.view())); await next();
+  for (const service of services) assert.ok(Object.values(await service.view()).every(item => item.status === "idle"));
+  await Promise.all(services.flatMap(service => ids.map(id => service.refresh(id))));
   const [left, right] = await Promise.all(services.map(service => service.view()));
   assert.equal(left.antigravity.label, "Name_antigravity");
   for (const [index, id] of ids.slice(0, 3).entries()) {
@@ -116,7 +118,20 @@ const assert = require("node:assert/strict");
 assert.equal(process.cwd(), require("node:fs").realpathSync(${JSON.stringify(tmpdir())}));
 assert.equal(process.env.HOME, ${JSON.stringify(home)});
 for (const name of ["SSH_CONNECTION","AGY_ACP_FORCE_FILE_STORAGE","AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]) assert.equal(process.env[name], undefined);
-assert.equal(process.env.AGY_CLI_DISABLE_AUTO_UPDATE, "true"); assert.equal(process.env.BROWSER, "/usr/bin/false");
+assert.equal(process.env.AGY_CLI_DISABLE_AUTO_UPDATE, "true"); assert.equal(process.env.AGY_CLI_NONINTERACTIVE_HEADLESS, "true");
+const fs = require("node:fs"), path = require("node:path"), child = require("node:child_process");
+const blockers = process.env.PATH.split(path.delimiter)[0];
+assert.equal(path.dirname(process.env.BROWSER), blockers);
+assert.equal(fs.statSync(blockers).mode & 0o777, 0o700);
+assert.equal(fs.statSync(blockers).uid, process.getuid());
+for (const name of ["open", "xdg-open", "osascript", "gio", "sensible-browser", process.env.BROWSER]) {
+  const result = child.spawnSync(name, ["https://fixture.invalid/?token=do-not-echo"], {encoding:"utf8"});
+  assert.equal(result.status, 1); assert.equal(result.stdout, ""); assert.equal(result.stderr.trim(), "IRISRAIL_BROWSER_BLOCKED");
+}
+if (process.argv[2] === ${JSON.stringify(`--gemini_dir=${profile("browser")}`)}) {
+  process.stdout.write("IRISRAIL_BROWSER_"); setTimeout(() => process.stdout.write("BLOCKED"), 10);
+  setTimeout(() => {}, 60000); return;
+}
 assert.deepEqual(process.argv.slice(3), ["-p","/usage","--output-format","json"]);
 process.stdin.resume().on("end", () => {
   if (!process.argv.some(arg => arg.startsWith("--gemini_dir="))) {
@@ -129,6 +144,7 @@ process.stdin.resume().on("end", () => {
 `, { mode: 0o700 });
   assert.equal(antigravityQuota(await antigravityProbe({ instanceId: "first", stateDir, toolsDir })).pools.gemini.windows[0].remainingPercent, 43);
   assert.deepEqual(await antigravityProbe({ instanceId: "empty", stateDir, toolsDir }), { unauthenticated: true });
+  assert.deepEqual(await antigravityProbe({ instanceId: "browser", stateDir, toolsDir }), { interactionRequired: true });
   const binary = join(dir, "codex");
   await writeFile(binary, `#!/usr/bin/env node
 const assert = require("node:assert/strict"), {createInterface} = require("node:readline");
@@ -136,6 +152,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]); assert.equal(process.en
 let index = 0; const order = ["initialize","initialized","account/read","account/rateLimits/read"];
 createInterface({input:process.stdin}).on("line", line => {
   const request = JSON.parse(line); assert.equal(request.method, order[index++]);
+  if (request.id === 1) assert.equal(request.params.clientInfo.version, "0.7.0");
   const result = request.id === 2 ? {account:{type:"chatgpt",email:${JSON.stringify(email)},planType:"plus"}} :
     request.id === 3 ? ${JSON.stringify(limits)} : {};
   if (request.id) console.log(JSON.stringify({id:request.id,result}));
@@ -151,19 +168,240 @@ createInterface({input:process.stdin}).on("line", line => {
   assert.deepEqual(await codexProbe({ binary: join(dir, "retired"), toolsDir, home }), reply);
 });
 
-test("a hanging sign-in prompt and its descendant are killed at the eight-second deadline", { timeout: 15000 }, async t => {
+test("a split sign-in signal terminates the hanging process group immediately", { timeout: 5000 }, async t => {
   const dir = await temporary(t), toolsDir = join(dir, "tools");
   const install = join(toolsDir, "antigravity-acp", `${process.platform}-${process.arch}`), release = join(install, "versions", "fixture");
   await mkdir(release, { recursive: true }); await writeFile(join(install, "active.json"), '{"releaseId":"fixture"}');
   const proof = join(dir, "escaped");
   await writeFile(join(release, "antigravity"), `#!${process.execPath}
-require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(proof)}, "escaped"), 8500)`)}], {stdio:"ignore"});
-process.stderr.write("Authentication required");
+require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(proof)}, "escaped"), 450)`)}], {stdio:"ignore"});
+process.stderr.write("verify your ");
+setTimeout(() => process.stderr.write("Google account"), 15);
 setTimeout(() => {}, 60000);
 `, { mode: 0o700 });
   const start = Date.now();
   assert.deepEqual(await antigravityProbe({ instanceId: "empty", toolsDir, stateDir: dir }), { unauthenticated: true });
-  assert.ok(Date.now() - start >= 7900);
-  await new Promise(resolve => setTimeout(resolve, 1000));
+  assert.ok(Date.now() - start < 3000);
+  await new Promise(resolve => setTimeout(resolve, 600));
   await assert.rejects(access(proof), { code: "ENOENT" });
+});
+
+test("AGY demand is scoped and its queue waits for an aborted task to finish across quota services", async t => {
+  const gate = Promise.withResolvers(), started = [], signals = [];
+  const probe = async ({ instanceId, signal }) => {
+    started.push(instanceId); signals.push(signal);
+    return instanceId === "first" ? gate.promise : agy(instanceId);
+  };
+  const providers = (...ids) => ids.map(instanceId => ({ instanceId, driver: "antigravity" }));
+  const first = createProviderQuotas({ environmentId: "a", antigravityProbe: probe });
+  const second = createProviderQuotas({ environmentId: "b", antigravityProbe: probe });
+  t.after(() => { gate.resolve(agy("first")); first.close(); second.close(); });
+  first.update({ type: "snapshot", config: { providers: providers("first", "never") } });
+  second.update({ type: "snapshot", config: { providers: providers("queued", "last") } });
+  assert.deepEqual(Object.values(await first.view()).map(item => item.status), ["idle", "idle"]);
+  await first.view("first");
+  const pending = second.refresh("queued");
+  await next();
+  assert.deepEqual(started, ["first"]);
+  first.close();
+  assert.ok(signals[0].aborted);
+  second.update({ type: "snapshot", config: { providers: providers("last") } });
+  const last = second.refresh("last");
+  await next();
+  assert.deepEqual(started, ["first"]);
+  const removed = assert.rejects(pending, /账号配置已更换/);
+  gate.resolve(agy("first"));
+  await removed;
+  assert.equal((await last).status, "ready");
+  assert.deepEqual(started, ["first", "last"]);
+});
+
+test("AGY sign-in results back off for failureTtl on active demand and recover automatically or on auth change", async t => {
+  let time = 0;
+  const probe = t.mock.fn(async () => ({ unauthenticated: true }));
+  const service = createProviderQuotas({ environmentId: "a", antigravityProbe: probe, now: () => time });
+  t.after(service.close);
+  const provider = { instanceId: "agy", driver: "antigravity", auth: { status: "authenticated", email: "one@fixture.invalid" } };
+  const update = raw => service.update({ type: "providerStatusDeltas", payload: { providers: [raw] } });
+  update(provider);
+  assert.equal((await service.view("agy")).agy.status, "loading");
+  await next();
+  time += 59999;
+  update({ ...provider, displayName: "Renamed" });
+  assert.equal((await service.view("agy")).agy.status, "unauthenticated");
+  assert.equal(probe.mock.callCount(), 1);
+  probe.mock.mockImplementation(async () => agy("agy"));
+  time += 1;
+  await service.view("agy");
+  await next();
+  assert.equal((await service.view()).agy.status, "ready");
+  assert.equal(probe.mock.callCount(), 2);
+  probe.mock.mockImplementation(async () => ({ interactionRequired: true }));
+  assert.equal((await service.refresh("agy")).status, "interactionRequired");
+  assert.equal(probe.mock.callCount(), 3);
+  update({ ...provider, auth: { ...provider.auth, email: "two@fixture.invalid" } });
+  probe.mock.mockImplementation(async () => agy("agy"));
+  await service.view("agy");
+  await next();
+  assert.equal((await service.view()).agy.status, "ready");
+  assert.equal(probe.mock.callCount(), 4);
+});
+
+test("only the effective Codex route can authorize an official endpoint or an exact loopback bridge", () => {
+  const launch = (...launchArgs) => ({ config: { launchArgs } });
+  const route = (provider, target) => launch('-c', `model_provider="${provider}"`, '-c', `model_providers.${provider}.base_url="${target}"`);
+  for (const base of ["http://127.0.0.1:3425/v1", "https://localhost/v1", "http://[::1]:3425/v1"]) {
+    const result = instanceRoute(route("sample-proxy", base));
+    assert.equal(result.proxy, false);
+    assert.equal(result.loopbackBridge, true);
+    assert.ok(!JSON.stringify(result).includes(base));
+  }
+  for (const base of ["http://127.1:3425", "http://127.0.0.2", "http://localhost.fixture.invalid", "http://localhost@fixture.invalid",
+    "ftp://localhost", "http://2130706433", "http://%6cocalhost", "localhost:3425", "https://gateway.fixture.invalid", "http://api.openai.com"]) {
+    const result = instanceRoute(route("sample-proxy", base));
+    assert.equal(result.proxy, true, base);
+    assert.equal(result.loopbackBridge, false, base);
+  }
+  assert.equal(instanceRoute(launch('openai_base_url="https://chatgpt.com/backend-api"')).proxy, false);
+  assert.equal(instanceRoute({ config: { launchArgs: ['openai_base_url="https://chatgpt.com"'] },
+    environment: { OPENAI_BASE_URL: "https://fixture.invalid" } }).proxy, false);
+  assert.equal(instanceRoute({ environment: { OPENAI_BASE_URL: "http://localhost:3425" } }).loopbackBridge, true);
+  assert.equal(instanceRoute(launch('model_provider="openai_token_sharing"')).proxy, true);
+  assert.equal(instanceRoute(launch('model_provider="magpie"', 'model_providers.other.base_url="http://localhost"')).proxy, true);
+});
+
+test("loopback Codex accounts verify both identities and share probe work without sharing eligibility", async t => {
+  const gate = Promise.withResolvers(), time = { value: 10 };
+  const probe = t.mock.fn(() => gate.promise);
+  const local = { proxy: false, loopbackBridge: true, binary: "/fixture/codex", home: "/fixture/home" };
+  const settings = { one: local, two: { ...local, shadowHome: "/fixture/home/." }, missing: local, remote: { proxy: true },
+    wrong: local, other: { ...local, home: "/fixture/other" } };
+  const service = createProviderQuotas({ environmentId: "a", settingsReader: () => settings, now: () => time.value, codexProbe: probe });
+  t.after(service.close);
+  const providers = Object.keys(settings).map(instanceId => ({ ...codex, instanceId,
+    auth: { ...codex.auth, email: instanceId === "missing" ? undefined : instanceId === "wrong" ? "other@example.invalid" : email } }));
+  service.update({ type: "snapshot", config: { providers } });
+  assert.equal((await service.view("missing")).missing.status, "unverified");
+  assert.equal((await service.view("remote")).remote.status, "proxy");
+  assert.equal(probe.mock.callCount(), 0);
+  const pending = service.refresh("one");
+  const rejected = assert.rejects(pending, /账号配置已更换/);
+  const concurrent = service.refresh("two");
+  await next();
+  assert.equal(probe.mock.callCount(), 1);
+  assert.equal(service.snapshot().two.status, "loading");
+  service.update({ type: "snapshot", config: { providers: providers.slice(1) } });
+  assert.equal(probe.mock.calls[0].arguments[0].signal.aborted, false);
+  gate.resolve(reply);
+  await rejected;
+  assert.equal((await concurrent).status, "ready");
+  const wrong = await service.refresh("wrong");
+  assert.equal(wrong.status, "externalUsage"); assert.equal(wrong.pools, undefined); assert.equal(wrong.creditsBalance, undefined);
+  assert.equal(probe.mock.callCount(), 1);
+  probe.mock.mockImplementation(async () => ({ account: {}, limits }));
+  const missingProbe = await service.refresh("other");
+  assert.equal(missingProbe.status, "unverified"); assert.equal(missingProbe.pools, undefined);
+  assert.equal(probe.mock.callCount(), 2);
+  time.value += 5001;
+  assert.equal((await service.refresh("two")).status, "unverified");
+  assert.equal(probe.mock.callCount(), 3);
+  assert.equal(service.snapshot().two.creditsBalance, undefined);
+});
+
+test("native ready windows stay visible as stale during initial revalidation and clear on identity changes", async t => {
+  const gate = Promise.withResolvers();
+  const provider = { ...codex, usageLimits: { windows: [{ id: "week", kind: "weekly", usedPercent: 12 }] } };
+  const service = createProviderQuotas({ environmentId: "a", settingsReader: () => ({ codex: {} }), codexProbe: () => gate.promise });
+  t.after(service.close);
+  const delta = item => service.update({ type: "providerStatusDeltas", payload: { providers: [item] } });
+  delta(provider);
+  assert.equal((await service.view()).codex.status, "ready");
+  const stale = service.snapshot("codex").codex;
+  assert.equal(stale.status, "ready"); assert.equal(stale.stale, true);
+  assert.equal(stale.pools.default.windows[0].remainingPercent, 88);
+  delta({ ...provider, usageLimits: { windows: [{ id: "week", kind: "weekly", usedPercent: 14 }] } });
+  assert.equal(service.snapshot().codex.pools.default.windows[0].remainingPercent, 86);
+  delta({ ...codex, auth: { ...codex.auth, email: "new@example.invalid" } });
+  assert.equal(service.snapshot().codex.status, "idle"); assert.equal(service.snapshot().codex.pools, undefined);
+  gate.resolve(reply); await next();
+  assert.equal(service.snapshot().codex.pools, undefined);
+  delta({ ...codex, auth: { ...codex.auth, status: "unauthenticated" } });
+  assert.equal(service.snapshot().codex.status, "unauthenticated");
+});
+
+test("a forced refresh keeps complete native readings stale until the shared probe settles", async t => {
+  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  const service = createProviderQuotas({ environmentId: "a", settingsReader: () => ({ codex: {} }),
+    codexProbe: () => { began.resolve(); return gate.promise; } });
+  t.after(() => { gate.resolve(reply); service.close(); });
+  const provider = { ...codex, usageLimits: { windows: [{ id: "week", kind: "weekly", usedPercent: 20 }],
+    credits: { hasCredits: true, balance: "42" } } };
+  service.update({ type: "snapshot", config: { providers: [provider] } });
+  assert.equal((await service.view("codex")).codex.creditsBalance, 42);
+  const refresh = service.refresh("codex");
+  await began.promise;
+  const stale = service.snapshot().codex;
+  assert.equal(stale.status, "ready"); assert.equal(stale.stale, true);
+  assert.equal(stale.pools.default.windows[0].remainingPercent, 80);
+  gate.resolve({ unauthenticated: true });
+  assert.equal((await refresh).status, "unauthenticated");
+  assert.equal(service.snapshot("codex").codex.pools, undefined);
+  assert.equal(service.snapshot("codex").codex.creditsBalance, undefined);
+});
+
+test("Antigravity returns as soon as a split JSON object appears after a log line", { timeout: 5000 }, async t => {
+  const dir = await temporary(t), toolsDir = join(dir, "tools");
+  const install = join(toolsDir, "antigravity-acp", process.platform + "-" + process.arch);
+  const release = join(install, "versions", "fixture");
+  await mkdir(release, { recursive: true });
+  await writeFile(join(install, "active.json"), '{"releaseId":"fixture"}');
+  const output = JSON.stringify(agy("first")), point = Math.floor(output.length / 2);
+  const source = ["#!" + process.execPath,
+    "process.stdout.write(" + JSON.stringify("fixture ready\n" + output.slice(0, point)) + ");",
+    "setTimeout(() => process.stdout.write(" + JSON.stringify(output.slice(point)) + "), 25);",
+    "setTimeout(() => {}, 60000);"].join("\n");
+  await writeFile(join(release, "antigravity"), source, { mode: 0o700 });
+  assert.equal(antigravityQuota(await antigravityProbe({ instanceId: "first", toolsDir, stateDir: dir })).status, "ready");
+});
+
+test("disk quota cache writes private sanitized data, restores immediately, and rejects expired or changed accounts", async t => {
+  const dir = await temporary(t), quotaCacheFile = join(dir, "quota-cache.json");
+  let now = Date.parse("2026-11-29T09:00:00Z");
+  const gate = Promise.withResolvers(), refreshGate = t.mock.fn(() => gate.promise);
+  const open = (options = {}, provider = codex) => {
+    const quotas = createProviderQuotas({ environmentId: "a", now: () => now,
+      settingsReader: () => ({ codex: { shadowHome: "/fixture/private-home" } }), codexProbe: () => reply, ...options });
+    quotas.update({ type: "snapshot", config: { providers: [provider] } });
+    t.after(quotas.close);
+    return quotas;
+  };
+  await open({ stateDir: dir }).refresh("codex");
+  await assert.rejects(access(quotaCacheFile), { code: "ENOENT" });
+  const writer = open({ quotaCacheFile });
+  const ready = await writer.refresh("codex");
+  await writer.flushCache();
+  writer.close();
+  const raw = await readFile(quotaCacheFile, "utf8");
+  const values = Object.values(JSON.parse(raw));
+  assert.deepEqual(Object.keys(values[0]).sort(), ["checkedAt", "creditsBalance", "plan", "pools", "resetCredits"]);
+  assert.doesNotMatch(raw, /@|fixture|codex|private-home|SYNTHETIC/i);
+  assert.equal((await stat(quotaCacheFile)).mode & 0o777, 0o600);
+  now += 1000;
+  const reader = open({ quotaCacheFile, codexProbe: refreshGate });
+  assert.deepEqual((await reader.view()).codex, { ...JSON.parse(JSON.stringify(ready)), stale: true });
+  assert.equal(refreshGate.mock.callCount(), 0);
+  assert.deepEqual((await reader.view("codex")).codex, { ...JSON.parse(JSON.stringify(ready)), stale: true });
+  await next();
+  assert.equal(refreshGate.mock.callCount(), 1);
+  gate.resolve(reply);
+  await reader.refresh("codex");
+  await reader.flushCache();
+  const different = open({ quotaCacheFile }, { ...codex, auth: { ...codex.auth, email: "different@fixture.invalid" } });
+  assert.equal((await different.view()).codex.status, "idle");
+  now += 7 * 86400000 + 1;
+  const expired = open({ quotaCacheFile });
+  assert.equal((await expired.view()).codex.status, "idle");
+  await expired.refresh("codex");
+  await expired.flushCache();
+  assert.equal(Object.keys(JSON.parse(await readFile(quotaCacheFile, "utf8"))).length, 1);
 });

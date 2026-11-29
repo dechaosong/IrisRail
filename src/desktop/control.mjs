@@ -3,27 +3,56 @@ import { randomBytes, createHash } from "node:crypto";
 const digest = value => createHash("sha256").update(value).digest("hex");
 export const windowHeader = "x-irisrail-window";
 
-export function windowCredentials({ now = Date.now, ttl = 90000 } = {}) {
+export function windowCredentials({ now = Date.now, ttl = 90000, graceMs = 15000 } = {}) {
   const byKey = new Map(), byWindow = new Map();
+  function remove(entry) {
+    clearTimeout(entry.timer);
+    byKey.delete(entry.key);
+    entry.window.entries.delete(entry);
+    if (entry.window.current === entry) entry.window.current = null;
+    if (!entry.window.entries.size) {
+      byWindow.delete(entry.windowId);
+      entry.window.lifetime.abort();
+    }
+  }
+  function expireAt(entry, expires) {
+    clearTimeout(entry.timer);
+    entry.expires = expires;
+    entry.timer = setTimeout(() => remove(entry), Math.max(0, expires - now()));
+    entry.timer.unref?.();
+  }
   function revoke(windowId) {
-    const previous = byWindow.get(windowId);
-    byKey.delete(previous);
-    byWindow.delete(windowId);
+    const window = byWindow.get(windowId);
+    if (!window) return;
+    for (const entry of window.entries) remove(entry);
+  }
+  function admit(value) {
+    if (typeof value !== "string" || value.length !== 43) return null;
+    const entry = byKey.get(digest(value));
+    if (!entry) return null;
+    if (entry.expires <= now()) { remove(entry); return null; }
+    const { signal } = entry.window.lifetime;
+    return { signal, valid: () => !signal.aborted && entry.expires > now() };
   }
   return {
     issue(windowId) {
-      revoke(windowId);
+      const at = now();
+      const window = byWindow.get(windowId) ?? { entries: new Set(), lifetime: new AbortController() };
+      const previous = window.current;
+      if (previous) expireAt(previous, Math.min(previous.expires, at + graceMs));
       const value = randomBytes(32).toString("base64url"), key = digest(value);
-      byKey.set(key, { windowId, expires: now() + ttl });
-      byWindow.set(windowId, key);
+      const entry = { key, window, windowId };
+      byWindow.set(windowId, window);
+      byKey.set(key, entry);
+      window.entries.add(entry);
+      window.current = entry;
+      expireAt(entry, at + ttl);
       return value;
     },
-    valid(value) {
-      if (typeof value !== "string" || value.length !== 43) return false;
-      const entry = byKey.get(digest(value));
-      return !!entry && entry.expires > now();
-    },
-    revoke
+    admit,
+    valid: value => !!admit(value),
+    revoke,
+    clear() { for (const id of byWindow.keys()) revoke(id); }
   };
 }
 
@@ -33,13 +62,18 @@ export function revisions() {
   return {
     value: () => value,
     change() { value++; for (const wake of listeners) wake(); },
-    wait(after, response) {
-      if (after !== value) return Promise.resolve();
+    wait(after, response, signal) {
+      if (after !== value || signal?.aborted) return Promise.resolve();
       return new Promise(resolve => {
-        const wake = () => { clearTimeout(timer); listeners.delete(wake); response.off("close", wake); resolve(); };
+        const wake = () => {
+          clearTimeout(timer); listeners.delete(wake); response.off("close", wake);
+          signal?.removeEventListener("abort", wake);
+          resolve();
+        };
         const timer = setTimeout(wake, 20000);
         listeners.add(wake);
         response.once("close", wake);
+        signal?.addEventListener("abort", wake, { once: true });
       });
     }
   };
@@ -61,8 +95,10 @@ export function controlApi({ keys, revision, status, session, sources }) {
           !allowed.every(item => [windowHeader, "content-type"].includes(item))) return send(403, '{"error":"preflight"}');
       return send(204, "", { "access-control-allow-methods": method, "access-control-allow-headers": `${windowHeader}, content-type` });
     }
-    const valid = () => keys.valid(headers[windowHeader]);
-    if (!valid()) return send(401, '{"error":"window"}');
+    const unauthorized = () => send(401, '{"error":"window"}');
+    const admission = keys.admit(headers[windowHeader]);
+    if (!admission) return unauthorized();
+    const { valid, signal } = admission;
     if (request.method !== method) return send(405, '{"error":"method"}');
     let body;
     if (method === "POST") {
@@ -76,22 +112,30 @@ export function controlApi({ keys, revision, status, session, sources }) {
       }
       try { body = JSON.parse(Buffer.concat(chunks)); } catch { return send(400, '{"error":"json"}'); }
       if (!body || typeof body !== "object" || Array.isArray(body)) return send(400, '{"error":"object"}');
-      if (!valid()) return send(401, '{"error":"window"}');
+      if (!valid()) return unauthorized();
     }
     let result;
     switch (url.pathname) {
       case "/v1/status": result = status(); break;
       case "/v1/changes":
-        await revision.wait(Number(url.searchParams.get("after")), response);
+        await revision.wait(Number(url.searchParams.get("after")), response, signal);
         if (response.destroyed) return;
         result = status();
         break;
       case "/v1/pair":
         result = { environmentId: await session.pair(body.environmentId) };
         break;
-      case "/v1/view":
-        result = await session.view(body, await sources.forWindow());
+      case "/v1/view": {
+        const revoked = Promise.withResolvers();
+        signal.addEventListener("abort", revoked.resolve, { once: true });
+        const view = async () => {
+          const custom = body.shellOnly === true || body.detailOnly === true ? undefined : await sources.forWindow();
+          if (valid()) return session.view(body, custom);
+        };
+        try { result = await Promise.race([view(), revoked.promise]); }
+        finally { signal.removeEventListener("abort", revoked.resolve); }
         break;
+      }
       case "/v1/command":
         result = await session.command(body);
         break;
@@ -103,7 +147,7 @@ export function controlApi({ keys, revision, status, session, sources }) {
         result = status();
         break;
     }
-    if (!valid()) return send(401, '{"error":"window"}');
-    send(200, JSON.stringify(result));
+    if (!valid()) return unauthorized();
+    return send(200, JSON.stringify(result));
   };
 }

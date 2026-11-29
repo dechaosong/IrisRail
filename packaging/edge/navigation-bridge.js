@@ -1,27 +1,80 @@
 import { composerKey, composerRoute, composerSelection, composerState } from "../../src/adapters/selection.mjs";
+import { bindNotifications } from "../../src/adapters/notifications.mjs";
+import { navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
+import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
 
 export function startBridge() {
   if (self !== top || self.opener) return;
-  const key = Symbol.for("irisrail.navigation.v3");
-  if (globalThis[key]) return;
-  globalThis[key] = true;
-  let store, scheduled, lastRoute, lastValue;
+  const key = Symbol.for("irisrail.navigation.dispose");
+  globalThis[key]?.();
+  const listeners = new AbortController(), { signal } = listeners;
+  const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
+  let store, uiStore, unsubscribe, scheduled, animation, readingHost;
+  const restore = [], rightPanel = rightPanelAccess(self);
+  const rightRequests = rightThreadRequests({
+    discover: rightPanel.discover, current: () => routeRef(location.href),
+    navigate: (ref, parent) => navigateRightThread(ref, parent, self, signal)
+  });
+  let stopRightPanel;
+  const irisrailMounted = () => document.querySelector("body > #irisrail-root");
+  on(document, rightThreadEvents.observe, event => {
+    if (event.defaultPrevented || !irisrailMounted()) return;
+    if (event.detail === "start") stopRightPanel ??= rightPanel.observe();
+    else if (event.detail === "stop") {
+      rightRequests.cancel();
+      stopRightPanel?.();
+      stopRightPanel = null;
+    } else return;
+    event.preventDefault();
+  });
+  on(document, rightThreadEvents.open, event => {
+    if (event.defaultPrevented || !stopRightPanel || !irisrailMounted()) return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    const { requestId, environmentId, parentThreadId, childThreadId, fullWidth } = request ?? {};
+    if (!Number.isSafeInteger(requestId) || typeof fullWidth !== "boolean" || parentThreadId === childThreadId ||
+        ![environmentId, parentThreadId, childThreadId].every(id => typeof id === "string" && id.length)) return;
+    event.preventDefault();
+    void rightRequests.open(request).then(status => {
+      if (!signal.aborted) document.dispatchEvent(new CustomEvent(rightThreadEvents.result, {
+        detail: JSON.stringify({ requestId, status })
+      }));
+    });
+  });
+  globalThis[key] = () => {
+    listeners.abort();
+    clearTimeout(scheduled);
+    cancelAnimationFrame(animation);
+    unsubscribe?.();
+    rightRequests.cancel();
+    stopRightPanel?.();
+    for (const undo of restore.splice(0)) undo();
+    delete globalThis[key];
+  };
+  function publishHost() {
+    if (readingHost || !document.documentElement || document.documentElement.dataset.irisrailHostEnv) return;
+    readingHost = Promise.resolve().then(() => self.desktopBridge?.getHostEnvironmentId?.()).then(id => {
+      if (signal.aborted || typeof id !== "string" || !/^[\w.-]+$/.test(id)) return;
+      document.documentElement.dataset.irisrailHostEnv = id;
+      document.dispatchEvent(new Event("irisrail:host-environment:v1"));
+    }).catch(() => {}).finally(() => { readingHost = null; });
+  }
   const state = () => store?.getState() ?? composerState(localStorage);
   function publish() {
-    const selection = composerSelection(composerRoute(location.href), state());
-    const value = JSON.stringify(Object.fromEntries(["environmentId", "instanceId", "model"]
-      .filter(field => typeof selection?.[field] === "string").map(field => [field, selection[field]])));
-    if (!document.documentElement || (value === lastValue && location.href === lastRoute)) return;
-    lastRoute = location.href; lastValue = value;
+    publishHost();
+    const route = composerRoute(location.href), selection = composerSelection(route, state());
+    const value = JSON.stringify(route ? { ...route, ...Object.fromEntries(["environmentId", "instanceId", "model", "effort"]
+      .filter(field => typeof selection?.[field] === "string").map(field => [field, selection[field]])) } : {});
+    if (signal.aborted || !document.documentElement || value === document.documentElement.dataset.irisrailSelection) return;
     document.documentElement.dataset.irisrailSelection = value;
     document.dispatchEvent(new Event("irisrail:selection:v1"));
   }
   function afterInteraction() {
     if (store) return;
-    requestAnimationFrame(publish);
+    cancelAnimationFrame(animation);
+    animation = requestAnimationFrame(publish);
     clearTimeout(scheduled); scheduled = setTimeout(publish, 350);
   }
-  const restore = [];
   for (const method of ["setItem", "removeItem", "clear"]) {
     const original = Storage.prototype[method];
     function observe(...args) {
@@ -32,30 +85,44 @@ export function startBridge() {
     Storage.prototype[method] = observe;
     restore.push(() => { if (Storage.prototype[method] === observe) Storage.prototype[method] = original; });
   }
+  function findAsset(pattern) {
+    const candidates = [
+      ...performance.getEntriesByType("resource").map(entry => entry.name),
+      ...Array.from(document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
+    ];
+    for (const raw of candidates) {
+      if (!raw) continue;
+      try {
+        const url = new URL(raw, location.href);
+        if (url.protocol === location.protocol && url.host === location.host && pattern.test(url.pathname)) return url.href;
+      } catch {}
+    }
+    return null;
+  }
   async function observeStore() {
-    const asset = performance.getEntriesByType("resource").find(entry => {
-      const url = new URL(entry.name);
-      return url.protocol === location.protocol && url.host === location.host && url.pathname.endsWith("/assets/utils-BRWZdN09.js");
-    });
+    const asset = findAsset(/\/assets\/utils-[\w-]+\.js$/);
     if (!asset) return;
     try {
-      const candidate = (await import(asset.name)).F;
-      if (candidate === store || !candidate?.getState?.().draftsByThreadKey || !candidate.subscribe) return;
+      const candidate = (await import(asset)).F;
+      if (signal.aborted || candidate === store || !candidate?.getState?.().draftsByThreadKey || !candidate.subscribe) return;
       store = candidate;
       for (const undo of restore.splice(0)) undo();
-      store.subscribe(publish); publish();
+      const cancel = store.subscribe(() => { if (!signal.aborted) publish(); });
+      if (typeof cancel === "function") unsubscribe = cancel;
+      publish();
     } catch {}
   }
-  document.addEventListener("irisrail:read-selection:v1", publish);
-  for (const type of ["click", "keyup"]) document.addEventListener(type, afterInteraction, true);
-  addEventListener("storage", event => { if (event.key === composerKey || event.key === null) publish(); });
-  for (const type of ["popstate", "hashchange", "pageshow"]) addEventListener(type, publish);
-  self.navigation?.addEventListener("currententrychange", publish);
+  on(document, "irisrail:read-selection:v1", publish);
+  for (const type of ["click", "keyup"]) on(document, type, afterInteraction, { capture: true });
+  on(self, "storage", event => { if (event.key === composerKey || event.key === null) publish(); });
+  for (const type of ["popstate", "hashchange", "pageshow"]) on(self, type, publish);
+  if (self.navigation) on(self.navigation, "currententrychange", publish);
   publish();
   void observeStore();
-  if (document.readyState !== "complete") addEventListener("load", observeStore, { once: true });
-  document.addEventListener("irisrail:open-draft:v1", event => {
-    if (!document.querySelector("body > #irisrail-root") || !self.__TSR_ROUTER__?.navigate) return;
+  if (document.readyState !== "complete") on(self, "load", () => { publish(); void observeStore(); }, { once: true });
+  bindNotifications(self, signal, () => self.desktopBridge?.revealWindow?.());
+  on(document, "irisrail:open-draft:v1", event => {
+    if (event.defaultPrevented || !document.querySelector("body > #irisrail-root") || !self.__TSR_ROUTER__?.navigate) return;
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
     const route = composerRoute(location.href);
@@ -64,18 +131,47 @@ export function startBridge() {
       !item.promotedTo && item.projectId === request.projectId && item.environmentId === route.environmentId);
     if (!draft) return;
     event.preventDefault();
-    const failed = () => document.dispatchEvent(new CustomEvent("irisrail:draft-failed:v1", { detail: event.detail }));
+    const failed = () => !signal.aborted && document.dispatchEvent(new CustomEvent("irisrail:draft-failed:v1", { detail: event.detail }));
     try { Promise.resolve(self.__TSR_ROUTER__.navigate({ to: "/draft/$draftId", params: { draftId: draft[0] } })).catch(failed); }
     catch { failed(); }
+  }, { capture: true });
+  async function syncUnread(key, completedAt) {
+    const stamp = typeof completedAt === "number" ? new Date(completedAt).toISOString() : String(completedAt ?? "");
+    const completed = Date.parse(stamp);
+    if (!key || !Number.isFinite(completed)) return;
+    if (!uiStore) {
+      const asset = findAsset(/\/assets\/uiStateStore-[\w-]+\.js$/);
+      if (asset) try { uiStore = (await import(asset)).r; } catch {}
+    }
+    if (signal.aborted) return;
+    uiStore?.getState?.().markThreadUnread?.(key, stamp);
+    try {
+      const raw = localStorage.getItem("t3code:ui-state:v1");
+      if (!raw) return;
+      const parsed = JSON.parse(raw), map = parsed?.threadLastVisitedAtById;
+      if (map && Object.hasOwn(map, key)) {
+        map[key] = new Date(completed - 1).toISOString();
+        localStorage.setItem("t3code:ui-state:v1", JSON.stringify(parsed));
+      }
+    } catch {}
+  }
+  on(document, "irisrail:mark-unread:v1", () => {
+    const raw = document.documentElement?.dataset.irisrailMarkUnread;
+    delete document.documentElement?.dataset.irisrailMarkUnread;
+    if (!raw || !document.querySelector("body > #irisrail-root")) return;
+    try { const { key, completedAt } = JSON.parse(raw); void syncUnread(key, completedAt); } catch {}
   });
-  document.addEventListener("irisrail:navigate:v1", event => {
+  on(document, "irisrail:navigate:v1", event => {
     if (event.defaultPrevented || !document.querySelector("body > #irisrail-root") || !self.__TSR_ROUTER__?.navigate) return;
     let ref;
     try { ref = JSON.parse(event.detail); } catch { return; }
     if (!ref || ![ref.environmentId, ref.threadId].every(value => typeof value === "string" && value.length > 0)) return;
     event.preventDefault();
-    void self.__TSR_ROUTER__.navigate({
+    void Promise.resolve().then(() => self.__TSR_ROUTER__.navigate({
       to: "/$environmentId/$threadId", params: { environmentId: ref.environmentId, threadId: ref.threadId }
+    })).catch(() => {
+      if (!signal.aborted) document.dispatchEvent(new CustomEvent("irisrail:navigate-failed:v1", { detail: event.detail }));
     });
-  });
+  }, { capture: true });
+  document.dispatchEvent(new Event(rightThreadEvents.ready));
 }

@@ -2,7 +2,7 @@ import { validOrderKey } from "./order.mjs";
 import { sameRef } from "./navigation.js";
 
 const reorderTypes = new Set(["thread.pin.reorder", "thread.active.reorder"]);
-const actions = new Set(["thread.archive", "thread.unarchive", "thread.pin", ...reorderTypes]);
+const actions = new Set(["thread.archive", "thread.unarchive", "thread.mark-unread", "thread.pin", "thread.fork", ...reorderTypes]);
 const liveStates = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 
 export function isRunning(thread) {
@@ -11,16 +11,23 @@ export function isRunning(thread) {
 
 export function buildCommand(type, threadId, orderKey, commandId = crypto.randomUUID()) {
   if (!actions.has(type) || typeof threadId !== "string" || !threadId.trim() || typeof commandId !== "string" || !commandId.trim()) throw new Error("不支持的会话操作");
+  if (type === "thread.fork") {
+    const { sideChat, targetThreadId, title } = orderKey ?? {};
+    if (sideChat !== true || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
+        (title !== undefined && typeof title !== "string")) throw new Error("无效的侧栏追问");
+    return { type, commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
+      targetThreadId, sourcePoint: { type: "latest_stable" }, sideChat: true, ...(title ? { title } : {}) };
+  }
   if ((reorderTypes.has(type) || orderKey !== undefined) && !validOrderKey(orderKey)) throw new Error("无效的 orderKey");
   if (orderKey !== undefined && !reorderTypes.has(type) && type !== "thread.pin") throw new Error("此操作不接受 orderKey");
   return { type, commandId, threadId, ...(orderKey === undefined ? {} : { orderKey }) };
 }
 
 export function actionClient(connectionFor) {
-  return async (ref, type, key) => {
+  return async (ref, type, key, commandId) => {
     const connection = connectionFor(ref.environmentId);
     if (!connection?.dispatch || connection.environmentId !== ref.environmentId) throw new Error("请先在 IrisRail 中配对此环境");
-    return connection.dispatch(buildCommand(type, ref.threadId, key));
+    return connection.dispatch(buildCommand(type, ref.threadId, key, commandId));
   };
 }
 

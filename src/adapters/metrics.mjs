@@ -6,6 +6,82 @@ export function timeMs(value) {
   return typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
 }
 
+const dialogueTypes = new Set(["user_message", "assistant_message", "plan", "todo_list", "handoff"]);
+const toolTypes = new Set(["command_execution", "dynamic_tool", "mcp_tool_call", "file_change", "file_search", "web_search", "subagent"]);
+const textFields = ["text", "content", "body", "parts", "message", "output", "stdout", "stderr", "aggregatedOutput",
+  "result", "summary", "diff", "changes", "reasoning", "command", "input", "arguments", "query", "items"];
+
+function textSize(value, depth = 0) {
+  if (typeof value === "string") return value.length;
+  if (depth >= 4 || !value || typeof value !== "object") return 0;
+  const children = Array.isArray(value) ? value : textFields.map(key => value[key]);
+  return children.reduce((sum, child) => sum + textSize(child, depth + 1), 0);
+}
+
+function visibleComposition(projection, activeId, items, turnsById, compactedAt) {
+  const weights = { dialogue: 0, tools: 0, reasoning: 0 };
+  const seen = new Set();
+  const ambiguous = projection.providerThreads?.some(provider => provider.id !== activeId);
+  let omitted = 0, tools = 0;
+  for (const entry of items) {
+    const item = entry?.item ?? entry;
+    if (!item) continue;
+    const turn = turnsById.get(item.providerTurnId ?? entry.providerTurnId ?? item.turnId ?? entry.turnId);
+    const providerId = item.providerThreadId ?? entry.providerThreadId ?? turn?.providerThreadId;
+    if (activeId && (providerId ? providerId !== activeId : ambiguous)) continue;
+    const at = timeMs(item.createdAt ?? entry.createdAt ?? item.startedAt ?? item.completedAt ?? item.updatedAt ?? turn?.startedAt);
+    if (compactedAt !== -Infinity && !(at > compactedAt)) continue;
+    const type = item.type ?? (item.role && `${item.role}_message`);
+    const kind = dialogueTypes.has(type) ? "dialogue" : toolTypes.has(type) ? "tools" : type === "reasoning" ? "reasoning" : null;
+    if (!kind) continue;
+    const id = item.messageId ?? item.id;
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    const data = item.payload?.data ?? item.payload ?? item.data ?? item;
+    weights[kind] += Math.max(8, Math.ceil(textSize(data) / 4));
+    if (kind === "tools") {
+      tools++;
+      if (item.outputOmitted || data.outputOmitted || entry.outputOmitted) omitted++;
+    }
+  }
+  return { weights, omitted, tools };
+}
+
+function segmentsOf(used, cached, usage, compacted, composition) {
+  const segment = (kind, tokens) => ({ kind, tokens });
+  if (compacted) return { segments: [segment("compacted", used)] };
+  const { weights, omitted, tools } = composition;
+  const visible = Object.values(weights).reduce((sum, weight) => sum + weight, 0);
+  if (visible > 0 && used > 0) {
+    const residual = Math.max(0, used - visible);
+    const hiddenTools = omitted ? Math.round(Math.max(0, residual - 32768) * omitted / tools) : 0;
+    const system = Math.min(32768, residual - hiddenTools);
+    const distributable = used - system - hiddenTools;
+    let running = 0, assigned = 0;
+    const segments = [segment("system", system), ...Object.entries(weights).map(([kind, weight]) => {
+      running += weight;
+      const next = Math.round(distributable * running / visible);
+      const amount = next - assigned + (kind === "tools" ? hiddenTools : 0);
+      assigned = next;
+      return segment(kind, amount);
+    })];
+    return { segments: segments.filter(part => part.tokens > 0), estimated: true };
+  }
+  if (cached != null && cached <= used) {
+    const input = count(usage?.inputTokens), output = count(usage?.outputTokens);
+    const reconciledOutput = input != null && output != null && input >= cached && input + output === used ? output : 0;
+    return { segments: [segment("cached", cached), segment("input", used - cached - reconciledOutput),
+      segment("output", reconciledOutput)].filter(part => part.tokens > 0) };
+  }
+  return { segments: [segment("context", used)] };
+}
+
+function compactThreshold(value, maxTokens) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const percent = value <= 1 ? value * 100 : value <= 100 ? value : maxTokens ? value * 100 / maxTokens : NaN;
+  return percent <= 100 ? percent : null;
+}
+
 export function projectionMetrics(projection) {
   const thread = projection?.thread;
   if (!thread) return { context: null, turn: null };
@@ -20,28 +96,45 @@ export function projectionMetrics(projection) {
       latestUsage = turn.tokenUsage;
     }
   }
-  const usage = latestUsage ?? provider?.contextUsage;
-  const usageTime = timeMs(latestUsage?.updatedAt ?? provider?.updatedAt);
+  const origin = thread.forkedFrom;
+  const instanceId = thread.modelSelection?.instanceId ?? thread.providerInstanceId;
+  const inherited = latestUsage == null && provider?.contextUsage == null && origin?.type === "run" ?
+    projection.contextTransfers?.find(item => item.type === "fork" && item.targetThreadId === thread.id &&
+      item.sourceThreadId === origin.threadId && item.sourcePoint?.runId === origin.runId &&
+      (!item.sourceProviderInstanceId || item.sourceProviderInstanceId === instanceId) &&
+      (item.status === "pending" || item.resolution?.strategy === "native_fork"))?.sourceTokenUsage : null;
+  const usage = latestUsage ?? provider?.contextUsage ?? inherited;
+  const usageTime = timeMs(latestUsage?.updatedAt ?? provider?.updatedAt ?? inherited?.updatedAt);
   let compactedAt = -Infinity, compacted = false;
+  const items = [...(projection.visibleTurnItems ?? []), ...(projection.turnItems ?? []), ...(projection.messages ?? [])];
+  const turnsById = new Map((projection.providerTurns ?? []).map(turn => [turn.id, turn]));
   let usedTokens = count(usage?.usedTokens), cachedInputTokens = count(usage?.cachedInputTokens);
   const maxTokens = count(usage?.maxTokens) || null;
-  for (const entry of [...(projection.turnItems ?? []), ...(projection.visibleTurnItems ?? [])]) {
-    const item = entry.item ?? entry;
-    if (item.type !== "compaction" || item.status !== "completed" || (activeId && item.providerThreadId && item.providerThreadId !== activeId)) continue;
+  for (const entry of items) {
+    const item = entry?.item ?? entry;
+    const turn = turnsById.get(item?.providerTurnId ?? entry?.providerTurnId ?? item?.turnId ?? entry?.turnId);
+    const providerId = item?.providerThreadId ?? entry?.providerThreadId ?? turn?.providerThreadId;
+    if (item?.type !== "compaction" || item.status !== "completed" ||
+        (activeId && (providerId ? providerId !== activeId : projection.providerThreads?.some(provider => provider.id !== activeId)))) continue;
     const at = timeMs(item.completedAt ?? item.updatedAt);
-    if (at > compactedAt && (!Number.isFinite(usageTime) || at > usageTime)) {
-      compactedAt = at;
-      compacted = true;
+    if (at <= compactedAt || !Number.isFinite(at)) continue;
+    compactedAt = at;
+    compacted = !Number.isFinite(usageTime) || at > usageTime;
+    if (compacted) {
       usedTokens = count(item.afterTokenCount);
       cachedInputTokens = null;
     }
   }
+  const threshold = compactThreshold(usage?.autoCompactThreshold ?? provider?.contextUsage?.autoCompactThreshold, maxTokens);
   const context = usedTokens === null ? null : {
     usedTokens, maxTokens, cachedInputTokens, compacted,
-    usedPercent: maxTokens ? Math.min(100, usedTokens * 100 / maxTokens) : null
+    usedPercent: maxTokens ? Math.min(100, usedTokens * 100 / maxTokens) : null,
+    ...(threshold != null && { autoCompactThreshold: threshold }),
+    ...segmentsOf(usedTokens, cachedInputTokens, usage, compacted,
+      visibleComposition(projection, activeId, items, turnsById, compactedAt))
   };
   const turn = latestTurn && {
-    id: latestTurn.id, status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
+    id: latestTurn.id, ...(latestTurn.runId && { runId: latestTurn.runId }), status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
     scope: latestTurn.turnTokenUsage?.usageScope, usageStatus: latestTurn.turnTokenUsage?.usageStatus,
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
     streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt, reportAt: latestTurn.turnTokenUsage?.updatedAt
@@ -49,7 +142,16 @@ export function projectionMetrics(projection) {
   const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
     item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
   const breakdown = tokenBreakdown(reports) ?? (!compacted && usage ? tokenBreakdown([usage]) : null);
-  return { context, turn, breakdown };
+  const tpsHistory = (projection.providerTurns ?? []).flatMap(item => {
+    const report = item.turnTokenUsage, outputTokens = count(report?.outputTokens);
+    const seconds = (timeMs(item.completedAt) - timeMs(item.startedAt)) / 1000;
+    return !item.promptDropped && report?.usageScope === "main_agent" && report.usageStatus === "complete" &&
+      outputTokens > 0 && seconds > 0 ?
+      [{ ordinal: item.ordinal, value: outputTokens / seconds, outputTokens, completedAt: item.completedAt }] : [];
+  }).sort((a, b) => timeMs(a.completedAt) - timeMs(b.completedAt) || (a.ordinal ?? 0) - (b.ordinal ?? 0)).slice(-12);
+  const peakTps = tpsHistory.length ? Math.max(...tpsHistory.map(item => item.value)) : null;
+  const avgTps = tpsHistory.length ? tpsHistory.reduce((sum, item) => sum + item.value, 0) / tpsHistory.length : null;
+  return { context, turn, breakdown, tpsHistory, peakTps, avgTps };
 }
 
 export function createTpsMeter() {
@@ -87,6 +189,30 @@ export function createTpsMeter() {
   };
 }
 
+export function textTokenEstimate(text) {
+  let tokens = 0;
+  for (const char of text) {
+    if (/\s/u.test(char)) continue;
+    tokens += /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char) ? 0.6 : 0.26;
+  }
+  return tokens;
+}
+
+export function createTextTpsMeter() {
+  let previous, samples = [];
+  function reset() { previous = undefined; samples = []; }
+  return { reset, sample(tokens, at, official = false) {
+    const oldest = at - 2000;
+    samples = samples.filter(sample => sample.at > oldest);
+    if (official || (previous && tokens < previous.tokens)) reset();
+    if (previous && tokens > previous.tokens) samples.push({ at, from: previous.at, delta: tokens - previous.tokens });
+    previous = { at, tokens };
+    if (!samples.length) return null;
+    const seconds = (at - Math.max(oldest, samples[0].from)) / 1000;
+    return seconds > 0 ? { value: samples.reduce((sum, sample) => sum + sample.delta, 0) / seconds, estimated: true } : null;
+  } };
+}
+
 export function formatTps(sample) {
   return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
 }
@@ -110,16 +236,23 @@ export function quotaWindows(config, providerInstanceId, model, custom = [], hos
   });
 }
 
-export function subscriptionView(frame, selection, managed = false) {
+export function subscriptionView(frame, selection, managed = false, selectedPool) {
   const id = selection?.instanceId, model = selection?.model, account = frame?.quotas?.[id];
   const provider = frame?.config?.providers?.find(item => item.instanceId === id);
-  if (!id || provider?.proxy || provider?.driver === "magpie" || (managed && !account) ||
-      ["proxy", "unverified", "externalUsage", "unauthenticated"].includes(account?.status)) return { account, windows: [] };
-  const poolKey = model && (/^(?:claude|gpt)/i.test(model) ? "claude-gpt" : "gemini");
-  const pool = account?.pools?.[poolKey] ?? account?.pools?.default;
-  const otherPool = poolKey && account?.pools?.[poolKey === "gemini" ? "claude-gpt" : "gemini"];
+  const label = account?.label ?? provider?.displayName ?? id;
+  const proxy = provider?.proxy || provider?.driver === "magpie";
+  const status = managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) : proxy ? "proxy" : account?.status;
+  if (!id || (managed && !account) || ["proxy", "unverified", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
+    return { account, label, status, windows: [] };
+  }
+  const preferred = /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
+  const pools = account?.pools;
+  const dual = pools?.gemini && pools?.["claude-gpt"];
+  const poolKey = dual && selectedPool ? selectedPool : preferred;
+  const pool = pools?.[poolKey] ?? pools?.default ?? pools?.gemini ?? pools?.["claude-gpt"];
+  const otherPool = dual ? pools[poolKey === "gemini" ? "claude-gpt" : "gemini"] : undefined;
   const own = (pool?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
-  const external = quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
+  const external = selectedPool && selectedPool !== preferred ? [] : quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
   const windows = [], kinds = new Set();
   for (const item of [...own, ...external]) {
     const kind = windowKind(item);
@@ -127,6 +260,6 @@ export function subscriptionView(frame, selection, managed = false) {
     if (kind) kinds.add(kind);
     windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
   }
-  return { account, label: account?.label ?? provider?.displayName ?? id, pool, otherPool, windows,
+  return { account, label, status, pool, poolKey, otherPool, windows,
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }

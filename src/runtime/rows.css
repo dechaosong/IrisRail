@@ -1,14 +1,52 @@
 li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }
-[inert] [data-irisrail-host="row"] { display: none; }
-li[data-irisrail-state]:not([inert], [inert] *) { position: relative; }
-li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row],
-li[data-irisrail-state]:not([inert], [inert] *) [data-testid="sidebar-row-card"] {
-  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 8%, transparent), transparent 70%);
+[inert] [data-irisrail-host="subagents"], [inert] [data-irisrail-host="row"] { display: none; }
+li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }
+li[data-irisrail-state]:not([data-irisrail-state="idle"], [inert], [inert] *) > [data-sidebar-row],
+li[data-irisrail-state]:not([data-irisrail-state="idle"], [inert], [inert] *) [data-testid="sidebar-row-card"] {
+  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);
 }
-li[data-irisrail-state]:not([inert]):not([inert] *)::before {
+li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before {
   content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;
-  width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;
+  width: 3px; border-radius: 3px; background: var(--ir-state); opacity: .85;
 }
-li[data-irisrail-state="idle"]::before { opacity: .25; }
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] div.mt-0\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] div.mt-0\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { visibility: hidden; }
+li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]) { --ir-row-tint: 16%; }
+li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]):not([inert], [inert] *) > [data-sidebar-row]::before {
+  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);
+}
+li[data-irisrail-state="idle"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5) { height: auto; }
+li[data-irisrail-compact-card="true"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }
+li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;
+}
+li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }
+li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }
+li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > :nth-child(2) .truncate {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > div.mt-0\.5 {
+  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;
+}
+li[data-irisrail-folder-footer="true"]:not([inert], [inert] *) [data-testid="sidebar-row-folder"] { padding-block: 4px; }
+li[data-irisrail-folder-footer="true"]:not([inert], [inert] *) [data-testid="sidebar-row-folder"] div.mt-0\.5 { margin-top: 1px; }
+li:is([data-irisrail-duration], [data-irisrail-hide-timestamp="true"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }
+li[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {
+  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;
+  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;
+}
+li[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before { visibility: hidden; }
+li[data-irisrail-hide-timestamp="true"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }
+ul[data-irisrail-ordered] { display: flex; flex-direction: column; }
+.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }
+[data-testid="sidebar-row-folder"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }
+li[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }
+
+:is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0:has(> button:not(:first-child)) { position: relative; }
+:is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0 > button:not(:first-child) {
+  position: absolute; inset-inline-end: 0; inset-block: 0; align-content: center;
+}
+:is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0:has(> button[class~="group-any-hover/sidebar-row:static"]) {
+  padding-inline-end: 28px;
+}

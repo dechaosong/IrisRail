@@ -1,16 +1,32 @@
+import { modelSlug, reasoningEffort } from "./selection.mjs";
 import { projectionMetrics } from "./metrics.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
 export const databaseName = "t3code:connection-runtime";
 export const protocolHeader = { "x-t3-orchestration-protocol": "2" };
 const versions = { shell: 3, thread: 5, "server-config": 1 };
-const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt", "latestRunStartedAt", "latestRunCompletedAt", "lastVisitedAt", "createdAt", "archivedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil"];
+const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
+  "latestUserAuthoredMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
+  "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
+  "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
+
+function modelData(thread) {
+  const effort = reasoningEffort(thread.modelSelection?.options);
+  return { model: modelSlug(thread.modelSelection?.model), ...(effort && { effort }) };
+}
 
 function rowData(thread) {
+  const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
-    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, model: thread.modelSelection?.model,
-    pendingRuntimeRequest: thread.pendingRuntimeRequest && { kind: thread.pendingRuntimeRequest.kind, blocking: thread.pendingRuntimeRequest.blocking }
+    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
+    creationSource: thread.creationSource,
+    rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
+    parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
+    relationshipToParent: lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
+      lineage?.relationshipToParent ?? thread.relationshipToParent,
+    delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+    pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
   };
 }
 
@@ -20,12 +36,38 @@ export function shellData(snapshot) {
     projects: (snapshot.projects ?? []).map(({ id, workspaceRoot }) => ({ id, workspaceRoot })) };
 }
 
+export function applyShellEvent(shell, event, after = shell?.sequence) {
+  if (event.kind === "snapshot") {
+    const next = shellData(event.snapshot);
+    if (!next || event.resolvedRepositoryIdentityRoots === undefined) return next ?? shell;
+    if (!shell) return shell;
+    const projects = new Map(shell.projects.map(project => [project.id, project]));
+    for (const project of next.projects) projects.set(project.id, project);
+    return { ...shell, sequence: Math.max(shell.sequence, next.sequence), projects: [...projects.values()] };
+  }
+  if (!shell || !Number.isSafeInteger(event.sequence) || event.sequence <= after) return shell;
+  const sequence = Math.max(shell.sequence, event.sequence);
+  if (event.kind === "thread.updated" || event.kind === "thread.removed") {
+    const id = event.thread?.id ?? event.threadId;
+    const threads = shell.threads.filter(thread => thread.id !== id);
+    if (event.kind === "thread.updated" && event.location === "active") threads.push(rowData(event.thread));
+    return { ...shell, sequence, threads };
+  }
+  if (event.kind === "project.updated" || event.kind === "project.removed") {
+    const id = event.project?.id ?? event.projectId;
+    const projects = shell.projects.filter(project => project.id !== id);
+    if (event.project) projects.push({ id, workspaceRoot: event.project.workspaceRoot });
+    return { ...shell, sequence, projects };
+  }
+  return shell;
+}
+
 export function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
   const thread = snapshot.projection.thread;
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    model: thread.modelSelection?.model, ...projectionMetrics(snapshot.projection)
+    ...modelData(thread), ...projectionMetrics(snapshot.projection)
   };
 }
 
@@ -40,10 +82,16 @@ export function configData(config) {
       return {
         instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
         ...(displayName && { displayName }),
+        ...(Array.isArray(provider.models) && { models: provider.models.flatMap(model => {
+          const slug = modelSlug(model?.slug), name = labelOf(model?.name);
+          const limits = Object.fromEntries(["contextWindowTokens", "maxContextTokens"].flatMap(key =>
+            Number.isSafeInteger(model?.[key]) && model[key] > 0 ? [[key, model[key]]] : []));
+          return slug && name ? [{ slug, name, ...limits }] : [];
+        }) }),
         ...(["apiKey", "customEndpoint"].includes(provider.auth?.type) && { proxy: true }),
         usageLimits: { windows: windows(provider.usageLimits?.windows),
           ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
-          ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
+          ...(provider.usageLimits?.unavailable && { unavailable: { reason: "unsupported" } }) }
       };
     }),
     usageLimitSources: (config?.usageLimitSources ?? []).map(source => ({
@@ -95,81 +143,130 @@ export function httpReader(origin, fetcher, authorize = {}) {
       headers: { ...protocolHeader, ...authorize.headers }, credentials: authorize.credentials ?? "same-origin",
       redirect: "error", cache: "no-store", signal
     });
-    if (!response.ok) throw new Error(`T3 HTTP ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`T3 HTTP ${response.status}`), { status: response.status });
     return response.json();
   }
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
-    detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded`, signal)
+    detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
 
+function applyOverview(state, frame) {
+  if (frame.shell) {
+    state.shell = frame.shell;
+    state.shellSource = "live";
+    state.shellCropped = false;
+    state.shellOmitsIdleSubagents = false;
+  } else if (frame.shellError && state.shell) state.shellSource = "cached";
+  if (frame.config) state.config = frame.config;
+  if (Object.hasOwn(frame, "quotas")) state.quotas = frame.quotas;
+  if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;
+  state.viewStatus = "ready";
+}
+
+export async function readLiveDetail(connection, ref, signal) {
+  if (connection.view) return (await connection.view({ environmentId: ref.environmentId, threadId: ref.threadId, detailOnly: true }, signal)).detail;
+  return threadData(await connection.detail(ref.threadId, signal), ref.threadId);
+}
+
 export function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
-  let active, controller, stopStream;
-  function stop() {
+  let active, controller, stopStream, shellRequest, detailRequest, shellVersion = 0;
+  function stopSelection() {
     controller?.abort();
+    detailRequest = null;
     stopStream?.();
     stopStream = null;
   }
-  async function select(ref) {
-    stop();
+  function stop() {
+    stopSelection();
+    shellRequest?.controller.abort();
+    shellRequest = null;
+  }
+  async function select(ref, connectionGeneration) {
     const previous = active;
-    const same = previous?.ref.environmentId === ref.environmentId && previous.ref.threadId === ref.threadId;
-    const state = same ? { ...previous, error: null } : { ref, shell: null, detail: null, config: null, shellSource: null, detailSource: null, error: null };
+    const sameEnvironment = previous?.ref.environmentId === ref.environmentId;
+    const sameConnection = sameEnvironment && previous.connectionGeneration === connectionGeneration;
+    const same = sameConnection && previous.ref.threadId === ref.threadId;
+    if (same && previous.ref.instanceId === ref.instanceId && previous.ref.model === ref.model) stopSelection();
+    else stop();
+    const state = same ? { ...previous, ref, error: null } : {
+      ref, shell: null, detail: null, config: null, shellSource: null, detailSource: null,
+      shellCropped: false, shellOmitsIdleSubagents: false, error: null
+    };
+    state.connectionGeneration = connectionGeneration;
     active = state;
     controller = new AbortController();
     const { signal } = controller;
     const emit = () => { if (!signal.aborted) publish({ ...state }); };
-    const fail = (error, field) => {
+    const fail = (field, message = "会话数据暂时无法读取") => {
       if (signal.aborted) return;
       if (field && state[field]) state[`${field}Source`] = "cached";
-      state.error = error.message;
+      state.error = message;
       emit();
     };
-    if (!same && previous?.ref.environmentId === ref.environmentId && previous.shell) {
-      state.shell = previous.shell;
-      state.shellSource = "cached";
+    if (!same && sameEnvironment) {
+      if (previous.shell) {
+        state.shell = previous.shell;
+        state.shellSource = "cached";
+        state.shellCropped = previous.shellCropped;
+        state.shellOmitsIdleSubagents = previous.shellOmitsIdleSubagents;
+      }
       state.config = previous.config;
-      state.quotas = previous.quotas;
-      state.custom = previous.custom;
+    }
+    if (!same && sameConnection) {
+      if (Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
+      if (Object.hasOwn(previous, "custom")) state.custom = previous.custom;
     }
     let cached = {};
-    try { cached = await cache(ref); } catch (error) { fail(error); }
-    if (signal.aborted) return;
-    for (const field of ["shell", "detail"]) {
-      if (cached[field] && (!state[field] || cached[field].sequence >= state[field].sequence)) {
-        state[field] = cached[field];
-        state[`${field}Source`] = "cached";
+    const preload = (async () => {
+      try { cached = await cache(ref); } catch { fail(); }
+      if (signal.aborted) return;
+      const cachedOmitsIdleSubagents = cached.origin?.omitIdleSubagents === true;
+      const cachedCropped = cachedOmitsIdleSubagents || cached.origin?.omitOlderSettled === true;
+      if (state.shellSource !== "live" && cached.shell && (!state.shell ||
+          (cached.shell.sequence >= state.shell.sequence && (!cachedCropped || state.shellCropped) &&
+            (!cachedOmitsIdleSubagents || state.shellOmitsIdleSubagents)))) {
+        state.shell = cached.shell;
+        state.shellSource = "cached";
+        state.shellCropped = cachedCropped;
+        state.shellOmitsIdleSubagents = cachedOmitsIdleSubagents;
       }
-    }
-    if (cached.config) state.config = cached.config;
-    emit();
+      if (state.detailSource !== "live" && cached.detail && (!state.detail || cached.detail.sequence >= state.detail.sequence)) {
+        state.detail = cached.detail;
+        state.detailSource = "cached";
+      }
+      if (cached.config && (!state.config || state.viewStatus !== "ready")) state.config = cached.config;
+      emit();
+    })();
     try {
       const connection = await connectionFor(ref.environmentId, signal);
-      if (signal.aborted || !connection || connection.environmentId !== ref.environmentId) return;
+      if (signal.aborted) return;
+      if (!connection || connection.environmentId !== ref.environmentId) { await preload; return; }
       if (connection.view) {
-        const frame = await connection.view(ref, signal);
-        if (signal.aborted) return;
-        if (frame.shell) { state.shell = frame.shell; state.shellSource = "live"; }
-        if (frame.detail) { state.detail = frame.detail; state.detailSource = "live"; }
-        if (frame.config) state.config = frame.config;
-        state.quotas = frame.quotas;
-        state.custom = frame.custom;
-        state.error = frame.error ?? null;
-        emit();
+        const issuedAt = shellVersion;
+        const overview = Promise.resolve().then(() => connection.view({ ...ref, includeDetail: false }, signal)).then(frame => {
+          if (signal.aborted || issuedAt !== shellVersion) return;
+          applyOverview(state, frame);
+          emit();
+        }).catch(() => {
+          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; fail("shell"); }
+        });
+        const detail = ref.threadId && requestDetail(connection, state, signal, fail);
+        await Promise.all([overview, detail, preload]);
         return;
       }
+      await preload;
+      if (signal.aborted) return;
       async function shellTask() {
         const query = new URLSearchParams();
         const origin = cached.origin;
         const omissions = {};
         const cacheAge = Date.now() - origin?.snapshotAt;
-        if (connection.subscribe && state.shell && cached.shell?.sequence === state.shell.sequence && origin?.serverVersion === connection.version &&
-            origin.databaseMigration === connection.migration && cacheAge >= 0 && cacheAge < 12 * 3600000) {
-          for (const name of ["omitIdleSubagents", "omitOlderSettled"]) {
-            if (origin[name] === true) { query.set(name, "1"); omissions[name] = true; }
-          }
+        if (connection.subscribe && origin && origin.omitIdleSubagents !== true && state.shell && cached.shell?.sequence === state.shell.sequence &&
+            origin.serverVersion === connection.version && origin.databaseMigration === connection.migration && cacheAge >= 0 && cacheAge < 12 * 3600000) {
+          if (origin.omitOlderSettled === true) { query.set("omitOlderSettled", "1"); omissions.omitOlderSettled = true; }
           query.set("resumeFrom", state.shell.sequence);
         }
         async function load(query) {
@@ -185,6 +282,8 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
             if (!shell) throw new Error("不兼容的 shell 快照");
             state.shell = shell;
             state.shellSource = "live";
+            state.shellCropped = Boolean(omissions.omitOlderSettled);
+            state.shellOmitsIdleSubagents = false;
             emit();
           }
           if (connection.subscribe && state.shell) startStream();
@@ -192,7 +291,8 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
         let generation = 0;
         function startStream() {
           const current = ++generation;
-          stopStream = connection.subscribe(state.shell.sequence, event => {
+          let after = state.shell.sequence;
+          stopStream = connection.subscribe(after, event => {
             if (signal.aborted || generation !== current) return;
             if (event.kind === "snapshot-required") {
               generation++;
@@ -201,52 +301,84 @@ export function createSnapshotTracker({ cache = readCache, connectionFor, publis
               state.shellSource = "cached";
               emit();
               const fresh = new URLSearchParams(Object.keys(omissions).map(name => [name, "1"]));
-              void load(fresh).catch(error => fail(error, "shell"));
+              void load(fresh).catch(() => fail("shell"));
               return;
             }
-            if (event.kind === "synchronized") state.shellSource = "live";
-            else if (event.kind === "snapshot") {
-              const shell = shellData(event.snapshot);
-              if (!shell) return;
+            if (event.kind === "synchronized") { state.shellSource = "live"; state.shellOmitsIdleSubagents = false; }
+            else {
+              const shell = applyShellEvent(state.shell, event, after);
+              if (shell === state.shell) return;
               state.shell = shell;
-            } else if (Number.isSafeInteger(event.sequence) && event.sequence > state.shell.sequence) {
-              const threads = state.shell.threads;
-              const id = event.thread?.id ?? event.threadId;
-              let next = threads;
-              if (event.kind === "thread.updated" || event.kind === "thread.removed") {
-                next = threads.filter(thread => thread.id !== id);
-                if (event.kind === "thread.updated" && event.location === "active") next.push(rowData(event.thread));
-              }
-              let projects = state.shell.projects;
-              if (event.kind === "project.updated" || event.kind === "project.removed") {
-                projects = projects.filter(project => project.id !== (event.project?.id ?? event.projectId));
-                if (event.project) projects.push({ id: event.project.id, workspaceRoot: event.project.workspaceRoot });
-              }
-              state.shell = { ...state.shell, sequence: event.sequence, threads: next, projects };
-            } else return;
+              if (event.kind === "snapshot" && event.resolvedRepositoryIdentityRoots === undefined) after = shell.sequence;
+              if (Number.isSafeInteger(event.sequence)) after = event.sequence;
+            }
             emit();
-          }, error => { if (generation === current) fail(error, "shell"); }, signal, omissions);
+          }, () => { if (generation === current) fail("shell"); }, signal, omissions);
         }
         await load(query);
       }
-      const tasks = [shellTask().catch(error => fail(error, "shell"))];
-      if (ref.threadId) tasks.push(connection.detail(ref.threadId, signal).then(snapshot => {
-        if (signal.aborted) return;
-        const detail = threadData(snapshot, ref.threadId);
-        if (!detail) throw new Error("会话快照与当前路由不匹配");
-        state.detail = detail;
-        state.detailSource = "live";
-        emit();
-      }).catch(error => fail(error, "detail")));
+      const tasks = [shellTask().catch(() => fail("shell"))];
+      if (ref.threadId) tasks.push(requestDetail(connection, state, signal, fail));
       if (connection.config) tasks.push(connection.config(signal).then(config => {
         if (!signal.aborted) { state.config = configData(config); emit(); }
       }));
-      await Promise.all(tasks.map(task => task.catch(fail)));
+      await Promise.all(tasks.map(task => task.catch(() => fail())));
       if (!signal.aborted && connection.limits) {
         const limits = await connection.limits(state.detail, state.config);
         if (!signal.aborted) { Object.assign(state, limits); emit(); }
       }
-    } catch (error) { fail(error); }
+    } catch { fail(); }
   }
-  return { select, stop };
+  function requestDetail(connection, state, signal, fail) {
+    if (detailRequest) return detailRequest;
+    const task = readLiveDetail(connection, state.ref, signal).then(detail => {
+      if (signal.aborted) return;
+      if (!detail) { fail?.("detail", "会话快照与当前路由不匹配"); return; }
+      if (state.detail && detail.sequence < state.detail.sequence) return;
+      state.detail = detail;
+      state.detailSource = "live";
+      publish({ ...state });
+    }).catch(() => fail?.("detail")).finally(() => { if (detailRequest === task) detailRequest = null; });
+    detailRequest = task;
+    return task;
+  }
+  async function refreshDetail(ref, connectionGeneration) {
+    if (!ref.threadId || active?.ref.environmentId !== ref.environmentId || active.ref.threadId !== ref.threadId ||
+        active.connectionGeneration !== connectionGeneration) return;
+    if (detailRequest) return detailRequest;
+    const state = active, { signal } = controller;
+    try {
+      const connection = await connectionFor(ref.environmentId, signal);
+      if (!signal.aborted && connection?.environmentId === ref.environmentId) return requestDetail(connection, state, signal);
+    } catch { /* Retain live detail during a brief read failure. */ }
+  }
+  async function refreshShell(environmentId, connectionGeneration) {
+    if (shellRequest) { shellRequest.dirty = true; return; }
+    const task = { controller: new AbortController(), dirty: false };
+    shellRequest = task;
+    const { signal } = task.controller;
+    try {
+      do {
+        task.dirty = false;
+        try {
+          const connection = await connectionFor(environmentId, signal);
+          if (signal.aborted || !connection?.view) return;
+          const { ref } = active;
+          const frame = await connection.view({ ...ref, includeDetail: false }, signal);
+          if (signal.aborted || active.ref.environmentId !== environmentId || active.connectionGeneration !== connectionGeneration) return;
+          shellVersion++;
+          applyOverview(active, frame);
+          publish({ ...active });
+        } catch { /* The full view reports read errors. */ }
+      } while (task.dirty && !signal.aborted);
+    } finally {
+      if (shellRequest === task) shellRequest = null;
+    }
+  }
+  function patchThread(threadId, patch) {
+    if (!active?.shell) return;
+    active.shell = { ...active.shell, threads: active.shell.threads.map(item => item.id === threadId ? { ...item, ...patch } : item) };
+    publish({ ...active });
+  }
+  return { select, stop, refreshShell, refreshDetail, patchThread };
 }

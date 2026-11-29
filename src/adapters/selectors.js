@@ -33,6 +33,7 @@ export function nativeSettings(storage, observed = {}) {
     const settings = JSON.parse(storage.getItem("t3code:client-settings:v1")) ?? {};
     return {
       confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
+      notificationMode: settings.notificationMode ?? "off",
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };

@@ -37,6 +37,7 @@ function nativeSettings(storage, observed = {}) {
     const settings = JSON.parse(storage.getItem("t3code:client-settings:v1")) ?? {};
     return {
       confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
+      notificationMode: settings.notificationMode ?? "off",
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };
@@ -72,6 +73,27 @@ function composerState(storage) {
   try { const saved = JSON.parse(storage.getItem(composerKey)); return saved?.state ?? saved; } catch { return null; }
 }
 
+const efforts = { xhigh: "Extra High", high: "High", medium: "Medium", low: "Low", max: "Max", ultra: "Ultra" };
+
+function reasoningEffort(options) {
+  for (const id of ["thought_level", "reasoningEffort", "effort"]) {
+    const value = Array.isArray(options) ? options.find(option => option?.id === id)?.value : options?.[id];
+    if (typeof value === "string" && Object.hasOwn(efforts, value.toLowerCase())) return value.toLowerCase();
+  }
+}
+
+function modelSlug(value) {
+  return typeof value === "string" && /^[\w.+-]+(?:[/:][\w.+-]+)*$/.test(value) ? value : undefined;
+}
+
+function modelDisplay(selection, config) {
+  if (!selection?.model) return "";
+  const provider = config?.providers?.find(item => item.instanceId === selection.instanceId);
+  const name = provider?.models?.find(item => item.slug === selection.model)?.name ?? selection.model;
+  const effort = efforts[selection.effort];
+  return effort ? `${name} (${effort})` : name;
+}
+
 function composerSelection(route, state, detail, thread) {
   if (!route) return null;
   const isDraft = !!route.draftId, key = route.draftId ?? `${route.environmentId}:${route.threadId}`;
@@ -79,16 +101,139 @@ function composerSelection(route, state, detail, thread) {
   const active = draft?.activeProvider ?? (isDraft ? state?.stickyActiveProvider : null);
   const choice = active && (draft?.modelSelectionByProvider?.[active] ?? (isDraft && state?.stickyModelSelectionByProvider?.[active]));
   const explicit = isDraft || draft?.modelSelectionExplicit === true;
+  const effort = explicit && active ? reasoningEffort(choice?.options) : detail?.effort ?? thread?.effort;
   return { environmentId: route.environmentId ?? meta?.environmentId, projectId: meta?.projectId, isDraft,
     instanceId: explicit && active ? choice?.instanceId ?? active : detail?.providerInstanceId ?? thread?.providerInstanceId,
-    model: explicit && active ? choice?.model : detail?.model ?? thread?.model };
+    model: modelSlug(explicit && active ? choice?.model : detail?.model ?? thread?.model), ...(effort && { effort }) };
 }
 
-return { composerKey, composerRoute, composerState, composerSelection };
+return { composerKey, composerRoute, composerState, reasoningEffort, modelSlug, modelDisplay, composerSelection };
+})();
+modules["src/adapters/right-panel.mjs"] = (() => {
+const { composerRoute } = modules["src/adapters/selection.mjs"];
+
+const assetPattern = /\/assets\/rightPanelStore-[\w-]+\.js$/;
+const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
+const rightThreadEvents = {
+  observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
+  result: "irisrail:open-right-thread-result:v1", change: "irisrail:right-thread:v1", ready: "irisrail:right-thread-bridge:v1"
+};
+
+function isStore(candidate) {
+  try {
+    if (typeof candidate?.subscribe !== "function") return false;
+    const state = candidate.getState?.();
+    return typeof state?.openThread === "function" && !!state.byThreadKey;
+  } catch { return false; }
+}
+
+function rightPanelAccess(page, load = url => import(url)) {
+  const document = page.document;
+  let store, pending;
+  function discover() {
+    if (store) return Promise.resolve(store);
+    if (pending) return pending;
+    const names = [
+      ...page.performance.getEntriesByType("resource").map(entry => entry.name),
+      ...[...document.querySelectorAll(moduleSelector)].map(node => node.src ?? node.href)
+    ];
+    const assets = new Set();
+    for (const name of names) {
+      const url = new URL(name, page.location.href);
+      if (url.protocol === page.location.protocol && url.host === page.location.host && assetPattern.test(url.pathname)) assets.add(url.href);
+    }
+    pending = Promise.allSettled([...assets].map(url => load(url))).then(results => {
+      store = results.filter(result => result.status === "fulfilled").flatMap(result => Object.values(result.value)).find(isStore);
+      return store;
+    }).finally(() => { pending = null; });
+    return pending;
+  }
+  function observe() {
+    const listeners = new AbortController(), { signal } = listeners;
+    let unsubscribe, resourceObserver, published;
+    function publish(active) {
+      const dataset = document.documentElement.dataset, value = active && JSON.stringify(active);
+      published = value;
+      if (dataset.irisrailRightThread === value) return;
+      if (value === undefined) delete dataset.irisrailRightThread;
+      else dataset.irisrailRightThread = value;
+      document.dispatchEvent(new page.Event(rightThreadEvents.change));
+    }
+    function sync() {
+      const route = composerRoute(page.location.href);
+      const panel = route?.threadId && store?.getState().byThreadKey[`${route.environmentId}:${route.threadId}`];
+      const surface = panel?.isOpen === true && panel.surfaces.find(item => item.id === panel.activeSurfaceId);
+      publish(surface?.kind === "thread" ? {
+        environmentId: route.environmentId, parentThreadId: route.threadId, childThreadId: surface.threadId
+      } : undefined);
+    }
+    async function bind() {
+      const found = await discover();
+      if (signal.aborted || !found || unsubscribe) return;
+      resourceObserver?.disconnect();
+      unsubscribe = found.subscribe(sync);
+      sync();
+    }
+    function routeChanged() { sync(); if (!unsubscribe) void bind(); }
+    for (const type of ["popstate", "hashchange", "pageshow", "load"]) page.addEventListener(type, routeChanged, { signal });
+    page.navigation?.addEventListener("currententrychange", routeChanged, { signal });
+    if (page.PerformanceObserver) {
+      resourceObserver = new page.PerformanceObserver(list => {
+        if (list.getEntries().some(entry => assetPattern.test(new URL(entry.name).pathname))) void bind();
+      });
+      resourceObserver.observe({ type: "resource" });
+    }
+    routeChanged();
+    return () => {
+      listeners.abort();
+      resourceObserver?.disconnect();
+      unsubscribe?.();
+      if (published !== undefined && document.documentElement.dataset.irisrailRightThread === published) publish(undefined);
+    };
+  }
+  return { discover, observe };
+}
+
+function rightThreadRequests({ discover, navigate, current }) {
+  let latest = 0, tail = Promise.resolve();
+  return {
+    cancel() { latest++; },
+    open({ environmentId, parentThreadId, childThreadId, fullWidth }) {
+      const request = ++latest;
+      const stale = () => request !== latest;
+      // Let an in-flight native navigation settle before another request can change its destination.
+      tail = tail.then(async () => {
+        if (stale()) return "superseded";
+        try {
+          const store = fullWidth ? null : await discover();
+          if (stale()) return "superseded";
+          if (!store) {
+            await navigate({ environmentId, threadId: childThreadId }, false);
+            return stale() ? "superseded" : fullWidth ? "main" : "fallback";
+          }
+          const parent = { environmentId, threadId: parentThreadId };
+          const atParent = () => {
+            const route = current();
+            return route?.environmentId === environmentId && route?.threadId === parentThreadId;
+          };
+          if (!atParent()) await navigate(parent, true);
+          if (stale()) return "superseded";
+          if (!atParent()) return "failed";
+          store.getState().openThread(parent, childThreadId);
+          return "opened";
+        } catch { return stale() ? "superseded" : "failed"; }
+      });
+      return tail;
+    }
+  };
+}
+
+return { rightThreadEvents, rightPanelAccess, rightThreadRequests };
 })();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
 const { composerRoute } = modules["src/adapters/selection.mjs"];
+const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
 
 function routeRef(href) {
   const route = composerRoute(href);
@@ -102,7 +247,8 @@ function sameRef(left, right) {
 async function navigateThread(key, page = window) {
   const ref = splitKey(key);
   if (!ref) throw new Error("无效的会话标识");
-  const row = realRows(page.document.querySelector(slots.sidebar)).find(item => item.dataset.threadItem === key);
+  const row = realRows(page.document.querySelector(slots.sidebar)).find(item =>
+    item.dataset.threadItem === key && item.checkVisibility?.({ visibilityProperty: true }) !== false);
   const button = row?.querySelector(slots.button);
   if (button) return button.click();
   if (page.__TSR_ROUTER__?.navigate) {
@@ -110,6 +256,106 @@ async function navigateThread(key, page = window) {
   }
   const request = new page.CustomEvent("irisrail:navigate:v1", { detail: JSON.stringify(ref), cancelable: true });
   if (page.document.dispatchEvent(request)) throw new Error("T3 路由尚未就绪，请展开会话所在分区");
+}
+
+function navigateChecked(key, page, lifetime) {
+  const ref = splitKey(key);
+  if (sameRef(ref, routeRef(page.location.href))) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController(), { signal } = controller;
+    const finish = error => {
+      controller.abort();
+      page.clearTimeout(timer);
+      if (error) reject(error); else resolve();
+    };
+    const arrived = () => { if (sameRef(ref, routeRef(page.location.href))) finish(); };
+    const failed = () => finish(new Error("T3 未切换到目标会话，请展开会话所在分区后重试"));
+    const timer = page.setTimeout(failed, 900);
+    lifetime?.addEventListener("abort", () => finish(lifetime.reason), { signal });
+    for (const name of ["popstate", "hashchange"]) page.addEventListener(name, arrived, { signal });
+    page.navigation?.addEventListener("currententrychange", arrived, { signal });
+    page.document.addEventListener("irisrail:navigate-failed:v1", event => {
+      if (event.detail === JSON.stringify(ref)) failed();
+    }, { signal });
+    if (lifetime?.aborted) finish(lifetime.reason);
+    else void navigateThread(key, page).then(arrived, finish);
+  });
+}
+
+function navigateRightThread(ref, parent, page, signal) {
+  const key = `${ref.environmentId}:${ref.threadId}`;
+  if (!parent) return navigateThread(key, page);
+  if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate({ to: "/$environmentId/$threadId", params: ref });
+  return navigateChecked(key, page, signal);
+}
+
+let rightRequestId = 0;
+
+function subagentNavigation(page, notify) {
+  const document = page.document, access = rightPanelAccess(page);
+  let listeners, stopDirect, bridged, latest;
+  const requests = rightThreadRequests({
+    discover: access.discover, current: () => routeRef(page.location.href),
+    navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
+  });
+  function bridge(enabled) {
+    return !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.observe, {
+      detail: enabled ? "start" : "stop", cancelable: true
+    }));
+  }
+  const isolated = !!page[Symbol.for("irisrail.isolated.v2")] || !!globalThis.chrome?.runtime?.id;
+  function connect() {
+    if (!page.__TSR_ROUTER__?.navigate) {
+      stopDirect?.(); stopDirect = null;
+      bridged = bridge(true);
+    }
+    if (!bridged && !isolated && !stopDirect) stopDirect = access.observe();
+  }
+  function complete(requestId, status) {
+    if (!listeners || requestId !== latest) return;
+    if (status === "failed") notify("T3 未能打开子任务");
+  }
+  return {
+    enable(enabled, render) {
+      if (!!enabled === !!listeners) return;
+      if (!enabled) {
+        listeners.abort(); listeners = null;
+        requests.cancel();
+        stopDirect?.(); stopDirect = null;
+        if (bridged) bridge(false);
+        bridged = false;
+        return;
+      }
+      listeners = new AbortController();
+      const { signal } = listeners;
+      document.addEventListener(rightThreadEvents.change, render, { signal });
+      document.addEventListener(rightThreadEvents.ready, connect, { signal });
+      document.addEventListener(rightThreadEvents.result, event => {
+        try { const { requestId, status } = JSON.parse(event.detail); complete(requestId, status); } catch {}
+      }, { signal });
+      connect();
+    },
+    active(ref) {
+      if (!ref?.threadId) return null;
+      try {
+        const raw = document.documentElement.dataset.irisrailRightThread;
+        if (!raw) return null;
+        const entry = JSON.parse(raw);
+        if (entry.environmentId === ref.environmentId && entry.parentThreadId === ref.threadId &&
+            typeof entry.childThreadId === "string") return `${entry.environmentId}:${entry.childThreadId}`;
+      } catch {}
+      return null;
+    },
+    open(environmentId, parentThreadId, childThreadId, fullWidth) {
+      if (!listeners) return;
+      latest = ++rightRequestId;
+      const request = { requestId: latest, environmentId, parentThreadId, childThreadId, fullWidth };
+      if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
+        detail: JSON.stringify(request), cancelable: true
+      }))) return;
+      void requests.open(request).then(status => complete(request.requestId, status));
+    }
+  };
 }
 
 function projectDraftButton(ref, projectId, page, project) {
@@ -138,7 +384,7 @@ function openProjectDraft(ref, projectId, page = window, project, threads = []) 
   return true;
 }
 
-return { routeRef, sameRef, navigateThread, projectDraftButton, openProjectDraft };
+return { routeRef, sameRef, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
 })();
 modules["src/adapters/usage.mjs"] = (() => {
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -166,12 +412,48 @@ function tokenBreakdown(values) {
 }
 
 function windowKind(item) {
-  if (item.kind === "weekly" || item.windowDurationMins === 10080) return "week";
-  if (item.windowDurationMins === 300 || (item.kind === "session" && /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`))) return "five";
+  if (["week", "weekly"].includes(item.kind) || item.windowDurationMins === 10080) return "week";
+  if (item.kind === "five" || item.windowDurationMins === 300 || (item.kind === "session" && /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`))) return "five";
   return null;
 }
 
-return { tokenBreakdown, windowKind };
+function localTime(at, now, date) {
+  const value = new Date(at), today = new Date(now);
+  const clock = `${String(value.getHours()).padStart(2, "0")}:${String(value.getMinutes()).padStart(2, "0")}`;
+  return date || value.toDateString() !== today.toDateString() ? `${value.getMonth() + 1}月${value.getDate()}日 ${clock}` : clock;
+}
+
+function quotaPace(window, now, quotaMode = "remaining", stale = false) {
+  const resetAt = new Date(window.resetsAt ?? NaN).getTime();
+  if (!Number.isFinite(resetAt) || resetAt <= 0) return { text: "" };
+  const kind = windowKind(window);
+  const reset = `重置于 ${localTime(resetAt, now, kind === "week")}`;
+  const mins = window.windowDurationMins;
+  const durationMs = (Number.isFinite(mins) && mins > 0 ? mins : { week: 10080, five: 300 }[kind]) * 60000;
+  const remainingMs = resetAt - now, elapsedMs = durationMs - remainingMs;
+  const elapsedRatio = elapsedMs / durationMs;
+  const used = quotaMode === "used";
+  const progress = 100 * (used ? elapsedRatio : 1 - elapsedRatio);
+  const tick = elapsedRatio >= 0 && elapsedRatio <= 1 ?
+    { position: progress, title: `本周期时间${used ? "已过" : "剩余"} ${Math.round(progress)}%` } : undefined;
+  const result = { text: reset, tick };
+  const percent = window.usedPercent ?? 100 - window.remainingPercent;
+  const remaining = window.remainingPercent ?? 100 - percent;
+  if (!stale && (percent >= 100 || remaining <= 0)) {
+    return { ...result, text: `${reset} · 本周期额度已用尽`, tone: "critical" };
+  }
+  if (stale || !Number.isFinite(durationMs) || remainingMs <= 0 || elapsedRatio < 0.05 || !Number.isFinite(percent)) return result;
+  const projectedUsed = percent * (durationMs / elapsedMs);
+  if (projectedUsed > 100) {
+    const exhaustAt = resetAt - durationMs + elapsedMs * (100 / percent);
+    const tone = exhaustAt - now < durationMs * 0.1 || remaining <= 5 ? "critical" : "low";
+    return { ...result, text: `${reset} · 按此速度，预计 ${localTime(exhaustAt, now)} 用完`, tone };
+  }
+  const prediction = percent === 0 ? "节奏充裕" : `按此速度，重置前预计余 ${Math.max(0, Math.round(100 - projectedUsed))}%`;
+  return { ...result, text: `${reset} · ${prediction}` };
+}
+
+return { tokenBreakdown, windowKind, quotaPace };
 })();
 modules["src/adapters/metrics.mjs"] = (() => {
 const { tokenBreakdown, windowKind } = modules["src/adapters/usage.mjs"];
@@ -180,6 +462,82 @@ const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 function timeMs(value) {
   return typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+}
+
+const dialogueTypes = new Set(["user_message", "assistant_message", "plan", "todo_list", "handoff"]);
+const toolTypes = new Set(["command_execution", "dynamic_tool", "mcp_tool_call", "file_change", "file_search", "web_search", "subagent"]);
+const textFields = ["text", "content", "body", "parts", "message", "output", "stdout", "stderr", "aggregatedOutput",
+  "result", "summary", "diff", "changes", "reasoning", "command", "input", "arguments", "query", "items"];
+
+function textSize(value, depth = 0) {
+  if (typeof value === "string") return value.length;
+  if (depth >= 4 || !value || typeof value !== "object") return 0;
+  const children = Array.isArray(value) ? value : textFields.map(key => value[key]);
+  return children.reduce((sum, child) => sum + textSize(child, depth + 1), 0);
+}
+
+function visibleComposition(projection, activeId, items, turnsById, compactedAt) {
+  const weights = { dialogue: 0, tools: 0, reasoning: 0 };
+  const seen = new Set();
+  const ambiguous = projection.providerThreads?.some(provider => provider.id !== activeId);
+  let omitted = 0, tools = 0;
+  for (const entry of items) {
+    const item = entry?.item ?? entry;
+    if (!item) continue;
+    const turn = turnsById.get(item.providerTurnId ?? entry.providerTurnId ?? item.turnId ?? entry.turnId);
+    const providerId = item.providerThreadId ?? entry.providerThreadId ?? turn?.providerThreadId;
+    if (activeId && (providerId ? providerId !== activeId : ambiguous)) continue;
+    const at = timeMs(item.createdAt ?? entry.createdAt ?? item.startedAt ?? item.completedAt ?? item.updatedAt ?? turn?.startedAt);
+    if (compactedAt !== -Infinity && !(at > compactedAt)) continue;
+    const type = item.type ?? (item.role && `${item.role}_message`);
+    const kind = dialogueTypes.has(type) ? "dialogue" : toolTypes.has(type) ? "tools" : type === "reasoning" ? "reasoning" : null;
+    if (!kind) continue;
+    const id = item.messageId ?? item.id;
+    if (id && seen.has(id)) continue;
+    if (id) seen.add(id);
+    const data = item.payload?.data ?? item.payload ?? item.data ?? item;
+    weights[kind] += Math.max(8, Math.ceil(textSize(data) / 4));
+    if (kind === "tools") {
+      tools++;
+      if (item.outputOmitted || data.outputOmitted || entry.outputOmitted) omitted++;
+    }
+  }
+  return { weights, omitted, tools };
+}
+
+function segmentsOf(used, cached, usage, compacted, composition) {
+  const segment = (kind, tokens) => ({ kind, tokens });
+  if (compacted) return { segments: [segment("compacted", used)] };
+  const { weights, omitted, tools } = composition;
+  const visible = Object.values(weights).reduce((sum, weight) => sum + weight, 0);
+  if (visible > 0 && used > 0) {
+    const residual = Math.max(0, used - visible);
+    const hiddenTools = omitted ? Math.round(Math.max(0, residual - 32768) * omitted / tools) : 0;
+    const system = Math.min(32768, residual - hiddenTools);
+    const distributable = used - system - hiddenTools;
+    let running = 0, assigned = 0;
+    const segments = [segment("system", system), ...Object.entries(weights).map(([kind, weight]) => {
+      running += weight;
+      const next = Math.round(distributable * running / visible);
+      const amount = next - assigned + (kind === "tools" ? hiddenTools : 0);
+      assigned = next;
+      return segment(kind, amount);
+    })];
+    return { segments: segments.filter(part => part.tokens > 0), estimated: true };
+  }
+  if (cached != null && cached <= used) {
+    const input = count(usage?.inputTokens), output = count(usage?.outputTokens);
+    const reconciledOutput = input != null && output != null && input >= cached && input + output === used ? output : 0;
+    return { segments: [segment("cached", cached), segment("input", used - cached - reconciledOutput),
+      segment("output", reconciledOutput)].filter(part => part.tokens > 0) };
+  }
+  return { segments: [segment("context", used)] };
+}
+
+function compactThreshold(value, maxTokens) {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const percent = value <= 1 ? value * 100 : value <= 100 ? value : maxTokens ? value * 100 / maxTokens : NaN;
+  return percent <= 100 ? percent : null;
 }
 
 function projectionMetrics(projection) {
@@ -196,28 +554,45 @@ function projectionMetrics(projection) {
       latestUsage = turn.tokenUsage;
     }
   }
-  const usage = latestUsage ?? provider?.contextUsage;
-  const usageTime = timeMs(latestUsage?.updatedAt ?? provider?.updatedAt);
+  const origin = thread.forkedFrom;
+  const instanceId = thread.modelSelection?.instanceId ?? thread.providerInstanceId;
+  const inherited = latestUsage == null && provider?.contextUsage == null && origin?.type === "run" ?
+    projection.contextTransfers?.find(item => item.type === "fork" && item.targetThreadId === thread.id &&
+      item.sourceThreadId === origin.threadId && item.sourcePoint?.runId === origin.runId &&
+      (!item.sourceProviderInstanceId || item.sourceProviderInstanceId === instanceId) &&
+      (item.status === "pending" || item.resolution?.strategy === "native_fork"))?.sourceTokenUsage : null;
+  const usage = latestUsage ?? provider?.contextUsage ?? inherited;
+  const usageTime = timeMs(latestUsage?.updatedAt ?? provider?.updatedAt ?? inherited?.updatedAt);
   let compactedAt = -Infinity, compacted = false;
+  const items = [...(projection.visibleTurnItems ?? []), ...(projection.turnItems ?? []), ...(projection.messages ?? [])];
+  const turnsById = new Map((projection.providerTurns ?? []).map(turn => [turn.id, turn]));
   let usedTokens = count(usage?.usedTokens), cachedInputTokens = count(usage?.cachedInputTokens);
   const maxTokens = count(usage?.maxTokens) || null;
-  for (const entry of [...(projection.turnItems ?? []), ...(projection.visibleTurnItems ?? [])]) {
-    const item = entry.item ?? entry;
-    if (item.type !== "compaction" || item.status !== "completed" || (activeId && item.providerThreadId && item.providerThreadId !== activeId)) continue;
+  for (const entry of items) {
+    const item = entry?.item ?? entry;
+    const turn = turnsById.get(item?.providerTurnId ?? entry?.providerTurnId ?? item?.turnId ?? entry?.turnId);
+    const providerId = item?.providerThreadId ?? entry?.providerThreadId ?? turn?.providerThreadId;
+    if (item?.type !== "compaction" || item.status !== "completed" ||
+        (activeId && (providerId ? providerId !== activeId : projection.providerThreads?.some(provider => provider.id !== activeId)))) continue;
     const at = timeMs(item.completedAt ?? item.updatedAt);
-    if (at > compactedAt && (!Number.isFinite(usageTime) || at > usageTime)) {
-      compactedAt = at;
-      compacted = true;
+    if (at <= compactedAt || !Number.isFinite(at)) continue;
+    compactedAt = at;
+    compacted = !Number.isFinite(usageTime) || at > usageTime;
+    if (compacted) {
       usedTokens = count(item.afterTokenCount);
       cachedInputTokens = null;
     }
   }
+  const threshold = compactThreshold(usage?.autoCompactThreshold ?? provider?.contextUsage?.autoCompactThreshold, maxTokens);
   const context = usedTokens === null ? null : {
     usedTokens, maxTokens, cachedInputTokens, compacted,
-    usedPercent: maxTokens ? Math.min(100, usedTokens * 100 / maxTokens) : null
+    usedPercent: maxTokens ? Math.min(100, usedTokens * 100 / maxTokens) : null,
+    ...(threshold != null && { autoCompactThreshold: threshold }),
+    ...segmentsOf(usedTokens, cachedInputTokens, usage, compacted,
+      visibleComposition(projection, activeId, items, turnsById, compactedAt))
   };
   const turn = latestTurn && {
-    id: latestTurn.id, status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
+    id: latestTurn.id, ...(latestTurn.runId && { runId: latestTurn.runId }), status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
     scope: latestTurn.turnTokenUsage?.usageScope, usageStatus: latestTurn.turnTokenUsage?.usageStatus,
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
     streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt, reportAt: latestTurn.turnTokenUsage?.updatedAt
@@ -225,7 +600,16 @@ function projectionMetrics(projection) {
   const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
     item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
   const breakdown = tokenBreakdown(reports) ?? (!compacted && usage ? tokenBreakdown([usage]) : null);
-  return { context, turn, breakdown };
+  const tpsHistory = (projection.providerTurns ?? []).flatMap(item => {
+    const report = item.turnTokenUsage, outputTokens = count(report?.outputTokens);
+    const seconds = (timeMs(item.completedAt) - timeMs(item.startedAt)) / 1000;
+    return !item.promptDropped && report?.usageScope === "main_agent" && report.usageStatus === "complete" &&
+      outputTokens > 0 && seconds > 0 ?
+      [{ ordinal: item.ordinal, value: outputTokens / seconds, outputTokens, completedAt: item.completedAt }] : [];
+  }).sort((a, b) => timeMs(a.completedAt) - timeMs(b.completedAt) || (a.ordinal ?? 0) - (b.ordinal ?? 0)).slice(-12);
+  const peakTps = tpsHistory.length ? Math.max(...tpsHistory.map(item => item.value)) : null;
+  const avgTps = tpsHistory.length ? tpsHistory.reduce((sum, item) => sum + item.value, 0) / tpsHistory.length : null;
+  return { context, turn, breakdown, tpsHistory, peakTps, avgTps };
 }
 
 function createTpsMeter() {
@@ -263,6 +647,30 @@ function createTpsMeter() {
   };
 }
 
+function textTokenEstimate(text) {
+  let tokens = 0;
+  for (const char of text) {
+    if (/\s/u.test(char)) continue;
+    tokens += /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char) ? 0.6 : 0.26;
+  }
+  return tokens;
+}
+
+function createTextTpsMeter() {
+  let previous, samples = [];
+  function reset() { previous = undefined; samples = []; }
+  return { reset, sample(tokens, at, official = false) {
+    const oldest = at - 2000;
+    samples = samples.filter(sample => sample.at > oldest);
+    if (official || (previous && tokens < previous.tokens)) reset();
+    if (previous && tokens > previous.tokens) samples.push({ at, from: previous.at, delta: tokens - previous.tokens });
+    previous = { at, tokens };
+    if (!samples.length) return null;
+    const seconds = (at - Math.max(oldest, samples[0].from)) / 1000;
+    return seconds > 0 ? { value: samples.reduce((sum, sample) => sum + sample.delta, 0) / seconds, estimated: true } : null;
+  } };
+}
+
 function formatTps(sample) {
   return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
 }
@@ -286,16 +694,23 @@ function quotaWindows(config, providerInstanceId, model, custom = [], hostWindow
   });
 }
 
-function subscriptionView(frame, selection, managed = false) {
+function subscriptionView(frame, selection, managed = false, selectedPool) {
   const id = selection?.instanceId, model = selection?.model, account = frame?.quotas?.[id];
   const provider = frame?.config?.providers?.find(item => item.instanceId === id);
-  if (!id || provider?.proxy || provider?.driver === "magpie" || (managed && !account) ||
-      ["proxy", "unverified", "externalUsage", "unauthenticated"].includes(account?.status)) return { account, windows: [] };
-  const poolKey = model && (/^(?:claude|gpt)/i.test(model) ? "claude-gpt" : "gemini");
-  const pool = account?.pools?.[poolKey] ?? account?.pools?.default;
-  const otherPool = poolKey && account?.pools?.[poolKey === "gemini" ? "claude-gpt" : "gemini"];
+  const label = account?.label ?? provider?.displayName ?? id;
+  const proxy = provider?.proxy || provider?.driver === "magpie";
+  const status = managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) : proxy ? "proxy" : account?.status;
+  if (!id || (managed && !account) || ["proxy", "unverified", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
+    return { account, label, status, windows: [] };
+  }
+  const preferred = /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
+  const pools = account?.pools;
+  const dual = pools?.gemini && pools?.["claude-gpt"];
+  const poolKey = dual && selectedPool ? selectedPool : preferred;
+  const pool = pools?.[poolKey] ?? pools?.default ?? pools?.gemini ?? pools?.["claude-gpt"];
+  const otherPool = dual ? pools[poolKey === "gemini" ? "claude-gpt" : "gemini"] : undefined;
   const own = (pool?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
-  const external = quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
+  const external = selectedPool && selectedPool !== preferred ? [] : quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
   const windows = [], kinds = new Set();
   for (const item of [...own, ...external]) {
     const kind = windowKind(item);
@@ -303,11 +718,95 @@ function subscriptionView(frame, selection, managed = false) {
     if (kind) kinds.add(kind);
     windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
   }
-  return { account, label: account?.label ?? provider?.displayName ?? id, pool, otherPool, windows,
+  return { account, label, status, pool, poolKey, otherPool, windows,
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }
 
-return { timeMs, projectionMetrics, createTpsMeter, formatTps, quotaWindows, subscriptionView };
+return { timeMs, projectionMetrics, createTpsMeter, textTokenEstimate, createTextTpsMeter, formatTps, quotaWindows, subscriptionView };
+})();
+modules["src/adapters/subagents.mjs"] = (() => {
+const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { splitKey } = modules["src/adapters/selectors.js"];
+
+const childKinds = new Set(["subagent", "side_chat", "workflow_step"]);
+
+function foreign(thread, environmentId) {
+  return thread?.delegatedFrom?.environmentId && thread.delegatedFrom.environmentId !== environmentId;
+}
+
+function host(thread, environmentId) {
+  return thread && !foreign(thread, environmentId) && !childKinds.has(thread.relationshipToParent) &&
+    !thread.archivedAt && !thread.deletedAt;
+}
+
+function parentOf(thread, environmentId, threads) {
+  const keyOf = id => `${environmentId}:${id}`;
+  if (thread.rootThreadId && thread.rootThreadId !== thread.id) {
+    const root = keyOf(thread.rootThreadId);
+    return host(threads.get(root), environmentId) ? root : null;
+  }
+  const seen = new Set([thread.id]);
+  let ancestor = thread;
+  while (ancestor?.parentThreadId) {
+    const id = ancestor.parentThreadId;
+    if (seen.has(id)) return null;
+    seen.add(id);
+    ancestor = threads.get(keyOf(id));
+    if (foreign(ancestor, environmentId)) return null;
+  }
+  return ancestor !== thread && host(ancestor, environmentId) ? keyOf(ancestor.id) : null;
+}
+
+function sortTime(thread) {
+  const created = timeMs(thread.createdAt), updated = timeMs(thread.updatedAt);
+  return Number.isFinite(created) ? created : Number.isFinite(updated) ? updated : -Infinity;
+}
+
+function groupChildren(threads, includes) {
+  const groups = new Map();
+  for (const [key, thread] of threads) {
+    if (!includes(thread) || thread.archivedAt || thread.deletedAt) continue;
+    const { environmentId } = splitKey(key);
+    if (foreign(thread, environmentId)) continue;
+    const parent = parentOf(thread, environmentId, threads);
+    if (!parent) continue;
+    if (!groups.has(parent)) groups.set(parent, []);
+    groups.get(parent).push({ key, thread });
+  }
+  return groups;
+}
+
+function groupSubagents(threads) {
+  const groups = groupChildren(threads, thread => thread.relationshipToParent === "side_chat" || (thread.relationshipToParent === "subagent" && thread.creationSource === "mcp"));
+  for (const children of groups.values()) children.sort((a, b) => sortTime(b.thread) - sortTime(a.thread) ||
+    (a.thread.id < b.thread.id ? -1 : Number(a.thread.id !== b.thread.id)));
+  return groups;
+}
+
+function groupExecutionChildren(threads) {
+  return groupChildren(threads, ({ relationshipToParent }) => relationshipToParent === "subagent" || relationshipToParent === "workflow_step");
+}
+
+const abbreviations = {
+  "sample-proxy": "MC", demo_secondary: "AP", fixture_pro_1m: "AP",
+  antigravity: "AU", fixture_ultra: "AU", codex: "CD"
+};
+
+function subagentBadge(instanceId, providers = []) {
+  if (!instanceId) return null;
+  const provider = providers.find(item => item.instanceId === instanceId);
+  const label = provider?.displayName?.trim();
+  const name = label && /^[\p{L}\p{N} _().,:/·+-]{1,80}$/u.test(label) ? label :
+    /^[\w.-]{1,80}$/.test(instanceId) ? instanceId : null;
+  if (!name) return null;
+  const words = name.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const id = instanceId.toLowerCase();
+  const text = Object.hasOwn(abbreviations, id) ? abbreviations[id] : (words.length > 1 ?
+    words.slice(0, 3).map(word => [...word][0]).join("") : [...(words[0] ?? "")].slice(0, 3).join("")).toUpperCase();
+  return text ? { text, name } : null;
+}
+
+return { groupSubagents, groupExecutionChildren, subagentBadge };
 })();
 modules["src/adapters/native-menu.mjs"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
@@ -319,6 +818,15 @@ const labels = {
 
 function archiveLabel(value) {
   return Object.values(labels).includes(value.trim());
+}
+
+const unreadLabels = new Set([
+  "Mark unread", "标为未读", "Als ungelesen markieren", "Marcar como no leído", "Marquer comme non lu",
+  "未読にする", "읽지 않음으로 표시", "Marcar como não lida", "Отметить непрочитанным", "Markera som oläst"
+]);
+
+function unreadLabel(value) {
+  return unreadLabels.has(value.trim());
 }
 
 function paletteBinding(rules) {
@@ -334,8 +842,30 @@ function awaitControl(page, find, container) {
     const observer = new page.MutationObserver(() => { const node = find(); if (node) finish(node); });
     const timer = page.setTimeout(() => finish(null), 650);
     function finish(node) { observer.disconnect(); page.clearTimeout(timer); resolve(node); }
-    observer.observe(container, { childList: true, subtree: true, characterData: true });
+    observer.observe(container, { childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ["role", "data-context-menu", "aria-disabled", "data-disabled", "hidden"] });
   });
+}
+
+async function nativeRowAction(page, button, matches, stillCurrent) {
+  if (!button || !stillCurrent()) return false;
+  const doc = page.document, menuSelector = '[data-context-menu="true"][role="menu"]';
+  const existing = new Set(doc.querySelectorAll(menuSelector));
+  const rect = button.getBoundingClientRect();
+  button.dispatchEvent(new page.MouseEvent("contextmenu", {
+    bubbles: true, cancelable: true, button: 2, clientX: rect.left + 10, clientY: rect.top + 8
+  }));
+  const item = await awaitControl(page, () => {
+    for (const menu of doc.querySelectorAll(menuSelector)) {
+      if (existing.has(menu)) continue;
+      const item = [...menu.querySelectorAll('[role="menuitem"]:not([aria-disabled="true"], [data-disabled], :disabled)')]
+        .find(entry => matches(entry.textContent));
+      if (item) return item;
+    }
+  }, doc.body);
+  if (!item?.isConnected || !stillCurrent()) return false;
+  item.click();
+  return true;
 }
 
 async function archiveInPalette(page, binding, stillCurrent) {
@@ -368,22 +898,38 @@ async function archiveInPalette(page, binding, stillCurrent) {
   return "chosen";
 }
 
-return { archiveLabel, paletteBinding, archiveInPalette };
+return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, archiveInPalette };
 })();
 modules["src/adapters/snapshots.mjs"] = (() => {
+const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
 const { projectionMetrics } = modules["src/adapters/metrics.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
 
 const databaseName = "t3code:connection-runtime";
 const protocolHeader = { "x-t3-orchestration-protocol": "2" };
 const versions = { shell: 3, thread: 5, "server-config": 1 };
-const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt", "latestRunStartedAt", "latestRunCompletedAt", "lastVisitedAt", "createdAt", "archivedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil"];
+const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
+  "latestUserAuthoredMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
+  "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
+  "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
+
+function modelData(thread) {
+  const effort = reasoningEffort(thread.modelSelection?.options);
+  return { model: modelSlug(thread.modelSelection?.model), ...(effort && { effort }) };
+}
 
 function rowData(thread) {
+  const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
-    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, model: thread.modelSelection?.model,
-    pendingRuntimeRequest: thread.pendingRuntimeRequest && { kind: thread.pendingRuntimeRequest.kind, blocking: thread.pendingRuntimeRequest.blocking }
+    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
+    creationSource: thread.creationSource,
+    rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
+    parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
+    relationshipToParent: lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
+      lineage?.relationshipToParent ?? thread.relationshipToParent,
+    delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+    pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
   };
 }
 
@@ -393,12 +939,38 @@ function shellData(snapshot) {
     projects: (snapshot.projects ?? []).map(({ id, workspaceRoot }) => ({ id, workspaceRoot })) };
 }
 
+function applyShellEvent(shell, event, after = shell?.sequence) {
+  if (event.kind === "snapshot") {
+    const next = shellData(event.snapshot);
+    if (!next || event.resolvedRepositoryIdentityRoots === undefined) return next ?? shell;
+    if (!shell) return shell;
+    const projects = new Map(shell.projects.map(project => [project.id, project]));
+    for (const project of next.projects) projects.set(project.id, project);
+    return { ...shell, sequence: Math.max(shell.sequence, next.sequence), projects: [...projects.values()] };
+  }
+  if (!shell || !Number.isSafeInteger(event.sequence) || event.sequence <= after) return shell;
+  const sequence = Math.max(shell.sequence, event.sequence);
+  if (event.kind === "thread.updated" || event.kind === "thread.removed") {
+    const id = event.thread?.id ?? event.threadId;
+    const threads = shell.threads.filter(thread => thread.id !== id);
+    if (event.kind === "thread.updated" && event.location === "active") threads.push(rowData(event.thread));
+    return { ...shell, sequence, threads };
+  }
+  if (event.kind === "project.updated" || event.kind === "project.removed") {
+    const id = event.project?.id ?? event.projectId;
+    const projects = shell.projects.filter(project => project.id !== id);
+    if (event.project) projects.push({ id, workspaceRoot: event.project.workspaceRoot });
+    return { ...shell, sequence, projects };
+  }
+  return shell;
+}
+
 function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
   const thread = snapshot.projection.thread;
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    model: thread.modelSelection?.model, ...projectionMetrics(snapshot.projection)
+    ...modelData(thread), ...projectionMetrics(snapshot.projection)
   };
 }
 
@@ -413,10 +985,16 @@ function configData(config) {
       return {
         instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
         ...(displayName && { displayName }),
+        ...(Array.isArray(provider.models) && { models: provider.models.flatMap(model => {
+          const slug = modelSlug(model?.slug), name = labelOf(model?.name);
+          const limits = Object.fromEntries(["contextWindowTokens", "maxContextTokens"].flatMap(key =>
+            Number.isSafeInteger(model?.[key]) && model[key] > 0 ? [[key, model[key]]] : []));
+          return slug && name ? [{ slug, name, ...limits }] : [];
+        }) }),
         ...(["apiKey", "customEndpoint"].includes(provider.auth?.type) && { proxy: true }),
         usageLimits: { windows: windows(provider.usageLimits?.windows),
           ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
-          ...(provider.usageLimits?.unavailable && { unavailable: { reason: provider.usageLimits.unavailable.reason } }) }
+          ...(provider.usageLimits?.unavailable && { unavailable: { reason: "unsupported" } }) }
       };
     }),
     usageLimitSources: (config?.usageLimitSources ?? []).map(source => ({
@@ -468,81 +1046,130 @@ function httpReader(origin, fetcher, authorize = {}) {
       headers: { ...protocolHeader, ...authorize.headers }, credentials: authorize.credentials ?? "same-origin",
       redirect: "error", cache: "no-store", signal
     });
-    if (!response.ok) throw new Error(`T3 HTTP ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`T3 HTTP ${response.status}`), { status: response.status });
     return response.json();
   }
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
-    detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded`, signal)
+    detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
 
+function applyOverview(state, frame) {
+  if (frame.shell) {
+    state.shell = frame.shell;
+    state.shellSource = "live";
+    state.shellCropped = false;
+    state.shellOmitsIdleSubagents = false;
+  } else if (frame.shellError && state.shell) state.shellSource = "cached";
+  if (frame.config) state.config = frame.config;
+  if (Object.hasOwn(frame, "quotas")) state.quotas = frame.quotas;
+  if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;
+  state.viewStatus = "ready";
+}
+
+async function readLiveDetail(connection, ref, signal) {
+  if (connection.view) return (await connection.view({ environmentId: ref.environmentId, threadId: ref.threadId, detailOnly: true }, signal)).detail;
+  return threadData(await connection.detail(ref.threadId, signal), ref.threadId);
+}
+
 function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
-  let active, controller, stopStream;
-  function stop() {
+  let active, controller, stopStream, shellRequest, detailRequest, shellVersion = 0;
+  function stopSelection() {
     controller?.abort();
+    detailRequest = null;
     stopStream?.();
     stopStream = null;
   }
-  async function select(ref) {
-    stop();
+  function stop() {
+    stopSelection();
+    shellRequest?.controller.abort();
+    shellRequest = null;
+  }
+  async function select(ref, connectionGeneration) {
     const previous = active;
-    const same = previous?.ref.environmentId === ref.environmentId && previous.ref.threadId === ref.threadId;
-    const state = same ? { ...previous, error: null } : { ref, shell: null, detail: null, config: null, shellSource: null, detailSource: null, error: null };
+    const sameEnvironment = previous?.ref.environmentId === ref.environmentId;
+    const sameConnection = sameEnvironment && previous.connectionGeneration === connectionGeneration;
+    const same = sameConnection && previous.ref.threadId === ref.threadId;
+    if (same && previous.ref.instanceId === ref.instanceId && previous.ref.model === ref.model) stopSelection();
+    else stop();
+    const state = same ? { ...previous, ref, error: null } : {
+      ref, shell: null, detail: null, config: null, shellSource: null, detailSource: null,
+      shellCropped: false, shellOmitsIdleSubagents: false, error: null
+    };
+    state.connectionGeneration = connectionGeneration;
     active = state;
     controller = new AbortController();
     const { signal } = controller;
     const emit = () => { if (!signal.aborted) publish({ ...state }); };
-    const fail = (error, field) => {
+    const fail = (field, message = "会话数据暂时无法读取") => {
       if (signal.aborted) return;
       if (field && state[field]) state[`${field}Source`] = "cached";
-      state.error = error.message;
+      state.error = message;
       emit();
     };
-    if (!same && previous?.ref.environmentId === ref.environmentId && previous.shell) {
-      state.shell = previous.shell;
-      state.shellSource = "cached";
+    if (!same && sameEnvironment) {
+      if (previous.shell) {
+        state.shell = previous.shell;
+        state.shellSource = "cached";
+        state.shellCropped = previous.shellCropped;
+        state.shellOmitsIdleSubagents = previous.shellOmitsIdleSubagents;
+      }
       state.config = previous.config;
-      state.quotas = previous.quotas;
-      state.custom = previous.custom;
+    }
+    if (!same && sameConnection) {
+      if (Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
+      if (Object.hasOwn(previous, "custom")) state.custom = previous.custom;
     }
     let cached = {};
-    try { cached = await cache(ref); } catch (error) { fail(error); }
-    if (signal.aborted) return;
-    for (const field of ["shell", "detail"]) {
-      if (cached[field] && (!state[field] || cached[field].sequence >= state[field].sequence)) {
-        state[field] = cached[field];
-        state[`${field}Source`] = "cached";
+    const preload = (async () => {
+      try { cached = await cache(ref); } catch { fail(); }
+      if (signal.aborted) return;
+      const cachedOmitsIdleSubagents = cached.origin?.omitIdleSubagents === true;
+      const cachedCropped = cachedOmitsIdleSubagents || cached.origin?.omitOlderSettled === true;
+      if (state.shellSource !== "live" && cached.shell && (!state.shell ||
+          (cached.shell.sequence >= state.shell.sequence && (!cachedCropped || state.shellCropped) &&
+            (!cachedOmitsIdleSubagents || state.shellOmitsIdleSubagents)))) {
+        state.shell = cached.shell;
+        state.shellSource = "cached";
+        state.shellCropped = cachedCropped;
+        state.shellOmitsIdleSubagents = cachedOmitsIdleSubagents;
       }
-    }
-    if (cached.config) state.config = cached.config;
-    emit();
+      if (state.detailSource !== "live" && cached.detail && (!state.detail || cached.detail.sequence >= state.detail.sequence)) {
+        state.detail = cached.detail;
+        state.detailSource = "cached";
+      }
+      if (cached.config && (!state.config || state.viewStatus !== "ready")) state.config = cached.config;
+      emit();
+    })();
     try {
       const connection = await connectionFor(ref.environmentId, signal);
-      if (signal.aborted || !connection || connection.environmentId !== ref.environmentId) return;
+      if (signal.aborted) return;
+      if (!connection || connection.environmentId !== ref.environmentId) { await preload; return; }
       if (connection.view) {
-        const frame = await connection.view(ref, signal);
-        if (signal.aborted) return;
-        if (frame.shell) { state.shell = frame.shell; state.shellSource = "live"; }
-        if (frame.detail) { state.detail = frame.detail; state.detailSource = "live"; }
-        if (frame.config) state.config = frame.config;
-        state.quotas = frame.quotas;
-        state.custom = frame.custom;
-        state.error = frame.error ?? null;
-        emit();
+        const issuedAt = shellVersion;
+        const overview = Promise.resolve().then(() => connection.view({ ...ref, includeDetail: false }, signal)).then(frame => {
+          if (signal.aborted || issuedAt !== shellVersion) return;
+          applyOverview(state, frame);
+          emit();
+        }).catch(() => {
+          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; fail("shell"); }
+        });
+        const detail = ref.threadId && requestDetail(connection, state, signal, fail);
+        await Promise.all([overview, detail, preload]);
         return;
       }
+      await preload;
+      if (signal.aborted) return;
       async function shellTask() {
         const query = new URLSearchParams();
         const origin = cached.origin;
         const omissions = {};
         const cacheAge = Date.now() - origin?.snapshotAt;
-        if (connection.subscribe && state.shell && cached.shell?.sequence === state.shell.sequence && origin?.serverVersion === connection.version &&
-            origin.databaseMigration === connection.migration && cacheAge >= 0 && cacheAge < 12 * 3600000) {
-          for (const name of ["omitIdleSubagents", "omitOlderSettled"]) {
-            if (origin[name] === true) { query.set(name, "1"); omissions[name] = true; }
-          }
+        if (connection.subscribe && origin && origin.omitIdleSubagents !== true && state.shell && cached.shell?.sequence === state.shell.sequence &&
+            origin.serverVersion === connection.version && origin.databaseMigration === connection.migration && cacheAge >= 0 && cacheAge < 12 * 3600000) {
+          if (origin.omitOlderSettled === true) { query.set("omitOlderSettled", "1"); omissions.omitOlderSettled = true; }
           query.set("resumeFrom", state.shell.sequence);
         }
         async function load(query) {
@@ -558,6 +1185,8 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
             if (!shell) throw new Error("不兼容的 shell 快照");
             state.shell = shell;
             state.shellSource = "live";
+            state.shellCropped = Boolean(omissions.omitOlderSettled);
+            state.shellOmitsIdleSubagents = false;
             emit();
           }
           if (connection.subscribe && state.shell) startStream();
@@ -565,7 +1194,8 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
         let generation = 0;
         function startStream() {
           const current = ++generation;
-          stopStream = connection.subscribe(state.shell.sequence, event => {
+          let after = state.shell.sequence;
+          stopStream = connection.subscribe(after, event => {
             if (signal.aborted || generation !== current) return;
             if (event.kind === "snapshot-required") {
               generation++;
@@ -574,57 +1204,89 @@ function createSnapshotTracker({ cache = readCache, connectionFor, publish }) {
               state.shellSource = "cached";
               emit();
               const fresh = new URLSearchParams(Object.keys(omissions).map(name => [name, "1"]));
-              void load(fresh).catch(error => fail(error, "shell"));
+              void load(fresh).catch(() => fail("shell"));
               return;
             }
-            if (event.kind === "synchronized") state.shellSource = "live";
-            else if (event.kind === "snapshot") {
-              const shell = shellData(event.snapshot);
-              if (!shell) return;
+            if (event.kind === "synchronized") { state.shellSource = "live"; state.shellOmitsIdleSubagents = false; }
+            else {
+              const shell = applyShellEvent(state.shell, event, after);
+              if (shell === state.shell) return;
               state.shell = shell;
-            } else if (Number.isSafeInteger(event.sequence) && event.sequence > state.shell.sequence) {
-              const threads = state.shell.threads;
-              const id = event.thread?.id ?? event.threadId;
-              let next = threads;
-              if (event.kind === "thread.updated" || event.kind === "thread.removed") {
-                next = threads.filter(thread => thread.id !== id);
-                if (event.kind === "thread.updated" && event.location === "active") next.push(rowData(event.thread));
-              }
-              let projects = state.shell.projects;
-              if (event.kind === "project.updated" || event.kind === "project.removed") {
-                projects = projects.filter(project => project.id !== (event.project?.id ?? event.projectId));
-                if (event.project) projects.push({ id: event.project.id, workspaceRoot: event.project.workspaceRoot });
-              }
-              state.shell = { ...state.shell, sequence: event.sequence, threads: next, projects };
-            } else return;
+              if (event.kind === "snapshot" && event.resolvedRepositoryIdentityRoots === undefined) after = shell.sequence;
+              if (Number.isSafeInteger(event.sequence)) after = event.sequence;
+            }
             emit();
-          }, error => { if (generation === current) fail(error, "shell"); }, signal, omissions);
+          }, () => { if (generation === current) fail("shell"); }, signal, omissions);
         }
         await load(query);
       }
-      const tasks = [shellTask().catch(error => fail(error, "shell"))];
-      if (ref.threadId) tasks.push(connection.detail(ref.threadId, signal).then(snapshot => {
-        if (signal.aborted) return;
-        const detail = threadData(snapshot, ref.threadId);
-        if (!detail) throw new Error("会话快照与当前路由不匹配");
-        state.detail = detail;
-        state.detailSource = "live";
-        emit();
-      }).catch(error => fail(error, "detail")));
+      const tasks = [shellTask().catch(() => fail("shell"))];
+      if (ref.threadId) tasks.push(requestDetail(connection, state, signal, fail));
       if (connection.config) tasks.push(connection.config(signal).then(config => {
         if (!signal.aborted) { state.config = configData(config); emit(); }
       }));
-      await Promise.all(tasks.map(task => task.catch(fail)));
+      await Promise.all(tasks.map(task => task.catch(() => fail())));
       if (!signal.aborted && connection.limits) {
         const limits = await connection.limits(state.detail, state.config);
         if (!signal.aborted) { Object.assign(state, limits); emit(); }
       }
-    } catch (error) { fail(error); }
+    } catch { fail(); }
   }
-  return { select, stop };
+  function requestDetail(connection, state, signal, fail) {
+    if (detailRequest) return detailRequest;
+    const task = readLiveDetail(connection, state.ref, signal).then(detail => {
+      if (signal.aborted) return;
+      if (!detail) { fail?.("detail", "会话快照与当前路由不匹配"); return; }
+      if (state.detail && detail.sequence < state.detail.sequence) return;
+      state.detail = detail;
+      state.detailSource = "live";
+      publish({ ...state });
+    }).catch(() => fail?.("detail")).finally(() => { if (detailRequest === task) detailRequest = null; });
+    detailRequest = task;
+    return task;
+  }
+  async function refreshDetail(ref, connectionGeneration) {
+    if (!ref.threadId || active?.ref.environmentId !== ref.environmentId || active.ref.threadId !== ref.threadId ||
+        active.connectionGeneration !== connectionGeneration) return;
+    if (detailRequest) return detailRequest;
+    const state = active, { signal } = controller;
+    try {
+      const connection = await connectionFor(ref.environmentId, signal);
+      if (!signal.aborted && connection?.environmentId === ref.environmentId) return requestDetail(connection, state, signal);
+    } catch { /* Retain live detail during a brief read failure. */ }
+  }
+  async function refreshShell(environmentId, connectionGeneration) {
+    if (shellRequest) { shellRequest.dirty = true; return; }
+    const task = { controller: new AbortController(), dirty: false };
+    shellRequest = task;
+    const { signal } = task.controller;
+    try {
+      do {
+        task.dirty = false;
+        try {
+          const connection = await connectionFor(environmentId, signal);
+          if (signal.aborted || !connection?.view) return;
+          const { ref } = active;
+          const frame = await connection.view({ ...ref, includeDetail: false }, signal);
+          if (signal.aborted || active.ref.environmentId !== environmentId || active.connectionGeneration !== connectionGeneration) return;
+          shellVersion++;
+          applyOverview(active, frame);
+          publish({ ...active });
+        } catch { /* The full view reports read errors. */ }
+      } while (task.dirty && !signal.aborted);
+    } finally {
+      if (shellRequest === task) shellRequest = null;
+    }
+  }
+  function patchThread(threadId, patch) {
+    if (!active?.shell) return;
+    active.shell = { ...active.shell, threads: active.shell.threads.map(item => item.id === threadId ? { ...item, ...patch } : item) };
+    publish({ ...active });
+  }
+  return { select, stop, refreshShell, refreshDetail, patchThread };
 }
 
-return { databaseName, protocolHeader, shellData, threadData, configData, readCache, httpReader, createSnapshotTracker };
+return { databaseName, protocolHeader, shellData, applyShellEvent, threadData, configData, readCache, httpReader, readLiveDetail, createSnapshotTracker };
 })();
 modules["src/adapters/rpc.mjs"] = (() => {
 const { configData, protocolHeader } = modules["src/adapters/snapshots.mjs"];
@@ -679,6 +1341,7 @@ function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers = {}, 
         if (!closed) disconnected(error);
       };
       peer.onmessage = message => {
+        if (socket !== peer) return;
         try {
           const payload = JSON.parse(typeof message.data === "string" ? message.data : new TextDecoder().decode(message.data));
           for (const frame of Array.isArray(payload) ? payload : [payload]) {
@@ -805,41 +1468,85 @@ function manualSection(thread, layout) {
   return "active";
 }
 
-function planMove(ids, moved, direction, keys) {
-  const from = ids.indexOf(moved);
-  const to = from + direction;
-  if (Math.abs(direction) !== 1 || from < 0 || to < 0 || to >= ids.length) return [];
-  const ordered = ids.slice();
-  [ordered[from], ordered[to]] = [ordered[to], ordered[from]];
-  const visible = new Set(ordered);
-  const reserved = new Set([...keys].filter(([id, key]) => !visible.has(id) && key).map(([, key]) => key));
-  const before = ordered[to - 1], after = ordered[to + 1];
-  if ((!before || keys.get(before)) && (!after || keys.get(after))) {
-    let key = orderKeyBetween(keys.get(before), keys.get(after));
-    while (key && reserved.has(key)) key = orderKeyBetween(key, keys.get(after));
-    if (key) return [{ id: moved, orderKey: key }];
-  }
-  const count = ordered.length + reserved.size;
-  let width = 2;
-  while (26 ** width <= (count + 1) * 2) width++;
-  const step = 26 ** width / (count + 1);
-  const spread = [];
-  for (let index = 1; spread.length < ordered.length; index++) {
-    const value = Math.round(index * step);
-    const key = digits(value + Number(value % 26 === 0), width);
-    if (!reserved.has(key)) spread.push(key);
-  }
-  return ordered.flatMap((id, index) => keys.get(id) === spread[index] ? [] : [{ id, orderKey: spread[index] }]);
+function reorderItems(items, from, to) {
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from === to ||
+      from < 0 || to < 0 || from >= items.length || to >= items.length) return items;
+  const ordered = items.slice();
+  ordered.splice(to, 0, ...ordered.splice(from, 1));
+  return ordered;
 }
 
-return { validOrderKey, orderKeyBetween, activeOrderKey, manualSection, planMove };
+function orderAnchors(ordered, keys, excluded) {
+  const tails = [], previous = [];
+  for (const [index, id] of ordered.entries()) {
+    const key = keys.get(id);
+    if (index === excluded || !validOrderKey(key)) continue;
+    let start = 0, end = tails.length;
+    while (start < end) {
+      const middle = Math.floor((start + end) / 2);
+      if (keys.get(ordered[tails[middle]]) < key) start = middle + 1;
+      else end = middle;
+    }
+    previous[index] = tails[start - 1];
+    tails[start] = index;
+  }
+  const anchors = [];
+  for (let index = tails.at(-1); index !== undefined; index = previous[index]) anchors.push(index);
+  return anchors.reverse();
+}
+
+function planReorder(ids, from, to, keys) {
+  const ordered = reorderItems(ids, from, to);
+  if (ordered === ids) return [];
+  const visible = new Set(ids);
+  const reserved = new Set([...keys].filter(([id, key]) => !visible.has(id) && key).map(([, key]) => key));
+
+  // Preserve as many existing keys as possible. Prefer moving only the requested row when both plans preserve the same number.
+  const stationary = orderAnchors(ordered, keys, to), all = orderAnchors(ordered, keys);
+  const anchors = all.length > stationary.length ? all : stationary;
+  anchors.push(ordered.length);
+  const changes = [];
+  let start = 0, lower;
+  for (const anchor of anchors) {
+    const upper = keys.get(ordered[anchor]);
+    for (; start < anchor; start++) {
+      let key = orderKeyBetween(lower, upper);
+      while (reserved.has(key)) key = orderKeyBetween(key, upper);
+      const id = ordered[start];
+      if (keys.get(id) !== key) changes.push({ id, orderKey: key });
+      lower = key;
+    }
+    start = anchor + 1;
+    lower = upper;
+  }
+  return changes;
+}
+
+function planMove(ids, moved, direction, keys) {
+  const from = ids.indexOf(moved);
+  return Math.abs(direction) === 1 ? planReorder(ids, from, from + direction, keys) : [];
+}
+
+function folderVisualOrder(visible, saved) {
+  const visibleSet = new Set(visible), savedSet = new Set(saved);
+  return visible.filter(id => !savedSet.has(id)).concat(saved.filter(id => visibleSet.has(id)));
+}
+
+function saveFolderOrder(visible, saved, ordered) {
+  const visibleSet = new Set(visible), savedSet = new Set(saved);
+  const slots = visible.filter(id => !savedSet.has(id)).concat(saved);
+  let index = 0;
+  return slots.map(id => visibleSet.has(id) ? ordered[index++] : id);
+}
+
+return { validOrderKey, orderKeyBetween, activeOrderKey, manualSection, reorderItems, planReorder, planMove, folderVisualOrder, saveFolderOrder };
 })();
 modules["src/adapters/native-actions.mjs"] = (() => {
 const { validOrderKey } = modules["src/adapters/order.mjs"];
 const { sameRef } = modules["src/adapters/navigation.js"];
 
 const reorderTypes = new Set(["thread.pin.reorder", "thread.active.reorder"]);
-const actions = new Set(["thread.archive", "thread.unarchive", "thread.pin", ...reorderTypes]);
+const actions = new Set(["thread.archive", "thread.unarchive", "thread.mark-unread", "thread.pin", "thread.fork", ...reorderTypes]);
 const liveStates = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 
 function isRunning(thread) {
@@ -848,16 +1555,23 @@ function isRunning(thread) {
 
 function buildCommand(type, threadId, orderKey, commandId = crypto.randomUUID()) {
   if (!actions.has(type) || typeof threadId !== "string" || !threadId.trim() || typeof commandId !== "string" || !commandId.trim()) throw new Error("不支持的会话操作");
+  if (type === "thread.fork") {
+    const { sideChat, targetThreadId, title } = orderKey ?? {};
+    if (sideChat !== true || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
+        (title !== undefined && typeof title !== "string")) throw new Error("无效的侧栏追问");
+    return { type, commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
+      targetThreadId, sourcePoint: { type: "latest_stable" }, sideChat: true, ...(title ? { title } : {}) };
+  }
   if ((reorderTypes.has(type) || orderKey !== undefined) && !validOrderKey(orderKey)) throw new Error("无效的 orderKey");
   if (orderKey !== undefined && !reorderTypes.has(type) && type !== "thread.pin") throw new Error("此操作不接受 orderKey");
   return { type, commandId, threadId, ...(orderKey === undefined ? {} : { orderKey }) };
 }
 
 function actionClient(connectionFor) {
-  return async (ref, type, key) => {
+  return async (ref, type, key, commandId) => {
     const connection = connectionFor(ref.environmentId);
     if (!connection?.dispatch || connection.environmentId !== ref.environmentId) throw new Error("请先在 IrisRail 中配对此环境");
-    return connection.dispatch(buildCommand(type, ref.threadId, key));
+    return connection.dispatch(buildCommand(type, ref.threadId, key, commandId));
   };
 }
 
@@ -884,6 +1598,69 @@ async function archiveThread(ref, options) {
 
 return { isRunning, buildCommand, actionClient, archiveThread };
 })();
+modules["src/adapters/notifications.mjs"] = (() => {
+const { navigateChecked } = modules["src/adapters/navigation.js"];
+const { splitKey } = modules["src/adapters/selectors.js"];
+
+const permissionEvent = "irisrail:notification-permission:v1";
+const permissionResult = "irisrail:notification-permission-result:v1";
+const deliveryEvent = "irisrail:notify:v1";
+
+async function notificationPermission(page) {
+  const Notification = page.Notification;
+  if (!Notification) return "unavailable";
+  return Notification.permission === "default" ? Notification.requestPermission() : Notification.permission;
+}
+
+function requestNotificationPermission(page, report, signal) {
+  const doc = page.document, result = event => {
+    if (["default", "granted", "denied", "unavailable"].includes(event.detail)) report(event.detail);
+  };
+  doc.addEventListener(permissionResult, result, { once: true, signal });
+  if (doc.dispatchEvent(new page.Event(permissionEvent, { cancelable: true }))) {
+    doc.removeEventListener(permissionResult, result);
+    void notificationPermission(page).then(report, () => report("unavailable"));
+  }
+}
+
+function showNotification(page, { key, title, body }, onError, reveal) {
+  if (!splitKey(key) || page.Notification?.permission !== "granted") return;
+  const item = new page.Notification(title, { body, tag: `irisrail:${key}`, silent: false });
+  item.addEventListener("click", () => {
+    item.close();
+    page.focus();
+    if (reveal) void Promise.resolve().then(reveal).catch(onError);
+    void navigateChecked(key, page).catch(onError);
+  });
+}
+
+function deliverNotification(page, value, onError) {
+  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
+  if (page.document.dispatchEvent(event)) showNotification(page, value, onError);
+}
+
+function bindNotifications(page, signal, reveal) {
+  const doc = page.document;
+  doc.addEventListener(permissionEvent, event => {
+    event.preventDefault();
+    const reply = detail => {
+      if (!signal.aborted) doc.dispatchEvent(new page.CustomEvent(permissionResult, { detail }));
+    };
+    void notificationPermission(page).then(reply, () => reply("unavailable"));
+  }, { signal });
+  doc.addEventListener(deliveryEvent, event => {
+    event.preventDefault();
+    const unavailable = () => doc.dispatchEvent(new page.Event("irisrail:notification-error:v1"));
+    try {
+      const value = JSON.parse(event.detail);
+      if (typeof value?.title !== "string" || typeof value.body !== "string") return;
+      showNotification(page, value, unavailable, reveal);
+    } catch { unavailable(); }
+  }, { signal });
+}
+
+return { notificationPermission, requestNotificationPermission, showNotification, deliverNotification, bindNotifications };
+})();
 modules["src/runtime/controls.js"] = (() => {
 function element(document, tag, className, text) {
   const node = document.createElement(tag);
@@ -908,7 +1685,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: var(--border); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-accent: var(--primary); --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:hover, .ir-icon[aria-pressed=true] { color: var(--foreground); }\n.ir-icon[aria-pressed=true] svg { fill: currentColor; }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 6px; white-space: nowrap; font-size: 12px; line-height: 1; }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part[data-part=tps] .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .32; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: 0 10px 36px var(--ir-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(332px, calc(100vw - 16px)); max-height: min(70vh, 560px); padding: 14px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; margin-top: 8px; font-variant-numeric: tabular-nums; }\n.ir-other-pool { margin-top: 8px; color: var(--ir-dim); font-size: 11px; }\n.ir-metric-section { padding: 10px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 8px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; }\n.ir-metric-value { margin-top: 5px; font-weight: 600; font-variant-numeric: tabular-nums; }\n.ir-bar { display: flex; height: 5px; overflow: hidden; background: var(--ir-soft); border-radius: 5px; margin: 6px 0; }\n.ir-bar i { display: block; background: var(--primary); }\n.ir-bar [data-tone=cached] { background: color-mix(in srgb, var(--primary) 45%, var(--background)); }\n.ir-bar [data-tone=low] { background: #f59e0b; }\n.ir-bar [data-tone=critical] { background: #ef4444; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 3px 6px; margin: 8px 0 0; font-size: 11px; }\n.ir-token-grid dt { color: var(--ir-dim); }\n.ir-token-grid dd { text-align: end; margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--border); border-radius: 14px; background: var(--background); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 12px; }\n.ir-settings-head[aria-expanded=false] > svg:last-child, .ir-rail-toggle[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-radius: 9px; }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform .15s; }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: var(--primary); opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(550px, calc(100vw - 24px)); max-height: min(80dvh, 680px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n:host([data-irisrail-host=rail]) { display: block; flex: 0 0 auto; min-height: 0; max-height: 35%; overflow: auto; }\n.ir-rail { margin: 0 8px 4px; padding-block: 2px; border-bottom: 1px solid var(--border); }\n.ir-rail-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px; }\n.ir-rail-toggle small { color: var(--ir-dim); font-variant-numeric: tabular-nums; }\n.ir-rail-toggle > :last-child { margin-inline-start: auto; color: var(--ir-dim); }\n.ir-stars { margin: 0; padding: 0; list-style: none; }\n.ir-star, .ir-star > :first-child { display: flex; align-items: center; gap: 5px; min-width: 0; }\n.ir-star > :first-child { flex: 1; padding: 4px 6px; text-align: start; }\n.ir-star > .ir-icon { display: none; }\n.ir-star:is(:hover,:focus-within) > .ir-icon { display: inline-grid; }\n.ir-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-time, .ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n.ir-time { margin-inline-start: auto; }\n.ir-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--ir-state,var(--muted-foreground)); }\n:host([data-irisrail-host=row]) { display: inline-flex; align-items: center; flex: 0 0 auto; }\n.ir-row-actions { display: none; align-items: center; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions { display: inline-flex; }\n:host-context(li:is(:hover,:focus-within)):host([data-actions=true]) .ir-elapsed { display: none; }\n.ir-row-actions [aria-label=\"更多会话操作\"] { display: none; }\n.ir-row-menu { padding: 3px; border-radius: 7px; }\n.ir-row-menu:popover-open { display: flex; }\n@container irisrail-row (max-width: 245px) {\n  .ir-row-actions :is([data-action=up],[data-action=down]) { display: none; }\n  .ir-row-actions:has(:is([data-action=up],[data-action=down]):not([hidden])) [aria-label=\"更多会话操作\"] { display: inline-grid; }\n  .ir-row-menu :is([data-action=star],[data-action=archive]) { display: none; }\n}\n@container irisrail-row (max-width: 170px) {\n  .ir-row-actions [data-action] { display: none; }\n  .ir-row-actions [aria-label=\"更多会话操作\"], .ir-row-menu :is([data-action=star],[data-action=archive]) { display: inline-grid; }\n}\n.ir-notice { position: fixed; z-index: 901; bottom: 16px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--popover); box-shadow: 0 3px 12px var(--ir-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(372px, calc(100vw - 16px)); max-height: min(70vh, 560px); padding: 14px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 8px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 6px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 8px 0; transform-origin: left center; }\n.ir-context-bar[data-animate=open] i { animation: ir-bar-enter 320ms cubic-bezier(.22, 1, .36, 1); }\n@keyframes ir-bar-enter { from { transform: scaleX(.15); opacity: .5; } to { transform: scaleX(1); opacity: 1; } }\n.ir-context-bar[data-streaming=true]::after {\n  content: \"\"; position: absolute; inset: 0; pointer-events: none;\n  background: linear-gradient(90deg, transparent, rgba(255,255,255,.22), transparent);\n  animation: ir-sheen 1.6s ease-in-out infinite;\n}\n@keyframes ir-sheen { from { transform: translateX(-100%); } to { transform: translateX(100%); } }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); transform-origin: left center; }\n.ir-context-bar i { transition: width 280ms cubic-bezier(.22, 1, .36, 1), opacity 160ms ease, filter 160ms ease; }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-thresholds { position: absolute; inset: 0; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: 0; border-inline-start: 1.5px solid #f59e0b; opacity: .72; pointer-events: auto; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true], [data-focus-tone] .ir-legend-item { opacity: .36; }\n[data-focus-tone=system] :is(.ir-context-bar [data-tone=system], .ir-legend-item[data-tone=system]),\n[data-focus-tone=dialogue] :is(.ir-context-bar [data-tone=dialogue], .ir-legend-item[data-tone=dialogue]),\n[data-focus-tone=tools] :is(.ir-context-bar [data-tone=tools], .ir-legend-item[data-tone=tools]),\n[data-focus-tone=reasoning] :is(.ir-context-bar [data-tone=reasoning], .ir-legend-item[data-tone=reasoning]),\n[data-focus-tone=cached] :is(.ir-context-bar [data-tone=cached], .ir-legend-item[data-tone=cached]),\n[data-focus-tone=input] :is(.ir-context-bar [data-tone=input], .ir-legend-item[data-tone=input]),\n[data-focus-tone=output] :is(.ir-context-bar [data-tone=output], .ir-legend-item[data-tone=output]),\n[data-focus-tone=compacted] :is(.ir-context-bar [data-tone=compacted], .ir-legend-item[data-tone=compacted]),\n[data-focus-tone=context] :is(.ir-context-bar [data-tone=context], .ir-legend-item[data-tone=context]) { opacity: 1; filter: brightness(1.1); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; cursor: default; transition: opacity 160ms ease; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-key-metrics { display: grid; gap: 4px; margin: 0; }\n.ir-key-metrics > div { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-key-metrics dt { color: var(--ir-dim); flex: none; }\n.ir-key-metrics dd { font-variant-numeric: tabular-nums; text-align: end; margin: 0; }\n.ir-key-metrics dd small { margin-inline-start: 5px; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-card .ir-pool-tabs { display: inline-flex; flex-wrap: nowrap; padding: 2px; margin-top: 8px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.4; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 3px 6px; margin: 8px 0 0; font-size: 11px; }\n.ir-token-grid dt { color: var(--ir-dim); }\n.ir-token-grid dd { text-align: end; margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; padding: 2px 8px;\n  border-radius: 999px; border: 1px solid var(--ir-line); background: var(--ir-soft); }\n.ir-settings-head[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-radius: 9px; }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(550px, calc(100vw - 24px)); max-height: min(80dvh, 680px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: inline-flex; position: relative; align-items: center; flex: 0 0 auto; }\n:host([data-irisrail-host=row]:not([data-has-pill])) { width: 0; min-height: 18px; margin-inline-start: calc(-1 * var(--ir-row-gap, 0px)); }\n.ir-subagent-pill {\n  display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; margin-inline-end: 3px;\n  min-height: 17px; font-size: 10px; white-space: nowrap; color: var(--ir-dim); background: var(--ir-soft);\n}\n.ir-subagent-pill[data-running=true]::after {\n  content: \"\"; width: 4px; height: 4px; border-radius: 50%; background: var(--color-blue-500, #3b82f6);\n}\n.ir-subagent-pill[data-active=true] { color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }\n:host([data-irisrail-host=subagents]) { display: block; min-width: 0; }\n.ir-subagents { margin: 1px 4px 4px 12px; padding: 1px 0 1px 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-subagent {\n  width: 100%; display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px; border-radius: 5px;\n  font-size: 11px; text-align: start;\n}\n.ir-subagent:focus-visible { outline-offset: -2px; }\n.ir-subagent[aria-current=true] { background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-subagent-status { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--ir-state); }\n.ir-subagent[data-status=idle] .ir-subagent-status { opacity: .45; }\n.ir-subagent-badge { flex: none; color: var(--ir-dim); border: 1px solid var(--ir-line); border-radius: 4px; padding-inline: 2px; font-size: 9px; }\n.ir-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-subagent-more { border-radius: 4px; padding: 2px 5px; font-size: 10px; color: var(--ir-dim); }\n.ir-row-actions { display: none; position: absolute; z-index: 12; inset-inline-end: 100%; top: 50%; transform: translateY(-50%);\n  align-items: center; gap: 1px; padding: 1px 2px; border: 1px solid var(--ir-line); border-radius: 999px;\n  background: var(--ir-glass); backdrop-filter: blur(12px); box-shadow: 0 2px 6px var(--ir-shadow);\n}\n.ir-row-actions::before { content: \"\"; position: absolute; inset: 0 100% 0 auto; width: 10px; pointer-events: none;\n  background: linear-gradient(90deg, transparent, var(--ir-glass)); border-radius: 999px 0 0 999px; }\n\n:host-context([data-sidebar-row]:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions,\n:host([data-actions=true][data-restore-focus]) .ir-row-actions { display: inline-flex; }\n.ir-row-actions .ir-icon { border-radius: 6px; }\n.ir-row-actions [data-action=grip]:not(:disabled) { cursor: grab; touch-action: none; }\n.ir-row-actions [data-action=grip]:active:not(:disabled) { cursor: grabbing; }\n.ir-row-actions [aria-haspopup=true] { display: none; }\n.ir-row-menu { padding: 3px; border-radius: 8px; }\n.ir-row-menu:popover-open { display: flex; }\n@container irisrail-row (max-width: 139px) {\n  .ir-subagent-pill { gap: 2px; padding-inline: 2px; margin-inline-end: 1px; }\n  .ir-row-actions [data-action]:not([data-action=grip]) { display: none; }\n  .ir-row-actions:has([data-action=archive]:not([hidden])) [aria-haspopup=true] { display: inline-grid; }\n}\n.ir-notice { position: fixed; z-index: 901; top: 52px; bottom: auto; left: 50%; transform: translateX(-50%); padding: 8px 12px;\n  border: 1px solid var(--ir-line); border-radius: 10px; background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card .ir-metric-title { justify-content: flex-start; flex-wrap: wrap; gap: 3px 8px; }\n.ir-spark-card .ir-note { margin-inline-start: auto; white-space: nowrap; }\n.ir-spark { width: 100%; height: 50px; margin-top: 3px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { display: block; min-height: 15px; color: var(--ir-dim); font-size: 10px; text-align: end; }\n.ir-child-usage b, .ir-spark-card b { font-variant-numeric: tabular-nums; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -917,12 +1694,12 @@ function shadowHost(document, kind) {
 
 const paths = {
   archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
-  star: "m12 2.8 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9z",
-  up: "m6 11 6-6 6 6 M12 5v14", down: "m6 13 6 6 6-6 M12 19V5",
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
+  grip: "M9 5h.01 M15 5h.01 M9 12h.01 M15 12h.01 M9 19h.01 M15 19h.01",
   more: "M4 12h1 M11.5 12h1 M19 12h1", bolt: "m13 2-9 12h7l-1 8 10-13h-7z",
   refresh: "M20 7v5h-5 M19.4 10a7.5 7.5 0 1 0-.8 6",
+  unread: "M22 10.5V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10.5 M2 7l10 6 3.5-2.1",
   prism: "m3 17 8-14 4 7-4 7z M5 21h10l6-10h-6"
 };
 function svgNode(document, tag, attrs) {
@@ -934,12 +1711,56 @@ function icon(document, name) {
   const svg = svgNode(document, "svg", { viewBox: "0 0 24 24", width: 14, height: 14, fill: "none", stroke: "currentColor",
     "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": true });
   svg.append(svgNode(document, "path", { d: paths[name] }));
+  if (name === "unread") svg.append(svgNode(document, "circle", { cx: 19, cy: 6, r: 3, fill: "currentColor", stroke: "none" }));
   if (name === "prism") svg.append(svgNode(document, "path", { d: "m11 17 4-7 6 1-6 10H5", class: "ir-prism-edge" }));
   return svg;
 }
+const tooltips = new WeakMap();
+
+function tooltip(button, label) {
+  button.dataset.irTip = label;
+  if (button.hasAttribute("data-ir-tip-bound")) return;
+  button.dataset.irTipBound = "";
+  button.removeAttribute("title");
+  const page = button.ownerDocument.defaultView;
+  let timer;
+  function hide() {
+    page.clearTimeout(timer);
+    const node = tooltips.get(button.getRootNode());
+    if (node?.owner === button) { node.tip.hidePopover(); node.owner = null; }
+  }
+  function show() {
+    page.clearTimeout(timer);
+    timer = page.setTimeout(() => {
+      const box = boxOf(button);
+      if (!box || !button.dataset.irTip) return;
+      const root = button.getRootNode(), scope = button.closest("dialog, [popover]") ?? root;
+      let node = tooltips.get(root);
+      if (!node) {
+        const tip = element(button.ownerDocument, "div", "ir-tooltip");
+        tip.popover = "manual"; tip.setAttribute("aria-hidden", "true");
+        node = { tip }; tooltips.set(root, node);
+      }
+      const { tip } = node;
+      if (tip.parentNode !== scope) scope.append(tip);
+      node.owner = button;
+      tip.textContent = button.dataset.irTip;
+      if (!tip.matches(":popover-open")) tip.showPopover();
+      tip.style.left = Math.max(4, Math.min(page.innerWidth - tip.offsetWidth - 4, (box.left + box.right - tip.offsetWidth) / 2)) + "px";
+      tip.style.top = (box.top >= tip.offsetHeight + 8 ? box.top - tip.offsetHeight - 4 : box.bottom + 4) + "px";
+    }, 80);
+  }
+  button.addEventListener("pointerenter", show);
+  button.addEventListener("pointerleave", hide);
+  button.addEventListener("focus", () => { if (button.matches(":focus-visible")) show(); });
+  button.addEventListener("blur", hide);
+  button.addEventListener("click", hide);
+}
+
 function iconButton(document, name, label, run) {
   const button = control(document, "", label, run);
   button.classList.add("ir-icon");
+  tooltip(button, label);
   button.append(icon(document, name));
   return button;
 }
@@ -956,8 +1777,9 @@ function boxOf(node) {
 
 const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
-  status: "会话状态色条", duration: "显示会话耗时", actions: "悬停快捷归档与收藏", order: "允许上下调整顺序",
-  rail: "显示顶部收藏栏", hideLocalMachine: "隐藏本机设备名"
+  status: "会话状态色条", actions: "悬停快捷操作", order: "允许调整会话顺序",
+  subagents: "显示关联子任务", notify: "后台待处理与完成提醒",
+  hideLocalMachine: "隐藏本机设备名"
 };
 
 const statusLabels = {
@@ -965,27 +1787,114 @@ const statusLabels = {
   failed: "失败", "completed-unread": "完成未读", idle: "空闲"
 };
 
-return { element, control, shadowHost, svgNode, icon, iconButton, loadValue, boxOf, featureLabels, statusLabels };
+function statusLabel(status, request) {
+  return status === "waiting-approval" && request?.kind === "auth_refresh" ? "需刷新鉴权" : statusLabels[status];
+}
+
+return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, featureLabels, statusLabels, statusLabel };
 })();
-modules["src/runtime/rows.js"] = (() => {
-const { realRows, slots } = modules["src/adapters/selectors.js"];
+modules["src/runtime/attention.js"] = (() => {
 const { isRunning } = modules["src/adapters/native-actions.mjs"];
 const { timeMs } = modules["src/adapters/metrics.mjs"];
-const { shadowHost, element, iconButton } = modules["src/runtime/controls.js"];
+const { splitKey } = modules["src/adapters/selectors.js"];
 
-const approvals = new Set(["command", "file-read", "file-change", "permission", "mcp-elicitation", "dynamic_tool_call"]);
+const approvals = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission", "dynamic_tool_call", "auth_refresh"]);
+const childKinds = new Set(["subagent", "side_chat", "workflow_step"]);
+const attentionOrder = ["waiting-approval", "waiting-input", "failed", "completed-unread"];
+
+function requestStatus(request) {
+  if (request?.kind === "user_input") return "waiting-input";
+  if (approvals.has(request?.kind)) return "waiting-approval";
+}
+
+function isCompletedRun(thread) {
+  return (thread?.status === "completed" || (thread?.status === "idle" && !!thread.latestRunId)) &&
+    Number.isFinite(timeMs(thread?.latestRunCompletedAt)) && !isRunning(thread);
+}
+
+function isUnread(thread) {
+  return isCompletedRun(thread) && timeMs(thread.latestRunCompletedAt) > (timeMs(thread?.lastVisitedAt) || 0);
+}
+
+function canMarkUnread(thread, renderedState) {
+  if (!isCompletedRun(thread)) return false;
+  if (renderedState && renderedState !== "idle") return false;
+  return renderedState === "idle" || !isUnread(thread);
+}
 
 function rowStatus(thread) {
   if (!thread) return "idle";
-  const request = thread.pendingRuntimeRequest;
-  if (request && request.blocking !== false) {
-    if (approvals.has(request.kind)) return "waiting-approval";
-    if (request.kind === "user_input") return "waiting-input";
-  }
+  const status = requestStatus(thread.pendingRuntimeRequest);
+  if (status) return status;
   if (isRunning(thread)) return "running";
   if (thread.status === "failed") return "failed";
-  if (thread.status === "completed" && timeMs(thread.latestRunCompletedAt) > (timeMs(thread.lastVisitedAt) || 0)) return "completed-unread";
-  return "idle";
+  if (thread.interactionMode === "plan" && thread.hasActionableProposedPlan === true &&
+      (thread.latestRunId || thread.latestRunCompletedAt || thread.status === "completed")) return "waiting-input";
+  return isUnread(thread) ? "completed-unread" : "idle";
+}
+
+const visible = (thread, now) => !thread.archivedAt && !thread.deletedAt && !thread.settledAt && !(timeMs(thread.snoozedUntil) > now);
+const compare = (a, b) => attentionOrder.indexOf(a.status) - attentionOrder.indexOf(b.status) || b.at - a.at ||
+  (a.key < b.key ? -1 : Number(a.key !== b.key));
+
+function attentionRows(threads, now = Date.now()) {
+  const parents = new Map(), hidden = new Set(), candidates = new Map();
+  for (const [key, thread] of threads) {
+    const { environmentId } = splitKey(key);
+    const lineage = childKinds.has(thread.relationshipToParent);
+    const delegated = thread.delegatedFrom;
+    const owner = delegated && threads.get(`${delegated.environmentId}:${delegated.threadId}`);
+    if (lineage || (owner && !owner.archivedAt && !owner.deletedAt)) hidden.add(key);
+    if (lineage && thread.parentThreadId) parents.set(key, `${environmentId}:${thread.parentThreadId}`);
+    else if (owner && delegated.environmentId === environmentId) parents.set(key, `${environmentId}:${delegated.threadId}`);
+  }
+  for (const [key, thread] of threads) {
+    if (!visible(thread, now)) continue;
+    const status = hidden.has(key) ? requestStatus(thread.pendingRuntimeRequest) : rowStatus(thread);
+    if (!attentionOrder.includes(status)) continue;
+    const request = requestStatus(thread.pendingRuntimeRequest) === status ? thread.pendingRuntimeRequest : undefined;
+    const at = timeMs(request?.createdAt) || timeMs(status === "completed-unread" ? thread.latestRunCompletedAt : thread.updatedAt) ||
+      timeMs(thread.latestRunCompletedAt) || 0;
+    const candidate = { key, thread, status, request, at };
+    if (!hidden.has(key)) {
+      const previous = candidates.get(key);
+      if (!previous || attentionOrder.indexOf(status) <= attentionOrder.indexOf(previous.status)) candidates.set(key, candidate);
+      continue;
+    }
+    let parent = parents.get(key);
+    const seen = new Set([key]);
+    while (parent && hidden.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      const ancestor = threads.get(parent);
+      parent = ancestor && visible(ancestor, now) ? parents.get(parent) : undefined;
+    }
+    const main = threads.get(parent);
+    if (!main || hidden.has(parent) || !visible(main, now)) continue;
+    const rollup = { ...candidate, key: parent, thread: main, childKey: key, child: thread };
+    const previous = candidates.get(parent);
+    if (!previous || attentionOrder.indexOf(status) < attentionOrder.indexOf(previous.status) ||
+        (previous.childKey && compare(rollup, previous) < 0)) candidates.set(parent, rollup);
+  }
+  return [...candidates.values()].sort(compare);
+}
+
+return { attentionOrder, isCompletedRun, isUnread, canMarkUnread, rowStatus, attentionRows };
+})();
+modules["src/runtime/rows.js"] = (() => {
+const { realRows, slots, splitKey } = modules["src/adapters/selectors.js"];
+const { isRunning } = modules["src/adapters/native-actions.mjs"];
+const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { folderVisualOrder, manualSection } = modules["src/adapters/order.mjs"];
+const { subagentBadge } = modules["src/adapters/subagents.mjs"];
+const { shadowHost, element, iconButton, statusLabel, tooltip } = modules["src/runtime/controls.js"];
+const { canMarkUnread, isUnread, rowStatus } = modules["src/runtime/attention.js"];
+
+function formatDuration(milliseconds) {
+  const seconds = Math.floor(milliseconds / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return minutes < 60 ? `${minutes}m ${String(seconds % 60).padStart(2, "0")}s` :
+    `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
 }
 
 function duration(thread, now = Date.now()) {
@@ -993,12 +1902,25 @@ function duration(thread, now = Date.now()) {
   const running = isRunning(thread);
   const start = timeMs((running && thread.activityRunStartedAt) || thread.latestRunStartedAt);
   const end = running ? now : timeMs(thread.latestRunCompletedAt);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return "";
-  const seconds = Math.floor((end - start) / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  return minutes < 60 ? `${minutes}m ${String(seconds % 60).padStart(2, "0")}s` :
-    `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+  return Number.isFinite(start) && Number.isFinite(end) && end >= start ? formatDuration(end - start) : "";
+}
+
+function promptDuration(thread, children = []) {
+  if (!thread || isRunning(thread)) return "";
+  const parentEnd = timeMs(thread.latestRunCompletedAt);
+  if (!Number.isFinite(parentEnd)) return "";
+  const authored = timeMs(thread.latestUserAuthoredMessageAt);
+  const runStart = Math.min(...[thread.latestRunRequestedAt, thread.latestRunStartedAt].map(timeMs).filter(Number.isFinite));
+  const start = Number.isFinite(authored) && authored <= parentEnd ? Math.min(authored, runStart) : runStart;
+  if (!Number.isFinite(start) || parentEnd < start) return "";
+  let end = parentEnd;
+  for (const { thread: child } of children) {
+    if (!(timeMs(child.createdAt) >= start || timeMs(child.latestRunStartedAt) >= start)) continue;
+    if (isRunning(child)) return "";
+    const completed = timeMs(child.latestRunCompletedAt);
+    if (Number.isFinite(completed)) end = Math.max(end, completed);
+  }
+  return formatDuration(end - start);
 }
 
 function setRowAttribute(row, name, value) {
@@ -1008,29 +1930,235 @@ function setRowAttribute(row, name, value) {
 }
 
 function statusSlot(button) {
-  return button?.querySelector(button.dataset.testid === "sidebar-row-card" ? '[class~="group/sidebar-status-slot"]' : "span.ml-auto.shrink-0");
+  if (!button) return null;
+  if (button.matches(cardKind)) return button.querySelector('[class~="group/sidebar-status-slot"]');
+  if (!button.matches(`${folderKind}, ${slimKind}`)) return null;
+  return button.querySelector(":scope > span.ml-auto.shrink-0:not(.mt-0\\.5, .mt-0\\.5 *), " +
+    ":scope > :first-child:not(.mt-0\\.5) > span.ml-auto.shrink-0, :scope > div.contents > span.ml-auto.shrink-0");
 }
 
-function nativeDuration(slot) {
-  if (!slot?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
-  const visible = node => node.checkVisibility({ visibilityProperty: true, opacityProperty: true });
-  const elapsed = slot.querySelector('[aria-hidden="true"] .tabular-nums');
-  if (elapsed?.textContent.trim() && visible(elapsed)) return true;
-  const timed = /\d+\s*(?:分钟|小时|秒钟?|分|[hms]\b|hours?\b|minutes?\b|seconds?\b|mins?\b|secs?\b)/i;
-  return [slot, ...slot.querySelectorAll("span")].some(node => visible(node) &&
-    [...node.childNodes].some(child => child.nodeType === 3 && timed.test(child.textContent)));
+function relativeTimestamp(text) {
+  return /^(?:刚刚|(?:just )?now|\d+\s*(?:s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hr?s?|hours?|d|days?|w|weeks?|mo|months?|y|years?)(?:\s+ago)?|\d+\s*(?:秒钟?|分钟?|小时|天|周|个?月|年)(?:前)?)$/i.test(text.trim());
 }
 
-function decorateRows(sidebar, threads, flags, now = Date.now(), localEnvironment) {
-  for (const row of realRows(sidebar)) {
-    const thread = threads.get(row.dataset.threadItem);
-    setRowAttribute(row, "data-irisrail-state", flags.status && thread && rowStatus(thread));
-    const button = row.querySelector(slots.button);
-    const showDuration = flags.duration && (!isRunning(thread) || !nativeDuration(statusSlot(button)));
-    setRowAttribute(row, "data-irisrail-duration", showDuration && duration(thread, now));
-    setRowAttribute(row, "data-irisrail-hide-machine", flags.hideLocalMachine && localEnvironment &&
-      row.dataset.threadItem.startsWith(`${localEnvironment}:`) && button?.dataset.testid === "sidebar-row-card" && "true");
+const cardKind = '[data-testid="sidebar-row-card"]';
+const folderKind = '[data-testid="sidebar-row-folder"]';
+const slimKind = '[data-testid="sidebar-row-slim"]';
+const machineIcon = 'svg.text-icon-muted:first-child:has(+ span.flex-1.truncate)';
+const machineName = 'svg.text-icon-muted:first-child + span.flex-1.truncate';
+const footerSelector = "div.mt-0\\.5";
+
+function rowSection(parent, thread, prefs) {
+  if (parent.startsWith("folder:")) return thread?.pinnedAt || thread?.archivedAt ? null : parent;
+  return manualSection(thread, { ...prefs, shelf: parent.replace(/^shelf:/, "") });
+}
+
+function domStatus(row, surface, time, status, feedback, authority) {
+  const key = row.dataset.threadItem, previous = feedback.get(key);
+  const badge = surface?.querySelector('svg.lucide-shield-question-mark') ? "waiting-approval" :
+    surface?.querySelector('svg.lucide-message-circle-question-mark, .bg-indigo-500, .bg-violet-500') ? "waiting-input" :
+    surface?.querySelector('svg.text-success-foreground, .text-success-foreground svg, .bg-emerald-500') ? "completed-unread" : null;
+  const next = { authority, badge, override: previous?.override };
+  if (previous && authority !== previous.authority) next.override = undefined;
+  else if (badge && badge !== previous?.badge) next.override = badge;
+  else if (!badge && previous?.badge) next.override = time && previous.badge === "completed-unread" ? "idle" : undefined;
+  if (["waiting-approval", "waiting-input", "failed"].includes(status) ||
+      (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
+  feedback.set(key, next);
+  return next.override ?? (status !== "idle" || authority ? status : null);
+}
+
+function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment, paired = false, feedback, authorityFor, attention) {
+  for (const row of sidebar?.querySelectorAll('li:is([data-irisrail-duration], [data-irisrail-hide-timestamp]):is([inert], [inert] *)') ?? []) {
+    row.removeAttribute("data-irisrail-duration");
+    row.removeAttribute("data-irisrail-hide-timestamp");
+    const slot = row.querySelector("[data-irisrail-timestamp-slot]");
+    slot?.removeAttribute("data-irisrail-timestamp-slot");
+    slot?.removeAttribute("data-irisrail-run-time");
   }
+  const observed = new Set();
+  for (const row of realRows(sidebar)) {
+    const key = row.dataset.threadItem, thread = threads.get(key), button = row.querySelector(slots.button);
+    const slot = statusSlot(button), stamp = slot?.firstElementChild;
+    const time = stamp && !stamp.matches('svg, button, [aria-hidden="true"].tabular-nums') &&
+      !stamp.querySelector('svg, button, .inline-flex, [aria-hidden="true"] .tabular-nums') &&
+      relativeTimestamp(stamp.textContent);
+    const event = attention?.get(key);
+    let status = event?.status ?? (thread && rowStatus(thread));
+    if (feedback) {
+      observed.add(key);
+      const authority = authorityFor(key, thread, event);
+      status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
+    }
+    setRowAttribute(row, "data-irisrail-state", flags.status && status);
+    const card = button?.matches(cardKind), folder = button?.matches(folderKind);
+    const hideMachine = flags.hideLocalMachine && localEnvironment && (card || folder || button?.matches(slimKind)) &&
+      splitKey(row.dataset.threadItem)?.environmentId === localEnvironment;
+    setRowAttribute(row, "data-irisrail-hide-machine", hideMachine && "true");
+
+    const parent = button?.dataset.sidebarParent ?? "";
+    const body = card && button.querySelector(":scope > div:has(> " + footerSelector + ")");
+    const bottom = body && body.lastElementChild;
+    const pinned = thread?.pinnedAt || parent === "pinned" || (!thread && !paired && button?.querySelector('svg.lucide-pin, [class~="group/unpin"]'));
+    const compact = hideMachine && !parent.startsWith("shelf:") && !parent.startsWith("folder:") && pinned && body?.children?.length === 3 &&
+      bottom.matches(footerSelector) && [...bottom.childNodes].every(node =>
+        node.nodeType !== 1 ? !node.textContent?.trim() || node.nodeType === 8 : node.matches(`${machineIcon}, ${machineName}`) ||
+        (node.matches(".ml-auto:last-child") && (thread || (!node.textContent.trim() && !node.childElementCount))) ||
+        !node.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+    setRowAttribute(row, "data-irisrail-compact-card", compact && "true");
+    setRowAttribute(row, "data-irisrail-folder-footer", hideMachine && folder && button.querySelector(footerSelector) && "true");
+
+    const span = time && flags.duration && promptDurations?.get(key);
+    const hideTimestamp = !span && flags.hideNativeTimestamp && !isRunning(thread) && time;
+    setRowAttribute(row, "data-irisrail-duration", span);
+    setRowAttribute(row, "data-irisrail-hide-timestamp", hideTimestamp && "true");
+    const marked = row.querySelector("[data-irisrail-timestamp-slot]");
+    if (marked && marked !== slot) {
+      marked.removeAttribute("data-irisrail-timestamp-slot");
+      marked.removeAttribute("data-irisrail-run-time");
+    }
+    if (slot) {
+      setRowAttribute(slot, "data-irisrail-timestamp-slot", (span || hideTimestamp) && "true");
+      setRowAttribute(slot, "data-irisrail-run-time", span);
+    }
+  }
+  if (feedback) for (const key of feedback.keys()) if (!observed.has(key)) feedback.delete(key);
+}
+
+function sidebarOrdering() {
+  const applied = new Map(), marked = new Set();
+  function sync(styles) {
+    for (const [item, original] of applied) if (!styles.has(item)) {
+      if (item.style.order === original.applied) item.style.setProperty("order", original.value, original.priority);
+      applied.delete(item);
+    }
+    const lists = new Set();
+    for (const [item, order] of styles) {
+      lists.add(item.parentElement);
+      const previous = applied.get(item);
+      if (!previous || item.style.order !== previous.applied) {
+        applied.set(item, { value: item.style.order, priority: item.style.getPropertyPriority("order"), applied: order });
+      } else previous.applied = order;
+      if (item.style.order !== order) item.style.order = order;
+    }
+    for (const list of marked) if (!lists.has(list)) { list.removeAttribute("data-irisrail-ordered"); marked.delete(list); }
+    for (const list of lists) if (!marked.has(list)) { list.dataset.irisrailOrdered = "true"; marked.add(list); }
+  }
+  return {
+    render(sidebar, threads, prefs, saved, optimistic) {
+      const groups = new Map(), lists = new Map(), styles = new Map();
+      for (const row of realRows(sidebar)) {
+        if (!row.parentElement.matches("ul")) continue;
+        const link = row.querySelector(slots.button);
+        const name = link && rowSection(link.dataset.sidebarParent ?? "", threads.get(row.dataset.threadItem), prefs);
+        if (!name) continue;
+        if (!lists.has(row.parentElement)) lists.set(row.parentElement, new Map());
+        lists.get(row.parentElement).set(row, name);
+      }
+      for (const [list, eligible] of lists) {
+        const children = [...list.children], ordered = children.slice();
+        const sections = [];
+        let group;
+        for (const [index, row] of children.entries()) {
+          const name = eligible.get(row);
+          if (!name) { group = null; continue; }
+          if (group?.name !== name) {
+            group = { list, name, rows: [], slots: [] };
+            sections.push(group);
+          }
+          if (!row.checkVisibility({ visibilityProperty: true })) continue;
+          group.rows.push(row);
+          group.slots.push(index);
+          groups.set(row, group);
+        }
+        for (const group of sections) {
+          const byId = new Map(group.rows.map(row => [row.dataset.threadItem, row]));
+          const ids = [...byId.keys()], desired = group.name.startsWith("folder:") ? saved[group.name] :
+            optimistic(list, group.name)?.ids;
+          if (!desired?.length) continue;
+          const sorted = folderVisualOrder(ids, desired).map(id => byId.get(id));
+          group.slots.forEach((slot, index) => { ordered[slot] = sorted[index]; });
+          group.rows = sorted;
+        }
+        if (ordered.some((row, index) => row !== children[index])) ordered.forEach((row, index) => styles.set(row, String(index)));
+      }
+      sync(styles);
+      return groups;
+    },
+    dispose() { sync(new Map()); }
+  };
+}
+
+function rowDrag(page, sidebar, currentGroup, commit) {
+  const line = element(page.document, "div", "ir-row-drop");
+  let drag;
+  function cancel() {
+    if (!drag) return;
+    const { events, handle, pointer } = drag;
+    drag = null;
+    events.abort();
+    line.remove();
+    if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
+  }
+  function validate() {
+    if (!drag) return;
+    const current = currentGroup(drag.row);
+    if (sidebar() === drag.side && current?.list === drag.group.list && current.name === drag.group.name &&
+        current.list.isConnected && current.list.children.length === drag.children.length &&
+        drag.children.every((row, index) => row === current.list.children[index]) &&
+        current.rows.length === drag.group.rows.length && current.rows.every((row, index) =>
+          row === drag.group.rows[index] && row.dataset.threadItem === drag.ids[index] &&
+          row.querySelector(slots.button)?.dataset.sidebarParent === drag.parents[index] &&
+          row.checkVisibility({ visibilityProperty: true }))) return true;
+    cancel();
+  }
+  function place(event) {
+    if (!validate()) return;
+    const area = drag.side.getBoundingClientRect();
+    if (event.clientX < area.left || event.clientX >= area.right) { cancel(); return; }
+    const boxes = drag.group.rows.map(row => row.getBoundingClientRect());
+    const y = event.clientY, last = boxes.at(-1);
+    if (y < boxes[0].top || y >= last.bottom) { drag.to = drag.from; line.remove(); return; }
+    const before = drag.group.rows.findIndex((row, index) => {
+      const head = row.querySelector(slots.button)?.getBoundingClientRect() ?? boxes[index];
+      return y < (head.top + head.bottom) / 2;
+    });
+    const slot = before < 0 ? boxes.length : before;
+    drag.to = slot - Number(slot > drag.from);
+    if (drag.to === drag.from) { line.remove(); return; }
+    const box = boxes[slot] ?? last;
+    Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${before < 0 ? box.bottom : box.top}px` });
+    if (!line.isConnected) drag.side.append(line);
+  }
+  return {
+    start(event, row) {
+      event.stopPropagation();
+      event.preventDefault();
+      if (drag || event.button !== 0 || !event.isPrimary) return;
+      const group = currentGroup(row);
+      if (!group || group.rows.length < 2) return;
+      const handle = event.currentTarget, pointer = event.pointerId, events = new AbortController();
+      const from = group.rows.indexOf(row);
+      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, children: [...group.list.children],
+        ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
+      handle.setPointerCapture(pointer);
+      const on = (type, run) => page.addEventListener(type, run, { capture: true, signal: events.signal });
+      on("pointermove", move => { if (move.pointerId === pointer) { move.stopPropagation(); place(move); } });
+      on("pointerup", up => {
+        if (up.pointerId !== pointer) return;
+        up.stopPropagation();
+        place(up);
+        const finished = drag;
+        cancel();
+        if (finished && finished.to !== from) void commit(row, finished.to);
+      });
+      on("pointercancel", event => { if (event.pointerId === pointer) cancel(); });
+      on("keydown", event => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); cancel(); } });
+      on("blur", cancel);
+      handle.addEventListener("lostpointercapture", cancel, { signal: events.signal });
+    },
+    validate, cancel
+  };
 }
 
 function sharedClock(tick, timers = globalThis) {
@@ -1041,11 +2169,144 @@ function sharedClock(tick, timers = globalThis) {
   };
 }
 
-function rowTools(document, act) {
+const newestSubagents = 6;
+
+function subagentDrawers(document, open, redraw) {
+  const expandedParents = new Set(), showAll = new Set(), entries = new Map();
+  let groups = new Map(), activeChild;
+  function remove(row, entry) {
+    entry.listeners.abort();
+    entry.host.remove();
+    entries.delete(row);
+  }
+  function make(row, parentKey) {
+    const { host, shadow } = shadowHost(document, "subagents");
+    const listeners = new AbortController(), { signal } = listeners;
+    for (const type of ["click", "auxclick", "dblclick", "pointerdown", "keydown", "contextmenu"]) {
+      host.addEventListener(type, event => event.stopPropagation(), { signal });
+    }
+    const list = element(document, "div", "ir-subagents");
+    const { environmentId, threadId } = splitKey(parentKey);
+    const activate = event => {
+      if (event.type === "auxclick" && event.button !== 1) return;
+      const button = event.target.closest(".ir-subagent");
+      if (!button) return;
+      event.preventDefault();
+      open(environmentId, threadId, button.dataset.childThread, event.type === "auxclick" || event.metaKey || event.ctrlKey);
+    };
+    for (const type of ["click", "auxclick"]) list.addEventListener(type, activate, { signal });
+    const more = element(document, "button", "ir-subagent-more");
+    more.type = "button";
+    more.addEventListener("click", () => {
+      if (showAll.has(parentKey)) showAll.delete(parentKey); else showAll.add(parentKey);
+      redraw();
+    }, { signal });
+    shadow.append(list);
+    list.append(more);
+    row.append(host);
+    return { host, list, more, listeners, children: new Map(), parentKey };
+  }
+  function childButton(threadId) {
+    const button = element(document, "button", "ir-subagent");
+    button.type = "button";
+    button.dataset.childThread = threadId;
+    const dot = element(document, "span", "ir-subagent-status");
+    const badge = element(document, "span", "ir-subagent-badge");
+    const title = element(document, "span", "ir-subagent-title");
+    const elapsed = element(document, "span", "ir-elapsed");
+    button.append(dot, badge, title, elapsed);
+    return { button, dot, badge, title, elapsed };
+  }
+  function setText(node, value) { if (node.textContent !== value) node.textContent = value; }
+  return {
+    toggle(row) {
+      const key = row.dataset.threadItem;
+      const children = groups.get(key);
+      if (!children?.length || !row.isConnected || row.closest("[inert]")) return;
+      const opening = !expandedParents.delete(key);
+      const revealEarlier = opening && children.findIndex(child => child.key === activeChild) >= newestSubagents;
+      if (opening) expandedParents.add(key);
+      if (revealEarlier) showAll.add(key); else showAll.delete(key);
+      redraw();
+      if (revealEarlier) entries.get(row)?.children.get(activeChild)?.button.scrollIntoView({ block: "nearest", inline: "nearest" });
+    },
+    pill(key) {
+      const children = groups.get(key);
+      if (!children?.length) return null;
+      return {
+        count: children.length, expanded: expandedParents.has(key),
+        running: children.some(({ thread }) => ["running", "waiting-input", "waiting-approval"].includes(rowStatus(thread))),
+        active: !expandedParents.has(key) && children.some(child => child.key === activeChild)
+      };
+    },
+    render(rows, nextGroups, currentChild, providers, now) {
+      groups = nextGroups;
+      activeChild = currentChild;
+      const visible = new Set(rows), parents = new Set(rows.map(row => row.dataset.threadItem));
+      for (const key of expandedParents) if (!groups.has(key) || !parents.has(key)) {
+        expandedParents.delete(key); showAll.delete(key);
+      }
+      for (const [row, entry] of entries) {
+        if (!visible.has(row) || entry.parentKey !== row.dataset.threadItem || !expandedParents.has(entry.parentKey)) remove(row, entry);
+      }
+      let running = false;
+      for (const row of rows) {
+        const key = row.dataset.threadItem;
+        if (!expandedParents.has(key)) continue;
+        const entry = entries.get(row) ?? make(row, key);
+        entries.set(row, entry);
+        if (entry.host.parentNode !== row) row.append(entry.host);
+        const children = groups.get(key), all = showAll.has(key), overflow = children.length - newestSubagents;
+        const shown = all ? children : children.slice(0, newestSubagents);
+        const keys = new Set(shown.map(child => child.key));
+        for (const [id, ui] of entry.children) if (!keys.has(id)) {
+          ui.button.remove();
+          entry.children.delete(id);
+        }
+        let next = entry.list.firstElementChild;
+        const catalog = providers(splitKey(key).environmentId);
+        for (const { key: id, thread } of shown) {
+          const ui = entry.children.get(id) ?? childButton(thread.id);
+          entry.children.set(id, ui);
+          if (ui.button !== next) entry.list.insertBefore(ui.button, next);
+          next = ui.button.nextElementSibling;
+          const state = rowStatus(thread), label = statusLabel(state, thread.pendingRuntimeRequest);
+          ui.button.dataset.status = state;
+          setRowAttribute(ui.button, "aria-current", id === activeChild && "true");
+          ui.dot.title = label;
+          ui.dot.setAttribute("aria-label", label);
+          const badge = thread.relationshipToParent === "side_chat" ? { text: "追问", name: "侧栏追问" } : subagentBadge(thread.providerInstanceId, catalog);
+          ui.badge.hidden = !badge;
+          setText(ui.badge, badge?.text ?? "");
+          ui.badge.title = badge?.name ?? "";
+          const title = thread.title?.trim() || "未命名子任务";
+          setText(ui.title, title);
+          ui.title.title = title;
+          setText(ui.elapsed, duration(thread, now));
+          ui.elapsed.hidden = !ui.elapsed.textContent;
+        }
+        entry.more.hidden = overflow <= 0;
+        entry.more.setAttribute("aria-expanded", String(all));
+        setText(entry.more, all ? "收起较早项" : `展开更早 ${overflow} 条`);
+        if (!running && shown.some(({ thread }) => isRunning(thread)) &&
+            entry.host.checkVisibility({ visibilityProperty: true })) running = true;
+      }
+      return running;
+    },
+    dispose() {
+      for (const [row, entry] of entries) remove(row, entry);
+      expandedParents.clear();
+      showAll.clear();
+    }
+  };
+}
+
+function rowTools(document, act, startDrag, toggleSubagents) {
   const entries = new Map();
+  let pendingFocus;
   function make(row) {
     const { host, shadow } = shadowHost(document, "row");
-    const elapsed = element(document, "span", "ir-elapsed"), tools = element(document, "div", "ir-row-actions");
+    const tools = element(document, "div", "ir-row-actions");
     tools.setAttribute("role", "toolbar"); tools.setAttribute("aria-label", "会话操作");
     const overflow = element(document, "div", "ir-row-menu"); overflow.popover = "auto"; overflow.setAttribute("role", "group");
     const more = iconButton(document, "more", "更多会话操作", () => {
@@ -1058,7 +2319,7 @@ function rowTools(document, act) {
     more.setAttribute("aria-haspopup", "true");
     overflow.addEventListener("toggle", () => more.setAttribute("aria-expanded", String(overflow.matches(":popover-open"))));
     const buttons = new Map();
-    for (const [name, label] of [["archive", "归档会话"], ["star", "收藏到导轨"], ["up", "原生分区上移"], ["down", "原生分区下移"]]) {
+    for (const [name, label] of [["archive", "归档会话"], ["unread", "标为未读"]]) {
       const makeButton = () => iconButton(document, name, label, () => {
         if (overflow.matches(":popover-open")) overflow.hidePopover();
         void act(name, row);
@@ -1068,444 +2329,236 @@ function rowTools(document, act) {
       tools.append(button); overflow.append(compact); buttons.set(name, [button, compact]);
     }
     for (const type of ["click", "dblclick", "pointerdown", "keydown", "contextmenu"]) host.addEventListener(type, event => event.stopPropagation());
+    const grip = iconButton(document, "grip", "拖动调整顺序", event => event.preventDefault());
+    grip.addEventListener("pointerdown", event => startDrag(event, row));
+    grip.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
+    grip.addEventListener("keydown", event => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+      event.preventDefault();
+      host.dataset.restoreFocus = "";
+      pendingFocus = { key: row.dataset.threadItem, host };
+      void Promise.resolve(act(event.key === "ArrowUp" ? "up" : "down", row)).then(() => {
+        if (pendingFocus?.host === host && !grip.disabled && grip.matches(":focus")) {
+          delete host.dataset.restoreFocus;
+          pendingFocus = undefined;
+        }
+      });
+    });
+    grip.dataset.action = "grip";
+    grip.tabIndex = -1;
+    tools.prepend(grip);
     tools.append(more);
-    shadow.append(elapsed, tools, overflow);
-    return { host, elapsed, tools, more, buttons };
+    shadow.append(tools, overflow);
+    return { host, tools, more, buttons, grip };
+  }
+  function removePill(entry) {
+    entry?.pillListeners?.abort();
+    entry?.pill?.remove();
+    if (entry) { entry.pill = null; entry.pillListeners = null; }
   }
   return {
-    render(sidebar, threads, flags, options) {
-      const rows = realRows(sidebar), visible = new Set(rows);
-      for (const [row, entry] of entries) if (!visible.has(row)) { entry.host.remove(); entries.delete(row); }
+    render(rows, threads, flags, options, subagents) {
+      const visible = new Set(rows);
+      for (const [row, entry] of entries) if (!visible.has(row)) {
+        removePill(entry);
+        entry.host.remove();
+        entries.delete(row);
+      }
       for (const row of rows) {
         const button = row.querySelector(slots.button);
         const slot = statusSlot(button);
         const entry = entries.get(row);
-        if (!slot || (!flags.duration && !flags.actions)) { entry?.host.remove(); continue; }
+        const first = button?.firstElementChild;
+        const fallback = button?.matches(folderKind + ", " + slimKind) &&
+          (first?.matches("div.flex, div.items-center, div.contents") ? first : button);
+        const children = flags.subagents && subagents(row.dataset.threadItem);
+        if ((!slot && !fallback) || (!flags.actions && !flags.order && !children)) {
+          removePill(entry);
+          entry?.host.remove();
+          entries.delete(row);
+          continue;
+        }
         const ui = entry ?? make(row);
         if (!entry) entries.set(row, ui);
-        if (slot.previousElementSibling !== ui.host) slot.before(ui.host);
+        if (slot ? slot.previousElementSibling !== ui.host : fallback.lastElementChild !== ui.host) {
+          if (slot) slot.before(ui.host); else fallback.append(ui.host);
+          const wrapper = ui.host.parentElement, page = document.defaultView;
+          const layout = page.getComputedStyle(wrapper).display === "contents" ? wrapper.parentElement : wrapper;
+          ui.host.style.setProperty("--ir-row-gap", page.getComputedStyle(layout).columnGap);
+        }
         const key = row.dataset.threadItem, thread = threads.get(key);
-        ui.elapsed.textContent = row.dataset.irisrailDuration ?? "";
-        ui.host.dataset.actions = String(!!flags.actions);
+        if (children) {
+          if (!ui.pill) {
+            ui.pillListeners = new AbortController();
+            ui.pill = element(document, "button", "ir-button ir-subagent-pill");
+            ui.pill.type = "button";
+            ui.pill.addEventListener("click", event => { event.preventDefault(); toggleSubagents(row); }, { signal: ui.pillListeners.signal });
+            ui.tools.before(ui.pill);
+          }
+          const { count, expanded, running, active } = children;
+          const label = `${expanded ? "收起" : "展开"} ${count} 个关联子任务${running ? "，有运行中或待处理任务" : ""}${active ? "，当前有选中项" : ""}`;
+          const value = `${expanded ? "▾" : "▸"} ${count}`;
+          if (ui.pill.textContent !== value) ui.pill.textContent = value;
+          tooltip(ui.pill, label);
+          ui.pill.setAttribute("aria-label", label);
+          ui.pill.setAttribute("aria-expanded", String(expanded));
+          setRowAttribute(ui.pill, "data-running", running && "true");
+          setRowAttribute(ui.pill, "data-active", active && "true");
+        } else removePill(ui);
+        setRowAttribute(ui.host, "data-has-pill", children && "true");
         const settings = options(row, thread);
-        for (const [name, pair] of ui.buttons) for (const item of pair) {
-          item.hidden = name === "star" ? !flags.rail : ["up", "down"].includes(name) ? !settings.order : false;
-          item.disabled = name === "archive" ? (!thread && !settings.connectFirst) || isRunning(thread) || settings.busy :
-            ["up", "down"].includes(name) ? !settings.canMove(name) : false;
-          if (name === "star") item.setAttribute("aria-pressed", String(settings.starred));
-        }
-      }
-    },
-    dispose() { for (const entry of entries.values()) entry.host.remove(); entries.clear(); }
-  };
-}
-
-return { rowStatus, duration, decorateRows, sharedClock, rowTools };
-})();
-modules["src/runtime/rail.js"] = (() => {
-const { splitKey } = modules["src/adapters/selectors.js"];
-const { duration, rowStatus } = modules["src/runtime/rows.js"];
-const { element, control, icon, iconButton, shadowHost, loadValue, statusLabels } = modules["src/runtime/controls.js"];
-
-const starredKey = "irisrail.starred.v1";
-
-function starStore(storage) {
-  const read = () => {
-    const list = loadValue(storage, starredKey, []);
-    return Array.isArray(list) ? list.filter(item => item && splitKey(item.key) && typeof item.title === "string") : [];
-  };
-  const write = list => storage.setItem(starredKey, JSON.stringify(list));
-  return {
-    read,
-    toggle(key, title) {
-      if (!splitKey(key)) return;
-      const list = read();
-      write(list.some(item => item.key === key) ? list.filter(item => item.key !== key) : [...list, { key, title }]);
-    },
-    move(key, target) {
-      const list = read(), from = list.findIndex(item => item.key === key);
-      if (from < 0 || !Number.isInteger(target) || target < 0 || target >= list.length || from === target) return;
-      const [entry] = list.splice(from, 1);
-      list.splice(target, 0, entry);
-      write(list);
-    }
-  };
-}
-
-function createRail(document, { storage, store, jump, update }) {
-  const { host, shadow } = shadowHost(document, "rail");
-  host.className = "shrink-0";
-  const panel = element(document, "section", "ir-rail");
-  panel.setAttribute("aria-label", "收藏导轨");
-  let expanded;
-  const toggle = control(document, "", "展开或折叠收藏导轨", () => {
-    expanded = !expanded;
-    storage.setItem("irisrail.rail.open.v1", JSON.stringify(expanded));
-    update();
-  });
-  const label = element(document, "strong"), count = element(document, "small");
-  toggle.classList.add("ir-rail-toggle");
-  toggle.append(icon(document, "star"), label, count, icon(document, "chevron"));
-  label.textContent = "收藏";
-  const list = element(document, "ol", "ir-stars");
-  panel.append(toggle, list);
-  shadow.append(panel);
-  let signature, dragged;
-  const entries = new Map();
-  function reorder(key, to) { store.move(key, to); update(); }
-  function render(threads, flags, now) {
-    const stars = store.read();
-    host.hidden = !flags.rail || !stars.length;
-    if (host.hidden) return;
-    expanded = loadValue(storage, "irisrail.rail.open.v1", false) === true;
-    count.textContent = String(stars.length);
-    toggle.setAttribute("aria-expanded", String(expanded));
-    list.hidden = !expanded;
-    const next = JSON.stringify(stars.map(star => star.key));
-    if (next !== signature) {
-      signature = next;
-      const focus = shadow.activeElement;
-      const focusKey = focus?.closest?.("[data-star]")?.dataset.star;
-      const focusIndex = focusKey ? Array.from(focus.parentElement.children).indexOf(focus) : -1;
-      list.replaceChildren();
-      entries.clear();
-      stars.forEach((star, index) => {
-        const item = element(document, "li", "ir-star");
-        item.dataset.star = star.key;
-        item.draggable = true;
-        const open = control(document, "", star.title, () => jump(star.key));
-        const dot = element(document, "span", "ir-dot"), title = element(document, "span", "ir-title");
-        const elapsed = element(document, "small", "ir-time");
-        open.append(dot, title, elapsed);
-        const up = iconButton(document, "up", "收藏上移", () => reorder(star.key, index - 1));
-        const down = iconButton(document, "down", "收藏下移", () => reorder(star.key, index + 1));
-        up.disabled = index === 0;
-        down.disabled = index === stars.length - 1;
-        const remove = iconButton(document, "close", "移出收藏", () => { store.toggle(star.key, star.title); update(); });
-        item.append(open, up, down, remove);
-        item.addEventListener("dragstart", event => {
-          dragged = star.key;
-          event.dataTransfer.effectAllowed = "move";
-          event.dataTransfer.setData("text/plain", "IrisRail");
-        });
-        item.addEventListener("dragend", () => { dragged = null; });
-        item.addEventListener("dragover", event => { if (dragged) event.preventDefault(); });
-        item.addEventListener("drop", event => {
-          event.preventDefault();
-          if (dragged) reorder(dragged, index);
-          dragged = null;
-        });
-        entries.set(star.key, { item, open, dot, title, elapsed });
-        list.append(item);
-      });
-      if (focusKey) entries.get(focusKey)?.item.children[focusIndex]?.focus();
-    }
-    for (const star of stars) {
-      const thread = threads.get(star.key);
-      const { open, dot, title, elapsed } = entries.get(star.key);
-      const status = rowStatus(thread);
-      dot.dataset.status = flags.status && thread ? status : "idle";
-      dot.title = thread ? statusLabels[status] : "尚无快照";
-      title.textContent = thread?.title ?? star.title;
-      open.setAttribute("aria-label", `${title.textContent} · ${dot.title}`);
-      elapsed.textContent = flags.duration ? duration(thread, now) : "";
-    }
-  }
-  return {
-    render,
-    mount(sidebar) {
-      const content = sidebar?.querySelector('[data-slot="sidebar-content"]');
-      const viewport = content?.closest('[data-slot="scroll-area-viewport"]') ?? content?.querySelector('[data-slot="scroll-area-viewport"]');
-      const area = viewport?.parentElement;
-      if (!area) { host.remove(); return; }
-      if (area.previousElementSibling !== host) area.before(host);
-    }, dispose: () => host.remove()
-  };
-}
-
-return { starredKey, starStore, createRail };
-})();
-modules["src/runtime/composer.js"] = (() => {
-const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
-const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
-const { windowKind } = modules["src/adapters/usage.mjs"];
-
-const pct = value => `${Number(value.toFixed(1))}%`;
-const tokens = value => value.toLocaleString("zh-CN");
-const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
-  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
-const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
-const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
-const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
-const observed = (at, stale) => {
-  if (!at) return "";
-  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
-  return `${stale ? "上次读数 · " : ""}${minutes ? `${minutes}分前` : "刚刚更新"}`;
-};
-function resetTime(at, now) {
-  const minutes = Math.ceil((Date.parse(at) - now) / 60000);
-  if (!Number.isFinite(minutes) || Date.parse(at) <= 0) return "";
-  if (minutes <= 0) return "等待重置";
-  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
-  return `${days ? `${days}天` : ""}${hours ? `${hours}时` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}分`}后重置`;
-}
-
-function fillCompact(document, composer) {
-  const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]') ?? [])]
-    .find(node => (node.tagName === "TEXTAREA" || node.isContentEditable) && !node.disabled && !node.readOnly && boxOf(node) && !node.closest("[inert]"));
-  if (!input) return "未找到当前会话输入框";
-  const textarea = input.tagName === "TEXTAREA";
-  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
-      input.querySelector('[contenteditable="false"],img')) return "输入框已有草稿，请先清空或发送";
-  input.focus();
-  if (textarea) {
-    Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, "value").set.call(input, "/compact");
-    input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "/compact" }));
-  } else if (!document.execCommand("insertText", false, "/compact")) return "输入框暂时无法填入 /compact";
-  return null;
-}
-function ring(document, value) {
-  const svg = svgNode(document, "svg", { width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": true, class: "ir-ring" });
-  const circle = { cx: 7, cy: 7, r: 5.2, fill: "none", "stroke-width": 2 };
-  svg.append(svgNode(document, "circle", { ...circle, class: "ir-track" }), svgNode(document, "circle", { ...circle,
-    pathLength: 100, "stroke-dasharray": `${Math.max(0, Math.min(100, value))} 100`, transform: "rotate(-90 7 7)",
-    stroke: value >= 90 ? "#ef4444" : value >= 75 ? "#f59e0b" : "#3b82f6" }));
-  return svg;
-}
-
-function createComposer(document, actions) {
-  const page = document.defaultView, { host, shadow } = shadowHost(document, "hud");
-  const signal = new AbortController();
-  const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
-  summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
-  const probe = element(document, "div", "ir-hud ir-probe"); probe.setAttribute("aria-hidden", "true"); probe.inert = true;
-  const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
-  panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
-  const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
-  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
-  const reload = iconButton(document, "refresh", "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
-  heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
-  shadow.append(summary, probe, panel);
-  let footer, group, controls, model = {}, parts = [], signature, displayed, timer;
-  const watched = new Set();
-  const resize = new page.ResizeObserver(() => layout());
-  function watch(nodes) {
-    for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
-    for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
-  }
-  function positionPanel() {
-    if (!panel.matches(":popover-open")) return;
-    const box = summary.getBoundingClientRect(), area = panel.getBoundingClientRect();
-    panel.style.left = `${Math.max(8, Math.min(page.innerWidth - area.width - 8, box.right - area.width))}px`;
-    const above = box.top - area.height - 6;
-    panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
-  }
-  function open(yes) {
-    if (yes && host.isConnected) {
-      if (!panel.matches(":popover-open")) panel.showPopover();
-      detail(); positionPanel(); actions.refresh(); gear.focus({ preventScroll: true });
-      clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
-    } else {
-      if (panel.matches(":popover-open")) panel.hidePopover();
-      clearInterval(timer);
-    }
-    summary.setAttribute("aria-expanded", String(yes));
-  }
-  document.addEventListener("pointerdown", event => {
-    if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
-        event.composedPath().some(node => node.dataset?.irisrailHost === "modal")) return;
-    open(false);
-  }, { capture: true, signal: signal.signal });
-  shadow.addEventListener("keydown", event => {
-    if (event.key === "Escape" && panel.matches(":popover-open")) { event.preventDefault(); open(false); summary.focus(); }
-  });
-  function part(key, label, text, value) {
-    const node = element(document, "span", "ir-part"); node.dataset.part = key;
-    node.append(key === "context" ? ring(document, value) : element(document, "span", "ir-label", label), element(document, "b", "", text));
-    return node;
-  }
-  function fill(target, nodes) {
-    target.replaceChildren();
-    nodes.forEach((node, index) => {
-      if (index) target.append(element(document, "span", "ir-dot-sep", "·"));
-      target.append(node.cloneNode(true));
-    });
-  }
-  function detail() {
-    const { frame, context, breakdown, subscription = {}, tps, flags = {} } = model;
-    const { account, windows = [], five, week, pool, otherPool } = subscription;
-    content.replaceChildren();
-    function section(label, source) {
-      const group = element(document, "section", "ir-metric-section");
-      const title = element(document, "div", "ir-metric-title"); title.append(element(document, "strong", "", label));
-      if (source) title.append(element(document, "small", "ir-source", source));
-      group.append(title); content.append(group); return group;
-    }
-    function bars(group, label, segments) {
-      const track = element(document, "div", "ir-bar");
-      track.setAttribute("role", "img"); track.setAttribute("aria-label", label);
-      for (const [name, width] of segments) {
-        if (!(width > 0)) continue;
-        const fill = element(document, "i"); fill.dataset.tone = name; fill.style.width = `${Math.min(100, width)}%`; track.append(fill);
-      }
-      group.append(track);
-    }
-    if (context || breakdown) {
-      const group = section("上下文", frame?.detailSource === "cached" ? "缓存快照" : "会话快照");
-      if (context) {
-        if (context.usedPercent >= 65) group.firstElementChild.append(control(document, "填入 /compact", "填入 /compact", () => {
-          const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
-          if (result) actions.notify(result); else open(false);
-        }));
-        const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
-        const counts = element(document, "div", "ir-metric-value", text(contextCount)); counts.title = text(tokens); group.append(counts);
-        if (context.usedPercent != null) {
-          const cached = Math.min(context.usedTokens, context.cachedInputTokens ?? 0) * 100 / context.maxTokens;
-          bars(group, `上下文已用 ${pct(context.usedPercent)}`, [["input", context.usedPercent - cached], ["cached", cached]]);
-        }
-      }
-      if (breakdown) {
-        const grid = element(document, "dl", "ir-token-grid");
-        for (const [name, value] of [[breakdown.uncached == null ? "总输入" : "未缓存输入", breakdown.uncached ?? breakdown.input],
-          ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
-          if (value != null) {
-            const amount = element(document, "dd", "", compact(value)); amount.title = tokens(value);
-            grid.append(element(document, "dt", "", name), amount);
+        ui.host.dataset.actions = String(!!(flags.actions || settings.order));
+        ui.grip.hidden = !settings.order;
+        ui.grip.disabled = !settings.canMove("up") && !settings.canMove("down");
+        ui.grip.tabIndex = ui.grip.disabled ? -1 : 0;
+        if (pendingFocus?.key === key) {
+          const focused = document.activeElement;
+          if (focused && ![document.body, ui.host, pendingFocus.host].includes(focused)) {
+            delete pendingFocus.host.dataset.restoreFocus;
+            pendingFocus = undefined;
+          } else if (!ui.grip.disabled) {
+            ui.host.dataset.restoreFocus = "";
+            ui.grip.focus({ preventScroll: true });
+            delete ui.host.dataset.restoreFocus;
+            delete pendingFocus.host.dataset.restoreFocus;
+            pendingFocus = undefined;
           }
         }
-        group.append(grid);
-      }
-    }
-    const mode = flags.quotaMode === "used" ? "已用" : "剩余";
-    if (windows.length || account?.creditsBalance != null || otherPool) {
-      const group = section([subscription.label, pool?.label || account?.plan || windows[0]?.source].filter(Boolean).join(" · "),
-        observed(account?.checkedAt ?? windows[0]?.checkedAt, account?.stale));
-      for (const item of [week, five, ...windows.filter(item => item !== week && item !== five)]) {
-        if (!item) continue;
-        const percent = percentOf(item, flags), kind = windowKind(item);
-        const line = element(document, "div", "ir-quota-line");
-        line.dataset.warning = warning(item.remainingPercent);
-        line.append(element(document, "span", "", kind === "week" ? "每周限额" : kind === "five" ? "5h 限额" : item.label),
-          element(document, "b", "", `${mode} ${pct(percent)}`));
-        group.append(line); bars(group, `${mode} ${pct(percent)}`, [[warning(item.remainingPercent) || "quota", percent]]);
-        const note = [item.account, item.source, resetTime(item.resetsAt, Date.now())].filter(Boolean).join(" · ");
-        if (note) group.append(element(document, "small", "ir-note", note));
-      }
-      if (account?.creditsBalance != null) {
-        const line = element(document, "div", "ir-quota-line");
-        const amount = element(document, "b", "", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
-        line.append(document.createTextNode("可用点数"), amount); group.append(line);
-      }
-      if (account?.resetCredits) group.append(element(document, "small", "ir-note", `可重置 ${account.resetCredits} 次`));
-      if (otherPool) {
-        const items = ["week", "five"].map(key => otherPool.windows.find(item => windowKind(item) === key)).filter(Boolean);
-        group.append(element(document, "div", "ir-other-pool", `同账号 · ${otherPool.label}　${items.map(item =>
-          `${item.label} ${mode} ${pct(percentOf(item, flags))}`).join(" · ")}`));
-      }
-    } else if (account?.externalUsage) {
-      const group = section(account.label), link = element(document, "a", "", account.externalUsage.label);
-      link.href = account.externalUsage.url; link.target = "_blank"; link.rel = "noreferrer"; group.append(link);
-    } else if (account && account.status !== "proxy") {
-      section(account.label, { loading: "正在读取配额", unauthenticated: "未登录" }[account.status] ?? "额度暂不可用");
-    }
-    if (flags.tps && tps) section("输出速度", formatTps(tps));
-    if (!content.childElementCount) section("用量", frame?.error ?? "等待数据");
-  }
-  function mount() {
-    const match = [...document.querySelectorAll('[data-chat-composer-footer="true"]')].find(node => boxOf(node) && !node.closest("[inert]"));
-    group = match?.querySelector('[data-chat-composer-actions="right"]');
-    controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
-    footer = match;
-    if (!controls) { open(false); host.remove(); watch([]); return; }
-    if (controls.nextElementSibling !== host) controls.after(host);
-    watch([group, controls, ...[...group.children].filter(node => node !== host && node !== controls), ...controls.children]);
-    layout();
-  }
-  function layout() {
-    if (!host.isConnected || !controls || !group) return;
-    const style = page.getComputedStyle(group), native = page.getComputedStyle(controls);
-    const widths = nodes => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0);
-    const shown = nodes => [...nodes].filter(node => node !== host && node !== controls && boxOf(node) && !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
-    const others = shown(group.children), items = shown(controls.children);
-    const px = value => parseFloat(value) || 0;
-    const reserved = Math.max(44, widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight));
-    const available = group.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - widths(others) -
-      (others.length + 1) * px(style.columnGap) - reserved;
-    const hidden = native.display === "none" || !boxOf(footer) || page.matchMedia("(max-width: 479px)").matches;
-    const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
-    const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
-    const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
-    const withoutTps = parts.filter(node => node.dataset.part !== "tps");
-    const withoutCache = withoutTps.filter(node => node.dataset.part !== "cache");
-    const primary = withoutCache.filter(node => node.dataset.part !== "five" || !model.subscription?.week);
-    const context = primary.filter(node => node.dataset.part === "context");
-    const selected = hidden ? [] : [parts, withoutTps, withoutCache, primary, context.length ? context : primary.slice(0, 1)]
-      .find(list => list.length && fits(list)) ?? [];
-    const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
-    if (displayed !== key) { displayed = key; fill(summary, selected); }
-    host.dataset.collapsed = String(!selected.length);
-    summary.hidden = !selected.length;
-    if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
-  }
-  function render(frame, selection, tps, flags, managed, refreshing) {
-    const context = frame?.detail?.context, breakdown = frame?.detail?.breakdown;
-    const subscription = subscriptionView(frame, selection, managed), { five, week, account } = subscription;
-    model = { frame, selection, context, breakdown, subscription, tps, flags };
-    reload.disabled = !account || account.status === "proxy" || refreshing;
-    reload.setAttribute("aria-busy", String(!!refreshing));
-    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : [five, week]).filter(item => flags.quota && item);
-    const cache = flags.cache && breakdown?.cacheRate != null, speed = flags.tps && tps && formatTps(tps);
-    const percent = flags.context ? context?.usedPercent : null;
-    const next = JSON.stringify([flags.hud, quotas, speed, cache && pct(breakdown.cacheRate), percent, flags.quotaMode]);
-    if (signature !== next) {
-      signature = next; parts = [];
-      if (flags.hud) {
-        for (const item of quotas) {
-          const key = windowKind(item), node = part(key, key === "week" ? "周" : "5h", pct(percentOf(item, flags)));
-          node.dataset.warning = warning(item.remainingPercent); parts.push(node);
+        const renderedState = row.dataset.irisrailState;
+        const alreadyUnread = renderedState ? renderedState === "completed-unread" : isUnread(thread);
+        const running = isRunning(thread) || renderedState === "running";
+        for (const [name, pair] of ui.buttons) for (const item of pair) {
+          item.hidden = !flags.actions;
+          item.disabled = settings.busy || (name === "archive" ? (!thread && !settings.connectFirst) || running :
+            running || (settings.paired && !canMarkUnread(thread, renderedState)));
+          if (name === "unread") {
+            tooltip(item, running ? "会话运行中，完成后可标为未读" : settings.paired && alreadyUnread ? "当前已是未读状态" :
+              settings.paired && !canMarkUnread(thread, renderedState) ? "当前会话暂无可标未读的完成回合" : "标为未读");
+          }
         }
-        if (cache) parts.push(part("cache", "缓存", pct(breakdown.cacheRate)));
-        if (speed) parts.push(part("tps", "", speed));
-        if (percent != null) parts.push(part("context", "", pct(percent), percent));
       }
-      if (!parts.length) {
-        const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
-        compact.append(icon(document, "gear")); parts.push(compact);
-      }
-      fill(probe, parts);
-      summary.setAttribute("aria-label", ["打开用量明细", ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), speed,
-        flags.hud && cache ? `缓存 ${pct(breakdown.cacheRate)}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
+    },
+    dispose() {
+      for (const entry of entries.values()) { removePill(entry); entry.host.remove(); }
+      entries.clear();
     }
-    if (panel.matches(":popover-open")) detail();
-    layout();
-  }
-  return { mount, render, layout, dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
+  };
 }
 
-return { createComposer };
+return { duration, promptDuration, relativeTimestamp, rowSection, decorateRows, sidebarOrdering, rowDrag, sharedClock, subagentDrawers, rowTools };
+})();
+modules["src/runtime/notifications.js"] = (() => {
+const { attentionRows } = modules["src/runtime/attention.js"];
+const { statusLabel } = modules["src/runtime/controls.js"];
+const { timeMs } = modules["src/adapters/metrics.mjs"];
+
+const nativeModes = new Set(["notifications", "notifications-and-sound"]);
+const childRuntime = new Set(["preparing", "starting", "running", "waiting"]);
+
+function coveredByHost(entry, mode) {
+  if (!nativeModes.has(mode)) return false;
+  const { thread, child, request, status } = entry;
+  if (status === "failed" || status === "completed-unread") return true;
+  if (!request || request.kind === "auth_refresh") return false;
+  if (!child) return true;
+  const active = child.activityRunStatus === undefined ? childRuntime.has(child.status) : child.activityRunStatus !== null;
+  // The host bubbles side chats and running child approvals. Ordinary child input stays on the child.
+  return child.relationshipToParent === "side_chat" ||
+    (child.relationshipToParent === "subagent" && active && (request.kind !== "user_input" || request.userOnly === true)) ||
+    (status === "waiting-approval" && thread.pendingRuntimeRequest && !["user_input", "auth_refresh"].includes(thread.pendingRuntimeRequest.kind));
+}
+
+function eventToken({ thread, status, request, childKey }) {
+  if (request) return JSON.stringify([childKey, request.id ?? request.kind, request.id ? null : request.createdAt]);
+  if (status === "completed-unread") return timeMs(thread.latestRunCompletedAt);
+  return thread.latestRunId ?? thread.latestRunCompletedAt ?? status;
+}
+
+function notificationTracker(deliver) {
+  const environments = new Map();
+  return {
+    forget: id => environments.delete(id),
+    accept(frame, { enabled, background, nativeMode, now }) {
+      if (frame.shellSource !== "live" || !frame.shell) return;
+      const id = frame.ref.environmentId, generation = frame.connectionGeneration;
+      let state = environments.get(id);
+      const baseline = !state || state.generation !== generation;
+      if (baseline) {
+        state = { generation, seen: new Map(), sequence: -1 };
+        environments.set(id, state);
+      }
+      if (frame.shell.sequence <= state.sequence) return;
+      state.sequence = frame.shell.sequence;
+      const threads = new Map(frame.shell.threads.map(thread => [`${id}:${thread.id}`, thread]));
+      for (const entry of attentionRows(threads, now)) {
+        const { key, status, request, thread } = entry;
+        const event = JSON.stringify([status, eventToken(entry)]);
+        const seen = state.seen.get(key) ?? new Set();
+        state.seen.set(key, seen);
+        if (!seen.has(event) && !baseline && enabled && background && !coveredByHost(entry, nativeMode) &&
+            (status !== "completed-unread" || !thread.latestRunStopRequested)) {
+          const title = status === "completed-unread" ? "会话已完成" : status === "failed" ? "会话失败" : statusLabel(status, request);
+          const body = thread.title?.replace(/[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[邮箱]") || "打开会话";
+          deliver({ key, title, body });
+        }
+        seen.add(event);
+      }
+      for (const [key, thread] of threads) {
+        if (!thread.latestRunCompletedAt) continue;
+        const seen = state.seen.get(key) ?? new Set();
+        seen.add(JSON.stringify(["completed-unread", timeMs(thread.latestRunCompletedAt)]));
+        state.seen.set(key, seen);
+      }
+    }
+  };
+}
+
+return { notificationTracker };
+})();
+modules["src/version.mjs"] = (() => {
+const version = "0.7.0";
+return { version };
 })();
 modules["src/runtime/settings.js"] = (() => {
 const { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } = modules["src/runtime/controls.js"];
+const { version } = modules["src/version.mjs"];
 
 const storageKey = "irisrail.settings.v1";
-const basic = Object.fromEntries(Object.keys(featureLabels).map(key => [key, true]));
+const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), notify: false };
+const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
-  "完整增强": { ...basic, powerSave: false },
-  "专注极简": { ...basic, actions: false, order: false, duration: false, cache: false, tps: false, powerSave: false },
-  "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), rail: true, powerSave: true }
+  "完整增强": { ...basic, idleTime: "duration", powerSave: false },
+  "专注极简": { ...basic, actions: false, order: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
+  "静默省电": { ...Object.fromEntries(Object.keys(basic).map(key => [key, false])), idleTime: "relative", powerSave: true }
 };
 function settingsStore(storage) {
   const read = () => {
-    const saved = loadValue(storage, storageKey, {}), preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "both" };
+    const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
+    const preset = presets[saved.preset] ?? presets["完整增强"];
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary" };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
-    if (["fiveBudget", "weekBudget", "tpm"].some(key => Object.hasOwn(saved, key))) storage.setItem(storageKey, JSON.stringify(result));
-    return result;
+    if (stored && !Object.hasOwn(saved, "idleTime")) {
+      result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
+    }
+    if (["fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) storage.setItem(storageKey, JSON.stringify(result));
+    return withIdleFlags(result);
   };
   let value = read();
   const listeners = new Set();
   function publish(next) { value = next; for (const callback of listeners) callback(value); }
-  function set(patch) { const next = { ...read(), ...patch }; storage.setItem(storageKey, JSON.stringify(next)); publish(next); }
+  function set(patch) {
+    const { duration, hideNativeTimestamp, ...fields } = patch;
+    const next = { ...read(), ...fields };
+    if (!Object.hasOwn(fields, "idleTime")) {
+      if (duration === true) next.idleTime = "duration";
+      else if (hideNativeTimestamp === true) next.idleTime = "hidden";
+      else if ((duration === false && next.idleTime === "duration") ||
+          (hideNativeTimestamp === false && next.idleTime === "hidden")) next.idleTime = "relative";
+    }
+    const { duration: derivedDuration, hideNativeTimestamp: derivedHidden, ...saved } = withIdleFlags(next);
+    storage.setItem(storageKey, JSON.stringify(saved));
+    publish({ ...saved, duration: derivedDuration, hideNativeTimestamp: derivedHidden });
+  }
   return { get: () => value, set, reload: () => publish(read()), listen: callback => listeners.add(callback),
     preset(name) { set({ ...presets[name], preset: name }); },
     label() {
@@ -1542,21 +2595,27 @@ const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接"]
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
-  status: "用每行左侧的颜色区分运行、等待和完成。", duration: "补充运行计时，完成后显示本轮总耗时。",
-  actions: "指向或聚焦会话时显示操作按钮。", order: "在支持手动排序的分区内移动会话。",
-  rail: "在侧栏滚动区上方集中查看收藏的会话。", hideLocalMachine: "收起本机卡片的设备图标与名称，远端设备名照常显示。"
+  subagents: "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。",
+  status: "用每行左侧的颜色区分运行、等待和完成。",
+  actions: "指向或聚焦会话时显示归档与标为未读按钮。", order: "在支持手动排序的分区内移动会话。",
+  notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
+  hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
-  proxy: "代理账号", unverified: "等待账号设置", unauthenticated: "未登录", loading: "正在读取", externalUsage: "请查看官方用量" };
+  proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
+  idle: "等待读取", loading: "正在读取", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
+
+const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
+function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
 
 function settingsCard(document, store, actions, prefix) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = control(document, "", "展开或折叠 IrisRail 设置", () => { body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden)); });
   head.className = "ir-settings-head";
   const summary = element(document, "span", "ir-preset-name");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", "v0.3.0"), summary, icon(document, "chevron"));
+  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`), summary, icon(document, "chevron"));
   head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
@@ -1585,11 +2644,20 @@ function settingsCard(document, store, actions, prefix) {
     line.append(copy, widget); panels[index].append(line);
   }
   for (const [key, label] of Object.entries(featureLabels)) {
-    const toggle = control(document, "", label, () => use(key, !store.get()[key]));
+    const toggle = control(document, "", label, () => {
+      const value = !store.get()[key];
+      use(key, value);
+      if (key === "notify" && value) actions.enableNotifications();
+    });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
     toggle.append(element(document, "span")); row(["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1, label, hints[key], toggle);
     syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
   }
+  const idleTime = choiceGroup(document, "静息会话时间", [
+    ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
+  ], value => use("idleTime", value));
+  row(1, "静息会话时间", "运行中计时与未读徽章始终由 T3 显示；子任务抽屉内始终显示各子任务耗时。", idleTime.group);
+  syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
   const windows = choiceGroup(document, "底部配额窗口", [["both", "5h + 周双显"], ["primary", "仅主窗口"]], value => use("quotaWindow", value));
@@ -1598,14 +2666,18 @@ function settingsCard(document, store, actions, prefix) {
   row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
   let accountSignature;
   syncers.push(() => {
-    const list = actions.accounts(), signature = JSON.stringify(list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing]));
+    const { state, list } = actions.accounts();
+    const signature = JSON.stringify([state, list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing, item.refreshable])]);
     if (signature === accountSignature) return;
     accountSignature = signature; accounts.replaceChildren();
-    if (!list.length) accounts.textContent = "等待本机环境的账号信息";
+    if (!list.length) accounts.textContent = quotaStatusText(state);
     for (const account of list) {
       const line = element(document, "div", "ir-account");
-      line.append(element(document, "span", "", `${account.label} · ${account.stale ? "上次读数" : stateText[account.status] ?? "等待数据"}`));
-      if (account.status !== "proxy") {
+      const copy = element(document, "span", "ir-setting-copy");
+      copy.append(element(document, "span", "", account.label));
+      if (account.status === "proxy") copy.append(element(document, "small", "ir-note", proxyQuotaNote));
+      line.append(copy, element(document, "span", "ir-source", account.stale ? "上次读数" : quotaStatusText(account.status)));
+      if (account.status !== "proxy" && account.refreshable !== false) {
         const button = control(document, "立即刷新", `立即刷新 ${account.label}`, () => actions.refreshQuota(account.instanceId));
         button.disabled = account.refreshing; line.append(button);
       }
@@ -1627,7 +2699,7 @@ function settingsCard(document, store, actions, prefix) {
     catch (error) { result.textContent = error.message; } finally { save.disabled = false; }
   });
   const statusNodes = [["后台守护", "负责本机配对和订阅额度读取。"], ["T3 主窗口", "显示桌面主窗口接入情况。"],
-    ["当前环境连接", "连接后可读取账号额度和执行快捷归档。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
+    ["当前环境连接", "连接后可读取账号额度、归档会话和标为未读。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
     const text = element(document, "span", "ir-service-state"); row(3, label, hint, text); return text;
   });
   const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");
@@ -1682,76 +2754,612 @@ function createSettings(document, store, actions) {
   dispose() { if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
 }
 
-return { settingsStore, createSettings };
+return { settingsStore, choiceGroup, proxyQuotaNote, quotaStatusText, createSettings };
 })();
-modules["src/runtime/desktop-client.js"] = (() => {
-function desktopClient(page, changed) {
-  let key, endpoint, polling, stopped = false;
-  let state = { daemon: "offline", desktop: "waiting", connection: "disconnected" };
-  const abort = new AbortController();
-  async function request(path, body, signal) {
-    if (!key) throw new Error("请先启用 IrisRail 本机守护");
-    const reply = await page.fetch(endpoint + "/v1/" + path, { method: body === undefined ? "GET" : "POST",
-      credentials: "omit", cache: "no-store", redirect: "error", signal: signal ? AbortSignal.any([abort.signal, signal]) : abort.signal,
-      headers: { "x-irisrail-window": key, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-    if (!reply.ok) throw new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" : "守护请求未完成，请检查本机连接或配额源");
-    return reply.json();
+modules["src/runtime/composer.js"] = (() => {
+const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
+const { modelDisplay } = modules["src/adapters/selection.mjs"];
+const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
+const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
+const { quotaPace, windowKind } = modules["src/adapters/usage.mjs"];
+
+const pct = value => `${Number(value.toFixed(1))}%`;
+const tokens = value => value.toLocaleString("zh-CN");
+const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
+  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
+const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
+const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
+const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
+const observed = (at, stale) => {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
+  if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
+  return `${stale ? "上次读数 · " : ""}${minutes ? `${minutes}分前` : "刚刚更新"}`;
+};
+function resetTime(at, now) {
+  const reset = new Date(at ?? NaN).getTime();
+  const minutes = Math.ceil((reset - now) / 60000);
+  if (!Number.isFinite(minutes) || reset <= 0) return "";
+  if (minutes <= 0) return "等待重置";
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
+  return `${days ? `${days}d` : ""}${hours ? `${hours}h` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}m`}`;
+}
+
+const segmentLabels = { system: "系统与规则", dialogue: "对话", tools: "工具输出", reasoning: "推理",
+  cached: "缓存读取", input: "其余输入", output: "输出", compacted: "压缩后上下文", context: "当前上下文" };
+
+function quotaHealth(windows) {
+  if (!windows.length) return ["", ""];
+  const remaining = Math.min(...windows.map(item => item.remainingPercent));
+  return remaining <= 5 ? ["告急", "critical"] : remaining <= 20 ? ["偏紧", "low"] :
+    remaining <= 50 ? ["适中", "ok"] : ["充裕", "rich"];
+}
+
+function fillCompact(document, composer) {
+  const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]') ?? [])]
+    .find(node => (node.tagName === "TEXTAREA" || node.isContentEditable) && !node.disabled && !node.readOnly && boxOf(node) && !node.closest("[inert]"));
+  if (!input) return "未找到当前会话输入框";
+  const textarea = input.tagName === "TEXTAREA";
+  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
+      input.querySelector('[contenteditable="false"],img')) return "输入框已有草稿，请先清空或发送";
+  input.focus();
+  if (textarea) {
+    Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, "value").set.call(input, "/compact");
+    input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "/compact" }));
+  } else if (!document.execCommand("insertText", false, "/compact")) return "输入框暂时无法填入 /compact";
+  return null;
+}
+function ring(document, value) {
+  const svg = svgNode(document, "svg", { width: 14, height: 14, viewBox: "0 0 14 14", "aria-hidden": true, class: "ir-ring" });
+  const circle = { cx: 7, cy: 7, r: 5.2, fill: "none", "stroke-width": 2 };
+  svg.append(svgNode(document, "circle", { ...circle, class: "ir-track" }), svgNode(document, "circle", { ...circle,
+    pathLength: 100, "stroke-dasharray": `${Math.max(0, Math.min(100, value))} 100`, transform: "rotate(-90 7 7)",
+    stroke: value >= 90 ? "#ef4444" : value >= 75 ? "#f59e0b" : "#3b82f6" }));
+  return svg;
+}
+
+function sparkline(document, points, average) {
+  const width = 320, height = 50, edge = 4;
+  const svg = svgNode(document, "svg", { viewBox: "0 0 320 50", height, class: "ir-spark", role: "img",
+    "aria-label": "近期吞吐趋势" });
+  const max = Math.max(1e-6, ...points.map(point => point.value));
+  const coordinates = points.map((point, index) => [edge + (width - edge * 2) * index / (points.length - 1),
+    height - edge - (height - edge * 2) * point.value / max]);
+  const [startX, startY] = coordinates[0], [endX, endY] = coordinates.at(-1);
+  let path = "M " + startX + " " + startY;
+  for (let i = 1; i < coordinates.length; i++) {
+    const [x, y] = coordinates[i], [previousX, previousY] = coordinates[i - 1], mid = (x + previousX) / 2;
+    path += " C " + [mid, previousY, mid, y, x, y].join(" ");
   }
-  async function poll() {
-    while (!stopped) {
-      try {
-        const next = await request(state.daemon === "ready" ? `changes?after=${state.revision}` : "status");
-        const update = state.daemon !== next.daemon || state.revision !== next.revision;
-        state = next;
-        if (update) changed();
-      } catch {
-        if (stopped) return;
-        if (state.daemon !== "offline") { state = { ...state, daemon: "offline", connection: "disconnected" }; changed(); }
-        await new Promise(resolve => page.setTimeout(resolve, 1500));
+  const defs = svgNode(document, "defs", {}), gradient = svgNode(document, "linearGradient", { id: "ir-spark-fill", x2: 0, y2: 1 });
+  for (const [offset, opacity] of [[0, .25], [1, 0]]) gradient.append(svgNode(document, "stop", { offset, "stop-color": "currentColor", "stop-opacity": opacity }));
+  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + " 50 L " + startX + " 50 Z", fill: "url(#ir-spark-fill)" }));
+  if (average != null) {
+    const y = height - edge - (height - edge * 2) * average / max;
+    svg.append(svgNode(document, "line", { x1: edge, y1: y, x2: width - edge, y2: y, class: "ir-spark-mean" }));
+  }
+  svg.append(svgNode(document, "path", { d: path, class: "ir-spark-line" }),
+    svgNode(document, "circle", { cx: endX, cy: endY, r: 3, fill: "currentColor" }));
+  const caption = element(document, "small", "ir-spark-caption"), step = (width - edge * 2) / (points.length - 1);
+  const resting = "最近 " + points.filter(point => !point.estimated).length + " 个完成回合";
+  caption.textContent = resting;
+  for (const [index, [x]] of coordinates.entries()) {
+    const point = points[index], left = index === 0 ? 0 : x - step / 2;
+    const target = svgNode(document, "rect", { x: left, y: 0, width: index === 0 || index === points.length - 1 ? step / 2 + edge : step,
+      height, fill: "transparent", "data-spark-point": index });
+    target.addEventListener("pointerenter", () => {
+      caption.textContent = [point.estimated ? "当前流式" : "第 " + (point.ordinal ?? index + 1) + " 轮",
+        formatTps(point), point.outputTokens != null ? tokens(point.outputTokens) + " 输出 tokens" : ""].filter(Boolean).join(" · ");
+    });
+    target.addEventListener("pointerleave", () => { caption.textContent = resting; });
+    svg.append(target);
+  }
+  return [svg, caption];
+}
+
+function createComposer(document, actions) {
+  const page = document.defaultView, { host, shadow } = shadowHost(document, "hud");
+  const signal = new AbortController();
+  const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
+  summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
+  const probe = element(document, "div", "ir-hud ir-probe"); probe.setAttribute("aria-hidden", "true"); probe.inert = true;
+  const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
+  panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
+  const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
+  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
+  const reload = iconButton(document, "refresh", "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
+  heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
+  shadow.append(summary, probe, panel);
+  let footer, group, controls, model = {}, parts = [], signature, displayed, timer, manualPool, poolSelection;
+  function section(label) {
+    const node = element(document, "section", "ir-metric-section");
+    const title = element(document, "div", "ir-metric-title");
+    const name = element(document, "strong", "", label);
+    const badge = element(document, "small", "ir-source");
+    title.append(name, badge); node.append(title); content.append(node);
+    return { node, title, name, badge };
+  }
+  const contextSection = section("上下文窗口");
+  const compactButton = control(document, "填入 /compact", "填入 /compact", () => {
+    const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
+    if (result) actions.notify(result); else open(false);
+  });
+  contextSection.title.append(compactButton);
+  const contextTotals = element(document, "div", "ir-context-totals");
+  const contextPercent = element(document, "span", "ir-context-percent");
+  const contextCounts = element(document, "span", "ir-metric-value");
+  contextTotals.append(contextPercent, contextCounts);
+  const contextBar = element(document, "div", "ir-bar ir-context-bar");
+  contextBar.setAttribute("role", "img");
+  const contextFills = new Map(Object.keys(segmentLabels).map(kind => {
+    const fill = element(document, "i");
+    fill.dataset.tone = kind;
+    fill.style.width = "0%";
+    fill.addEventListener("pointerenter", () => { contextSection.node.dataset.focusTone = kind; });
+    fill.addEventListener("pointerleave", () => { delete contextSection.node.dataset.focusTone; });
+    contextBar.append(fill);
+    return [kind, fill];
+  }));
+  const thresholds = element(document, "div", "ir-thresholds");
+  contextBar.append(thresholds);
+  const legend = element(document, "div", "ir-context-legend");
+  const tokenGrid = element(document, "dl", "ir-token-grid");
+  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
+  const metrics = element(document, "dl", "ir-metric-section ir-key-metrics");
+  content.append(metrics);
+  const spark = element(document, "section", "ir-metric-section ir-spark-card");
+  const childrenSection = element(document, "section", "ir-metric-section ir-child-usage");
+  content.append(spark, childrenSection);
+  let sparkSignature, childSignature;
+  const quotaSection = section("");
+  quotaSection.node.classList.add("ir-quota-card");
+  const poolChoices = [["gemini", "Gemini"], ["claude-gpt", "Claude/GPT"]];
+  const poolTabs = choiceGroup(document, "模型额度池", poolChoices, key => {
+    manualPool = key;
+    renderQuota();
+    positionPanel();
+  }, "tablist");
+  poolTabs.group.classList.add("ir-pool-tabs");
+  const quotaBody = element(document, "div", "ir-quota-body"), quotaStamp = element(document, "small", "ir-note");
+  quotaBody.id = "ir-quota-pools";
+  poolTabs.buttons.forEach((button, index) => {
+    button.id = `ir-quota-pool-${index}`;
+    button.setAttribute("aria-controls", quotaBody.id);
+  });
+  quotaSection.node.append(poolTabs.group, quotaBody, quotaStamp);
+  const watched = new Set();
+  const resize = new page.ResizeObserver(() => layout());
+  function watch(nodes) {
+    for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
+    for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
+  }
+  function positionPanel() {
+    if (!panel.matches(":popover-open")) return;
+    const box = summary.getBoundingClientRect(), area = panel.getBoundingClientRect();
+    panel.style.left = `${Math.max(8, Math.min(page.innerWidth - area.width - 8, box.right - area.width))}px`;
+    const above = box.top - area.height - 6;
+    panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
+  }
+  function open(yes) {
+    if (yes && host.isConnected) {
+      const opening = !panel.matches(":popover-open");
+      if (opening) {
+        panel.showPopover();
+        delete contextBar.dataset.animate;
+        void contextBar.offsetWidth;
+        contextBar.dataset.animate = "open";
+      }
+      detail(); positionPanel(); gear.focus({ preventScroll: true });
+      if (opening) actions.onOpen?.();
+      clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
+    } else {
+      if (panel.matches(":popover-open")) panel.hidePopover();
+      delete contextSection.node.dataset.focusTone;
+      clearInterval(timer);
+    }
+    summary.setAttribute("aria-expanded", String(yes));
+  }
+  document.addEventListener("pointerdown", event => {
+    if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
+        event.composedPath().some(node => node.dataset?.irisrailHost === "modal")) return;
+    open(false);
+  }, { capture: true, signal: signal.signal });
+  shadow.addEventListener("keydown", event => {
+    if (event.key === "Escape" && panel.matches(":popover-open")) { event.preventDefault(); open(false); summary.focus(); }
+  });
+  function part(key, label, text, value) {
+    const node = element(document, "span", "ir-part"); node.dataset.part = key;
+    node.append(key === "context" ? ring(document, value) : element(document, "span", "ir-label", label), element(document, "b", "", text));
+    return node;
+  }
+  function fill(target, nodes) {
+    target.replaceChildren();
+    nodes.forEach((node, index) => {
+      if (index) target.append(element(document, "span", "ir-dot-sep", "·"));
+      target.append(node.cloneNode(true));
+    });
+  }
+  function renderContext() {
+    const { context, breakdown, frame } = model;
+    contextSection.node.hidden = !context && !breakdown;
+    if (!context && !breakdown) return;
+    contextSection.badge.textContent = context?.compacted ? "已压缩" : frame?.detailSource === "cached" ? "缓存快照" : "会话快照";
+    compactButton.hidden = !(context?.usedPercent != null &&
+      (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
+    contextTotals.hidden = !context;
+    contextBar.hidden = context?.usedPercent == null;
+    legend.replaceChildren();
+    if (context) {
+      const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
+      contextCounts.textContent = text(contextCount);
+      contextCounts.title = text(tokens);
+      const percent = context.usedPercent;
+      contextPercent.textContent = percent == null ? "" : `${percent.toFixed(1)}% 已用`;
+      if (percent != null) {
+        contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
+        contextBar.dataset.streaming = String(frame?.detail?.turn?.status === "running");
+        const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
+        for (const [kind, fill] of contextFills) {
+          const amount = segmentTokens.get(kind) ?? 0;
+          const width = context.usedTokens ? percent * amount / context.usedTokens : 0;
+          fill.style.width = `${width}%`;
+          fill.dataset.active = String(width > 0);
+          fill.title = amount > 0 ? `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${tokens(amount)} tokens` : "";
+        }
+        const marks = context.autoCompactThreshold == null ? [65, 80] : [context.autoCompactThreshold];
+        thresholds.replaceChildren(...marks.map(mark => {
+          const tick = element(document, "span", "ir-threshold");
+          tick.style.left = `${mark}%`;
+          tick.title = `${context.autoCompactThreshold == null ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
+          return tick;
+        }));
+      }
+      for (const { kind, tokens: amount } of context.segments ?? []) {
+        const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
+        const item = element(document, "span", "ir-legend-item", `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${compact(amount)}`);
+        const dot = element(document, "i");
+        dot.dataset.tone = kind;
+        item.dataset.tone = kind;
+        item.prepend(dot);
+        item.title = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}`;
+        item.addEventListener("pointerenter", () => { contextSection.node.dataset.focusTone = kind; });
+        item.addEventListener("pointerleave", () => { delete contextSection.node.dataset.focusTone; });
+        legend.append(item);
+      }
+    }
+    tokenGrid.replaceChildren();
+    if (breakdown) {
+      for (const [name, value] of [[breakdown.uncached == null ? "总输入" : "未缓存输入", breakdown.uncached ?? breakdown.input],
+        ["缓存读取", breakdown.cached], ["缓存写入", breakdown.written], ["输出", breakdown.output]]) {
+        const amount = element(document, "dd", "", value == null ? "—" : compact(value));
+        if (value != null) amount.title = tokens(value);
+        tokenGrid.append(element(document, "dt", "", name), amount);
       }
     }
   }
-  const receive = (address, credential) => {
-    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(address) || typeof credential !== "string") return false;
+  function renderQuota() {
+    const { frame, selection, flags = {}, managed } = model;
+    const { account, label, status, windows, pool, poolKey, otherPool } = subscriptionView(frame, selection, managed, manualPool);
+    quotaBody.replaceChildren();
+    quotaStamp.textContent = "";
+    poolTabs.group.hidden = !otherPool;
+    if (otherPool) {
+      poolTabs.sync(poolKey);
+      quotaBody.setAttribute("role", "tabpanel");
+      quotaBody.setAttribute("aria-labelledby", poolTabs.buttons[poolKey === "gemini" ? 0 : 1].id);
+    } else {
+      quotaBody.removeAttribute("role");
+      quotaBody.removeAttribute("aria-labelledby");
+    }
+    quotaSection.name.textContent = [label ?? "套餐配额", pool?.label ?? account?.plan].filter(Boolean).join(" · ");
+    quotaSection.name.title = quotaSection.name.textContent;
+    const [healthText, healthTone] = quotaHealth(windows);
+    quotaSection.badge.textContent = healthText;
+    quotaSection.badge.dataset.tone = healthTone;
+    if (account?.stale || windows.length) quotaStamp.textContent = observed(account?.checkedAt ?? windows[0]?.checkedAt, account?.stale);
+    const mode = flags.quotaMode === "used" ? "已用" : "剩余";
+    const ordered = [...windows].sort((a, b) => Number(windowKind(b) === "five") - Number(windowKind(a) === "five"));
+    const now = Date.now();
+    for (const item of ordered) {
+      const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
+      const pace = quotaPace(item, now, flags.quotaMode, account?.stale || item.stale);
+      const line = element(document, "div", "ir-quota-line");
+      line.dataset.warning = warning(item.remainingPercent);
+      const reading = element(document, "b", "", `${mode} ${pct(percent)}${reset ? ` · ${reset}` : ""}`);
+      line.append(element(document, "span", "", kind === "week" ? "周额度" : kind === "five" ? "5h 窗口" : item.label), reading);
+      const track = element(document, "div", "ir-bar");
+      track.setAttribute("role", "img");
+      track.setAttribute("aria-label", [`${line.firstElementChild.textContent} ${mode} ${pct(percent)}`, pace.tick?.title].filter(Boolean).join(" · "));
+      const fill = element(document, "i");
+      fill.dataset.tone = warning(item.remainingPercent) || "quota";
+      fill.style.width = pct(percent);
+      track.append(fill);
+      if (pace.tick) {
+        const tick = element(document, "span", "ir-time-tick");
+        tick.style.left = `${pace.tick.position}%`;
+        tick.title = pace.tick.title;
+        track.append(tick);
+      }
+      quotaBody.append(line, track);
+      if (pace.text) {
+        const note = element(document, "small", "ir-quota-pace", pace.text);
+        if (pace.tone) note.dataset.tone = pace.tone;
+        quotaBody.append(note);
+      }
+      const note = [item.account, item.source].filter(Boolean).join(" · ");
+      if (note) quotaBody.append(element(document, "small", "ir-note", note));
+    }
+    if (account?.creditsBalance != null) {
+      const line = element(document, "div", "ir-quota-line");
+      const amount = element(document, "b", "", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
+      line.append(document.createTextNode("可用点数"), amount); quotaBody.append(line);
+    }
+    if (account?.resetCredits != null) quotaBody.append(element(document, "small", "ir-note", `可重置 ${account.resetCredits} 次`));
+    if (status === "proxy") {
+      quotaSection.badge.textContent = quotaStatusText(status);
+      quotaSection.badge.dataset.tone = "";
+      quotaBody.append(element(document, "small", "ir-note", proxyQuotaNote));
+    } else if (account?.externalUsage) {
+      const link = element(document, "a", "", account.externalUsage.label);
+      link.href = account.externalUsage.url; link.target = "_blank"; link.rel = "noreferrer"; quotaBody.append(link);
+    } else if (!quotaBody.childElementCount) {
+      quotaBody.append(element(document, "small", "ir-note", quotaStatusText(status)));
+    }
+    quotaSection.badge.hidden = !quotaSection.badge.textContent;
+    quotaStamp.hidden = !quotaStamp.textContent;
+  }
+  function detail() {
+    renderContext();
+    metrics.replaceChildren();
+    const { frame, selection, breakdown, tps, flags, children } = model;
+    const draft = selection?.isDraft;
+    for (const [label, text] of [
+      ["当前模型", modelDisplay(selection, frame?.config)],
+      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? (draft ? "" : "—") : pct(breakdown.cacheRate))]
+    ]) {
+      if (!text) continue;
+      const line = element(document, "div");
+      line.append(element(document, "dt", "", label), element(document, "dd", "", text));
+      metrics.append(line);
+    }
+    metrics.hidden = !metrics.childElementCount;
+    spark.hidden = !flags?.tps || draft;
+    if (!spark.hidden) {
+      const history = frame?.detail?.tpsHistory ?? [];
+      const points = tps?.estimated ? [...history, { ...tps, outputTokens: frame?.detail?.turn?.streamTokens }] : history;
+      const { peakTps, avgTps } = frame?.detail ?? {}, displayedTps = tps ?? history.at(-1);
+      const signature = JSON.stringify([points, peakTps, avgTps, displayedTps]);
+      if (sparkSignature !== signature) {
+        sparkSignature = signature;
+        const head = element(document, "div", "ir-metric-title");
+        head.append(element(document, "strong", "", "吞吐速率"),
+          element(document, "b", "", displayedTps ? formatTps(displayedTps) : "—"));
+        if (peakTps != null) head.append(element(document, "small", "ir-note",
+          "峰值 " + formatTps({ value: peakTps }) + " · 均值 " + formatTps({ value: avgTps })));
+        spark.replaceChildren(head);
+        if (points.length >= 2) spark.append(...sparkline(document, points, avgTps));
+      }
+    }
+    childrenSection.hidden = !children;
+    const signature = JSON.stringify(children);
+    if (children && childSignature !== signature) {
+      childSignature = signature;
+      const head = element(document, "div", "ir-metric-title");
+      head.append(element(document, "strong", "", "关联子任务（" + children.count + " 个）"));
+      if (children.total != null) head.append(element(document, "b", "", compact(children.total) + " tokens"));
+      const note = [children.cacheRate != null ? "缓存 " + pct(children.cacheRate) : "",
+        children.reported < children.count ? "已读取用量 " + children.reported + "/" + children.count : ""].filter(Boolean).join(" · ");
+      childrenSection.replaceChildren(head);
+      if (note) childrenSection.append(element(document, "small", "ir-note", note));
+    }
+    renderQuota();
+  }
+  function mount() {
+    const match = [...document.querySelectorAll('[data-chat-composer-footer="true"]')].find(node => !node.closest("[inert], [data-side-chat-pane]") && boxOf(node));
+    group = match?.querySelector('[data-chat-composer-actions="right"]');
+    controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
+    footer = match;
+    if (!controls) { open(false); host.remove(); watch([]); return; }
+    if (controls.nextElementSibling !== host) controls.after(host);
+    watch([group, controls, ...[...group.children].filter(node => node !== host && node !== controls), ...controls.children]);
+    layout();
+  }
+  function layout() {
+    if (!host.isConnected || !controls || !group) return;
+    const style = page.getComputedStyle(group), native = page.getComputedStyle(controls);
+    const widths = nodes => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0);
+    const shown = nodes => [...nodes].filter(node => node !== host && node !== controls && boxOf(node) && !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
+    const others = shown(group.children), items = shown(controls.children);
+    const px = value => parseFloat(value) || 0;
+    const reserved = Math.max(44, widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight));
+    const available = group.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - widths(others) -
+      (others.length + 1) * px(style.columnGap) - reserved;
+    const hidden = native.display === "none" || !boxOf(footer) || page.matchMedia("(max-width: 479px)").matches;
+    const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
+    const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
+    const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
+    const withoutTps = parts.filter(node => node.dataset.part !== "tps");
+    const withoutCache = withoutTps.filter(node => node.dataset.part !== "cache");
+    const primary = withoutCache.filter(node => node.dataset.part !== "five" || !model.subscription?.week);
+    const context = primary.filter(node => node.dataset.part === "context");
+    const selected = hidden ? [] : [parts, withoutTps, withoutCache, primary, context.length ? context : primary.slice(0, 1)]
+      .find(list => list.length && fits(list)) ?? [];
+    const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
+    if (displayed !== key) { displayed = key; fill(summary, selected); }
+    host.dataset.collapsed = String(!selected.length);
+    summary.hidden = !selected.length;
+    if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
+  }
+  function render(frame, selection, tps, flags, managed, refreshing, thread, children) {
+    const draftModel = selection?.isDraft && frame?.config?.providers?.find(item => item.instanceId === selection.instanceId)
+      ?.models?.find(item => item.slug === selection.model);
+    const context = frame?.detail?.context ?? (selection?.isDraft ? { usedTokens: 0, usedPercent: 0,
+      maxTokens: draftModel?.contextWindowTokens ?? draftModel?.maxContextTokens } : null);
+    const breakdown = frame?.detail?.breakdown;
+    const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
+    const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
+    if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
+    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children };
+    reload.disabled = !account || status === "proxy" || refreshing;
+    reload.setAttribute("aria-busy", String(!!refreshing));
+    const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : [five, week]).filter(item => flags.quota && item);
+    const quotaLabel = flags.quota && managed && !quotas.length &&
+      ["loading", "failed", "unavailable", "reconnect", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
+    const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
+    const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
+    const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
+    const speed = flags.tps && (tpsText || (realSession ? "— tok/s" : ""));
+    const percent = flags.context ? context?.usedPercent : null;
+    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode]);
+    if (signature !== next) {
+      signature = next; parts = [];
+      if (flags.hud) {
+        if (quotaLabel) parts.push(part("quota-status", "", quotaLabel));
+        for (const item of quotas) {
+          const key = windowKind(item), node = part(key, key === "week" ? "周" : "5h", pct(percentOf(item, flags)));
+          node.dataset.warning = warning(item.remainingPercent); parts.push(node);
+        }
+        if (cache) parts.push(part("cache", "缓存", cache));
+        if (speed) parts.push(part("tps", "", speed));
+        if (percent != null) parts.push(part("context", "", pct(percent), percent));
+      }
+      if (!parts.length) {
+        const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
+        compact.append(icon(document, "gear")); parts.push(compact);
+      }
+      fill(probe, parts);
+      summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "",
+        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
+    }
+    if (panel.matches(":popover-open")) detail();
+    layout();
+  }
+  return { mount, render, layout, isOpen: () => panel.matches(":popover-open"), dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
+}
+
+return { createComposer };
+})();
+modules["src/runtime/desktop-client.js"] = (() => {
+function desktopClient(page, changed) {
+  let key, endpoint, polling, wakePoll, longPoll, probe, stopped = false;
+  const waiting = { daemon: "waiting", desktop: "waiting", connection: "disconnected" };
+  let state = waiting;
+  const abort = new AbortController();
+  async function request(path, body, signal) {
+    if (!key) throw new Error("请先启用 IrisRail 本机守护");
+    const usedKey = key, address = endpoint;
+    const method = body === undefined ? "GET" : "POST";
+    const lifetime = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
+    async function send(credential) {
+      const reply = await page.fetch(address + "/v1/" + path, { method,
+        credentials: "omit", cache: "no-store", redirect: "error", signal: lifetime,
+        headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      if (!reply.ok) throw Object.assign(new Error(reply.status === 401 ?
+        "窗口授权已过期，正在等待守护续期" : "守护请求未完成，请检查本机连接或配额源"), { status: reply.status });
+      return reply.json();
+    }
+    try { return await send(usedKey); }
+    catch (error) {
+      if (!lifetime.aborted && endpoint === address && key && key !== usedKey &&
+          (method === "GET" || (path === "view" && error.status === 401))) return send(key);
+      throw error;
+    }
+  }
+  function publish(next, currentRequest = false) {
+    if (!currentRequest && state.daemon === "ready" && next.revision < state.revision) return;
+    const update = ["daemon", "desktop", "revision", "connection", "environmentId", "connectionGeneration", "shellRevision"]
+      .some(field => state[field] !== next[field]);
+    state = next;
+    if (update) changed();
+  }
+  function waitForPoll() {
+    return new Promise(resolve => {
+      wakePoll = () => { page.clearTimeout(timer); wakePoll = null; resolve(); };
+      const timer = page.setTimeout(wakePoll, 1500);
+    });
+  }
+  async function poll() {
+    let rejectedKey;
+    while (!stopped) {
+      const usedKey = key, address = endpoint, activeProbe = probe;
+      longPoll = !activeProbe && state.daemon === "ready" ? new AbortController() : null;
+      try {
+        const next = await request(longPoll ? `changes?after=${state.revision}` : "status", undefined, longPoll?.signal);
+        rejectedKey = null;
+        if (!stopped && address === endpoint) publish(next, usedKey === key);
+        if (activeProbe) { probe = null; activeProbe.resolve(address === endpoint ? next : null); }
+      } catch (error) {
+        if (stopped) return;
+        if (longPoll?.signal.aborted || (key && key !== usedKey) || (probe && !activeProbe)) continue;
+        if (activeProbe) { probe = null; activeProbe.resolve(null); }
+        if (error.status === 401 && state.daemon === "ready" && rejectedKey !== usedKey) {
+          // A rotation can invalidate admission just before CDP delivers the new key.
+          rejectedKey = usedKey;
+          await waitForPoll();
+          continue;
+        }
+        if (state.daemon !== "offline") { state = { ...state, daemon: "offline", connection: "disconnected" }; changed(); }
+        await waitForPoll();
+      }
+    }
+  }
+  function wake() {
+    if (!key || stopped) return Promise.resolve(null);
+    probe ??= Promise.withResolvers();
+    longPoll?.abort(); wakePoll?.();
+    return probe.promise;
+  }
+  const receive = (address, credential, initialStatus) => {
+    if (stopped || !/^http:\/\/127\.0\.0\.1:\d+$/.test(address) || typeof credential !== "string") return false;
+    const previous = endpoint, rotated = credential !== key || address !== previous;
     endpoint = address; key = credential;
+    if (address !== previous) state = waiting;
+    if (initialStatus?.daemon === "ready" && Number.isSafeInteger(initialStatus.revision)) publish(initialStatus);
+    if (rotated) wakePoll?.();
     polling ??= poll();
     return true;
   };
   const symbol = Symbol.for("irisrail.desktop.v2");
   if (page.location.protocol === "t3code:") page[symbol] = receive;
   return {
-    status: () => state, request,
+    status: () => state, request, wake,
     connection(environmentId) {
       if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
-      return { environmentId, view: (ref, signal) => request("view", ref, signal),
+      return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
-    close() { stopped = true; key = null; abort.abort(); if (page[symbol] === receive) delete page[symbol]; }
+    close() { stopped = true; key = null; probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }
   };
 }
 
 return { desktopClient };
 })();
 modules["src/runtime/index.js"] = (() => {
-const { slots, realRows, realRow, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
-const { sameRef, navigateThread, openProjectDraft } = modules["src/adapters/navigation.js"];
-const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
-const { createSnapshotTracker } = modules["src/adapters/snapshots.mjs"];
+const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
+const { sameRef, navigateThread, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
+const { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
+const { groupExecutionChildren, groupSubagents } = modules["src/adapters/subagents.mjs"];
+const { createSnapshotTracker, readLiveDetail } = modules["src/adapters/snapshots.mjs"];
 const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
-const { activeOrderKey, manualSection, planMove } = modules["src/adapters/order.mjs"];
+const { activeOrderKey, planReorder, reorderItems, saveFolderOrder } = modules["src/adapters/order.mjs"];
 const { isRunning, actionClient, archiveThread } = modules["src/adapters/native-actions.mjs"];
-const { archiveInPalette, archiveLabel } = modules["src/adapters/native-menu.mjs"];
-const { createTpsMeter } = modules["src/adapters/metrics.mjs"];
-const { decorateRows, rowTools, sharedClock } = modules["src/runtime/rows.js"];
-const { element, control, shadowHost } = modules["src/runtime/controls.js"];
-const { createRail, starStore } = modules["src/runtime/rail.js"];
+const { archiveInPalette, archiveLabel, nativeRowAction, unreadLabel } = modules["src/adapters/native-menu.mjs"];
+const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
+const { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
+const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } = modules["src/runtime/rows.js"];
+const { element, control, loadValue, shadowHost, boxOf } = modules["src/runtime/controls.js"];
+const { attentionRows, canMarkUnread, rowStatus } = modules["src/runtime/attention.js"];
+const { notificationTracker } = modules["src/runtime/notifications.js"];
 const { createComposer } = modules["src/runtime/composer.js"];
 const { createSettings, settingsStore } = modules["src/runtime/settings.js"];
 const { desktopClient } = modules["src/runtime/desktop-client.js"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) { position: relative; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) 8%, transparent), transparent 70%);\n}\nli[data-irisrail-state]:not([inert]):not([inert] *)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 2.5px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli[data-irisrail-state=\"idle\"]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { visibility: hidden; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--warning,var(--color-amber-500,var(--primary))); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500,var(--ring)); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--info,var(--color-blue-500,var(--primary))); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--destructive); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--success,var(--color-emerald-500,var(--primary))); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
-const version = "0.3.0";
+const { version } = modules["src/version.mjs"];
+
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);\n}\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 3px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]) { --ir-row-tint: 16%; }\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before { visibility: hidden; }\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul[data-irisrail-ordered] { display: flex; flex-direction: column; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\n\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button:not(:first-child)) { position: relative; }\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0 > button:not(:first-child) {\n  position: absolute; inset-inline-end: 0; inset-block: 0; align-content: center;\n}\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button[class~=\"group-any-hover/sidebar-row:static\"]) {\n  padding-inline-end: 28px;\n}\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
+const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
+const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
+const folderOrderKey = "irisrail.folderOrder.v1";
 
 let activeRoot = null;
 
@@ -1770,39 +3378,69 @@ function install(page = window, desktop) {
   root.dataset.channel = desktop ? "daemon" : "web";
   root.append(element(document, "style", "", rowCss));
   document.body.append(root);
-  const frames = new Map(), watches = new Map();
+  const frames = new Map(), watches = new Map(), rowFeedback = new Map();
   const connection = id => desktop?.connection(id);
+  const connectionGeneration = id => { const link = connection(id); return link ? link.generation ?? true : null; };
   const desktopWindow = !!desktop || page.location.protocol === "t3code:";
   const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
-  const store = starStore(storage), busy = new Set();
+  const busy = new Set(), textMeter = createTextTpsMeter(), childDetails = new Map();
   const settings = settingsStore(storage);
   let flags = settings.get();
-  let threads = new Map(), hovered, lastHref, previousKey, tps, lastRefresh = -Infinity;
+  let threads = new Map(), subagents = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
+  let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
+  let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
   const subscriptions = new AbortController();
   const clock = sharedClock(() => {
     render();
-    refresh(false);
+    const ref = current(), now = Date.now();
+    if (flags.hud && ref?.threadId && !childKeys.has(previousKey) && isRunning(threads.get(previousKey)) && now - detailRefreshAt >= 1500) {
+      detailRefreshAt = now;
+      void watches.get(ref.environmentId)?.tracker.refreshDetail(ref, connectionGeneration(ref.environmentId));
+    }
+    if (flags.hud) refresh(false);
   }, page);
   const notices = shadowHost(document, "notices");
   const notice = element(document, "div", "ir-notice");
   notice.setAttribute("role", "status");
   notice.hidden = true;
   notices.shadow.append(notice); root.append(notices.host);
-  let undoAction = null;
+  let undoAction = null, noticeTimer, noticeEnd, noticeRemaining, pulse = 0;
+  function hideNotice() {
+    page.clearTimeout(noticeTimer);
+    noticeTimer = undefined;
+    notice.hidden = true;
+    undoAction = null;
+  }
+  function clearNotice() { if (!undoAction) hideNotice(); }
+  function resumeNotice() {
+    if (notice.hidden || noticeTimer !== undefined || notice.matches(":hover, :focus-within")) return;
+    noticeEnd = Date.now() + noticeRemaining;
+    noticeTimer = page.setTimeout(hideNotice, noticeRemaining);
+  }
+  function pauseNotice() {
+    if (noticeTimer === undefined) return;
+    page.clearTimeout(noticeTimer); noticeTimer = undefined;
+    noticeRemaining = Math.max(0, noticeEnd - Date.now());
+  }
+  for (const event of ["pointerenter", "focusin"]) notice.addEventListener(event, pauseNotice);
+  for (const event of ["pointerleave", "focusout"]) notice.addEventListener(event, () => page.queueMicrotask(resumeNotice));
   function notify(message, undo) {
-    if (undo) undoAction = undo;
-    const revert = undoAction;
+    page.clearTimeout(noticeTimer); noticeTimer = undefined;
+    undoAction = undo ?? null;
+    noticeRemaining = undoAction ? 8000 : 4000;
     notice.replaceChildren(document.createTextNode(message));
-    if (revert) notice.append(control(document, "撤销", "撤销归档", async event => {
+    if (undo) notice.append(control(document, "撤销", "撤销归档", async event => {
       event.currentTarget.disabled = true;
-      try { await revert(); if (undoAction === revert) undoAction = null; notify("已恢复会话"); refresh(true); }
+      try { await undo(); if (undoAction === undo) notify("已恢复会话"); refresh(true); }
       catch (error) { notify(error.message); }
     }));
-    notice.append(control(document, "×", "关闭提示", () => { notice.hidden = true; undoAction = null; }));
+    notice.append(control(document, "×", "关闭提示", hideNotice));
+    notice.dataset.pulse = String(++pulse % 2);
     notice.hidden = false;
+    resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
   function selection(route, detail, thread) {
@@ -1810,10 +3448,13 @@ function install(page = window, desktop) {
     if (data !== undefined) {
       try {
         const selected = JSON.parse(data), resolved = composerSelection(route, null, detail, thread);
-        if (resolved && typeof selected?.environmentId === "string" && (route.draftId || selected.environmentId === route.environmentId)) {
+        const matches = route && (route.draftId ? route.draftId === selected?.draftId && !selected?.threadId :
+          sameRef(route, selected) && !selected?.draftId);
+        if (resolved && matches && typeof selected.environmentId === "string") {
           resolved.environmentId = selected.environmentId;
           if (typeof selected.instanceId === "string") {
-            resolved.instanceId = selected.instanceId; resolved.model = typeof selected.model === "string" ? selected.model : undefined;
+            resolved.instanceId = selected.instanceId; resolved.model = modelSlug(selected.model);
+            resolved.effort = reasoningEffort({ effort: selected.effort });
           }
           return resolved;
         }
@@ -1821,27 +3462,47 @@ function install(page = window, desktop) {
     }
     return composerSelection(route, composerState(storage), detail, thread);
   }
+  const localEnvironment = () => document.documentElement.dataset.irisrailHostEnv || desktop?.status().environmentId || sameOrigin.localEnvironment();
   function current() {
     const route = composerRoute(page.location.href);
     if (!route?.draftId) return route;
-    const environmentId = selection(route)?.environmentId ?? desktop?.status().environmentId;
+    const environmentId = selection(route)?.environmentId ?? localEnvironment();
     return environmentId ? { environmentId, threadId: null, draftId: route.draftId } : null;
   }
   const dispatch = actionClient(connection);
-  const rail = createRail(document, {
-    storage, store, update: render,
-    jump: key => navigateThread(key, page).catch(error => notify(error.message))
+  const notifications = notificationTracker(value => {
+    try { deliverNotification(page, value, () => notify("T3 未能打开提醒中的会话")); }
+    catch { notify("系统通知暂时无法投递"); }
   });
+  function enableNotifications() {
+    requestNotificationPermission(page, permission => {
+      if (disposed || !flags.notify) return;
+      if (permission === "denied") notify("系统通知权限已关闭，可在系统或浏览器设置中开启");
+      if (permission === "unavailable") notify("此窗口暂时无法发送系统通知");
+    }, subscriptions.signal);
+  }
   const refreshing = new Set();
   const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  function quotaState(id, selected = selectedModel(current())) {
+    if (!desktop) return;
+    const status = desktop.status(), frame = frames.get(id), generation = connectionGeneration(id);
+    const provider = frame?.config?.providers?.find(item => item.instanceId === selected?.instanceId);
+    if (provider?.proxy || provider?.driver === "magpie" || frame?.quotas?.[selected?.instanceId]?.status === "proxy") return "proxy";
+    if (status.connection === "reconnect") return "reconnect";
+    if (status.daemon === "waiting" || (status.connection === "connecting" && status.environmentId === id)) return "loading";
+    if (generation) {
+      if (frame?.connectionGeneration !== generation) return "loading";
+      if (!Object.hasOwn(frame, "quotas")) return frame.viewStatus === "failed" ? "failed" : "loading";
+    } else if (status.daemon === "offline" && status.environmentId === id && id) return "failed";
+    return "noSource";
+  }
   async function refreshQuota(instanceId) {
     const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
     if (!instanceId || !connection(environmentId) || refreshing.has(key)) return;
     refreshing.add(key); render();
     try {
-      const account = await desktop.request("refresh-quota", { environmentId, instanceId });
-      const frame = frames.get(environmentId);
-      if (frame && account.instanceId === instanceId) frame.quotas = { ...frame.quotas, [instanceId]: account };
+      await desktop.request("refresh-quota", { environmentId, instanceId });
+      refresh(true);
     } catch (error) { notify(error.message); }
     finally { refreshing.delete(key); render(); }
   }
@@ -1849,52 +3510,100 @@ function install(page = window, desktop) {
     status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
     accounts: () => {
       const id = accountEnvironment();
-      return connection(id) ? Object.values(frames.get(id)?.quotas ?? {}).map(account =>
-        ({ ...account, refreshing: refreshing.has(JSON.stringify([id, account.instanceId])) })) : [];
+      const frame = frames.get(id);
+      if (desktop) return { state: quotaState(id), list: Object.values(connection(id) && frame?.connectionGeneration === connectionGeneration(id) ?
+        frame.quotas ?? {} : {}).map(account => ({ ...account, refreshing: refreshing.has(JSON.stringify([id, account.instanceId])) })) };
+      return { state: "noSource", list: (frame?.config?.providers ?? []).map(provider => ({ instanceId: provider.instanceId,
+        label: provider.displayName ?? provider.instanceId, refreshable: false,
+        status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
     },
-    refreshQuota, pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
+    refreshQuota, enableNotifications, pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
-  const hud = createComposer(document, { refresh: () => refresh(true), refreshQuota, notify, settings: button => center.open(button) });
-  const tools = rowTools(document, act);
+  const hud = createComposer(document, { refreshQuota, notify, onOpen: () => render(), settings: button => center.open(button) });
+  const ordering = sidebarOrdering(), optimistic = new Map();
+  let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
+  const drag = rowDrag(page, sidebar, sortableGroup, reorder);
+  const right = subagentNavigation(page, notify);
+  const drawers = subagentDrawers(document, right.open, render);
+  const tools = rowTools(document, act, drag.start, drawers.toggle);
 
   function layout() {
     const prefs = preferences(), side = sidebar();
     return { boring: prefs.boring || !!side?.querySelector(slots.folder), working: prefs.working || !!side?.querySelector(slots.working) };
   }
-  function section(row, layout) {
-    const link = row.querySelector(slots.button);
-    const parent = link?.dataset.sidebarParent ?? "";
-    if (!link || parent.startsWith("folder:") || link.matches('[data-testid="sidebar-row-folder"]')) return null;
-    return manualSection(threads.get(row.dataset.threadItem), { ...layout, shelf: parent.replace(/^shelf:/, "") });
+  function sortableGroup(row) {
+    const group = groups.get(row);
+    if (!row.isConnected || !group || group.rows.length < 2) return null;
+    if (group.name.startsWith("folder:")) return group;
+    return !optimistic.has(group.name) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
   }
-  function movePlan(row, direction) {
-    const prefs = layout(), group = section(row, prefs);
-    if (!group || !flags.order) return [];
-    const ids = realRows(sidebar()).filter(item => section(item, prefs) === group).map(item => item.dataset.threadItem);
-    const keys = new Map([...threads].filter(([, thread]) => group === "pinned" ? thread.pinnedAt : !thread.pinnedAt)
-      .map(([key, thread]) => [key, group === "pinned" ? thread.pinOrderKey : activeOrderKey(thread)]));
-    const changes = planMove(ids, row.dataset.threadItem, direction, keys);
-    return changes.map(change => ({ ...change, type: group === "pinned" ? "thread.pin.reorder" : "thread.active.reorder" }));
+  async function reorder(row, to) {
+    const group = sortableGroup(row);
+    if (!group) return;
+    const ids = group.rows.map(item => item.dataset.threadItem), from = group.rows.indexOf(row);
+    const ordered = reorderItems(ids, from, to);
+    if (ordered === ids) return;
+    const name = group.name;
+    if (name.startsWith("folder:")) {
+      try {
+        const saved = loadValue(storage, folderOrderKey, {});
+        const next = { ...saved, [name]: saveFolderOrder(ids, saved[name] ?? [], ordered) };
+        storage.setItem(folderOrderKey, JSON.stringify(next));
+        folderOrders = next;
+        clearNotice();
+        render();
+      } catch (error) { notify(error.message); }
+      return;
+    }
+    const pinned = name === "pinned";
+    const keys = new Map([...threads].filter(([, thread]) => pinned ? thread.pinnedAt : !thread.pinnedAt)
+      .map(([key, thread]) => [key, pinned ? thread.pinOrderKey : activeOrderKey(thread)]));
+    const changes = planReorder(ids, from, to, keys);
+    if (!changes.length) return;
+    const environments = new Set(changes.map(change => splitKey(change.id).environmentId));
+    const job = { ids: ordered, list: group.list, changes, environments, running: true };
+    optimistic.set(name, job);
+    render();
+    try {
+      const type = pinned ? "thread.pin.reorder" : "thread.active.reorder";
+      for (const change of changes) await dispatchReliable(splitKey(change.id), type, change.orderKey);
+      clearNotice();
+    } catch (error) {
+      job.failed = true;
+      notify(error.message);
+    } finally {
+      job.running = false;
+      refresh(true);
+      render();
+    }
   }
-  function nativeArchive(row) {
-    if (desktopWindow) { notify("请先在 IrisRail 设置中连接本机 T3"); return; }
-    const button = row.querySelector(slots.button);
-    if (!button) return;
-    const rect = button.getBoundingClientRect();
-    const menuSelector = '[data-context-menu="true"][role="menu"]';
-    const old = new Set(document.querySelectorAll(menuSelector));
-    button.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: rect.left + 10, clientY: rect.top + 8 }));
-    page.requestAnimationFrame(() => {
-      for (const menu of document.querySelectorAll(menuSelector)) {
-        if (old.has(menu)) continue;
-        const entry = [...menu.querySelectorAll('[role="menuitem"]:not([aria-disabled="true"])')]
-          .find(item => archiveLabel(item.textContent));
-        if (entry) { entry.click(); break; }
+  function reconcileOrder(frame) {
+    if (frame.shellSource !== "live") return;
+    for (const [name, job] of optimistic) {
+      if (job.running || !job.environments.has(frame.ref.environmentId)) continue;
+      if (job.failed) {
+        job.environments.delete(frame.ref.environmentId);
+        if (!job.environments.size) optimistic.delete(name);
+      } else if (job.changes.some(({ id }) => splitKey(id).environmentId === frame.ref.environmentId &&
+        (!threads.has(id) || !!threads.get(id).pinnedAt !== (name === "pinned")))) {
+        optimistic.delete(name);
+      } else if (job.changes.every(({ id, orderKey }) =>
+        threads.get(id)?.[name === "pinned" ? "pinOrderKey" : "activeOrderKey"] === orderKey)) {
+        optimistic.delete(name);
       }
-    });
+    }
   }
-  function depart(ref, projectId, frame) {
+  async function nativeAction(row, match, label) {
+    const revision = routeRevision, key = row.dataset.threadItem;
+    const stillCurrent = () => !disposed && revision === routeRevision && row.isConnected &&
+      row.dataset.threadItem === key && !row.closest("[inert]");
+    if (await nativeRowAction(page, row.querySelector(slots.button), match, stillCurrent)) clearNotice();
+    else if (stillCurrent()) {
+      notify(`T3 会话菜单中暂时没有「${label}」`);
+    }
+  }
+  function depart(ref, projectId, frame, allowNeighbor = true) {
     const start = page.location.href, revision = routeRevision, listeners = new AbortController();
     return new Promise(resolve => {
       const finish = value => { listeners.abort(); clearTimeout(timer); resolve(value); };
@@ -1909,7 +3618,8 @@ function install(page = window, desktop) {
       page.navigation?.addEventListener("currententrychange", arrived, { signal: listeners.signal });
       const project = frame?.shell?.projects.find(item => item.id === projectId);
       const fallback = () => {
-        if (page.location.href === start && routeRevision === revision && openProjectDraft(ref, projectId, page, project, frame?.shell?.threads)) arrived();
+        if (page.location.href === start && routeRevision === revision &&
+            openProjectDraft(ref, projectId, page, project, allowNeighbor ? frame?.shell?.threads : [])) arrived();
         else finish(null);
       };
       const detail = JSON.stringify({ ...ref, projectId });
@@ -1918,112 +3628,407 @@ function install(page = window, desktop) {
       else arrived();
     });
   }
+  function waitConnection(environmentId, timeoutMs = 2000) {
+    const ready = connection(environmentId);
+    if (ready || !desktop) return Promise.resolve(ready ?? null);
+    return new Promise(resolve => {
+      const listeners = new AbortController(), { signal } = listeners;
+      const done = value => { listeners.abort(); page.clearTimeout(timer); resolve(value ?? null); };
+      const check = () => {
+        const link = connection(environmentId);
+        if (link) done(link);
+      };
+      const timer = page.setTimeout(() => done(connection(environmentId)), timeoutMs);
+      root.addEventListener("irisrail:state", check, { signal });
+      subscriptions.signal.addEventListener("abort", () => done(null), { once: true, signal });
+      Promise.resolve(desktop.wake?.()).then(status => {
+        if (signal.aborted) return;
+        if (status?.connection === "disconnected" && status.daemon === "ready" && status.environmentId !== environmentId) done(null);
+        else check();
+      });
+    });
+  }
+  async function dispatchReliable(ref, type, options) {
+    const commandId = page.crypto.randomUUID();
+    try { return await dispatch(ref, type, options, commandId); }
+    catch (error) {
+      if (!desktop || (error?.status !== 401 && connection(ref.environmentId))) throw error;
+      if (error?.status === 401 && connection(ref.environmentId)) {
+        // Give a rotated credential time to arrive while probing the daemon.
+        void desktop.wake?.();
+        await new Promise(resolve => {
+          const listeners = new AbortController(), { signal } = listeners;
+          const done = () => { listeners.abort(); page.clearTimeout(timer); resolve(); };
+          const timer = page.setTimeout(done, 600);
+          root.addEventListener("irisrail:state", done, { once: true, signal });
+          subscriptions.signal.addEventListener("abort", done, { once: true, signal });
+        });
+      }
+      if (!await waitConnection(ref.environmentId)) throw error;
+      return dispatch(ref, type, options, commandId);
+    }
+  }
+  function notifyDesktopUnavailable() {
+    const status = desktop?.status();
+    notify(status?.daemon === "waiting" || status?.connection === "connecting" ?
+      "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
+  }
   async function act(action, row) {
     if (!row?.isConnected || row.closest("[inert]")) return;
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
-    if (action === "star") {
-      store.toggle(key, thread?.title ?? row.querySelector(slots.button)?.getAttribute("aria-label") ?? ref.threadId);
-      render();
+    if (action === "up" || action === "down") {
+      const index = groups.get(row)?.rows.indexOf(row);
+      if (index !== undefined) await reorder(row, index + (action === "up" ? -1 : 1));
       return;
     }
     busy.add(key);
     render();
     try {
+      if (action === "unread") {
+        if (await waitConnection(ref.environmentId)) {
+          const latest = threads.get(key) ?? thread;
+          if (!canMarkUnread(latest, row.dataset.irisrailState)) return;
+          if (sameRef(ref, current())) await depart(ref, latest?.projectId, frames.get(ref.environmentId), false);
+          await dispatchReliable(ref, "thread.mark-unread");
+          clearNotice();
+          const completed = Date.parse(latest?.latestRunCompletedAt ?? "");
+          const unreadAt = Number.isFinite(completed) ? new Date(completed - 1).toISOString() :
+            typeof latest?.latestRunCompletedAt === "number" ? latest.latestRunCompletedAt - 1 : null;
+          rowFeedback.delete(key);
+          watches.get(ref.environmentId)?.tracker.patchThread?.(ref.threadId, { lastVisitedAt: unreadAt });
+          if (latest?.latestRunCompletedAt != null && document.documentElement) {
+            document.documentElement.dataset.irisrailMarkUnread = JSON.stringify({ key, completedAt: latest.latestRunCompletedAt });
+            document.dispatchEvent(new page.Event("irisrail:mark-unread:v1"));
+          }
+        } else if (desktopWindow) notifyDesktopUnavailable();
+        else await nativeAction(row, unreadLabel, "标为未读");
+      }
       if (action === "archive") {
-        if (desktopWindow && !connection(ref.environmentId)) { notify("请先在 IrisRail 设置中连接本机 T3"); return; }
-        if (!thread || isRunning(thread)) return;
+        if (desktopWindow && !(await waitConnection(ref.environmentId))) { notifyDesktopUnavailable(); return; }
+        const latest = threads.get(key) ?? thread;
+        if (!latest || isRunning(latest)) return;
         const frame = frames.get(ref.environmentId);
         if (!connection(ref.environmentId)) {
-          if (!sameRef(ref, current())) { nativeArchive(row); return; }
+          if (!sameRef(ref, current())) { await nativeAction(row, archiveLabel, "归档会话"); return; }
           const revision = routeRevision, outcome = await archiveInPalette(page, frame?.config?.paletteBinding, () =>
             revision === routeRevision && sameRef(ref, current()) && !isRunning(threads.get(key)));
-          if (outcome === "unavailable" && row.isConnected) nativeArchive(row);
+          if (outcome === "unavailable" && row.isConnected) await nativeAction(row, archiveLabel, "归档会话");
           else if (outcome === "menu") notify("请在 T3 命令面板中选择归档会话");
+          else if (outcome === "chosen") clearNotice();
           return;
         }
         await archiveThread(ref, {
           thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
           confirm: title => page.confirm(`归档「${title}」？`), href: () => page.location.href, current,
-          dispatch, undo: undo => notify("已归档会话", undo),
+          dispatch: dispatchReliable, undo: undo => { clearNotice(); notify("已归档会话", undo); },
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
-      } else {
-        const changes = movePlan(row, action === "up" ? -1 : 1);
-        if (changes.some(change => !connection(splitKey(change.id).environmentId))) throw new Error("请先配对本次排序涉及的环境");
-        for (const change of changes) await dispatch(splitKey(change.id), change.type, change.orderKey);
       }
     } catch (error) { notify(error.message); }
     finally { busy.delete(key); refresh(true); render(); }
   }
 
-  function mount() { rail.mount(sidebar()); hud.mount(); center.mount(page); }
+  function mount() { hud.mount(); center.mount(page); }
+  function visibleFrame(ref) {
+    const frame = ref && frames.get(ref.environmentId);
+    return frame?.ref.threadId === ref?.threadId ? frame : frame && { ...frame, detail: null };
+  }
+  function selectedModel(ref, frame = visibleFrame(ref)) {
+    return selection(composerRoute(page.location.href), frame?.detail, ref && threads.get(`${ref.environmentId}:${ref.threadId}`));
+  }
+  function refreshSelection() {
+    const ref = current(), selected = selectedModel(ref), id = selected?.instanceId;
+    if (!ref || disposed) return;
+    const watch = watches.get(ref.environmentId);
+    if (!watch) { refresh(true); return; }
+    if (!id) return;
+    if (watch.threadId === ref.threadId && watch.instanceId === id && watch.model === selected.model) return;
+    const account = visibleFrame(ref)?.quotas?.[id];
+    if (watch.pending || !account || ["idle", "unavailable", "unauthenticated", "interactionRequired"].includes(account.status) || account.stale) refresh(true);
+  }
+  const followup = shadowHost(document, "followup");
+  const followupButton = control(document, "💬 侧栏追问", "侧栏追问", openFollowup);
+  followupButton.classList.add("ir-followup");
+  followup.host.hidden = true;
+  followup.shadow.append(followupButton); root.append(followup.host);
+  let quote;
+  function mainTimelines() {
+    return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
+  }
+  function hideFollowup() { quote = null; followup.host.hidden = true; }
+  function quoteAllowed(ref) {
+    const key = ref?.threadId && ref.environmentId + ":" + ref.threadId, thread = threads.get(key);
+    return flags.subagents && thread && !childKeys.has(key) &&
+      !["subagent", "side_chat", "workflow_step"].includes(thread.relationshipToParent) && !!connection(ref.environmentId);
+  }
+  function updateFollowup() {
+    const ref = current(), selected = page.getSelection();
+    if (document.hidden || !quoteAllowed(ref) || !selected?.rangeCount || selected.isCollapsed) { hideFollowup(); return; }
+    const range = selected.getRangeAt(0);
+    const nodeOf = node => node.nodeType === 1 ? node : node.parentElement;
+    const start = nodeOf(range.startContainer), end = nodeOf(range.endContainer);
+    const timeline = start?.closest(timelineSelector), thread = threads.get(ref.environmentId + ":" + ref.threadId);
+    const hasConversation = thread.latestRunId || thread.latestRunStartedAt || thread.latestUserAuthoredMessageAt ||
+      timeline?.querySelector("[data-message-id]");
+    if (!hasConversation || !timeline || !timeline.contains(end) || start.closest(excludedChat) || end?.closest(excludedChat) ||
+        [...timeline.querySelectorAll(excludedChat)].some(node => range.intersectsNode(node)) || !boxOf(timeline)) { hideFollowup(); return; }
+    const text = selected.toString().trim(), length = [...text].length;
+    if (length < 2 || length > 1600) { hideFollowup(); return; }
+    const box = range.getBoundingClientRect();
+    if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
+    quote = { text, ref };
+    followup.host.hidden = false;
+    const { offsetHeight: height, offsetWidth: width } = followupButton;
+    followupButton.style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (box.left + box.right - width) / 2)) + "px";
+    followupButton.style.top = (box.top >= height + 12 ? box.top - height - 6 : Math.min(page.innerHeight - height - 6, box.bottom + 6)) + "px";
+  }
+  async function fillFollowup(ref, target, text) {
+    const deadline = Date.now() + 2500, expected = ref.environmentId + ":" + target;
+    while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
+      const active = right.active(ref);
+      const pane = [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
+        !node.closest("[inert]") && boxOf(node) && (active === expected || node.dataset.sideChatPane === target));
+      const input = [...(pane?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
+        boxOf(node) && !node.closest("[inert]") && !node.disabled && !node.readOnly);
+      if (input) {
+        const textarea = input.tagName === "TEXTAREA";
+        if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
+            input.querySelector('[contenteditable="false"],img')) return;
+        input.focus();
+        const content = text.split(/\r?\n/).map(line => "> " + line).join("\n") + "\n\n";
+        if (textarea) {
+          Object.getOwnPropertyDescriptor(page.HTMLTextAreaElement.prototype, "value").set.call(input, content);
+          input.setSelectionRange(content.length, content.length);
+          input.dispatchEvent(new page.InputEvent("input", { bubbles: true, inputType: "insertText", data: content }));
+        } else {
+          page.getSelection().selectAllChildren(input);
+          page.getSelection().collapseToEnd();
+          if (!document.execCommand("insertText", false, content)) notify("无法将引用填入侧栏输入框");
+        }
+        return;
+      }
+      await new Promise(resolve => page.setTimeout(resolve, 50));
+    }
+  }
+  async function openFollowup() {
+    if (!quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
+    const { ref, text } = quote;
+    hideFollowup();
+    page.getSelection().removeAllRanges();
+    const target = page.crypto.randomUUID();
+    try {
+      await dispatchReliable(ref, "thread.fork", { sideChat: true, targetThreadId: target,
+        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") });
+      clearNotice(); refresh(true);
+      if (sameRef(ref, current()) && flags.subagents) {
+        right.open(ref.environmentId, ref.threadId, target, false);
+        await fillFollowup(ref, target, text);
+      }
+    } catch (error) { notify(error.message); }
+  }
+  followupButton.addEventListener("pointerdown", event => event.preventDefault());
+
+  function syncChildDetails(ref) {
+    const key = ref?.threadId && ref.environmentId + ":" + ref.threadId;
+    if (!key || !hud.isOpen()) return null;
+    const children = executionChildren.get(key)?.slice(0, 20);
+    if (!children?.length) return null;
+    const generation = connectionGeneration(ref.environmentId), now = Date.now();
+    let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false;
+    for (const { key: childKey, thread } of children) {
+      const signature = JSON.stringify([generation, thread.id, thread.latestRunCompletedAt, thread.updatedAt]);
+      let entry = childDetails.get(childKey);
+      if (entry?.signature !== signature || entry.retryAt <= now) {
+        entry = { signature };
+        childDetails.set(childKey, entry);
+        const childRef = { environmentId: ref.environmentId, threadId: thread.id }, { signal } = subscriptions;
+        const target = entry;
+        Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
+          if (link?.environmentId === ref.environmentId) return readLiveDetail(link, childRef, signal);
+        }).then(detail => {
+          if (!detail) { target.retryAt = Date.now() + 1500; return; }
+          target.breakdown = detail.breakdown;
+          if (!disposed && childDetails.get(childKey) === target && hud.isOpen() && sameRef(current(), ref)) render();
+        }, () => { target.retryAt = Date.now() + 1500; });
+      }
+      const usage = entry.breakdown;
+      if (!usage) continue;
+      reported++; input += usage.input; cached += usage.cached;
+      if (usage.total != null) { total += usage.total; knownTotal = true; }
+    }
+    return { count: children.length, reported, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
+  }
+  function isCurrentTurn(thread) {
+    if (!officialTurn || !thread || !isRunning(thread)) return true;
+    const runId = thread.activeRunId ?? thread.latestRunId;
+    if (runId && officialTurn.runId) return runId === officialTurn.runId;
+    const newer = timeMs(thread.activityRunStartedAt ?? thread.latestRunStartedAt) > timeMs(officialTurn.completedAt);
+    return !newer;
+  }
+  function measureText(ref, key, thread, now) {
+    const liveTurn = isCurrentTurn(thread);
+    if (!flags.hud || !flags.tps || flags.powerSave || document.hidden || !ref?.threadId || childKeys.has(key) ||
+        !isRunning(thread) || (liveTurn && officialTurn?.status && officialTurn.status !== "running")) {
+      textMeter.reset(); textTps = null; sampledAt = -Infinity;
+      return;
+    }
+    if (now - sampledAt < 300) return;
+    sampledAt = now;
+    const timeline = mainTimelines()[0];
+    if (!timeline) { textMeter.reset(); textTps = null; return; }
+    const walker = document.createTreeWalker(timeline, page.NodeFilter.SHOW_ELEMENT | page.NodeFilter.SHOW_TEXT, node => {
+      if (node.nodeType === 3) return page.NodeFilter.FILTER_ACCEPT;
+      return node.matches(excludedChat + ", [hidden], [aria-hidden=true], style, script") ?
+        page.NodeFilter.FILTER_REJECT : page.NodeFilter.FILTER_SKIP;
+    });
+    let tokens = 0, node;
+    while ((node = walker.nextNode())) tokens += textTokenEstimate(node.data);
+    textTps = textMeter.sample(tokens, now, (liveTurn && now - officialAt < 2000) || now - wheelAt < 400);
+  }
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
-    if (key !== previousKey) { previousKey = key; meter.reset(); tps = null; }
-    const frame = ref && frames.get(ref.environmentId);
-    const visible = frame?.ref.threadId === ref?.threadId ? frame : frame && { ...frame, detail: null };
-    const selected = selection(composerRoute(page.location.href), visible?.detail, threads.get(key));
+    const thread = threads.get(key);
+    if (key !== previousKey) {
+      hideFollowup();
+      previousKey = key; meter.reset(); textMeter.reset();
+      tps = textTps = officialTurn = null;
+      sampledAt = detailRefreshAt = officialAt = -Infinity;
+    }
+    if (quote && (!sameRef(quote.ref, ref) || !quoteAllowed(ref))) hideFollowup();
+    const visible = visibleFrame(ref), selected = selectedModel(ref, visible);
     const now = Date.now(), side = sidebar();
-    const localId = desktop?.status().connection === "connected" ? desktop.status().environmentId : sameOrigin.localEnvironment();
-    decorateRows(side, threads, flags, now, localId);
-    rail.render(threads, flags, now);
-    hud.render(desktop && !connection(ref?.environmentId) && visible ? { ...visible, quotas: {} } : visible,
-      selected, tps, flags, !!desktop, refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])));
+    measureText(ref, key, thread, now);
+    const local = localEnvironment(), waiting = attentionRows(threads, now);
+    decorateRows(side, threads, flags, promptDurations, local, !!connection(local), rowFeedback, (key, thread, entry) => {
+      const frame = frames.get(splitKey(key)?.environmentId);
+      return frame?.shellSource === "live" ? JSON.stringify([frame.connectionGeneration, rowStatus(thread), thread?.status,
+        thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
+        entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
+    }, new Map(waiting.map(entry => [entry.key, entry])));
+    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
+      (list, name) => optimistic.get(name)?.list === list ? optimistic.get(name) : null);
+    drag.validate();
+    const sameConnection = visible?.connectionGeneration === connectionGeneration(ref?.environmentId);
+    const hudFrame = desktop ? { ...visible, quotas: sameConnection ? visible?.quotas : {}, quotaState: quotaState(ref?.environmentId ?? accountEnvironment(), selected) } : visible;
+    hud.render(hudFrame,
+      selected, isCurrentTurn(thread) && tps && (!tps.estimated || now - officialAt < 2000) ? tps : textTps, flags, !!desktop,
+      refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
     center.sync();
-    const starred = new Set(store.read().map(item => item.key)), prefs = layout();
-    tools.render(side, threads, flags, row => {
+    const rows = realRows(side), activeChild = childKeys.has(key) ? key : right.active(ref);
+    const childRunning = drawers.render(rows, flags.subagents ? subagents : new Map(), activeChild,
+      id => frames.get(id)?.config?.providers, now);
+    tools.render(rows, threads, flags, row => {
       const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
-      return { starred: starred.has(id), busy: busy.has(id), connectFirst: desktopWindow && !paired, order: flags.order && section(row, prefs),
-        canMove: direction => row === hovered && paired && !busy.has(id) && movePlan(row, direction === "up" ? -1 : 1).length > 0 };
-    }, now);
-    clock(!flags.powerSave && !document.hidden && [...threads.values()].some(isRunning) && (flags.duration || flags.hud));
+      const group = groups.get(row), sortable = sortableGroup(row), index = group?.rows.indexOf(row);
+      return { busy: busy.has(id), paired: !!paired, connectFirst: desktopWindow && !paired,
+        order: group?.rows.length > 1 && (group.name.startsWith("folder:") ||
+          group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId))),
+        canMove: direction => !!sortable && !busy.has(id) && (direction === "up" ? index > 0 : index < group.rows.length - 1) };
+    }, drawers.pill);
+    clock(!flags.powerSave && !document.hidden && (childRunning ||
+      (flags.hud && [...threads.values()].some(isRunning))));
+  }
+  function collectThreads() {
+    const complete = new Map();
+    threads = new Map();
+    for (const item of frames.values()) {
+      for (const thread of item.shell?.threads ?? []) {
+        const key = `${item.ref.environmentId}:${thread.id}`;
+        threads.set(key, thread);
+        if (!item.shellOmitsIdleSubagents) complete.set(key, thread);
+      }
+    }
+    subagents = groupSubagents(complete);
+    childKeys = new Set([...subagents.values()].flatMap(children => children.map(child => child.key)));
+    executionChildren = groupExecutionChildren(complete);
+    for (const child of childDetails.keys()) if (!threads.has(child)) childDetails.delete(child);
+    promptDurations = new Map();
+    for (const [key, thread] of complete) {
+      const span = promptDuration(thread, executionChildren.get(key));
+      if (span) promptDurations.set(key, span);
+    }
   }
   function accept(frame) {
-    if (disposed) return;
-    frames.set(frame.ref.environmentId, frame);
-    threads = new Map([...frames.values()].flatMap(item => (item.shell?.threads ?? []).map(thread => [`${item.ref.environmentId}:${thread.id}`, thread])));
+    const environmentId = frame.ref.environmentId;
+    if (disposed || frame.connectionGeneration !== connectionGeneration(environmentId)) return;
+    const previous = frames.get(environmentId);
+    if (frame.connectionGeneration === previous?.connectionGeneration && !Object.hasOwn(frame, "quotas") &&
+        Object.hasOwn(previous, "quotas")) frame = { ...frame, quotas: previous.quotas };
+    frames.set(environmentId, frame);
+    collectThreads();
+    notifications.accept(frame, { enabled: flags.notify, background: document.hidden || !document.hasFocus(), nativeMode: preferences().notificationMode });
+    reconcileOrder(frame);
     const ref = current();
     if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
       const key = `${ref.environmentId}:${ref.threadId}`;
-      if (key !== previousKey) { previousKey = key; meter.reset(); }
-      tps = meter.sample(key, frame.detail?.turn);
+      const turn = frame.detail?.turn;
+      if (turn?.id !== officialTurn?.id || key !== previousKey) {
+        textMeter.reset(); textTps = null; sampledAt = officialAt = -Infinity;
+      }
+      if (turn?.streamTokens > (officialTurn?.streamTokens ?? 0) && turn.id === officialTurn?.id) officialAt = Date.now();
+      officialTurn = turn;
+      tps = meter.sample(key, turn);
+      if (key !== previousKey) { previousKey = key; detailRefreshAt = -Infinity; }
     }
     render();
+    refreshSelection();
   }
   function refresh(force = false) {
-    if (disposed || (!force && document.hidden)) return;
+    if (disposed || (!force && document.hidden && (!flags.notify || desktop))) return;
     const changed = page.location.href !== lastHref;
     if (changed) {
-      routeRevision++; lastHref = page.location.href; hovered = null;
+      routeRevision++; lastHref = page.location.href; drag.cancel();
       document.dispatchEvent(new page.Event("irisrail:read-selection:v1")); render();
     }
     if (!changed && !force && Date.now() - lastRefresh < 5000) return;
     lastRefresh = Date.now();
-    const ref = current(), environments = new Set();
+    const ref = current(), selected = selectedModel(ref), environments = new Set();
     if (ref) environments.add(ref.environmentId);
     if (desktop?.status().environmentId) environments.add(desktop.status().environmentId);
     for (const row of realRows(sidebar())) {
       const id = splitKey(row.dataset.threadItem)?.environmentId;
       if (id) environments.add(id);
     }
-    for (const star of store.read()) environments.add(splitKey(star.key).environmentId);
+    let removed = false;
     for (const [id, watch] of watches) {
-      if (!environments.has(id)) { watch.tracker.stop(); watches.delete(id); frames.delete(id); }
+      if (!environments.has(id)) {
+        watch.tracker.stop(); watches.delete(id); notifications.forget(id);
+        removed = frames.delete(id) || removed;
+      }
     }
+    if (removed) { collectThreads(); render(); }
     for (const id of environments) {
       if (!watches.has(id)) watches.set(id, {
         tracker: createSnapshotTracker({ connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
       });
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
-      if (!force && watch.pending && threadId === watch.threadId) continue;
-      watch.threadId = threadId;
-      const pending = watch.tracker.select({ environmentId: id, threadId });
-      watch.pending = pending;
-      pending.finally(() => { if (watch.pending === pending) watch.pending = null; });
+      const active = ref?.environmentId === id ? selected : null;
+      const instanceId = active?.instanceId, model = active?.model, generation = connectionGeneration(id);
+      const same = threadId === watch.threadId && instanceId === watch.instanceId && model === watch.model && generation === watch.generation;
+      const shellRevision = desktop?.status().environmentId === id ? desktop.status().shellRevision : null;
+      const readShell = generation && shellRevision && (generation !== watch.generation || shellRevision !== watch.shellRevision);
+      watch.shellRevision = shellRevision;
+      if (watch.pending && same) {
+        watch.dirty ||= force;
+        if (generation && (force || readShell)) void watch.tracker.refreshShell(id, generation);
+      } else {
+        Object.assign(watch, { threadId, instanceId, model, generation });
+        readWatch(watch, { environmentId: id, threadId, instanceId, model }, generation);
+      }
     }
+  }
+  function readWatch(watch, ref, generation) {
+    watch.dirty = false;
+    const pending = watch.tracker.select(ref, generation);
+    watch.pending = pending;
+    pending.finally(() => {
+      if (disposed || watches.get(ref.environmentId) !== watch || watch.pending !== pending) return;
+      watch.pending = null;
+      if (watch.dirty) readWatch(watch, ref, generation);
+    });
   }
   function hostChanged(mutations) {
     if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host]") || (record.type === "childList" &&
@@ -2038,46 +4043,53 @@ function install(page = window, desktop) {
   const observer = new page.MutationObserver(hostChanged);
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["class", "inert", "data-thread-item", "data-sidebar-row", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
-  function target(event) {
-    const row = realRow(event.target);
-    const next = row && sidebar()?.contains(row) ? row : null;
-    if (hovered !== next) { hovered = next; render(); }
-  }
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
-  on(document, "pointerover", target);
-  on(document, "focusin", target);
-  on(document, "pointerout", event => { if (!event.relatedTarget) { hovered = null; render(); } });
   on(document, "scroll", hud.layout, true);
-  on(page, "resize", () => { mount(); hud.layout(); });
-  settings.listen(next => { flags = next; center.sync(); render(); if (!flags.powerSave) refresh(false); });
+  on(document, "wheel", () => { wheelAt = Date.now(); }, true);
+  on(document, "selectionchange", updateFollowup);
+  on(document, "scroll", () => { if (quote) updateFollowup(); }, true);
+  on(page, "resize", () => { if (quote) updateFollowup(); });
+  on(page, "resize", () => { mount(); render(); });
+  settings.listen(next => {
+    flags = next;
+    right.enable(flags.subagents, render);
+    center.sync();
+    render();
+    if (!flags.powerSave) refresh(false);
+  });
   on(page, "storage", event => {
     if (event.key === "t3code:client-settings:v1" || event.key === null) {
       for (const field of Object.keys(observedPreferences)) delete observedPreferences[field];
       visibleSettings(document, observedPreferences);
     }
-    settings.reload(); if (event.key === composerKey) { render(); refresh(false); }
+    if (event.key === folderOrderKey || event.key === null) folderOrders = loadValue(storage, folderOrderKey, {});
+    settings.reload(); if (event.key === composerKey) { render(); refreshSelection(); }
   });
-  on(document, "irisrail:selection:v1", () => { render(); if (current()?.environmentId && !watches.has(current().environmentId)) refresh(true); });
+  on(document, "irisrail:selection:v1", () => { render(); page.queueMicrotask(refreshSelection); });
+  on(document, "irisrail:host-environment:v1", () => { render(); refreshSelection(); });
+  on(document, "irisrail:notification-error:v1", () => notify("系统提醒暂时无法投递或打开会话"));
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
-  const poll = page.setInterval(() => { if (!flags.powerSave) refresh(false); }, 15000);
+  const poll = page.setInterval(() => { if (!flags.powerSave || flags.notify) refresh(false); }, 15000);
   function dispose() {
     if (activeRoot === root) activeRoot = null;
-    disposed = true; clock(false); observer.disconnect(); subscriptions.abort();
+    disposed = true; clock(false); hideNotice(); observer.disconnect(); subscriptions.abort();
     page.cancelAnimationFrame(pendingFrame); page.clearInterval(poll);
     for (const watch of watches.values()) watch.tracker.stop();
     desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
-    tools.dispose(); rail.dispose(); hud.dispose(); center.dispose(); root.remove();
+    right.enable(false);
+    drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
-  on(root, "irisrail:state", () => { center.sync(); refresh(true); });
+  on(root, "irisrail:state", () => { render(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
+  right.enable(flags.subagents, render);
   mount(); render(); refresh(true);
   return true;
 }
