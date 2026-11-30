@@ -1,5 +1,6 @@
 import { composerKey, composerRoute, composerSelection, composerState } from "../../src/adapters/selection.mjs";
 import { bindNotifications } from "../../src/adapters/notifications.mjs";
+import { bindHostRowMenu, findHostAsset } from "../../src/adapters/host-menu.mjs";
 import { navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
 
@@ -9,6 +10,7 @@ export function startBridge() {
   globalThis[key]?.();
   const listeners = new AbortController(), { signal } = listeners;
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
+  bindHostRowMenu(self, signal);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
@@ -85,22 +87,8 @@ export function startBridge() {
     Storage.prototype[method] = observe;
     restore.push(() => { if (Storage.prototype[method] === observe) Storage.prototype[method] = original; });
   }
-  function findAsset(pattern) {
-    const candidates = [
-      ...performance.getEntriesByType("resource").map(entry => entry.name),
-      ...Array.from(document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
-    ];
-    for (const raw of candidates) {
-      if (!raw) continue;
-      try {
-        const url = new URL(raw, location.href);
-        if (url.protocol === location.protocol && url.host === location.host && pattern.test(url.pathname)) return url.href;
-      } catch {}
-    }
-    return null;
-  }
   async function observeStore() {
-    const asset = findAsset(/\/assets\/utils-[\w-]+\.js$/);
+    const asset = findHostAsset(self, /\/assets\/utils-[\w-]+\.js$/);
     if (!asset) return;
     try {
       const candidate = (await import(asset)).F;
@@ -140,7 +128,7 @@ export function startBridge() {
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
     if (!uiStore) {
-      const asset = findAsset(/\/assets\/uiStateStore-[\w-]+\.js$/);
+      const asset = findHostAsset(self, /\/assets\/uiStateStore-[\w-]+\.js$/);
       if (asset) try { uiStore = (await import(asset)).r; } catch {}
     }
     if (signal.aborted) return;

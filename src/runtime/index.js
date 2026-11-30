@@ -1,5 +1,5 @@
 import { slots, realRows, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
-import { sameRef, navigateThread, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
+import { sameRef, navigateChecked, navigateThread, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
 import { groupExecutionChildren, groupSubagents } from "../adapters/subagents.mjs";
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
@@ -7,6 +7,7 @@ import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, unreadLabel } from "../adapters/native-menu.mjs";
+import { bindHostRowMenu } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } from "../adapters/metrics.mjs";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } from "./rows.js";
@@ -61,6 +62,9 @@ export function install(page = window, desktop) {
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
   const subscriptions = new AbortController();
+  if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
+    bindHostRowMenu(page, subscriptions.signal);
+  }
   const clock = sharedClock(() => {
     render();
     const ref = current(), now = Date.now();
@@ -224,7 +228,8 @@ export function install(page = window, desktop) {
     const key = row.dataset.threadItem, thread = threads.get(key), ref = splitKey(key);
     const canUnread = flags.rowUnread && !isRunning(thread) &&
       (connection(ref?.environmentId) ? canMarkUnread(thread, row.dataset.irisrailState) : !desktopWindow);
-    return [...(canUnread ? [["unread", "标为未读"]] : []), ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
+    return [...(ref ? [["branch", "创建聊天分支"]] : []), ...(canUnread ? [["unread", "标为未读"]] : []),
+      ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
   }, act, value => t(document, value), subscriptions.signal);
 
   function layout() {
@@ -372,10 +377,18 @@ export function install(page = window, desktop) {
     notify(status?.daemon === "waiting" || status?.connection === "connecting" ?
       "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
   }
-  async function act(action, row) {
-    if (!flags.actions || !row?.isConnected || row.closest("[inert]") ||
+  async function forkChat(ref, options, stillWanted) {
+    const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, subscriptions.signal);
+    if (!stillWanted()) return false;
+    if (!link) throw new Error("请先连接此会话所在的 T3 环境");
+    if (link.dispatch) await dispatchReliable(ref, "thread.fork", options);
+    else await link.fork(buildCommand("thread.fork", ref.threadId, options));
+    return true;
+  }
+  async function act(action, row, key = row?.dataset.threadItem) {
+    if (!flags.actions || (action !== "branch" && (!row?.isConnected || row.closest("[inert]"))) ||
       (action === "archive" && !flags.rowArchive) || (action === "unread" && !flags.rowUnread)) return;
-    const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
+    const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
     if (action === "export") { await exportThread(ref); return; }
     if (action === "up" || action === "down") {
@@ -386,6 +399,17 @@ export function install(page = window, desktop) {
     busy.add(key);
     render();
     try {
+      if (action === "branch") {
+        const revision = routeRevision, target = page.crypto.randomUUID();
+        if (desktopWindow && !await waitConnection(ref.environmentId)) { notifyDesktopUnavailable(); return; }
+        if (!await forkChat(ref, { targetThreadId: target }, () => flags.actions && !disposed)) return;
+        clearNotice();
+        if (!disposed && revision === routeRevision) {
+          try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
+          catch { if (!disposed) notify("聊天分支已创建，可从侧栏打开"); }
+        }
+        return;
+      }
       if (action === "unread") {
         if (await waitConnection(ref.environmentId)) {
           const latest = threads.get(key) ?? thread;
@@ -426,7 +450,7 @@ export function install(page = window, desktop) {
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
       }
-    } catch (error) { notify(error.message); }
+    } catch (error) { notify(error.code === "fork_no_checkpoint" ? "此会话还没有可分支的检查点，请等一轮完成后再试" : error.message); }
     finally { busy.delete(key); refresh(true); render(); }
   }
 
@@ -455,7 +479,7 @@ export function install(page = window, desktop) {
   followupButton.classList.add("ir-followup");
   followup.host.hidden = true;
   followup.shadow.append(followupButton); root.append(followup.host);
-  let quote, quoteNative, followupBusy, requestedSide;
+  let quote, quoteNative, followupBusy, requestedSide, quoteFrame = 0, selectingPointer = false, selectingWithShift = false;
   const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
   const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
   function mainTimelines() {
@@ -482,7 +506,12 @@ export function install(page = window, desktop) {
     else notify(unavailable?.message ?? "无法读取此会话的消息");
   }
   function hideFollowup() {
-    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null; followup.host.hidden = true;
+    page.cancelAnimationFrame(quoteFrame); quoteFrame = 0;
+    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null;
+    if (!followup.host.hidden) {
+      followup.host.hidden = true;
+      followupButton.removeAttribute("style");
+    }
   }
   function positionQuote() {
     if (!quote) return;
@@ -495,9 +524,14 @@ export function install(page = window, desktop) {
       if (native) {
         quoteResize.observe(native);
         quoteMutation.observe(native, { attributes: true, attributeFilter: ["style"] });
-      }
+      } else followupButton.removeAttribute("style");
       quoteNative = native;
     }
+    if (!native && quote.waitForCite) {
+      if (!followup.host.hidden) followup.host.hidden = true;
+      return;
+    }
+    if (followup.host.hidden) followup.host.hidden = false;
     const style = followupButton.style;
     if (native) {
       const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
@@ -507,7 +541,6 @@ export function install(page = window, desktop) {
       style.left = Math.max(4, box.right + width + 8 <= page.innerWidth ? box.right + 4 : box.left - width - 4) + "px";
       style.top = box.top + "px";
     } else {
-      style.cssText = "";
       const { offsetHeight: height, offsetWidth: width } = followupButton;
       style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
       style.top = (rect.top >= height + 12 ? rect.top - height - 6 : Math.min(page.innerHeight - height - 6, rect.bottom + 6)) + "px";
@@ -533,9 +566,17 @@ export function install(page = window, desktop) {
     if (length < 2 || length > 1600) { hideFollowup(); return; }
     const box = range.getBoundingClientRect();
     if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
-    quote = { text, ref, range: range.cloneRange() };
-    followup.host.hidden = false;
+    const citeSource = start.closest("[data-assistant-citation-source]");
+    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end) };
     positionQuote();
+  }
+  function scheduleFollowup() {
+    if (selectingPointer || selectingWithShift || quoteFrame) return;
+    quoteFrame = page.requestAnimationFrame(() => { quoteFrame = 0; updateFollowup(); });
+  }
+  function cancelSelection() {
+    selectingPointer = selectingWithShift = false;
+    hideFollowup();
   }
   function sidePane(target) {
     return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
@@ -586,12 +627,7 @@ export function install(page = window, desktop) {
       const target = page.crypto.randomUUID();
       const options = { sideChat: true, targetThreadId: target,
         title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") };
-      if (connection(ref.environmentId)) await dispatchReliable(ref, "thread.fork", options);
-      else {
-        const link = await sameOrigin(ref.environmentId, subscriptions.signal);
-        if (!link || !sameRef(ref, current())) return;
-        await link.fork(buildCommand("thread.fork", ref.threadId, options));
-      }
+      if (!await forkChat(ref, options, () => !disposed && flags.subagents && sameRef(ref, current()))) return;
       clearNotice(); refresh(true);
       if (sameRef(ref, current()) && flags.subagents) {
         requestedSide = { ref, target };
@@ -601,8 +637,6 @@ export function install(page = window, desktop) {
     } catch (error) { notify(error.message); }
     finally { followupBusy = false; }
   }
-  followupButton.addEventListener("pointerdown", event => event.preventDefault());
-
   const childQueue = [];
   let childInFlight = 0;
   function pumpChildren() {
@@ -861,9 +895,43 @@ export function install(page = window, desktop) {
   on(page, "keydown", alt, true); on(page, "keyup", alt, true); on(page, "blur", () => setAlt(false));
   on(document, "scroll", hud.layout, true);
   on(document, "wheel", () => { wheelAt = Date.now(); }, true);
-  on(document, "selectionchange", updateFollowup);
-  on(document, "scroll", () => { if (quote) updateFollowup(); }, true);
-  on(page, "resize", () => { if (quote) updateFollowup(); });
+  on(page, "pointerdown", event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    if (event.composedPath().includes(followup.host)) {
+      event.preventDefault(); event.stopPropagation(); return;
+    }
+    if (quoteNative?.contains(event.target)) return;
+    selectingPointer = true;
+    hideFollowup();
+  }, true);
+  on(page, "pointerup", event => {
+    if (!event.isPrimary || event.button !== 0 || !selectingPointer) return;
+    selectingPointer = false; scheduleFollowup();
+  }, true);
+  on(page, "pointercancel", cancelSelection, true);
+  on(page, "blur", cancelSelection);
+  on(page, "keydown", event => {
+    if (event.key === "Escape") cancelSelection();
+    else if (event.shiftKey && /^(Arrow(Left|Right|Up|Down)|Home|End|Page(Up|Down))$/.test(event.key)) {
+      selectingWithShift = true; hideFollowup();
+    }
+  }, true);
+  on(page, "keyup", event => {
+    if (selectingWithShift && (event.key === "Shift" || !event.shiftKey)) {
+      selectingWithShift = false; scheduleFollowup();
+    } else if (event.key.toLowerCase() === "a" && (event.metaKey || event.ctrlKey)) {
+      scheduleFollowup();
+    }
+  }, true);
+  on(document, "selectionchange", () => {
+    if (!quote) return;
+    const selection = page.getSelection();
+    const range = selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0);
+    if (!range || range.startContainer !== quote.range.startContainer || range.startOffset !== quote.range.startOffset ||
+        range.endContainer !== quote.range.endContainer || range.endOffset !== quote.range.endOffset) hideFollowup();
+  });
+  on(document, "scroll", positionQuote, true);
+  on(page, "resize", positionQuote);
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;

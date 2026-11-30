@@ -1,4 +1,5 @@
 import { slots } from "./selectors.js";
+import { rowMenuEvents } from "./host-menu.mjs";
 
 const labels = {
   en: "Archive thread", zh: "归档会话", de: "Thread archivieren", es: "Archivar hilo", fr: "Archiver le fil",
@@ -89,7 +90,7 @@ export async function archiveInPalette(page, binding, stillCurrent) {
 
 export function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
   const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
-  let pending, extension;
+  let pending, extension, hostRequest;
   function clear() { extension?.group.remove(); extension = null; }
   function cancel() {
     pending?.observer.disconnect(); page.clearTimeout(pending?.timeout); pending = null;
@@ -98,8 +99,8 @@ export function extendRowMenus(page, sidebar, realRow, options, act, translate, 
     if (!extension) return;
     const { menu, group, row, buttons } = extension;
     if (!menu.isConnected || !menu.matches(menuSelector) || !row.isConnected || !group.isConnected) { clear(); return; }
-    const choices = options(row).filter(([name]) => name !== "unread" || ![...menu.querySelectorAll('[role="menuitem"]')]
-      .some(item => !group.contains(item) && unreadLabel(item.textContent)));
+    const choices = options(row).filter(([name]) => name !== "branch" && (name !== "unread" || ![...menu.querySelectorAll('[role="menuitem"]')]
+      .some(item => !group.contains(item) && unreadLabel(item.textContent))));
     for (const [name, button] of buttons) {
       const option = choices.find(([id]) => id === name);
       button.hidden = !option;
@@ -110,18 +111,39 @@ export function extendRowMenus(page, sidebar, realRow, options, act, translate, 
     }
     group.hidden = !choices.length;
   }
+  document.addEventListener(rowMenuEvents.result, event => {
+    let result;
+    try { result = JSON.parse(event.detail); } catch { return; }
+    if (!hostRequest || hostRequest.id !== result?.requestId) return;
+    const { row, key } = hostRequest;
+    hostRequest = null;
+    if (result.action === "branch" || (row.dataset.threadItem === key && realRow(sidebar(), row) &&
+        options(row).some(([name]) => name === result.action))) {
+      void act(result.action, row, key);
+    }
+  }, { signal });
   document.addEventListener("contextmenu", event => {
     if (!event.isTrusted) return;
-    cancel(); clear();
+    cancel(); clear(); hostRequest = null;
     const row = event.target.closest?.("li[data-thread-item]");
-    if (!row || !realRow(sidebar(), row) || !options(row).length) return;
+    if (!row || !realRow(sidebar(), row)) return;
+    const choices = options(row).map(([name, label]) => [name, translate(label)]);
+    if (!choices.length) return;
+    const requestId = page.crypto.randomUUID();
+    if (!document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+      detail: JSON.stringify({ requestId, choices }), cancelable: true
+    }))) {
+      hostRequest = { id: requestId, row, key: row.dataset.threadItem };
+      return;
+    }
+    if (choices.every(([name]) => name === "branch")) return;
     const existing = new Set(document.querySelectorAll(menuSelector));
     function attach(mutations = []) {
       const menu = [...document.querySelectorAll(menuSelector)].find(node => node.getBoundingClientRect().width &&
         (!existing.has(node) || mutations.some(record => record.target === node && record.attributeName === "data-state")));
       if (!menu || !row.isConnected) return;
       cancel();
-      const choices = options(row);
+      const choices = options(row).filter(([name]) => name !== "branch");
       if (!choices.length) return;
       const group = document.createElement("div");
       group.dataset.irisrailMenu = "";

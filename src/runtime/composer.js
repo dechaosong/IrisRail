@@ -1,5 +1,5 @@
 import { translateSurface } from "./i18n.js";
-import { element, control, icon, iconButton, svgNode, shadowHost, boxOf, tooltip } from "./controls.js";
+import { element, control, icon, iconButton, svgNode, shadowHost, boxOf } from "./controls.js";
 import { modelDisplay } from "../adapters/selection.mjs";
 import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
 import { formatTps, subscriptionView } from "../adapters/metrics.mjs";
@@ -133,6 +133,23 @@ export function createComposer(document, actions) {
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
   contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
+  const contextHints = element(document, "div", "ir-context-hints");
+  let activeHint;
+  function describeContext(nodes, kind) {
+    const hint = element(document, "span");
+    hint.id = `ir-context-hint-${kind}`;
+    contextHints.append(hint);
+    for (const node of nodes) {
+      node.setAttribute("aria-describedby", hint.id);
+      const show = () => focusContext(node.dataset.tone, hint);
+      const hide = () => { if (activeHint === hint) focusContext(); };
+      node.addEventListener("pointerenter", show);
+      node.addEventListener("pointerleave", hide);
+      node.addEventListener("focus", show);
+      node.addEventListener("blur", hide);
+    }
+    return hint;
+  }
   const segments = new Map(Object.keys(segmentLabels).map(kind => {
     const fill = element(document, "i"), item = element(document, "span", "ir-legend-item");
     const label = document.createTextNode("");
@@ -143,17 +160,14 @@ export function createComposer(document, actions) {
     fill.dataset.tone = kind;
     fill.setAttribute("aria-hidden", "true");
     fill.style.width = "0%";
-    for (const node of [fill, item]) {
-      node.addEventListener("pointerenter", () => focusContext(kind));
-      node.addEventListener("pointerleave", () => focusContext());
-    }
-    item.addEventListener("focus", () => focusContext(kind));
-    item.addEventListener("blur", () => focusContext());
     contextBar.append(fill);
     legend.append(item);
-    return [kind, { fill, item, label }];
+    return [kind, { fill, item, label, hint: describeContext([fill, item], kind) }];
   }));
-  function focusContext(kind) {
+  function focusContext(kind, hint) {
+    activeHint?.removeAttribute("data-active");
+    activeHint = hint;
+    if (hint) hint.dataset.active = "";
     const section = contextSection.node, previous = segments.get(section.dataset.focusTone);
     previous?.fill.removeAttribute("data-focused");
     previous?.item.removeAttribute("data-focused");
@@ -169,11 +183,11 @@ export function createComposer(document, actions) {
     tick.dataset.kind = kind;
     tick.tabIndex = 0;
     thresholds.append(tick);
-    return tick;
+    return { tick, hint: describeContext([tick], kind) };
   });
   contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
-  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
+  contextSection.node.append(contextTotals, contextBar, legend, contextHints, tokenGrid);
   const overview = section("会话概览");
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
@@ -220,12 +234,7 @@ export function createComposer(document, actions) {
   function open(yes) {
     if (yes && host.isConnected) {
       const opening = !panel.matches(":popover-open");
-      if (opening) {
-        panel.showPopover();
-        delete contextBar.dataset.animate;
-        void contextBar.offsetWidth;
-        contextBar.dataset.animate = "open";
-      }
+      if (opening) panel.showPopover();
       detail(); positionPanel(); gear.focus({ preventScroll: true });
       if (opening) actions.onOpen?.();
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
@@ -266,6 +275,7 @@ export function createComposer(document, actions) {
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
     legend.hidden = !context?.segments?.length;
+    contextHints.hidden = contextBar.hidden && legend.hidden;
     if (context) {
       const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
       contextCounts.textContent = text(contextCount);
@@ -274,19 +284,18 @@ export function createComposer(document, actions) {
       contextPercent.textContent = percent == null ? "" : `${percent.toFixed(1)}% 已用`;
       if (percent != null) {
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
-        contextBar.dataset.streaming = String(frame?.detail?.turn?.status === "running");
         const auto = context.autoCompactThreshold ?? 80;
         for (const [index, mark] of [65, auto].entries()) {
-          const tick = ticks[index];
+          const { tick, hint } = ticks[index];
           tick.style.left = `${mark}%`;
           tick.hidden = index === 0 && mark === auto;
           const label = `${index === 0 ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
           tick.setAttribute("aria-label", label);
-          tooltip(tick, label);
+          if (hint.textContent !== label) hint.textContent = label;
         }
       }
       const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
-      for (const [kind, { fill, item, label }] of segments) {
+      for (const [kind, { fill, item, label, hint }] of segments) {
         const amount = segmentTokens.get(kind) ?? 0;
         const width = percent != null && context.usedTokens ? percent * amount / context.usedTokens : 0;
         fill.style.width = `${width}%`;
@@ -297,8 +306,8 @@ export function createComposer(document, actions) {
         const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
         const text = amount ? prefix + compact(amount) : "";
         if (label.data !== text) label.data = text;
-        tooltip(fill, width ? `${prefix}${tokens(amount)} tokens` : "");
-        tooltip(item, amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "");
+        const description = amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "";
+        if (hint.textContent !== description) hint.textContent = description;
       }
     }
     tokenGrid.replaceChildren();

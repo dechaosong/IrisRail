@@ -260,6 +260,73 @@ test("Edge gates sidebar actions, drag handles and native menu additions with th
   assert.equal(await page.evaluate(() => rowActions("single-action").dataset.actions), "false");
 }, { paired: true, threads: base => [formalChild(base, "actions-child", base.id)] }));
 
+async function installHostMenu(page, desktop) {
+  await page.evaluate(async desktop => {
+    const menu = (await import("/assets/toast-fixture.js")).S().contextMenu;
+    const original = menu.show;
+    window.menuBound = () => menu.show !== original;
+    window.hostItems = [{ id: "rename", label: "Rename" }, { id: "mark-unread", label: "Mark unread" },
+      { id: "archive", label: "Archive" }, { id: "delete", label: "Delete" }];
+    const show = (items, position, source) => {
+      window.lastMenu = { items, position, source };
+      return new Promise(resolve => { window.chooseItem = resolve; });
+    };
+    if (desktop) window.desktopBridge = Object.freeze({ showContextMenu: show });
+    else window.fixtureWebMenu = show;
+    document.querySelector("[data-slot=sidebar-inner]").addEventListener("contextmenu", event => {
+      event.preventDefault();
+      void menu.show(hostItems, { x: event.clientX, y: event.clientY }, "mouse").then(id => { window.hostResult = id; });
+    });
+  }, desktop);
+  await page.waitFor("T3 菜单已接入", () => menuBound());
+}
+
+test("desktop branches the right-clicked running thread in the main area and reports a missing checkpoint", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.evaluate(addSidebarRows, [["branch-source", "folder", "folder:work"]]);
+  await installHostMenu(page, true);
+  const row = "#branch-source [data-sidebar-row]";
+  await page.contextmenu(row);
+  assert.deepEqual(await page.evaluate(() => [lastMenu.items.map(item => item.id), lastMenu.items[0].label,
+    lastMenu.position.x > 0, lastMenu.source, document.querySelector("[data-irisrail-menu]")]),
+  [["irisrail-branch", "rename", "mark-unread", "archive", "delete"], "创建聊天分支", true, "mouse", null]);
+  fixture.control.command = () => "fork_no_checkpoint";
+  await page.evaluate(() => chooseItem("irisrail-branch"));
+  await page.waitFor("显示首个检查点提示", () => ui("notices", ".ir-notice").textContent.includes("还没有可分支的检查点"));
+  assert.equal(await page.evaluate(() => location.pathname), "/a/thread%3A1");
+  fixture.control.command = () => true;
+  await page.contextmenu(row);
+  await page.evaluate(() => {
+    document.querySelector("#branch-source").remove();
+    chooseItem("irisrail-branch");
+  });
+  await page.waitFor("普通分支在主区打开", () => fixtureRoutes.calls.length === 1 && location.pathname === `/a/${fixtureRoutes.calls[0]}`);
+  const branch = fixture.commands.at(-1);
+  assert.deepEqual(fixture.commands.map(command => command.type), ["thread.fork", "thread.fork"]);
+  assert.deepEqual(branch, { type: "thread.fork", sourceThreadId: "branch-source", targetThreadId: branch.targetThreadId,
+    commandId: branch.commandId, createdBy: "user", creationSource: "web", sourcePoint: { type: "latest_stable" } });
+  assert.deepEqual(await page.evaluate(() => [fixtureRoutes.calls[0], fixturePanel.calls.length, hostResult]), [branch.targetThreadId, 0, null]);
+}, { paired: true, rightPanel: true, threads: base => [{ ...base, id: "branch-source", status: "running", activeRunId: "ongoing" }] }));
+
+test("the MV3 bridge preserves native menu choices and excludes multi-select, cancelled and disabled actions", { timeout }, t => withChat(t, async page => {
+  await installHostMenu(page, false);
+  const row = "#live [data-sidebar-row]";
+  await page.contextmenu(row);
+  assert.equal(await page.evaluate(() => lastMenu.items.filter(item => item.id === "irisrail-branch").length), 1);
+  await page.evaluate(() => chooseItem("rename"));
+  await page.waitFor("返回 T3 原生操作", () => hostResult === "rename");
+  await page.evaluate(() => { window.singleItems = hostItems; window.hostItems = [{ id: "mark-unread" }, { id: "delete" }]; });
+  await page.contextmenu(row);
+  assert.deepEqual(await page.evaluate(() => lastMenu.items.map(item => item.id)), ["mark-unread", "delete"]);
+  await page.evaluate(() => { chooseItem(null); window.hostItems = singleItems; });
+  await page.click(hud, "hud"); await page.click(gear, "hud");
+  await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
+  await page.click(switchFor("更多会话操作 (⋯)"), "modal");
+  await page.press("Escape"); await page.press("Escape");
+  await page.contextmenu(row);
+  assert.deepEqual(await page.evaluate(() => lastMenu.items), await page.evaluate(() => hostItems));
+  assert.equal(await page.evaluate(() => fixtureRoutes.calls.length), 0);
+}, { mv3: true }));
+
 test("paired open card archives once, offers undo before draft navigation and restores the original route", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(() => {
     window.events = [];
@@ -447,38 +514,44 @@ test("Edge uses the unpaired host identity only for real card and folder convers
   assert.match(await page.evaluate(() => ui("hud", ".ir-quota-card").innerText), /当前来源未提供额度/);
 }, { hostMode: "async" }));
 
-test("Edge tracks active instance demand and animates reconciled context segments in place", { timeout }, t => withChat(t, async (page, fixture) => {
+test("Edge tracks active instance demand and updates static context segments in place", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.click(hud, "hud");
   const panel = await page.evaluate(() => {
     const window = ui("hud", ".ir-context-bar"), legend = ui("hud", ".ir-context-legend");
     globalThis.contextFill = window.querySelector('[data-tone="tools"]');
     return { total: [...window.querySelectorAll("i")].reduce((sum, node) => sum + parseFloat(node.style.width), 0),
-      percent: ui("hud", ".ir-context-percent").textContent, legend: legend.textContent, tip: legend.firstElementChild.dataset.irTip,
-      threshold: window.querySelector(".ir-threshold[data-kind=auto]").dataset.irTip, compact: !ui("hud", '[aria-label="填入 /compact"]').hidden,
-      model: ui("hud", ".ir-kv-list").textContent, spark: ui("hud", ".ir-spark-card").textContent, transition: getComputedStyle(contextFill).transitionProperty };
+      percent: ui("hud", ".ir-context-percent").textContent, legend: legend.textContent, tip: ui("hud", "#ir-context-hint-system").textContent,
+      threshold: window.querySelector(".ir-threshold[data-kind=auto]").getAttribute("aria-label"), compact: !ui("hud", '[aria-label="填入 /compact"]').hidden,
+      model: ui("hud", ".ir-kv-list").textContent, spark: ui("hud", ".ir-spark-card").textContent,
+      motion: [getComputedStyle(contextFill).animationName, getComputedStyle(contextFill).transitionDuration, getComputedStyle(window, "::after").animationName] };
   });
   assert.ok(Math.abs(panel.total - 487623 * 100 / 1048576) < 0.0001);
   assert.equal(panel.percent, "46.5% 已用");
   assert.match(panel.legend, /系统与规则 ≈.*对话 ≈.*工具输出 ≈.*推理 ≈/);
   assert.match(panel.tip, /系统与规则 ≈32,768 tokens \(3\.1%\) · 按可见会话结构估算/);
   assert.equal(panel.threshold, "自动压缩阈值 45%");
-  assert.ok(panel.compact); assert.match(panel.transition, /\bwidth\b/);
+  assert.ok(panel.compact); assert.deepEqual(panel.motion, ["none", "0s", "none"]);
   assert.match(panel.model, /GPT-6.2 Sol \(Extra High\).*缓存命中/);
   assert.match(panel.spark, /吞吐速率.*峰值 58 tok\/s.*58 tok\/s/);
   const systemLegend = '.ir-legend-item[data-tone=system]';
+  const gridTop = await page.evaluate(() => ui("hud", ".ir-token-grid").getBoundingClientRect().top);
   await page.hover(systemLegend, "hud");
-  await page.waitFor("上下文图例上方的 Tooltip 与强高亮", selector => {
-    const item = ui("hud", selector), tip = ui("hud", ".ir-tooltip:popover-open");
+  await page.waitFor("说明位于图例和 Token 卡片之间，用量条和百分比完整可见", (selector, gridTop) => {
+    const item = ui("hud", selector), hint = ui("hud", ".ir-context-hints [data-active]");
     const fill = ui("hud", ".ir-context-bar [data-tone=system]"), tools = ui("hud", ".ir-context-bar [data-tone=tools]");
-    return tip?.textContent.includes("系统与规则 ≈32,768 tokens") && tip.getBoundingClientRect().bottom <= item.getBoundingClientRect().top &&
+    const box = hint?.getBoundingClientRect();
+    return hint?.checkVisibility({ visibilityProperty: true }) && hint.textContent.includes("系统与规则 ≈32,768 tokens") &&
+      item.getAttribute("aria-describedby") === hint.id && !ui("hud", ".ir-tooltip:popover-open") &&
+      [".ir-context-percent", ".ir-context-bar", ".ir-context-legend"].every(selector => ui("hud", selector).getBoundingClientRect().bottom <= box.top) &&
+      box.bottom <= gridTop && gridTop === ui("hud", ".ir-token-grid").getBoundingClientRect().top &&
       !item.hasAttribute("title") && getComputedStyle(item).backgroundColor !== "rgba(0, 0, 0, 0)" &&
       getComputedStyle(fill).filter === "brightness(1.2) saturate(1.15)" && getComputedStyle(tools).opacity === "0.15" &&
       getComputedStyle(tools).filter === "saturate(0.2)" && getComputedStyle(ui("hud", ".ir-legend-item[data-tone=tools]")).opacity === "0.35";
-  }, systemLegend);
+  }, systemLegend, gridTop);
   await page.hover(".ir-context-bar [data-tone=system]", "hud");
-  await page.waitFor("分段反向高亮对应图例与即时 Tooltip", () =>
+  await page.waitFor("分段反向高亮对应图例并显示同一行明细", () =>
     ui("hud", ".ir-legend-item[data-tone=system]").dataset.focused === "true" &&
-    ui("hud", ".ir-tooltip:popover-open")?.textContent === "系统与规则 ≈32,768 tokens" &&
+    ui("hud", ".ir-context-hints [data-active]")?.id === "ir-context-hint-system" &&
     !ui("hud", ".ir-context-bar [data-tone=system]").hasAttribute("title"));
   const reasoning = ".ir-context-bar [data-tone=reasoning]";
   assert.ok(await page.evaluate(selector => ui("hud", selector).getBoundingClientRect().width < 3, reasoning));
@@ -487,7 +560,7 @@ test("Edge tracks active instance demand and animates reconciled context segment
   for (const [kind, label, style] of [["guide", "压缩参考 65%", "dashed"], ["auto", "自动压缩阈值 45%", "solid"]]) {
     const tick = `.ir-threshold[data-kind=${kind}]`;
     await page.hover(tick, "hud", { x: 1 });
-    await page.waitFor(label, label => ui("hud", ".ir-tooltip:popover-open")?.textContent === label, label);
+    await page.waitFor(label, label => ui("hud", ".ir-context-hints [data-active]")?.textContent === label, label);
     const line = await page.evaluate((selector, reasoning) => {
       const node = ui("hud", selector), mark = getComputedStyle(node, "::before");
       return [mark.borderInlineStartStyle, mark.borderInlineStartColor,
@@ -501,13 +574,16 @@ test("Edge tracks active instance demand and animates reconciled context segment
   }
   assert.ok(!fixture.views.some(view => view.instanceId === "cold"));
   fixture.detail.projection.providerThreads[0].contextUsage.usedTokens = 488000;
+  fixture.detail.projection.providerTurns[0].status = "running";
   await page.evaluate(() => choose("cold", "gemini-carbon", false, [{ id: "thought_level", value: "high" }, { id: "token", value: "fixture-secret" }]));
   await page.waitFor("切换后读取目标实例", () => ui("hud", '.ir-hud [data-part="week"]')?.textContent === "周75%");
   assert.ok(fixture.views.some(view => view.threadId === "thread:1" && view.instanceId === "cold"));
   const after = await page.evaluate(() => [ui("hud", '.ir-context-bar [data-tone="tools"]') === contextFill,
-    ui("hud", ".ir-kv-list").textContent, document.documentElement.dataset.irisrailSelection]);
+    ui("hud", ".ir-kv-list").textContent, document.documentElement.dataset.irisrailSelection,
+    getComputedStyle(ui("hud", ".ir-context-bar"), "::after").animationName]);
   assert.ok(after[0]); assert.match(after[1], /Gemini 4 Carbon \(High\)/);
   assert.doesNotMatch(after[2], /fixture-secret|options/);
+  assert.equal(after[3], "none");
 }, { paired: true, large: true, composition: true }));
 
 const triggerRevision = () => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
@@ -1995,6 +2071,67 @@ test("Edge keeps row widths steady in every row layout and shows an immediate cl
     .shadowRoot.querySelector(".ir-tooltip:popover-open"), ids.at(-1)));
 }, { paired: true }));
 
+test("selection actions appear once after a drag or keyboard selection finishes", { timeout }, t => withChat(t, async page => {
+  const points = await page.evaluate(() => {
+    const paragraph = document.querySelector("#timeline-sentinel p"), host = document.querySelector('[data-irisrail-host="followup"]');
+    paragraph.textContent = "Select part of this conversation for a separate question";
+    paragraph.dataset.assistantCitationSource = "main-message";
+    window.appearances = 0;
+    new MutationObserver(records => {
+      if (!host.hidden) appearances += records.filter(record => record.oldValue !== null).length;
+    }).observe(host, { attributes: true, attributeFilter: ["hidden"], attributeOldValue: true });
+    window.settled = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))));
+    window.actionState = () => [!host.hidden, appearances];
+    return [0, 6, 12, 20, 28].map(offset => {
+      const range = document.createRange(); range.setStart(paragraph.firstChild, offset); range.collapse(true);
+      const box = range.getBoundingClientRect();
+      return [box.x, box.y + box.height / 2];
+    });
+  });
+  await page.mouse("mousePressed", ...points[0]);
+  for (const point of points.slice(1)) {
+    await page.mouse("mouseMoved", ...point);
+    await page.evaluate(() => settled());
+    assert.deepEqual(await page.evaluate(() => actionState()), [false, 0]);
+  }
+  await page.mouse("mouseReleased", ...points.at(-1));
+  await page.evaluate(() => settled());
+  assert.equal((await page.evaluate(() => getSelection().toString())).length, 28);
+  assert.deepEqual(await page.evaluate(() => actionState()), [false, 0]);
+  await page.evaluate(() => {
+    const cite = document.createElement("button");
+    cite.id = "native-cite"; cite.setAttribute("aria-label", "Cite selection in composer"); cite.textContent = "Cite";
+    cite.style.cssText = "position:fixed;left:430px;top:280px";
+    document.body.append(cite);
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+  await page.waitFor("松手后伴随引用仅显示一次", () => actionState()[0] && appearances === 1);
+  await page.evaluate(() => { document.querySelector("#native-cite").remove(); });
+  await page.waitFor("原生引用关闭时侧聊操作收起", () => !actionState()[0]);
+  await page.evaluate(() => {
+    const paragraph = document.querySelector("#timeline-sentinel p");
+    delete paragraph.dataset.assistantCitationSource;
+    paragraph.setAttribute("role", "button");
+    getSelection().collapse(paragraph.firstChild, 0);
+  });
+  await page.mouse("mousePressed", ...points[1]);
+  await page.mouse("mouseMoved", ...points[3]);
+  await page.evaluate(() => settled());
+  assert.deepEqual(await page.evaluate(() => actionState()), [false, 1]);
+  await page.mouse("mouseReleased", ...points[3]);
+  await page.waitFor("第二次拖选完成后显示一次", () => actionState()[0] && appearances === 2);
+  await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Shift", code: "ShiftLeft", modifiers: 8, windowsVirtualKeyCode: 16 });
+  for (let step = 0; step < 3; step++) {
+    await page.press("ArrowRight", 8);
+    await page.evaluate(() => settled());
+    assert.deepEqual(await page.evaluate(() => actionState()), [false, 2]);
+  }
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+  await page.waitFor("释放 Shift 后显示最后的选区", () => actionState()[0] && appearances === 3);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await page.waitFor("清空选区关闭操作", () => !actionState()[0] && appearances === 3);
+}, { paired: true, rightPanel: true }));
+
 test("Edge quote creates a native Side Chat, fills its composer and groups it separately", { timeout }, t => withChat(t, async (page, fixture) => {
   const main = fixture.data.threads[0];
   fixture.control.command = command => {
@@ -2004,15 +2141,22 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
     fixture.data.snapshotSequence++;
     return true;
   };
-  const select = (selector, text) => {
-    const node = document.querySelector(selector);
-    node.innerText = text;
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    const selection = getSelection();
-    selection.removeAllRanges(); selection.addRange(range);
+  const select = async (selector, text) => {
+    const [start, end] = await page.evaluate((selector, text) => {
+      const node = document.querySelector(selector);
+      node.innerText = text;
+      node.scrollIntoView({ block: "nearest" });
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const boxes = [...range.getClientRects()];
+      const first = boxes[0], last = boxes.at(-1);
+      return [[first.left + 0.25, first.top + first.height / 2], [last.right - 0.25, last.top + last.height / 2]];
+    }, selector, text);
+    await page.mouse("mousePressed", ...start);
+    await page.mouse("mouseMoved", ...end);
+    await page.mouse("mouseReleased", ...end);
   };
-  await page.evaluate(select, "#live [data-sidebar-row] > span:first-child", "侧栏文字");
+  await select("#live [data-sidebar-row] > span:first-child", "侧栏文字");
   assert.ok(await page.evaluate(() => document.querySelector('[data-irisrail-host="followup"]').hidden));
   await page.evaluate(() => {
     const cite = document.createElement("button");
@@ -2021,7 +2165,7 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
     cite.style.cssText = "position:fixed;left:420px;top:280px;height:31px;border-radius:12px;z-index:1234;background:#fff9;backdrop-filter:blur(14px)";
     document.body.append(cite);
   });
-  await page.evaluate(select, "#timeline-sentinel p", "第一段引文\nSecond selected line");
+  await select("#timeline-sentinel p", "第一段引文\nSecond selected line");
   const docked = (side, top) => {
     const native = document.querySelector("#native-cite"), follow = ui("followup", ".ir-followup");
     const a = native.getBoundingClientRect(), b = follow.getBoundingClientRect(), css = getComputedStyle(follow);
@@ -2049,7 +2193,8 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
     sideChat: true, title: "第一段引文 Second selected line" });
   assert.match(command.targetThreadId, /^[0-9a-f-]{36}$/);
   await page.waitFor("追问纳入抽屉", () => ui("row", ".ir-subagent-pill")?.textContent === "1");
-  await page.evaluate(select, "#timeline-sentinel p", "追加引文");
+  await select("#timeline-sentinel p", "追加引文");
+  await page.waitFor("新选区可追加到侧聊", () => ui("followup", ".ir-followup").checkVisibility());
   await page.click(".ir-followup", "followup");
   await page.waitFor("复用已打开侧聊并追加到草稿末尾", () => {
     const input = document.querySelector("[data-side-chat-pane] textarea");
@@ -2287,7 +2432,7 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
     const panel = ui("hud", ".ir-detail");
     return [panel.querySelector(".ir-kv-list").previousElementSibling.innerText,
       ...[...panel.querySelectorAll(".ir-kv-label")].map(node => node.textContent),
-      ...[...panel.querySelectorAll(".ir-threshold")].map(node => node.dataset.irTip)];
+      ...[...panel.querySelectorAll(".ir-threshold")].map(node => node.getAttribute("aria-label"))];
   }), ["Conversation overview", "Current model", "Cache hit rate", "Compaction guide 65%", "Auto-compaction threshold 80%"]);
   await page.click('[aria-label="Subscription quota"]', "modal");
   await page.click('[aria-label="Auto Alert"]', "modal");

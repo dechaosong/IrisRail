@@ -65,17 +65,7 @@ svg { display: block; flex: none; }
 .ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);
   background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }
 .ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }
-.ir-context-bar[data-animate=open] i { animation: ir-bar-enter 320ms cubic-bezier(.22, 1, .36, 1); }
-@keyframes ir-bar-enter { from { transform: scaleX(.15); opacity: .5; } to { transform: scaleX(1); opacity: 1; } }
-.ir-context-bar[data-streaming=true]::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
-  background: linear-gradient(90deg, transparent, rgba(255,255,255,.22), transparent) 0 / 200% 100%;
-  animation: ir-sheen 1.6s ease-in-out infinite;
-}
-[data-focus-tone] .ir-context-bar[data-streaming=true]::after { opacity: 0; }
-@keyframes ir-sheen { from { background-position: 200% 0; } to { background-position: 0 0; } }
-.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); transform-origin: left center; }
-.ir-context-bar i { transition: width 280ms cubic-bezier(.22, 1, .36, 1), opacity 120ms ease, filter 120ms ease; }
+.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }
 .ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }
 .ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }
 .ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
@@ -97,6 +87,10 @@ svg { display: block; flex: none; }
 .ir-bar [data-tone=low] { --ir-segment: #f59e0b; }
 .ir-bar [data-tone=critical] { --ir-segment: #ef4444; }
 .ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }
+.ir-context-hints { display: grid; color: var(--ir-dim); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
+.ir-context-hints > span { grid-area: 1 / 1; visibility: hidden; }
+.ir-context-hints > [data-active] { visibility: visible; }
+.ir-context-hints:not([hidden]) + .ir-token-grid { margin-top: 2px; }
 .ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;
   cursor: default; transition: opacity 120ms ease; }
 .ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }

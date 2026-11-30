@@ -241,6 +241,8 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
   const control = { view: initialView };
   const origin = await servePage(t, async (request, response) => {
     const path = request.url;
+    if (path === "/assets/toast-fixture.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
+      "const api = { contextMenu: { show: (...args) => window.desktopBridge ? window.desktopBridge.showContextMenu(...args) : window.fixtureWebMenu(...args) } }; export const S = () => api;");
     if (path === "/assets/utils-BRWZdN09.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
       "let state = { draftsByThreadKey: {} }; const listeners = new Set(); export const F = {getState:()=>state, subscribe:callback=>{listeners.add(callback);return()=>listeners.delete(callback)}, get count(){return listeners.size}, set(next){state=next; for(const listener of listeners) listener()}};");
     if (path === "/assets/uiStateStore-fixture.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
@@ -258,6 +260,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         commands.push(body);
         const accepted = control.command ? await control.command(body) : true;
         if (accepted === 401) { response.statusCode = 401; return response.end('{"error":"window"}'); }
+        if (accepted === "fork_no_checkpoint") { response.statusCode = 409; return response.end(JSON.stringify({ error: accepted })); }
         if (!accepted) response.statusCode = 409;
         return response.end(JSON.stringify({ ok: Boolean(accepted) }));
       }

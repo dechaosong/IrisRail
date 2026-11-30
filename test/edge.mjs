@@ -129,7 +129,7 @@ export async function withEdge(t, url, run, { extension } = {}) {
       },
       mouse(type, x, y) {
         if (type !== "mouseMoved") leftDown = type === "mousePressed";
-        return send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" ? "none" : "left",
+        return send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" && !leftDown ? "none" : "left",
           buttons: Number(leftDown), ...(type !== "mouseMoved" && { clickCount: 1 }) });
       },
       hover: (selector, host, offset) => pointer(selector, host, false, offset),

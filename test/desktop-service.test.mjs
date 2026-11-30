@@ -18,7 +18,7 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
   const store = { value: null, get() { return this.value; }, set(value) { this.value = structuredClone(value); } };
   const runPair = t.mock.fn(async () => pairOutput);
   const requests = [], frames = [];
-  let peer, ticketStatus = 200;
+  let peer, ticketStatus = 200, dispatchFailure;
   const fetcher = async (url, options) => {
     assert.equal(url.origin, origin);
     assert.equal(options.credentials, "omit");
@@ -62,7 +62,7 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
       if (subscription) assert.deepEqual(frame.payload, { usageLimitSources: true });
       else assert.equal(frame.tag, "orchestration.dispatchCommand");
       const reply = subscription ? { _tag: "Chunk", values: [{ type: "snapshot", config: { providers } }] } :
-        { _tag: "Exit", exit: { _tag: "Success", value: {} } };
+        { _tag: "Exit", exit: dispatchFailure ? { _tag: "Failure", cause: [{ _tag: "Fail", error: dispatchFailure }] } : { _tag: "Success", value: {} } };
       queueMicrotask(() => this.onmessage({ data: JSON.stringify({ requestId: frame.id, ...reply }) }));
     }
     close() { this.readyState = 3; this.onclose?.(); }
@@ -76,6 +76,7 @@ function environment(t, providers = [{ instanceId: "demo-primary" }]) {
   return { options: { store, runPair, fetcher, Socket, now: () => time, settingsReader: async () => ({}),
     codexProbe: unexpectedProbe, antigravityProbe: unexpectedProbe }, descriptor, grant, store, runPair, requests, frames,
     advance: ms => { time += ms; },
+    rejectDispatch: error => { dispatchFailure = error; },
     rejectTickets: status => { ticketStatus = status; },
     disconnect() { const old = peer; peer.close(); return old; },
     shell(...values) { send(peer, "orchestration.subscribeShell", { _tag: "Chunk", values }); },
@@ -129,7 +130,7 @@ test("concurrent session pair calls share one official exchange and keep command
   assert.equal(env.requests.length, count);
 });
 
-test("a paired Side Chat fork stays scoped and reconstructs the supported native command", async t => {
+test("paired side chats and ordinary branches reconstruct the latest stable fork in the source environment", async t => {
   const env = environment(t), session = createSession(env.options);
   t.after(session.close);
   await session.pair("a");
@@ -137,9 +138,14 @@ test("a paired Side Chat fork stays scoped and reconstructs the supported native
     targetThreadId: "child", title: "Quote", sideChat: true, createdBy: "user", creationSource: "web",
     sourcePoint: { type: "latest_stable" } };
   await assert.rejects(session.command({ environmentId: "foreign", command }), /本机环境/);
-  await assert.rejects(session.command({ environmentId: "a", command: { ...command, sideChat: false } }), /无效的侧栏追问/);
+  await assert.rejects(session.command({ environmentId: "a", command: { ...command, sideChat: false } }), /无效的聊天分支参数/);
   assert.deepEqual(await session.command({ environmentId: "a", command }), { ok: true });
-  assert.deepEqual(env.frames.filter(frame => frame.tag === "orchestration.dispatchCommand").map(frame => frame.payload), [command]);
+  const { sideChat, title, ...branch } = { ...command, commandId: "fixture-branch", targetThreadId: "branch" };
+  assert.deepEqual(await session.command({ environmentId: "a", command: { ...branch, sourcePoint: { type: "run", runId: "ongoing" } } }), { ok: true });
+  assert.deepEqual(env.frames.filter(frame => frame.tag === "orchestration.dispatchCommand").map(frame => frame.payload), [command, branch]);
+  env.rejectDispatch({ _tag: "OrchestrationV2DispatchCommandError", commandType: "thread.fork",
+    message: "No stable source run was found for fork source latest_stable." });
+  await assert.rejects(session.command({ environmentId: "a", command: branch }), { code: "fork_no_checkpoint" });
 });
 
 test("pair accepts loopback bootstrap URLs and checks identity, protocol, scopes and expiry before saving", async t => {

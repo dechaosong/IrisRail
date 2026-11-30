@@ -137,7 +137,11 @@ export function controlApi({ keys, revision, status, session, sources, privacy }
         break;
       }
       case "/v1/command":
-        result = await session.command(body);
+        try { result = await session.command(body); }
+        catch (error) {
+          if (error.code === "fork_no_checkpoint") return send(409, JSON.stringify({ error: error.code }));
+          throw error;
+        }
         break;
       case "/v1/refresh-quota":
         result = await session.refreshQuota(body);

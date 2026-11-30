@@ -1,6 +1,16 @@
 import { configData, protocolHeader } from "./snapshots.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
+function requestFailure(exit) {
+  const error = new Error("T3 请求被拒绝");
+  if (Array.isArray(exit?.cause) && exit.cause.some(reason => {
+    const failure = reason.error;
+    return reason._tag === "Fail" && failure?._tag === "OrchestrationV2DispatchCommandError" &&
+      failure.commandType === "thread.fork" && failure.message === "No stable source run was found for fork source latest_stable.";
+  })) error.code = "fork_no_checkpoint";
+  return error;
+}
+
 export function applyConfig(current, event) {
   if (event.type === "snapshot") {
     const next = configData(event.config);
@@ -61,7 +71,7 @@ export function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers
               for (const value of frame.values) request.chunk(value);
               peer.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
             }
-            if (frame._tag === "Exit") request.finish(frame.exit?._tag === "Success" ? null : new Error("T3 请求被拒绝"), frame.exit?.value);
+            if (frame._tag === "Exit") request.finish(frame.exit?._tag === "Success" ? null : requestFailure(frame.exit), frame.exit?.value);
           }
         } catch { peer.close(); }
       };

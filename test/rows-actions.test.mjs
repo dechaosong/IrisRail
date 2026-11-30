@@ -491,7 +491,11 @@ test("legacy idle time options migrate with duration precedence and old patches 
   assert.equal(Object.hasOwn(JSON.parse(saved), "hideNativeTimestamp"), false);
 });
 
-test("quote forks only accept side-chat parameters and build the fixed native payload", () => {
+test("ordinary forks omit the side chat flag while quotes retain it", () => {
+  assert.deepEqual(buildCommand("thread.fork", "source", { targetThreadId: "child" }, "command"), {
+    type: "thread.fork", commandId: "command", createdBy: "user", creationSource: "web", sourceThreadId: "source",
+    targetThreadId: "child", sourcePoint: { type: "latest_stable" }
+  });
   assert.deepEqual(buildCommand("thread.fork", "source", { sideChat: true, targetThreadId: "child", title: "Quote" }, "command"), {
     type: "thread.fork", commandId: "command", createdBy: "user", creationSource: "web", sourceThreadId: "source",
     targetThreadId: "child", sourcePoint: { type: "latest_stable" }, sideChat: true, title: "Quote"

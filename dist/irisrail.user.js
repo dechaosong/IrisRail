@@ -868,8 +868,84 @@ function quotaCache(storage) {
 
 return { quotaCacheKey, hasQuota, staleQuotas, retainQuotas, quotaCache };
 })();
+modules["src/adapters/host-menu.mjs"] = (() => {
+const rowMenuEvents = {
+  prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
+};
+
+function findHostAsset(page, pattern, candidates = [
+  ...page.performance.getEntriesByType("resource").map(entry => entry.name),
+  ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
+]) {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const url = new URL(raw, page.location.href);
+      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
+    } catch {}
+  }
+  return null;
+}
+
+function bindHostRowMenu(page, signal) {
+  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square" };
+  const assetPattern = /\/assets\/toast-[\w-]+\.js$/;
+  let preparing, restore, pending, expiry, resources;
+  async function connect(candidates) {
+    if (preparing || restore || signal.aborted) return;
+    const asset = findHostAsset(page, assetPattern, candidates);
+    if (!asset) return;
+    preparing = true;
+    try {
+      const menu = (await import(asset)).S?.()?.contextMenu;
+      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
+      const original = menu.show;
+      async function show(items, ...args) {
+        const request = pending;
+        pending = null;
+        if (!request) return original.call(this, items, ...args);
+        const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
+        const readOnly = items.some(item => item.id === "delete" && item.disabled);
+        const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
+          (name !== "unread" || !items.some(item => item.id === "mark-unread")))
+          .map(([name, label]) => ({ id: `irisrail-${name}`, label, icon: icons[name], ...(name === "branch" && readOnly && { disabled: true }) }));
+        const result = await original.call(this, additions.length ? [...additions, ...items] : items, ...args);
+        const selected = additions.find(item => item.id === result && !item.disabled);
+        if (!signal.aborted) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          detail: JSON.stringify({ requestId: request.requestId, action: selected?.id.slice("irisrail-".length) })
+        }));
+        return selected ? null : result;
+      }
+      menu.show = show;
+      restore = () => { if (menu.show === show) menu.show = original; };
+      resources?.disconnect();
+    } catch {} finally { preparing = false; }
+  }
+  document.addEventListener(rowMenuEvents.prepare, event => {
+    if (!restore || event.defaultPrevented) return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (!Array.isArray(request?.choices)) return;
+    event.preventDefault();
+    pending = request;
+    page.clearTimeout(expiry);
+    expiry = page.setTimeout(() => { pending = null; }, 0);
+  }, { signal });
+  if (page.PerformanceObserver) {
+    resources = new page.PerformanceObserver(list => { void connect(list.getEntries().map(entry => entry.name)); });
+    resources.observe({ type: "resource" });
+  }
+  signal.addEventListener("abort", () => {
+    pending = null; page.clearTimeout(expiry); resources?.disconnect(); restore?.();
+  }, { once: true });
+  void connect();
+}
+
+return { rowMenuEvents, findHostAsset, bindHostRowMenu };
+})();
 modules["src/adapters/native-menu.mjs"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
+const { rowMenuEvents } = modules["src/adapters/host-menu.mjs"];
 
 const labels = {
   en: "Archive thread", zh: "归档会话", de: "Thread archivieren", es: "Archivar hilo", fr: "Archiver le fil",
@@ -960,7 +1036,7 @@ async function archiveInPalette(page, binding, stillCurrent) {
 
 function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
   const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
-  let pending, extension;
+  let pending, extension, hostRequest;
   function clear() { extension?.group.remove(); extension = null; }
   function cancel() {
     pending?.observer.disconnect(); page.clearTimeout(pending?.timeout); pending = null;
@@ -969,8 +1045,8 @@ function extendRowMenus(page, sidebar, realRow, options, act, translate, signal)
     if (!extension) return;
     const { menu, group, row, buttons } = extension;
     if (!menu.isConnected || !menu.matches(menuSelector) || !row.isConnected || !group.isConnected) { clear(); return; }
-    const choices = options(row).filter(([name]) => name !== "unread" || ![...menu.querySelectorAll('[role="menuitem"]')]
-      .some(item => !group.contains(item) && unreadLabel(item.textContent)));
+    const choices = options(row).filter(([name]) => name !== "branch" && (name !== "unread" || ![...menu.querySelectorAll('[role="menuitem"]')]
+      .some(item => !group.contains(item) && unreadLabel(item.textContent))));
     for (const [name, button] of buttons) {
       const option = choices.find(([id]) => id === name);
       button.hidden = !option;
@@ -981,18 +1057,39 @@ function extendRowMenus(page, sidebar, realRow, options, act, translate, signal)
     }
     group.hidden = !choices.length;
   }
+  document.addEventListener(rowMenuEvents.result, event => {
+    let result;
+    try { result = JSON.parse(event.detail); } catch { return; }
+    if (!hostRequest || hostRequest.id !== result?.requestId) return;
+    const { row, key } = hostRequest;
+    hostRequest = null;
+    if (result.action === "branch" || (row.dataset.threadItem === key && realRow(sidebar(), row) &&
+        options(row).some(([name]) => name === result.action))) {
+      void act(result.action, row, key);
+    }
+  }, { signal });
   document.addEventListener("contextmenu", event => {
     if (!event.isTrusted) return;
-    cancel(); clear();
+    cancel(); clear(); hostRequest = null;
     const row = event.target.closest?.("li[data-thread-item]");
-    if (!row || !realRow(sidebar(), row) || !options(row).length) return;
+    if (!row || !realRow(sidebar(), row)) return;
+    const choices = options(row).map(([name, label]) => [name, translate(label)]);
+    if (!choices.length) return;
+    const requestId = page.crypto.randomUUID();
+    if (!document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+      detail: JSON.stringify({ requestId, choices }), cancelable: true
+    }))) {
+      hostRequest = { id: requestId, row, key: row.dataset.threadItem };
+      return;
+    }
+    if (choices.every(([name]) => name === "branch")) return;
     const existing = new Set(document.querySelectorAll(menuSelector));
     function attach(mutations = []) {
       const menu = [...document.querySelectorAll(menuSelector)].find(node => node.getBoundingClientRect().width &&
         (!existing.has(node) || mutations.some(record => record.target === node && record.attributeName === "data-state")));
       if (!menu || !row.isConnected) return;
       cancel();
-      const choices = options(row);
+      const choices = options(row).filter(([name]) => name !== "branch");
       if (!choices.length) return;
       const group = document.createElement("div");
       group.dataset.irisrailMenu = "";
@@ -1432,6 +1529,16 @@ modules["src/adapters/rpc.mjs"] = (() => {
 const { configData, protocolHeader } = modules["src/adapters/snapshots.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
 
+function requestFailure(exit) {
+  const error = new Error("T3 请求被拒绝");
+  if (Array.isArray(exit?.cause) && exit.cause.some(reason => {
+    const failure = reason.error;
+    return reason._tag === "Fail" && failure?._tag === "OrchestrationV2DispatchCommandError" &&
+      failure.commandType === "thread.fork" && failure.message === "No stable source run was found for fork source latest_stable.";
+  })) error.code = "fork_no_checkpoint";
+  return error;
+}
+
 function applyConfig(current, event) {
   if (event.type === "snapshot") {
     const next = configData(event.config);
@@ -1492,7 +1599,7 @@ function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers = {}, 
               for (const value of frame.values) request.chunk(value);
               peer.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
             }
-            if (frame._tag === "Exit") request.finish(frame.exit?._tag === "Success" ? null : new Error("T3 请求被拒绝"), frame.exit?.value);
+            if (frame._tag === "Exit") request.finish(frame.exit?._tag === "Success" ? null : requestFailure(frame.exit), frame.exit?.value);
           }
         } catch { peer.close(); }
       };
@@ -1698,10 +1805,10 @@ function buildCommand(type, threadId, orderKey, commandId = crypto.randomUUID())
   if (!actions.has(type) || typeof threadId !== "string" || !threadId.trim() || typeof commandId !== "string" || !commandId.trim()) throw new Error("不支持的会话操作");
   if (type === "thread.fork") {
     const { sideChat, targetThreadId, title } = orderKey ?? {};
-    if (sideChat !== true || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
-        (title !== undefined && typeof title !== "string")) throw new Error("无效的侧栏追问");
+    if ((sideChat !== undefined && sideChat !== true) || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
+        (title !== undefined && typeof title !== "string")) throw new Error("无效的聊天分支参数");
     return { type, commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
-      targetThreadId, sourcePoint: { type: "latest_stable" }, sideChat: true, ...(title ? { title } : {}) };
+      targetThreadId, sourcePoint: { type: "latest_stable" }, ...(sideChat && { sideChat }), ...(title ? { title } : {}) };
   }
   if ((reorderTypes.has(type) || orderKey !== undefined) && !validOrderKey(orderKey)) throw new Error("无效的 orderKey");
   if (orderKey !== undefined && !reorderTypes.has(type) && type !== "thread.pin") throw new Error("此操作不接受 orderKey");
@@ -1862,6 +1969,9 @@ const english = {
   "5h 窗口": "5h window", "周额度": "Weekly quota", "周": "Week", "剩余": "Remaining", "已用": "Used", "缓存": "Cache",
   "上次读数": "Last reading", "刚刚更新": "Just updated", "刚刚": "just now", "重试": "Retry", "过期配额": "Expired quota",
   "会话操作": "Conversation actions", "更多会话操作": "More conversation actions", "归档会话": "Archive conversation",
+  "创建聊天分支": "Create chat branch", "请先连接此会话所在的 T3 环境": "Connect to this conversation’s T3 environment first.",
+  "聊天分支已创建，可从侧栏打开": "Chat branch created. Open it from the sidebar.",
+  "此会话还没有可分支的检查点，请等一轮完成后再试": "This conversation has no checkpoint yet. Try again after a turn completes.",
   "标为未读": "Mark unread", "拖动调整顺序": "Drag to reorder", "当前已是未读状态": "Already unread",
   "当前会话暂无可标未读的完成回合": "No completed turn to mark unread", "会话运行中，完成后可标为未读": "Mark unread after the current run completes",
   "运行中": "Running", "等待审批": "Approval needed", "等待输入": "Input needed", "需刷新鉴权": "Authentication required",
@@ -2051,7 +2161,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-context-bar[data-animate=open] i { animation: ir-bar-enter 320ms cubic-bezier(.22, 1, .36, 1); }\n@keyframes ir-bar-enter { from { transform: scaleX(.15); opacity: .5; } to { transform: scaleX(1); opacity: 1; } }\n.ir-context-bar[data-streaming=true]::after {\n  content: \"\"; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;\n  background: linear-gradient(90deg, transparent, rgba(255,255,255,.22), transparent) 0 / 200% 100%;\n  animation: ir-sheen 1.6s ease-in-out infinite;\n}\n[data-focus-tone] .ir-context-bar[data-streaming=true]::after { opacity: 0; }\n@keyframes ir-sheen { from { background-position: 200% 0; } to { background-position: 0 0; } }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); transform-origin: left center; }\n.ir-context-bar i { transition: width 280ms cubic-bezier(.22, 1, .36, 1), opacity 120ms ease, filter 120ms ease; }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .15; filter: saturate(.2); }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .35; }\n.ir-context-bar i[data-active=true][data-focused] { opacity: 1; filter: brightness(1.2) saturate(1.15);\n  box-shadow: 0 0 8px var(--ir-segment, var(--primary)), inset 0 0 0 1px rgb(255 255 255 / .55);\n  position: relative; z-index: 2; min-width: 3px; }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; transition: opacity 120ms ease; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; padding: 2px 8px;\n  border-radius: 999px; border: 1px solid var(--ir-line); background: var(--ir-soft); }\n.ir-settings-head[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: -4px 16px 8px 22px; border-inline-start: 1px solid var(--ir-line); }\n.ir-sub-settings .ir-setting-row { padding: 8px 0 8px 12px; }\n.ir-sub-settings[data-enabled=false] { opacity: .55; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: inline-flex; position: relative; align-items: center; flex: 0 0 auto; }\n:host([data-irisrail-host=row]:not([data-has-pill])) { width: 0; min-height: 18px; margin-inline-start: calc(-1 * var(--ir-row-gap, 0px)); }\n.ir-subagent-pill {\n  display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; margin-inline-end: 3px;\n  min-height: 17px; font-size: 10px; white-space: nowrap; color: var(--ir-dim); background: var(--ir-soft);\n}\n.ir-subagent-pill svg { width: 11px; height: 11px; }\n.ir-subagent-pill[data-running=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent);\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent); }\n.ir-subagent-pill[data-active=true] { color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }\n:host([data-irisrail-host=subagents]) { display: block; min-width: 0; }\n.ir-subagents { margin: 1px 4px 4px 12px; padding: 1px 0 1px 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-subagent {\n  width: 100%; display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px; border-radius: 5px;\n  font-size: 11px; text-align: start;\n}\n.ir-subagent:focus-visible { outline-offset: -2px; }\n.ir-subagent[aria-current=true] { background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-subagent-status { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--ir-state); }\n.ir-subagent[data-status=idle] .ir-subagent-status { opacity: .45; }\n.ir-subagent-badge { flex: none; color: var(--ir-dim); border: 1px solid var(--ir-line); border-radius: 4px; padding-inline: 2px; font-size: 9px; }\n.ir-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-subagent-more { border-radius: 4px; padding: 2px 5px; font-size: 10px; color: var(--ir-dim); }\n.ir-row-actions { display: none; position: absolute; z-index: 12; inset-inline-end: 100%; top: 50%; transform: translateY(-50%);\n  align-items: center; border-radius: 999px; background: var(--ir-glass); backdrop-filter: blur(12px);\n  box-shadow: inset 0 0 0 1px var(--ir-line), 0 2px 6px var(--ir-shadow);\n}\n:host-context([data-sidebar-row]:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions,\n:host-context([data-irisrail-dragging=true]):host([data-actions=true]) .ir-row-actions,\n:host([data-actions=true][data-restore-focus]) .ir-row-actions { display: inline-flex; }\n.ir-row-actions .ir-icon { border-radius: 6px; width: 20px; height: 20px; flex-basis: 20px; }\n.ir-row-actions [data-action=more] { order: 1; border-radius: 999px; }\n.ir-action-strip { display: flex; align-items: center; gap: 1px; max-width: 0; visibility: hidden; overflow: clip;\n  transition: max-width 140ms cubic-bezier(.22, 1, .36, 1), visibility 0s linear 140ms; }\n.ir-action-strip > button { flex: none; }\n.ir-row-actions[data-open=true] .ir-action-strip, .ir-action-strip:focus-within,\n.ir-row-actions:has([data-action=more]:focus-visible) .ir-action-strip,\n:host-context([data-irisrail-alt]) .ir-action-strip,\n:host-context([data-irisrail-dragging=true]) .ir-action-strip,\n:host([data-restore-focus]) .ir-action-strip {\n  max-width: 96px; padding-inline-start: 2px; visibility: visible; transition-delay: 0s;\n}\n.ir-row-actions [data-action=grip]:not(:disabled) { cursor: grab; touch-action: none; }\n.ir-row-actions [data-action=grip]:active:not(:disabled) { cursor: grabbing; }\n@container irisrail-row (max-width: 139px) {\n  .ir-subagent-pill { gap: 2px; padding-inline: 2px; margin-inline-end: 1px; }\n}\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; }\n.ir-settings-top > .ir-pills { flex: none; }\n.ir-settings-top > .ir-pills button { padding-inline: 5px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .15; filter: saturate(.2); }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .35; }\n.ir-context-bar i[data-active=true][data-focused] { opacity: 1; filter: brightness(1.2) saturate(1.15);\n  box-shadow: 0 0 8px var(--ir-segment, var(--primary)), inset 0 0 0 1px rgb(255 255 255 / .55);\n  position: relative; z-index: 2; min-width: 3px; }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-context-hints { display: grid; color: var(--ir-dim); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }\n.ir-context-hints > span { grid-area: 1 / 1; visibility: hidden; }\n.ir-context-hints > [data-active] { visibility: visible; }\n.ir-context-hints:not([hidden]) + .ir-token-grid { margin-top: 2px; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; transition: opacity 120ms ease; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; padding: 2px 8px;\n  border-radius: 999px; border: 1px solid var(--ir-line); background: var(--ir-soft); }\n.ir-settings-head[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: -4px 16px 8px 22px; border-inline-start: 1px solid var(--ir-line); }\n.ir-sub-settings .ir-setting-row { padding: 8px 0 8px 12px; }\n.ir-sub-settings[data-enabled=false] { opacity: .55; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: inline-flex; position: relative; align-items: center; flex: 0 0 auto; }\n:host([data-irisrail-host=row]:not([data-has-pill])) { width: 0; min-height: 18px; margin-inline-start: calc(-1 * var(--ir-row-gap, 0px)); }\n.ir-subagent-pill {\n  display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; margin-inline-end: 3px;\n  min-height: 17px; font-size: 10px; white-space: nowrap; color: var(--ir-dim); background: var(--ir-soft);\n}\n.ir-subagent-pill svg { width: 11px; height: 11px; }\n.ir-subagent-pill[data-running=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent);\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent); }\n.ir-subagent-pill[data-active=true] { color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }\n:host([data-irisrail-host=subagents]) { display: block; min-width: 0; }\n.ir-subagents { margin: 1px 4px 4px 12px; padding: 1px 0 1px 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-subagent {\n  width: 100%; display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px; border-radius: 5px;\n  font-size: 11px; text-align: start;\n}\n.ir-subagent:focus-visible { outline-offset: -2px; }\n.ir-subagent[aria-current=true] { background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-subagent-status { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--ir-state); }\n.ir-subagent[data-status=idle] .ir-subagent-status { opacity: .45; }\n.ir-subagent-badge { flex: none; color: var(--ir-dim); border: 1px solid var(--ir-line); border-radius: 4px; padding-inline: 2px; font-size: 9px; }\n.ir-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-subagent-more { border-radius: 4px; padding: 2px 5px; font-size: 10px; color: var(--ir-dim); }\n.ir-row-actions { display: none; position: absolute; z-index: 12; inset-inline-end: 100%; top: 50%; transform: translateY(-50%);\n  align-items: center; border-radius: 999px; background: var(--ir-glass); backdrop-filter: blur(12px);\n  box-shadow: inset 0 0 0 1px var(--ir-line), 0 2px 6px var(--ir-shadow);\n}\n:host-context([data-sidebar-row]:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions,\n:host-context([data-irisrail-dragging=true]):host([data-actions=true]) .ir-row-actions,\n:host([data-actions=true][data-restore-focus]) .ir-row-actions { display: inline-flex; }\n.ir-row-actions .ir-icon { border-radius: 6px; width: 20px; height: 20px; flex-basis: 20px; }\n.ir-row-actions [data-action=more] { order: 1; border-radius: 999px; }\n.ir-action-strip { display: flex; align-items: center; gap: 1px; max-width: 0; visibility: hidden; overflow: clip;\n  transition: max-width 140ms cubic-bezier(.22, 1, .36, 1), visibility 0s linear 140ms; }\n.ir-action-strip > button { flex: none; }\n.ir-row-actions[data-open=true] .ir-action-strip, .ir-action-strip:focus-within,\n.ir-row-actions:has([data-action=more]:focus-visible) .ir-action-strip,\n:host-context([data-irisrail-alt]) .ir-action-strip,\n:host-context([data-irisrail-dragging=true]) .ir-action-strip,\n:host([data-restore-focus]) .ir-action-strip {\n  max-width: 96px; padding-inline-start: 2px; visibility: visible; transition-delay: 0s;\n}\n.ir-row-actions [data-action=grip]:not(:disabled) { cursor: grab; touch-action: none; }\n.ir-row-actions [data-action=grip]:active:not(:disabled) { cursor: grabbing; }\n@container irisrail-row (max-width: 139px) {\n  .ir-subagent-pill { gap: 2px; padding-inline: 2px; margin-inline-end: 1px; }\n}\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; }\n.ir-settings-top > .ir-pills { flex: none; }\n.ir-settings-top > .ir-pills button { padding-inline: 5px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -3327,7 +3437,7 @@ return { settingsStore, choiceGroup, proxyQuotaNote, quotaStatusText, createSett
 })();
 modules["src/runtime/composer.js"] = (() => {
 const { translateSurface } = modules["src/runtime/i18n.js"];
-const { element, control, icon, iconButton, svgNode, shadowHost, boxOf, tooltip } = modules["src/runtime/controls.js"];
+const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { modelDisplay } = modules["src/adapters/selection.mjs"];
 const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
 const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
@@ -3461,6 +3571,23 @@ function createComposer(document, actions) {
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
   contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
+  const contextHints = element(document, "div", "ir-context-hints");
+  let activeHint;
+  function describeContext(nodes, kind) {
+    const hint = element(document, "span");
+    hint.id = `ir-context-hint-${kind}`;
+    contextHints.append(hint);
+    for (const node of nodes) {
+      node.setAttribute("aria-describedby", hint.id);
+      const show = () => focusContext(node.dataset.tone, hint);
+      const hide = () => { if (activeHint === hint) focusContext(); };
+      node.addEventListener("pointerenter", show);
+      node.addEventListener("pointerleave", hide);
+      node.addEventListener("focus", show);
+      node.addEventListener("blur", hide);
+    }
+    return hint;
+  }
   const segments = new Map(Object.keys(segmentLabels).map(kind => {
     const fill = element(document, "i"), item = element(document, "span", "ir-legend-item");
     const label = document.createTextNode("");
@@ -3471,17 +3598,14 @@ function createComposer(document, actions) {
     fill.dataset.tone = kind;
     fill.setAttribute("aria-hidden", "true");
     fill.style.width = "0%";
-    for (const node of [fill, item]) {
-      node.addEventListener("pointerenter", () => focusContext(kind));
-      node.addEventListener("pointerleave", () => focusContext());
-    }
-    item.addEventListener("focus", () => focusContext(kind));
-    item.addEventListener("blur", () => focusContext());
     contextBar.append(fill);
     legend.append(item);
-    return [kind, { fill, item, label }];
+    return [kind, { fill, item, label, hint: describeContext([fill, item], kind) }];
   }));
-  function focusContext(kind) {
+  function focusContext(kind, hint) {
+    activeHint?.removeAttribute("data-active");
+    activeHint = hint;
+    if (hint) hint.dataset.active = "";
     const section = contextSection.node, previous = segments.get(section.dataset.focusTone);
     previous?.fill.removeAttribute("data-focused");
     previous?.item.removeAttribute("data-focused");
@@ -3497,11 +3621,11 @@ function createComposer(document, actions) {
     tick.dataset.kind = kind;
     tick.tabIndex = 0;
     thresholds.append(tick);
-    return tick;
+    return { tick, hint: describeContext([tick], kind) };
   });
   contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
-  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
+  contextSection.node.append(contextTotals, contextBar, legend, contextHints, tokenGrid);
   const overview = section("会话概览");
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
@@ -3548,12 +3672,7 @@ function createComposer(document, actions) {
   function open(yes) {
     if (yes && host.isConnected) {
       const opening = !panel.matches(":popover-open");
-      if (opening) {
-        panel.showPopover();
-        delete contextBar.dataset.animate;
-        void contextBar.offsetWidth;
-        contextBar.dataset.animate = "open";
-      }
+      if (opening) panel.showPopover();
       detail(); positionPanel(); gear.focus({ preventScroll: true });
       if (opening) actions.onOpen?.();
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
@@ -3594,6 +3713,7 @@ function createComposer(document, actions) {
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
     legend.hidden = !context?.segments?.length;
+    contextHints.hidden = contextBar.hidden && legend.hidden;
     if (context) {
       const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
       contextCounts.textContent = text(contextCount);
@@ -3602,19 +3722,18 @@ function createComposer(document, actions) {
       contextPercent.textContent = percent == null ? "" : `${percent.toFixed(1)}% 已用`;
       if (percent != null) {
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
-        contextBar.dataset.streaming = String(frame?.detail?.turn?.status === "running");
         const auto = context.autoCompactThreshold ?? 80;
         for (const [index, mark] of [65, auto].entries()) {
-          const tick = ticks[index];
+          const { tick, hint } = ticks[index];
           tick.style.left = `${mark}%`;
           tick.hidden = index === 0 && mark === auto;
           const label = `${index === 0 ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
           tick.setAttribute("aria-label", label);
-          tooltip(tick, label);
+          if (hint.textContent !== label) hint.textContent = label;
         }
       }
       const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
-      for (const [kind, { fill, item, label }] of segments) {
+      for (const [kind, { fill, item, label, hint }] of segments) {
         const amount = segmentTokens.get(kind) ?? 0;
         const width = percent != null && context.usedTokens ? percent * amount / context.usedTokens : 0;
         fill.style.width = `${width}%`;
@@ -3625,8 +3744,8 @@ function createComposer(document, actions) {
         const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
         const text = amount ? prefix + compact(amount) : "";
         if (label.data !== text) label.data = text;
-        tooltip(fill, width ? `${prefix}${tokens(amount)} tokens` : "");
-        tooltip(item, amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "");
+        const description = amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "";
+        if (hint.textContent !== description) hint.textContent = description;
       }
     }
     tokenGrid.replaceChildren();
@@ -3891,7 +4010,7 @@ function desktopClient(page, changed) {
         headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       if (!reply.ok) {
-        const code = path === "host-privacy" && (await reply.json().catch(() => null))?.error;
+        const code = (path === "host-privacy" || path === "command") && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }
@@ -4038,7 +4157,7 @@ return { historyMessages, conversationMarkdown, visibleMessages, downloadMarkdow
 })();
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
-const { sameRef, navigateThread, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
+const { sameRef, navigateChecked, navigateThread, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
 const { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
 const { groupExecutionChildren, groupSubagents } = modules["src/adapters/subagents.mjs"];
 const { createSnapshotTracker, readLiveDetail } = modules["src/adapters/snapshots.mjs"];
@@ -4046,6 +4165,7 @@ const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
 const { activeOrderKey, planReorder, reorderItems, saveFolderOrder } = modules["src/adapters/order.mjs"];
 const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/adapters/native-actions.mjs"];
 const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, unreadLabel } = modules["src/adapters/native-menu.mjs"];
+const { bindHostRowMenu } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
 const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } = modules["src/runtime/rows.js"];
@@ -4100,6 +4220,9 @@ function install(page = window, desktop) {
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
   const subscriptions = new AbortController();
+  if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
+    bindHostRowMenu(page, subscriptions.signal);
+  }
   const clock = sharedClock(() => {
     render();
     const ref = current(), now = Date.now();
@@ -4263,7 +4386,8 @@ function install(page = window, desktop) {
     const key = row.dataset.threadItem, thread = threads.get(key), ref = splitKey(key);
     const canUnread = flags.rowUnread && !isRunning(thread) &&
       (connection(ref?.environmentId) ? canMarkUnread(thread, row.dataset.irisrailState) : !desktopWindow);
-    return [...(canUnread ? [["unread", "标为未读"]] : []), ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
+    return [...(ref ? [["branch", "创建聊天分支"]] : []), ...(canUnread ? [["unread", "标为未读"]] : []),
+      ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
   }, act, value => t(document, value), subscriptions.signal);
 
   function layout() {
@@ -4411,10 +4535,18 @@ function install(page = window, desktop) {
     notify(status?.daemon === "waiting" || status?.connection === "connecting" ?
       "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
   }
-  async function act(action, row) {
-    if (!flags.actions || !row?.isConnected || row.closest("[inert]") ||
+  async function forkChat(ref, options, stillWanted) {
+    const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, subscriptions.signal);
+    if (!stillWanted()) return false;
+    if (!link) throw new Error("请先连接此会话所在的 T3 环境");
+    if (link.dispatch) await dispatchReliable(ref, "thread.fork", options);
+    else await link.fork(buildCommand("thread.fork", ref.threadId, options));
+    return true;
+  }
+  async function act(action, row, key = row?.dataset.threadItem) {
+    if (!flags.actions || (action !== "branch" && (!row?.isConnected || row.closest("[inert]"))) ||
       (action === "archive" && !flags.rowArchive) || (action === "unread" && !flags.rowUnread)) return;
-    const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
+    const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
     if (action === "export") { await exportThread(ref); return; }
     if (action === "up" || action === "down") {
@@ -4425,6 +4557,17 @@ function install(page = window, desktop) {
     busy.add(key);
     render();
     try {
+      if (action === "branch") {
+        const revision = routeRevision, target = page.crypto.randomUUID();
+        if (desktopWindow && !await waitConnection(ref.environmentId)) { notifyDesktopUnavailable(); return; }
+        if (!await forkChat(ref, { targetThreadId: target }, () => flags.actions && !disposed)) return;
+        clearNotice();
+        if (!disposed && revision === routeRevision) {
+          try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
+          catch { if (!disposed) notify("聊天分支已创建，可从侧栏打开"); }
+        }
+        return;
+      }
       if (action === "unread") {
         if (await waitConnection(ref.environmentId)) {
           const latest = threads.get(key) ?? thread;
@@ -4465,7 +4608,7 @@ function install(page = window, desktop) {
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
       }
-    } catch (error) { notify(error.message); }
+    } catch (error) { notify(error.code === "fork_no_checkpoint" ? "此会话还没有可分支的检查点，请等一轮完成后再试" : error.message); }
     finally { busy.delete(key); refresh(true); render(); }
   }
 
@@ -4494,7 +4637,7 @@ function install(page = window, desktop) {
   followupButton.classList.add("ir-followup");
   followup.host.hidden = true;
   followup.shadow.append(followupButton); root.append(followup.host);
-  let quote, quoteNative, followupBusy, requestedSide;
+  let quote, quoteNative, followupBusy, requestedSide, quoteFrame = 0, selectingPointer = false, selectingWithShift = false;
   const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
   const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
   function mainTimelines() {
@@ -4521,7 +4664,12 @@ function install(page = window, desktop) {
     else notify(unavailable?.message ?? "无法读取此会话的消息");
   }
   function hideFollowup() {
-    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null; followup.host.hidden = true;
+    page.cancelAnimationFrame(quoteFrame); quoteFrame = 0;
+    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null;
+    if (!followup.host.hidden) {
+      followup.host.hidden = true;
+      followupButton.removeAttribute("style");
+    }
   }
   function positionQuote() {
     if (!quote) return;
@@ -4534,9 +4682,14 @@ function install(page = window, desktop) {
       if (native) {
         quoteResize.observe(native);
         quoteMutation.observe(native, { attributes: true, attributeFilter: ["style"] });
-      }
+      } else followupButton.removeAttribute("style");
       quoteNative = native;
     }
+    if (!native && quote.waitForCite) {
+      if (!followup.host.hidden) followup.host.hidden = true;
+      return;
+    }
+    if (followup.host.hidden) followup.host.hidden = false;
     const style = followupButton.style;
     if (native) {
       const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
@@ -4546,7 +4699,6 @@ function install(page = window, desktop) {
       style.left = Math.max(4, box.right + width + 8 <= page.innerWidth ? box.right + 4 : box.left - width - 4) + "px";
       style.top = box.top + "px";
     } else {
-      style.cssText = "";
       const { offsetHeight: height, offsetWidth: width } = followupButton;
       style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
       style.top = (rect.top >= height + 12 ? rect.top - height - 6 : Math.min(page.innerHeight - height - 6, rect.bottom + 6)) + "px";
@@ -4572,9 +4724,17 @@ function install(page = window, desktop) {
     if (length < 2 || length > 1600) { hideFollowup(); return; }
     const box = range.getBoundingClientRect();
     if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
-    quote = { text, ref, range: range.cloneRange() };
-    followup.host.hidden = false;
+    const citeSource = start.closest("[data-assistant-citation-source]");
+    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end) };
     positionQuote();
+  }
+  function scheduleFollowup() {
+    if (selectingPointer || selectingWithShift || quoteFrame) return;
+    quoteFrame = page.requestAnimationFrame(() => { quoteFrame = 0; updateFollowup(); });
+  }
+  function cancelSelection() {
+    selectingPointer = selectingWithShift = false;
+    hideFollowup();
   }
   function sidePane(target) {
     return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
@@ -4625,12 +4785,7 @@ function install(page = window, desktop) {
       const target = page.crypto.randomUUID();
       const options = { sideChat: true, targetThreadId: target,
         title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") };
-      if (connection(ref.environmentId)) await dispatchReliable(ref, "thread.fork", options);
-      else {
-        const link = await sameOrigin(ref.environmentId, subscriptions.signal);
-        if (!link || !sameRef(ref, current())) return;
-        await link.fork(buildCommand("thread.fork", ref.threadId, options));
-      }
+      if (!await forkChat(ref, options, () => !disposed && flags.subagents && sameRef(ref, current()))) return;
       clearNotice(); refresh(true);
       if (sameRef(ref, current()) && flags.subagents) {
         requestedSide = { ref, target };
@@ -4640,8 +4795,6 @@ function install(page = window, desktop) {
     } catch (error) { notify(error.message); }
     finally { followupBusy = false; }
   }
-  followupButton.addEventListener("pointerdown", event => event.preventDefault());
-
   const childQueue = [];
   let childInFlight = 0;
   function pumpChildren() {
@@ -4900,9 +5053,43 @@ function install(page = window, desktop) {
   on(page, "keydown", alt, true); on(page, "keyup", alt, true); on(page, "blur", () => setAlt(false));
   on(document, "scroll", hud.layout, true);
   on(document, "wheel", () => { wheelAt = Date.now(); }, true);
-  on(document, "selectionchange", updateFollowup);
-  on(document, "scroll", () => { if (quote) updateFollowup(); }, true);
-  on(page, "resize", () => { if (quote) updateFollowup(); });
+  on(page, "pointerdown", event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    if (event.composedPath().includes(followup.host)) {
+      event.preventDefault(); event.stopPropagation(); return;
+    }
+    if (quoteNative?.contains(event.target)) return;
+    selectingPointer = true;
+    hideFollowup();
+  }, true);
+  on(page, "pointerup", event => {
+    if (!event.isPrimary || event.button !== 0 || !selectingPointer) return;
+    selectingPointer = false; scheduleFollowup();
+  }, true);
+  on(page, "pointercancel", cancelSelection, true);
+  on(page, "blur", cancelSelection);
+  on(page, "keydown", event => {
+    if (event.key === "Escape") cancelSelection();
+    else if (event.shiftKey && /^(Arrow(Left|Right|Up|Down)|Home|End|Page(Up|Down))$/.test(event.key)) {
+      selectingWithShift = true; hideFollowup();
+    }
+  }, true);
+  on(page, "keyup", event => {
+    if (selectingWithShift && (event.key === "Shift" || !event.shiftKey)) {
+      selectingWithShift = false; scheduleFollowup();
+    } else if (event.key.toLowerCase() === "a" && (event.metaKey || event.ctrlKey)) {
+      scheduleFollowup();
+    }
+  }, true);
+  on(document, "selectionchange", () => {
+    if (!quote) return;
+    const selection = page.getSelection();
+    const range = selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0);
+    if (!range || range.startContainer !== quote.range.startContainer || range.startOffset !== quote.range.startOffset ||
+        range.endContainer !== quote.range.endContainer || range.endOffset !== quote.range.endOffset) hideFollowup();
+  });
+  on(document, "scroll", positionQuote, true);
+  on(page, "resize", positionQuote);
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
