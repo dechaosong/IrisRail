@@ -2,17 +2,74 @@
 
 [简体中文](README.md) | **English**
 
-Unofficial T3 Code add-on putting context usage and multi-account quota beside the composer, and subtasks, related chats, and row shortcuts in the sidebar.
+IrisRail is an unofficial add-on for **T3 Code**. Check context usage and remaining quota beside the composer, follow subtasks from their parent thread, or branch a conversation to explore a different question. An optional macOS daemon adds multi-account quota readings and host privacy controls.
 
-> `v0.8.0` · [MIT](LICENSE) · T3 Code Beta `0.1.13` (protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
+> `v0.8.0` · [MIT](LICENSE) · Zero third-party npm dependencies · Host baseline: T3 Code Beta `0.1.13` (orchestration protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
 
 <img src="docs/images/sidebar-demo.png" alt="IrisRail sidebar subtasks and related chats demo (fictional example)" width="420" />
 
-*Rendered in an isolated browser with fictional titles and states.*
+*Rendered in an isolated browser. Thread titles, provider initials, and task states are fictional examples.*
 
-## Quick start
+---
 
-Prebuilt files are included. On macOS, clone and enable the LaunchAgent to pair:
+## Core Features
+
+### Composer HUD & Usage Details
+
+<img src="docs/images/composer-guide.webp" alt="Hand-drawn concept diagram of the IrisRail composer HUD (fictional example)" width="680" />
+
+*Hand-drawn concept sketch (fictional example) showing the core metrics beside the composer.*
+
+- **Persistent HUD**: Mounts next to the model picker to display subscription quota, cumulative cache hit rate, live output speed (`tok/s`, with live estimates marked `≈`), and a context-window progress ring; secondary chips fold away gracefully as width narrows.
+- **Usage details popover**: Click the HUD to open the breakdown: context used/limit and composition bar (with a 65% compaction guide, an 80% or model-reported auto-compaction marker, and **`Insert /compact`** once reached—only when the composer is empty), active model and aggregated related-subtask usage, plus a throughput sparkline across recent completed turns.
+- **Account quotas.** See remaining quota, reset times, and the pace of consumption for the five-hour and weekly windows. On desktop, readings follow the selected Codex or Antigravity instance. Antigravity shows the **Gemini** or **Claude / GPT** pool for the selected model. You can also switch pools manually. API-key, custom-endpoint, and proxy connections carry a **Custom gateway** label.
+
+### Sidebar Subtasks, Branches & Side Chats
+
+<img src="docs/images/sidebar-guide.webp" alt="Hand-drawn concept diagram of a parent thread, subtask, and side chat (fictional example)" width="680" />
+
+*Hand-drawn concept sketch (fictional example) showing parent threads, delegated subtasks, and side chats.*
+
+- **Follow progress from the parent thread.** **Subtasks N** shows counts for **to approve**, **running**, and **failed**. Each appears when its count is greater than zero. A successful run clears its running reminder. Opening a failed result clears its failure reminder. Expand the list to see successful results and read status. Side chats and branches appear under **Related chats**.
+- **Work through the subtask list.** Approval and plan review come first, followed by requests for a reply or authentication, running tasks, unread successes, unread failures, blocked or waiting tasks, tasks that have yet to start, read successes, and read failures. The newest item appears first within each state. Each row shows the provider icon, instance initials, and status text in muted thread colors. Click to open a local task in T3's right pane, or use `Cmd/Ctrl + click` or middle-click for a full-width view. A cross-environment task opens in its own environment.
+- **Optional composer preview**: **Off by default** (enable in **Settings → Composer**); previews up to 2 pending or running subtasks above the main composer while folding the rest.
+- **Chat branches & quote to side chat**: Fork an independent branch from `latest_stable` and jump back to the branch point via **View source conversation**. Selecting text in the main timeline offers **Ask in side chat** to quote into an open or new side chat, and listed side chats include confirmed deletion.
+
+### Thread Organization, 20-Action Grid & Export
+
+- **Pointer-following drag reorder**: Drag a row's left status stripe to reorder within its group (with edge auto-scroll, smooth landing, `Esc` to cancel, and `Alt + ↑ / ↓` keyboard reorder). Project-folder order saves to `localStorage` across both desktop and browser; pinned and active section order persists via orchestration commands in paired macOS desktop sessions.
+- **Shared 20-action grid**: **Shortcut icons** and **`⋯` menu** share the exact same 20 slots and order across both settings tabs—pick up to **3 shortcut icons**, while **Delete conversation** is `⋯`-menu-only (following T3's delete-confirmation preference). Selected icons stay dimmed in place in the menu tab; dragging a selected action moves its contents with the pointer and updates both views together (`Alt + ← / →` also supported). Overflowing icons move into `⋯` when space is tight and never duplicate T3's native inline row buttons. Right-clicking still opens T3's full native menu, with applicable IrisRail actions appended by default.
+- **Thread status and alerts.** The left stripe indicates when a thread is running, waiting for subtasks, blocked, failed, or has an unread completion. It also flags a child's approval, reply, authentication or plan review request, or an unread failure, on the parent. Idle rows show the last run's duration. Paired desktop sessions give you **8 seconds to undo** an archive. Background notifications are off by default. You can mute successful completions for an individual scheduled task.
+- **Export Markdown**: Prefers full conversation history from the orchestration API; when only visible timeline messages are readable, the dialog explicitly notes `"Only currently visible messages will be exported"`. Uses the system save picker when available, falling back to browser download.
+
+---
+
+## Architecture & Design
+
+IrisRail has zero third-party npm dependencies; [scripts/build.mjs](scripts/build.mjs) bundles one shared runtime for macOS desktop, Edge MV3, and userscript targets. Data flows through three stages:
+
+1. **Cached preload**: The isolated UI first reads T3's IndexedDB (`t3code:connection-runtime` v5) so the HUD and sidebar render immediately on load.
+2. **Two runtime paths**:
+   - **Browser path (Edge MV3 / Userscript)**: Verifies protocol `v2` on the open T3 origin, then uses the existing same-origin session over HTTP/WS for snapshots, live server config, forks, and full-history export.
+   - **macOS desktop path (optional daemon)**: A user `LaunchAgent` discovers T3 via `DevToolsActivePort`, verifies top-level `t3code://app` main windows before injecting the runtime and main-world bridge, pairs locally via official `t3 pair`, and exposes a rotating-token control API at `127.0.0.1:47331/v1/*`.
+3. **How quotas reach the window.** A paired desktop window gets T3 limits, local CLI readings, and optional HTTP source data through `/v1/view`, then displays them by account instance. The daemon's `/quota.json` serves the custom HTTP source's `v1` data and returns an empty account list until a source is configured. Browser installs display quota data from the current T3 site.
+
+| Layer | Paths | Responsibility |
+| --- | --- | --- |
+| **Shared UI & adapters** | [src/runtime/](src/runtime/), [src/adapters/](src/adapters/) | Shadow DOM HUD, details popover, settings card, row tools, subtask lists, and live `Auto / 中文 / EN` localization. |
+| **Main-world bridge** | [packaging/edge/navigation-bridge.js](packaging/edge/navigation-bridge.js), [src/adapters/host-menu.mjs](src/adapters/host-menu.mjs), [src/adapters/right-panel.mjs](src/adapters/right-panel.mjs) | Connects in the page `MAIN` world to T3's router, right-panel store, draft model selection, unread sync, and native context menu (in-context under Userscript). |
+| **macOS daemon & CLI** | [bin/irisrail.mjs](bin/irisrail.mjs), [src/desktop/](src/desktop/) | `LaunchAgent` lifecycle, CDP main-window injection, loopback `t3 pair` session, host privacy controls, and SQLite maintenance. |
+| **Quota schema & server** | [src/desktop/provider-quotas.mjs](src/desktop/provider-quotas.mjs), [src/desktop/quota-probes.mjs](src/desktop/quota-probes.mjs), [src/quota/](src/quota/) | Multi-account probing, sanitized cache, custom upstream HTTP source, and local `v1` quota endpoint. |
+
+---
+
+## Installation & Usage
+
+Prebuilt bundles are committed in `dist/`, so you can install right after cloning without building first.
+
+### macOS Desktop (Full Feature Set)
+
+**Requirements**: macOS, `/Applications/T3 Code (Beta).app` (orchestration protocol `v2`), Node.js `22.13+`.
 
 ```sh
 git clone https://github.com/dechaosong/IrisRail.git
@@ -21,54 +78,134 @@ node bin/irisrail.mjs enable
 node bin/irisrail.mjs status
 ```
 
-When needed, `enable` runs `t3 pair` (also in **Settings → Local connection**). Save work before reopening T3 for loopback debugging, and re-run `enable` after moving the repo or switching Node.
+1. `enable` installs and boots the user `LaunchAgent` (`io.github.dechaosong.irisrail`) and invokes official `t3 pair` to connect local T3 (you can also pair later in **Settings → Local connection**).
+2. If T3 is not running yet, start it first with `node bin/irisrail.mjs launch` and then run `enable`. If T3 is already running without a debugging port, macOS prompts to reopen it with `--remote-debugging-port=0`—**save your work first** before confirming.
+3. Re-run `node bin/irisrail.mjs enable` after moving the repo folder or switching Node binaries.
 
-In browsers, load unpacked [dist/edge-mv3/](dist/edge-mv3/) at `edge://extensions` or import [dist/irisrail.user.js](dist/irisrail.user.js) (add self-hosted origins in options or `@match`). Open settings from the usage gear or **T3 Settings → Appearance** for presets and **Auto / 中文 / EN**.
+**How to verify**:
+- `node bin/irisrail.mjs status` prints JSON with `"daemon": "ready"`, `"desktop": "connected"`, `"windows": 1` (or `>= 1`), `"connection": "connected"`, and a non-null `"environmentId"` (`"desktop": "dock"` appears until you confirm reopening T3).
+- In T3 Code, the usage HUD appears beside the model picker and sidebar rows show status stripes and hover/focus row shortcuts.
 
-## Core workflows
+### Edge MV3 Extension (Web / Self-Hosted)
 
-### Context and quota
+1. Open `edge://extensions` and turn on **Developer mode**.
+2. Click **Load unpacked** and select [dist/edge-mv3/](dist/edge-mv3/).
+3. Built-in host permissions cover `https://app.t3.codes`, `http://localhost`, and `http://127.0.0.1`; refresh your T3 tab.
+4. For a self-hosted T3 instance, open the extension **Options** page ([packaging/edge/options.html](packaging/edge/options.html)), enter the origin (scheme, host, and optional port, e.g. `https://t3.example.org`), authorize and add it, then refresh that tab. *(Edge host permissions apply to all ports on the chosen scheme and host.)*
 
-Beside the model picker, the HUD shows quota and a context ring with live speed and cache rate, folding extras when narrow. Click it for context shares with 65% / 80% compaction markers, throughput trends, and subtask totals plus `/compact`. On desktop, Codex follows the active ChatGPT instance, Antigravity switches Gemini and Claude/GPT pools by model, and custom gateways are marked separately.
+**How to verify**: Refresh T3—the HUD (or compact settings gear) appears beside the model picker, and **T3 Settings → Appearance** embeds the IrisRail settings card.
 
-### Subtasks
+### Userscript
 
-Click a subtask or related-chat count under the parent thread to expand its list. Click an entry to open it in T3's right pane, or use `Cmd/Ctrl+click` or middle-click for full width. Cross-environment tasks open in their target environment. Each subtask shows its provider. Approvals come first, followed by requests for input or authentication and then unread results. To see a preview above the composer, turn it on in **Settings → Composer**.
+1. Import [dist/irisrail.user.js](dist/irisrail.user.js) into Tampermonkey, Violentmonkey, or a compatible manager (`@grant none`, `@noframes`, `@run-at document-idle`).
+2. Default `@match` rules cover `https://app.t3.codes/*`, `http://localhost/*`, and `http://127.0.0.1/*`; add your self-hosted origin if needed, save, and refresh T3.
 
-### Branches and side chats
+**How to verify**: Same as Edge MV3—the HUD appears beside the model picker, and settings open from the Usage details gear or **T3 Settings → Appearance**.
 
-**Create chat branch** forks a main-pane thread from the latest completed checkpoint while the original continues, with **View source conversation** jumping back. Selecting text in a main thread offers **Ask in side chat** to quote into an open or new side chat, and listed side chats have a confirmed delete button.
+### Settings Entry Points & Capability Matrix
 
-### Organizing and exporting
+Open settings from the gear icon inside **Usage details**, the embedded card at the bottom of **T3 Settings → Appearance**, or **Customize shortcuts…** at the bottom of any row's `⋯` menu.
 
-Drag the left status stripe to reorder a thread within its group. Rows move into position before you drop. Use `Alt + ↑ / ↓` to move a thread by keyboard or `Esc` to cancel a drag. In settings, choose up to 3 row shortcuts and customize the `⋯` menu. Drag selected actions or use `Alt + ← / →` to reorder either list. Pinned shortcuts stay dimmed in place in the `⋯` settings. If the sidebar is too narrow to show them, open `⋯` to find the overflow. You can add **Delete conversation** to `⋯`. It follows T3's confirmation preference. Right-click still opens T3's full menu.
+| Capability | macOS Desktop (with daemon) | Edge MV3 / Userscript |
+| --- | :---: | :---: |
+| Composer HUD, context breakdown, throughput sparkline & `/compact` | Yes | Yes |
+| Sidebar subtasks / related chats, branches, quote to side chat, 20-action grid | Yes | Yes |
+| Drag to reorder | Pinned, active & project folders | Project folders only (`localStorage`) |
+| Export Markdown, background alerts & per-scheduled-task mute | Yes | Full history & alerts on same-origin `v2` envs |
+| 8-second undo archive & direct mark unread | Yes | Native T3 menu / command palette (no undo toast) |
+| Local multi-account quota probes (Codex / Antigravity dual pools) & custom HTTP source | Yes | Same-origin T3 quotas only |
+| Host privacy controls (telemetry block, CLI check toggle, pairing audit, SQLite cleanup) | Yes | Not available (requires local daemon) |
 
-You have 8 seconds to undo an archive in a paired environment. Mute a scheduled task's completion alerts individually and still receive requests for input or approval. Choose **Export Markdown** to pick a save location or download the file. The export uses the full history when available. The dialog tells you when it can only export the current thread's visible messages.
+---
+
+## Key Configuration
+
+<img src="docs/images/settings-demo.png" alt="IrisRail settings panel with language switch and host privacy controls (fictional example)" width="520" />
+
+*Rendered in an isolated browser. Connection status and database size are fictional examples.*
+
+The header offers live **Auto / 中文 / EN** language switching (default `Auto`, checking T3 page language, T3 client settings, then browser locale) and three presets (editing any individual option switches to **Custom**):
+
+| Preset | Best for | Differences |
+| --- | --- | --- |
+| **Full** (default) | Everyday full setup | Enables all HUD chips, status stripes, row actions, drag reorder, context-menu extension, subtasks, and hiding local device name; idle rows show last run duration; `composerSubtasks` and `notify` remain off. |
+| **Focus** | Lower visual noise | Keeps quota, context, status stripes, and subtasks; turns off TPS, cache rate, row actions, drag reorder, and right-click additions; restores relative idle time. |
+| **Power saver** | Lower background work | Enables `powerSave`, turns off all features and live polling clocks, keeping only a minimal settings trigger. |
+
+| Tab | Representative Setting | Default | Options & Notes |
+| --- | --- | --- | --- |
+| **Composer** | HUD metrics (quota / context / TPS / cache) | All **on** | Turning all off leaves a compact settings gear. |
+| **Composer** | Show subtasks above the composer (`composerSubtasks`) | **Off** | Off across all three presets; opt in here to show the composer preview. |
+| **Sidebar** | Row actions (`actions`) & action grid | **On** (`Icons + ⋯`) | Defaults to 2 shortcut icons (**Archive conversation**, **Mark unread**; max 3) and 10 `⋯` items; `extendMenu` and `order` default on. |
+| **Sidebar** | Idle conversation time (`idleTime`) | `Last run duration` | `Last run duration` / `Relative time` / `Hide` (T3 running timers and unread badges stay intact). |
+| **Sidebar** | Background alerts (`notify`) | **Off** | Fires only when backgrounded and not covered by T3's native notifications; mute successful completions per scheduled task. |
+| **Sidebar** | Hide the local device name (`hideLocalMachine`) | **On** | Hides the device label on local rows while keeping remote device names visible. |
+| **Subscription quota** | Percentage display / HUD period | `Percent remaining` / `Weekly Only` | Switch to `Percent used`; periods: `5h + Weekly`, `Weekly Only` (falls back to 5h), or `Auto Alert`. |
+| **Subscription quota** | Custom HTTP quota source (advanced) | Disabled | The desktop daemon fetches the source on save and then on demand. It caches both success and failure for 30 seconds. Requests omit credentials, time out after 5 seconds, reject redirects, and accept responses under 1 MiB. |
+| **Privacy & Host** | Block T3 telemetry / Disable background CLI update checks / Clean & compact | All **manual opt-in** | macOS daemon only; IrisRail does not edit T3 settings, env vars, or SQLite unless you trigger them. |
+
+---
+
+## Privacy, Data & Scope
+
+- **Boundaries & compatibility**: Conversation execution, model calls, sign-in, and host telemetry belong to **T3 Code**. IrisRail is an unofficial add-on with **zero third-party npm dependencies and no telemetry or analytics of its own**. Verified against T3 Code Beta `0.1.13` (orchestration protocol `v2`); host updates may require updates here.
+- **Not a blanket offline tool**: Actual local and outbound traffic depends on enabled features:
+
+| Path | Destination | Trigger & Scope |
+| --- | --- | --- |
+| **Desktop pairing & sync** | Local loopback T3 (`127.0.0.1` / `localhost` / `[::1]`) | Loopback-only via official `t3 pair` with minimal scopes (`orchestration:read`, `orchestration:operate`, `diagnostics:read`). |
+| **Browser same-origin sync** | Open T3 site | Edge / Userscript uses the page's existing session (`credentials: "same-origin"`) on verified `v2` origins. |
+| **Local quota probes (macOS daemon)** | Local `codex` / `antigravity` CLIs & their upstream APIs | Non-proxy / non-API-key instances only; Antigravity runs headless with browser-launch blockers, while the CLIs themselves query their provider services. |
+| **Optional custom URL & external link** | User-configured HTTP(S) URL / `chatgpt.com` usage page | Custom quota URL is off by default (credential-free `GET` when set); the ChatGPT usage link is rendered only when Codex limits are unavailable and opens only when clicked. |
+| **Host privacy controls (macOS daemon, opt-in)** | Local windows, `launchctl`, T3 `settings.json`, `statev2.sqlite` | **Block T3 telemetry** blocks `ingest.t3.codes` and `*.ingest.t3.codes` in attached desktop windows and sets `DO_NOT_TRACK=1`, `T3CODE_TELEMETRY_ENABLED=false`, and `T3CODE_OTEL_SDK_DISABLED=true` (restoring prior values when turned off); it **does not guarantee blocking other host or provider traffic**. SQLite cleanup creates a `0600` backup first (retaining up to 2 recent backups) and removes only non-running soft-deleted thread details. |
+
+- **Local security & native trade-offs**:
+  - The daemon binds only to `127.0.0.1` (default port `47331`); `/v1/*` validates `Host`, `Origin: t3code://app`, and a rotating 32-byte per-window `x-irisrail-window` token (`90s` TTL, rotated every `40s`). CLI commands use a `0600` Unix socket (`control.sock`) inside a `0700` state directory.
+  - CDP attachment enforces a strict top-level `t3code://app/*` main-window allowlist (skipping preview, picture-in-picture, OAuth, login, pair, and guest windows). Note the native trade-off: attaching on macOS relies on launching T3 with `--remote-debugging-port=0`, which exposes a loopback debugging port reachable by other local processes under the same macOS user that can read `DevToolsActivePort`.
+  - The T3 Bearer pairing token lives in macOS Keychain (never in page `localStorage`). Quota caches strip `@`-containing email labels, and notification bodies mask email addresses.
 
 <details>
-<summary>More screenshots and diagrams (fictional examples)</summary>
+<summary>Local storage keys & daemon files reference</summary>
 
-<p><img src="docs/images/settings-demo.png" alt="IrisRail settings panel with language switch and host privacy controls (fictional example)" width="520" /></p>
-<p><img src="docs/images/composer-guide.webp" alt="Hand-drawn concept diagram of the IrisRail composer HUD (fictional example)" width="720" /></p>
-<p><img src="docs/images/sidebar-guide.webp" alt="Hand-drawn concept diagram of a parent thread, subtask, and side chat (fictional example)" width="720" /></p>
-
-*Isolated settings screenshot and hand-drawn sketches using fictional examples.*
+- **macOS Keychain**: service `io.github.dechaosong.irisrail.environment`, account `local-t3`.
+- **Browser `localStorage`**: `irisrail.settings.v1` (preferences), `irisrail.folderOrder.v1` (project folder order), `irisrail.relationRead.v1:*` (subtask read markers), `irisrail.quotas.cache.v1` (sanitized quota cache).
+- **macOS daemon directory** (`~/Library/Application Support/IrisRail/`, `0700`): `control.sock`, `quota-cache.json` (7-day retention), `quota-source.json`, `host-privacy.json`, `prompted-process`, `backups/` (`0600`, up to 2 recent `statev2.sqlite` backups).
+- **LaunchAgent plist**: `~/Library/LaunchAgents/io.github.dechaosong.irisrail.plist`.
 
 </details>
 
-## Privacy and scope
+---
 
-IrisRail uses no third-party npm packages and no telemetry. Local control binds to `127.0.0.1`, keeps pairing auth in macOS Keychain, and sanitizes disk quota cache. Browsers share the sidebar, HUD, and Markdown export, while local multi-account probes, host privacy controls (telemetry blocking, CLI update toggle, pairing audit), and backed-up SQLite cleanup need the macOS daemon.
+## Upgrade, Uninstall & Development
+
+- **Upgrade**: Run `git pull --ff-only origin main` inside the repository.
+  - macOS: `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`, then verify with `node bin/irisrail.mjs status`.
+  - Edge / Userscript: reload the unpacked extension or re-import [dist/irisrail.user.js](dist/irisrail.user.js), then refresh T3.
+- **Uninstall**:
+  - macOS: if **Block T3 telemetry** was enabled, toggle it off first in **Settings → Privacy & Host** to restore `launchctl` env vars. Then run `node bin/irisrail.mjs disable` and revoke `IrisRail` in **T3 Settings → Access** (optionally delete `~/Library/Application Support/IrisRail` and the Keychain item).
+  - Edge / Userscript: remove the extension or userscript and refresh T3.
+- **Development & verification** (Node.js `22.13+`; browser tests require Microsoft Edge, configurable via `IRISRAIL_TEST_EDGE`):
+  ```sh
+  npm run build   # Rebuilds dist/ui-runtime.js, dist/irisrail.user.js, and dist/edge-mv3/
+  npm test        # Runs node --test test/*.test.mjs
+  npm run check   # Runs build followed by the full test suite
+  ```
 
 <details>
-<summary>Upgrade, uninstall, and reference</summary>
+<summary>CLI commands & standalone HTTP quota server reference</summary>
 
-Upgrade with `git pull --ff-only origin main`. On macOS, restart via `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"` and verify `node bin/irisrail.mjs status` is `ready`, or reload the extension or userscript and refresh T3.
-
-Uninstall on macOS with `node bin/irisrail.mjs disable` and revoke pairing in **T3 Settings → Access**, or remove the extension or userscript.
-
-Set custom HTTP quota URLs under **Subscription quota** (or point T3 to `http://127.0.0.1:47331/quota.json`), with schema and server in [src/quota/schema.mjs](src/quota/schema.mjs) and [src/quota/server.mjs](src/quota/server.mjs).
-
-See `node bin/irisrail.mjs --help` or [bin/irisrail.mjs](bin/irisrail.mjs) for CLI commands, and run `npm run build` or `npm run check` locally.
+- Full CLI help: `node bin/irisrail.mjs --help` (`enable`, `disable`, `status`, `daemon`, `daemon render-plist`, `launch`, `attach`, `quota-server`, `--version`; see [bin/irisrail.mjs](bin/irisrail.mjs)).
+- Run the local HTTP quota server standalone (defaults to `http://127.0.0.1:47331/quota.json`, plus `/healthz`):
+  ```sh
+  node bin/irisrail.mjs quota-server [--port 47331] [--config FILE] [--management-key KEY]
+  ```
+  `--config` accepts direct `v1` quota JSON, `{ "stateFile": "..." }`, or `{ "provider": "./provider.mjs" }` exporting `collect`; optional Bearer auth via `--management-key` or `IRISRAIL_MANAGEMENT_KEY`. See [src/quota/schema.mjs](src/quota/schema.mjs) and [src/quota/server.mjs](src/quota/server.mjs).
 
 </details>
+
+---
+
+## License & Notice
+
+- Repository source code is licensed under the [MIT License](LICENSE).
+- **T3 Code** and the third-party brand names and marks bundled in [src/runtime/providers/](src/runtime/providers/) (`codex.svg`, `claude.svg`, `antigravity.png`) are used solely to identify the corresponding host or model providers inside the UI. They remain the property of their respective owners, are **not sublicensed under this project's MIT license**, and do not imply any official affiliation, endorsement, or trademark authorization.
