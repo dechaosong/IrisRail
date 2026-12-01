@@ -3,9 +3,10 @@ export const commandNames = {
   snooze: "暂缓", copy: "复制", settle: "收尾会话", "regenerate-title": "重新生成标题", "filter-by-project": "按项目筛选",
   "project-settings": "项目设置", tasks: "查看子任务", chats: "查看关联聊天", origin: "查看来源会话",
   context: "查看上下文窗口", mute: "静音完成提醒", export: "导出 Markdown", up: "上移一位", down: "下移一位",
-  customize: "自定义快捷操作…"
+  delete: "删除会话", customize: "自定义快捷操作…"
 };
-export const iconChoices = Object.keys(commandNames).filter(id => id !== "customize");
+export const menuChoices = Object.keys(commandNames).filter(id => id !== "customize");
+export const iconChoices = menuChoices.filter(id => id !== "delete");
 export const extensionChoices = ["branch", "tasks", "chats", "origin", "context", "mute", "export"];
 export const menuDefaults = [...extensionChoices, "rename", "snooze", "copy"];
 

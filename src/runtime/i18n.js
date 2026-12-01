@@ -22,6 +22,9 @@ const english = {
   "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。": "Keep every T3 menu item and append applicable IrisRail actions.",
   "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。": "Drag the stripe on the left to reorder within a group. Focus a conversation and press Alt+↑ / ↓ to move it.",
   "⋯ 菜单": "⋯ menu", "快捷操作设置": "Shortcut settings", "收尾会话": "Settle conversation", "取消会话收尾": "Unsettle conversation",
+  "跟随 T3 语言": "Use T3 language", "已设为快捷图标": "Already a shortcut icon",
+  "拖动已选项排序，或按 Alt＋← / →。⋯ 中的灰色项已设为快捷图标。": "Drag selected actions to reorder, or use Alt + ← / →. Dimmed ⋯ actions are shortcut icons.",
+  "删除会话": "Delete conversation",
   "重新生成标题": "Regenerate title", "按项目筛选": "Filter by project", "项目设置": "Project settings",
   "上移一位": "Move up", "下移一位": "Move down", "等待子任务": "Waiting for subtasks",
   "重命名会话": "Rename conversation", "置顶会话": "Pin conversation", "取消置顶": "Unpin conversation",
@@ -130,10 +133,15 @@ const english = {
   "清理未完成，请重试。": "Cleanup did not complete. Try again.",
   "宿主设置刚刚发生变化，请重试": "Host settings changed. Try again.",
   "宿主状态暂不可用": "Host status is temporarily unavailable.",
-  "导出 Markdown": "Export Markdown"
+  "导出 Markdown": "Export Markdown", "正在读取会话…": "Reading conversation…", "选择保存位置…": "Choose save location…",
+  "下载 Markdown": "Download Markdown", "仅导出当前可见消息": "Only currently visible messages will be exported",
+  "此会话没有可导出的消息": "This conversation has no messages to export", "Markdown 已保存": "Markdown saved",
+  "已请求下载 Markdown": "Markdown download requested", "此窗口无法打开保存选择器，可通过下载保存。": "The save picker is unavailable in this window. Use Download to save.",
+  "保存失败，请重试或选择其他位置。": "Could not save. Try again or choose another location."
 };
 
 const patterns = [
+  [/共 (\d+) 条消息/g, (_, count) => `${count} message${count === "1" ? "" : "s"}`],
   [/其余 (\d+) 项/g, "$1 more"], [/(\d+) 项未读失败/g, "$1 unread failures"],
   [/(\d+) 待答复/g, "$1 awaiting reply"], [/(\d+) 待审查/g, "$1 awaiting review"],
   [/(\d+) 条有效授权/g, (_, count) => `${count} valid grant${count === "1" ? "" : "s"}`],

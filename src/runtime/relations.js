@@ -5,7 +5,7 @@ import { resultToken, rowStatus, taskGroup } from "./attention.js";
 import { element, icon, shadowHost } from "./controls.js";
 
 const kinds = { jobs: "子任务", chats: "关联聊天" };
-const priority = ["me", "failure", "results", "blocked", "other", "running", "inactive", "history"];
+const priority = ["review", "me", "results", "failure", "running", "blocked", "other", "inactive", "history", "read-failure"];
 
 function scopedProjection(snapshot, ref) {
   return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId)
@@ -138,11 +138,16 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
     const views = (groups.get(parentKey)?.[kind] ?? []).map(({ key, thread }) => {
       const group = kind === "jobs" ? taskGroup(thread, seenResult(key, thread)) : null;
       const badge = withBadges && group ? executor(key, thread) : null;
-      return { key, title: thread.title || thread.id, group, badge, ended: group === "history" ? timeMs(thread.latestRunCompletedAt) || 0 : 0,
-        label: group ? taskLabel(thread, group) : null, sideChat: thread.relationshipToParent === "side_chat",
+      const label = group ? taskLabel(thread, group) : null;
+      const rank = group === "history" && thread.status === "failed" ? "read-failure" : label === "待我审查" ? "review" : group;
+      const actionAt = group === "me" ? thread.pendingRuntimeRequest?.createdAt :
+        ["results", "failure", "history"].includes(group) ? thread.latestRunCompletedAt : thread.latestRunStartedAt;
+      const at = timeMs(actionAt) || timeMs(thread.updatedAt) || timeMs(thread.createdAt) || 0;
+      return { key, title: thread.title || thread.id, group, badge, rank, at,
+        label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
     });
-    return kind === "jobs" && withBadges ? views.sort((left, right) => priority.indexOf(left.group) - priority.indexOf(right.group) || right.ended - left.ended) : views;
+    return kind === "jobs" && withBadges ? views.sort((left, right) => priority.indexOf(left.rank) - priority.indexOf(right.rank) || right.at - left.at) : views;
   }
   function openOriginal(parentKey, childKey, event) {
     event.preventDefault();

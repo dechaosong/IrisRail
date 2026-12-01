@@ -1,12 +1,13 @@
 import { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } from "./controls.js";
-import { iconChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
+import { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
+import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
 import { version } from "../version.mjs";
 
 const storageKey = "irisrail.settings.v1";
 const defaultIcons = ["archive", "unread"];
 const rowActionDefaults = { order: true, extendMenu: true };
-const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults, notify: false };
+const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults, notify: false, composerSubtasks: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
   "完整增强": { ...basic, idleTime: "duration", powerSave: false },
@@ -16,7 +17,10 @@ const presets = {
 };
 function normalizeChoices(settings) {
   settings.rowIcons = selectedCommands(Array.isArray(settings.rowIcons) ? settings.rowIcons : defaultIcons, iconChoices, 3);
-  settings.menuActions = selectedCommands(Array.isArray(settings.menuActions) ? settings.menuActions : menuDefaults, iconChoices);
+  settings.menuActions = selectedCommands(Array.isArray(settings.menuActions) ? settings.menuActions : menuDefaults, menuChoices);
+  const layout = selectedCommands([...(Array.isArray(settings.menuLayout) ? settings.menuLayout : []), ...menuChoices], menuChoices);
+  let next = 0;
+  settings.menuLayout = layout.map(id => settings.menuActions.includes(id) ? settings.menuActions[next++] : id);
   settings.mutedSchedules = Array.isArray(settings.mutedSchedules) ? settings.mutedSchedules.filter(item =>
     typeof item?.environmentId === "string" && typeof item.taskId === "string") : [];
   return settings;
@@ -26,9 +30,9 @@ export function settingsStore(storage) {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto",
-      rowIcons: defaultIcons, menuActions: menuDefaults, mutedSchedules: [] };
+      rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null, mutedSchedules: [] };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
-    if (!Object.hasOwn(saved, "composerSubtasks") && typeof saved.subagents === "boolean") result.composerSubtasks = saved.subagents;
+    if (Object.hasOwn(presets, saved.preset)) result.composerSubtasks = preset.composerSubtasks;
     if (!Array.isArray(saved.menuActions) && Array.isArray(saved.nativeShortcuts)) result.menuActions = [...extensionChoices, ...saved.nativeShortcuts];
     if (stored && !Object.hasOwn(saved, "idleTime")) {
       result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
@@ -91,6 +95,62 @@ export function choiceGroup(document, label, options, choose, role = "radiogroup
   } };
 }
 const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
+
+function bindPickOrdering(grid, move) {
+  let press, dropTarget, suppressClick = false;
+  const sortable = 'button[aria-pressed="true"]:enabled:not([hidden])';
+  const picked = node => node?.closest(sortable);
+  const selected = () => [...grid.querySelectorAll(sortable)];
+  function reset() {
+    if (press?.button.hasPointerCapture(press.pointer)) press.button.releasePointerCapture(press.pointer);
+    if (press) delete press.button.dataset.dragging;
+    if (dropTarget) delete dropTarget.dataset.drop;
+    press = dropTarget = null;
+  }
+  function targetAt(event) {
+    const button = picked(grid.getRootNode().elementFromPoint(event.clientX, event.clientY));
+    return grid.contains(button) ? button : null;
+  }
+  grid.addEventListener("pointerdown", event => {
+    suppressClick = false;
+    const button = picked(event.target);
+    if (!button || press || !event.isPrimary || event.button !== 0) return;
+    press = { button, pointer: event.pointerId, x: event.clientX, y: event.clientY };
+    button.setPointerCapture(event.pointerId);
+  });
+  grid.addEventListener("pointermove", event => {
+    if (press?.pointer !== event.pointerId) return;
+    if (!suppressClick && Math.hypot(event.clientX - press.x, event.clientY - press.y) < 5) return;
+    suppressClick = true;
+    press.button.dataset.dragging = "";
+    if (dropTarget) delete dropTarget.dataset.drop;
+    dropTarget = targetAt(event);
+    if (dropTarget && dropTarget !== press.button) {
+      dropTarget.dataset.drop = selected().indexOf(dropTarget) < selected().indexOf(press.button) ? "before" : "after";
+    }
+  });
+  grid.addEventListener("pointerup", event => {
+    if (press?.pointer !== event.pointerId) return;
+    const from = press.button, to = suppressClick && targetAt(event);
+    reset();
+    if (to && to !== from) move(from.dataset.pick, to.dataset.pick);
+  });
+  for (const type of ["pointercancel", "lostpointercapture"]) grid.addEventListener(type, event => {
+    if (press?.pointer === event.pointerId) reset();
+  });
+  grid.addEventListener("click", event => {
+    if (suppressClick && event.detail) { event.stopImmediatePropagation(); event.preventDefault(); }
+    suppressClick = false;
+  }, true);
+  grid.addEventListener("keydown", event => {
+    if (event.key === "Escape" && press) { event.stopPropagation(); reset(); return; }
+    const button = picked(event.target);
+    if (!button || !event.altKey || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault(); event.stopPropagation();
+    const buttons = selected(), next = buttons[buttons.indexOf(button) + (event.key === "ArrowLeft" ? -1 : 1)];
+    if (next) move(button.dataset.pick, next.dataset.pick);
+  });
+}
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
@@ -116,17 +176,19 @@ function settingsCard(document, store, actions, prefix) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = element(document, "div", "ir-settings-head");
   head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`));
-  const language = element(document, "select");
-  language.setAttribute("aria-label", "语言");
-  for (const [value, name] of [["auto", "Auto"], ["zh", "中文"], ["en", "English"]]) {
-    const option = element(document, "option", "", name);
-    option.value = value; option.translate = false; language.append(option);
-  }
-  language.addEventListener("change", () => store.set({ lang: language.value }));
-  const languageControl = element(document, "label", "ir-language");
-  languageControl.append(icon(document, "globe"), language, icon(document, "chevron"));
+  const languages = [["auto", "Auto"], ["zh", "中文"], ["en", "EN"]];
+  const language = choiceGroup(document, "语言", languages, lang => store.set({ lang }));
+  language.group.classList.add("ir-language");
+  language.buttons.forEach((button, index) => {
+    button.dataset.lang = languages[index][0];
+    const name = element(document, "span", "", languages[index][1]);
+    name.translate = false;
+    button.replaceChildren(name);
+    button.title = ["跟随 T3 语言", "中文", "English"][index];
+    button.setAttribute("aria-label", button.title);
+  });
   const top = element(document, "header", "ir-settings-top");
-  top.append(head, languageControl);
+  top.append(head, language.group);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
   preset.group.classList.add("ir-presets");
@@ -178,31 +240,55 @@ function settingsCard(document, store, actions, prefix) {
         value => { scope = value; updatePicks(store.get()); });
       const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
       bar.append(picker.group, counter);
+      const hint = element(document, "div", "ir-pick-hint", "拖动已选项排序，或按 Alt＋← / →。⋯ 中的灰色项已设为快捷图标。");
       const choices = element(document, "div", "ir-quick-picks");
       choices.setAttribute("role", "group");
-      const buttons = iconChoices.map(id => {
-        const button = control(document, "", commandNames[id], () => {
-          const selected = store.get()[scope];
-          if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
-          else if (scope === "menuActions" || selected.length < 3) use(scope, [...selected, id]);
-        });
-        button.append(icon(document, id), element(document, "span", "", commandNames[id]));
-        button.dataset.pick = id; choices.append(button);
-        return button;
+      bindPickOrdering(choices, (from, to) => {
+        const flags = store.get(), current = flags[scope];
+        const visible = current.filter(id => scope === "rowIcons" || !flags.rowIcons.includes(id));
+        const ordered = reorderItems(visible, visible.indexOf(from), visible.indexOf(to));
+        if (ordered === visible) return;
+        let index = 0;
+        use(scope, current.map(id => visible.includes(id) ? ordered[index++] : id));
       });
+      const buttons = new Map(menuChoices.map(id => {
+        const button = control(document, "", commandNames[id], () => {
+          const flags = store.get(), selected = flags[scope];
+          if (button.disabled) return;
+          if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
+          else if (scope === "menuActions") use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
+          else use(scope, [...selected, id]);
+        });
+        button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]));
+        button.dataset.pick = id; choices.append(button);
+        return [id, button];
+      }));
+      let previousPicks;
       function updatePicks(flags) {
+        const signature = JSON.stringify([scope, flags.actions, flags.rowIcons, flags.menuActions, flags.menuLayout]);
+        if (previousPicks === signature) return;
+        previousPicks = signature;
         mode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
         const direct = scope === "rowIcons", selected = flags[scope];
         choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
         counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
-        for (const button of buttons) {
-          const id = button.dataset.pick, chosen = selected.includes(id);
-          button.hidden = !direct && flags.rowIcons.includes(id);
+        const focus = choices.getRootNode().activeElement;
+        const ordered = direct ? [...selected, ...menuChoices.filter(id => !selected.includes(id))] : flags.menuLayout;
+        for (const [index, id] of ordered.entries()) {
+          const button = buttons.get(id);
+          if (choices.children[index] !== button) choices.insertBefore(button, choices.children[index]);
+          const occupied = !direct && flags.rowIcons.includes(id);
+          const chosen = !occupied && selected.includes(id);
+          button.hidden = direct && !iconChoices.includes(id);
           button.setAttribute("aria-pressed", String(chosen));
-          button.disabled = direct && !chosen && selected.length >= 3;
+          if (chosen) button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
+          else button.removeAttribute("aria-keyshortcuts");
+          button.disabled = occupied || (direct && !chosen && selected.length >= 3);
+          button.title = occupied ? "已设为快捷图标" : commandNames[id];
         }
+        if (choices.contains(focus) && focus !== choices.getRootNode().activeElement) focus.focus({ preventScroll: true });
       }
-      sub.append(bar, choices);
+      sub.append(bar, hint, choices);
       syncers.push(updatePicks);
       feature(parent, "extendMenu", "追加 IrisRail 操作");
       feature(parent, "order", "拖动调整顺序");
@@ -256,7 +342,7 @@ function settingsCard(document, store, actions, prefix) {
   const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
   row(2, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
-  syncers.push(flags => { windows.sync(flags.quotaWindow); language.value = flags.lang; });
+  syncers.push(flags => { windows.sync(flags.quotaWindow); language.sync(flags.lang); });
   const accounts = element(document, "div", "ir-accounts");
   row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
   let accountSignature;

@@ -237,7 +237,7 @@ const rowMenuEvents = {
 };
 const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
-  "project-settings": ["project-settings"] };
+  "project-settings": ["project-settings"], delete: ["delete"] };
 const hostApiAsset = /\/assets\/toast-[\w-]+\.js$/;
 
 function findHostAsset(page, pattern, candidates = [

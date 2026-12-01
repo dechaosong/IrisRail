@@ -376,12 +376,12 @@ test("child badges use the scoped driver and initials of the configured instance
   assert.deepEqual(subagentBadge("custom", providers), { text: "LG", name: "Local Gateway" });
   assert.deepEqual(subagentBadge("local", providers), { text: "LO", name: "local" });
   assert.equal(subagentBadge("private@example.test", providers), null);
-  assert.deepEqual(subagentBadge("personal", [{ instanceId: "personal", driver: "antigravity-acp", displayName: "Antigravity Pro" }]),
-    { text: "AP", name: "Antigravity Pro", mark: "antigravity" });
+  assert.deepEqual(subagentBadge("personal", [{ instanceId: "personal", driver: "antigravity-acp", displayName: "Atlas Preview" }]),
+    { text: "AP", name: "Atlas Preview", mark: "antigravity" });
   assert.equal(subagentBadge("codex", [{ instanceId: "codex", driver: "custom-driver" }]).mark, undefined);
   assert.deepEqual(subagentBadge("codex", providers), { text: "CO", name: "codex", mark: "codex" });
-  assert.deepEqual(subagentBadge("second", [{ instanceId: "second", driver: "antigravity", displayName: "fixture_ultra" }]),
-    { text: "AU", name: "fixture_ultra", mark: "antigravity" });
+  assert.deepEqual(subagentBadge("second", [{ instanceId: "second", driver: "antigravity", displayName: "Atlas_Unit" }]),
+    { text: "AU", name: "Atlas_Unit", mark: "antigravity" });
 });
 
 test("child visibility defaults and persistence match all three presets", () => {
@@ -389,16 +389,20 @@ test("child visibility defaults and persistence match all three presets", () => 
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
   const store = settingsStore(storage);
   assert.equal(store.get().subagents, true);
+  assert.equal(store.get().composerSubtasks, false);
   for (const [preset, expected] of [["专注极简", true], ["静默省电", false], ["完整增强", true]]) {
     store.preset(preset);
     assert.equal(settingsStore(storage).get().subagents, expected);
-    assert.equal(settingsStore(storage).get().composerSubtasks, expected);
+    assert.equal(settingsStore(storage).get().composerSubtasks, false);
   }
   store.set({ subagents: false });
   assert.equal(settingsStore(storage).get().subagents, false);
-  assert.equal(settingsStore(storage).get().composerSubtasks, true);
-  storage.setItem("irisrail.settings.v1", JSON.stringify({ subagents: false }));
-  assert.equal(settingsStore(storage).get().composerSubtasks, false);
+  for (const [old, expected] of [[{ subagents: false }, false], [{ subagents: true }, false],
+    [{ preset: "完整增强", composerSubtasks: true }, false], [{ preset: "自定义", composerSubtasks: true }, true],
+    [{ composerSubtasks: false }, false]]) {
+    storage.setItem("irisrail.settings.v1", JSON.stringify(old));
+    assert.equal(settingsStore(storage).get().composerSubtasks, expected);
+  }
 });
 
 test("sidebar preferences migrate disabled features, cap personal icons and keep native extensions and dragging independent", () => {

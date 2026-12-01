@@ -18,7 +18,7 @@ test("language and connection details fit narrow and wide modal and inline setti
       await page.resize(1000);
       await page.press("Escape"); await page.press("Escape");
       await page.click("#go-settings");
-      await page.waitFor("外观设置已挂载", () => !!ui("settings", ".ir-language select"));
+      await page.waitFor("外观设置已挂载", () => !!ui("settings", ".ir-language [role=radio]"));
     }
     await selectLanguage(page, host, "zh");
     await page.click('[aria-label="隐私与宿主"]', host);
@@ -30,7 +30,7 @@ test("language and connection details fit narrow and wide modal and inline setti
           host, language === "zh" ? "连接与配对" : "Connections and pairing");
         const layout = await page.evaluate(host => {
           const bounds = node => node.getBoundingClientRect();
-          const left = ui(host, ".ir-settings-head strong"), language = ui(host, ".ir-language select");
+          const left = ui(host, ".ir-settings-head strong"), language = ui(host, ".ir-language");
           const close = host === "modal" ? ui(host, ".ir-modal > button") : null;
           const panel = ui(host, ".ir-pairing"), outer = bounds(panel), list = panel.querySelector("dl");
           return bounds(left).right < bounds(language).left && (!close || bounds(language).right < bounds(close).left) &&
@@ -43,6 +43,11 @@ test("language and connection details fit narrow and wide modal and inline setti
         assert.ok(layout, `${host}, ${width}px, ${language}`);
       }
     }
+    await page.evaluate(host => ui(host, ".ir-language [aria-checked=true]").focus(), host);
+    await page.press("Home");
+    assert.ok(await page.evaluate(host => ui(host, '[data-lang=auto]').matches(':focus[aria-checked=true]'), host));
+    await page.press("ArrowRight");
+    assert.ok(await page.evaluate(host => ui(host, '[data-lang=zh]').matches(':focus[aria-checked=true]'), host));
   }
 }, { paired: true }));
 

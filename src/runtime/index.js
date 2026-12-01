@@ -26,7 +26,8 @@ import { desktopClient } from "./desktop-client.js";
 import { version } from "../version.mjs";
 
 import { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } from "../adapters/quota-cache.mjs";
-import { downloadMarkdown, historyMessages, visibleMessages } from "../adapters/markdown.mjs";
+import { historyMessages, visibleMessages } from "../adapters/markdown.mjs";
+import { markdownExport } from "./export.js";
 
 const rowCss = "__IRISRAIL_ROWS_CSS__";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
@@ -364,7 +365,8 @@ export function install(page = window, desktop) {
     const group = groups.get(row);
     if (!flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
     if (group.name.startsWith("folder:")) return group;
-    return !optimistic.has(group.name) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
+    const pending = optimistic.get(group.name);
+    return (!pending || pending.confirmed) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
   }
   async function reorder(row, to) {
     const group = sortableGroup(row);
@@ -388,11 +390,14 @@ export function install(page = window, desktop) {
     const keys = new Map([...threads].filter(([, thread]) => pinned ? thread.pinnedAt : !thread.pinnedAt)
       .map(([key, thread]) => [key, pinned ? thread.pinOrderKey : activeOrderKey(thread)]));
     const changes = planReorder(ids, from, to, keys);
-    if (!changes.length) return;
-    const environments = new Set(changes.map(change => splitKey(change.id).environmentId));
-    const job = { ids: ordered, list: group.list, changes, environments, running: true };
+    const confirmed = changes.length === 0;
+    const expected = confirmed ? ordered.map(id => ({ id, orderKey: keys.get(id) })) : changes;
+    const environments = new Set(expected.map(({ id }) => splitKey(id).environmentId));
+    const job = { ids: ordered, list: group.list, expected, environments, running: !confirmed, confirmed };
+    tools.rememberReorderFocus(row);
     optimistic.set(name, job);
     render();
+    if (confirmed) return;
     try {
       const type = pinned ? "thread.pin.reorder" : "thread.active.reorder";
       for (const change of changes) await dispatchReliable(splitKey(change.id), type, change.orderKey);
@@ -413,14 +418,29 @@ export function install(page = window, desktop) {
       if (job.failed) {
         job.environments.delete(frame.ref.environmentId);
         if (!job.environments.size) optimistic.delete(name);
-      } else if (job.changes.some(({ id }) => splitKey(id).environmentId === frame.ref.environmentId &&
+      } else if (job.expected.some(({ id }) => splitKey(id).environmentId === frame.ref.environmentId &&
         (!threads.has(id) || !!threads.get(id).pinnedAt !== (name === "pinned")))) {
         optimistic.delete(name);
-      } else if (job.changes.every(({ id, orderKey }) =>
-        threads.get(id)?.[name === "pinned" ? "pinOrderKey" : "activeOrderKey"] === orderKey)) {
+      } else if (job.expected.every(({ id, orderKey }) => {
+        const thread = threads.get(id);
+        return thread && (name === "pinned" ? thread.pinOrderKey : activeOrderKey(thread)) === orderKey;
+      })) {
+        job.confirmed = true;
+      } else if (job.confirmed) {
         optimistic.delete(name);
       }
     }
+  }
+  function pendingOrder(list, name, ids) {
+    const job = optimistic.get(name);
+    if (!job || (job.list !== list && (job.list.isConnected || !ids.some(id => job.ids.includes(id))))) return;
+    job.list = list;
+    if (job.confirmed) {
+      const visible = ids.filter(id => job.ids.includes(id)), current = new Set(visible);
+      const ordered = job.ids.filter(id => current.has(id));
+      if (visible.every((id, index) => id === ordered[index])) { optimistic.delete(name); return; }
+    }
+    return job;
   }
   async function nativeAction(row, match, label) {
     const revision = routeRevision, key = row.dataset.threadItem;
@@ -512,7 +532,7 @@ export function install(page = window, desktop) {
   async function act(action, row, key = row?.dataset.threadItem, anchor) {
     const move = action === "up" || action === "down";
     if ((move ? !flags.order : !flags.actions && !flags.extendMenu) ||
-        (action !== "branch" && (!row?.isConnected || row.dataset.threadItem !== key || row.closest("[inert]")))) return;
+        (!["branch", "export"].includes(action) && (!row?.isConnected || row.dataset.threadItem !== key || row.closest("[inert]")))) return;
     const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
     if (action === "customize") { center.open(anchor, "会话侧栏"); return; }
@@ -626,26 +646,18 @@ export function install(page = window, desktop) {
   function mainTimelines() {
     return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
   }
-  async function exportThread(ref) {
-    if (!ref?.threadId || !ref.environmentId) return;
+  const exportThread = markdownExport(page, async (ref, signal) => {
     const title = threads.get(ref.environmentId + ":" + ref.threadId)?.title;
-    let history, unavailable;
     try {
-      const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(15000)]);
-      const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
-      if (link?.history) history = historyMessages(await link.history(ref.threadId, signal), ref.threadId);
-    } catch (error) { unavailable = error; }
-    if (disposed) return;
-    if (!history && sameRef(ref, current())) {
+      const history = historyMessages(await readHistory(ref, signal), ref.threadId);
+      if (history) return { ...history, title: history.title ?? title };
+    } catch (error) { if (signal.aborted) throw error; }
+    if (sameRef(ref, current()) && !signal.aborted) {
       const messages = visibleMessages(mainTimelines());
-      if (messages.length) {
-        history = { title, messages };
-        notify("已导出当前可见消息");
-      }
+      if (messages.length) return { title, messages, visible: true };
     }
-    if (history) downloadMarkdown(page, history.title ?? title, history.messages);
-    else notify(unavailable?.message ?? "无法读取此会话的消息");
-  }
+    throw new Error("无法读取此会话的消息");
+  }, notify, subscriptions.signal);
   function hideFollowup() {
     page.cancelAnimationFrame(quoteFrame); quoteFrame = 0;
     quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null;
@@ -916,8 +928,7 @@ export function install(page = window, desktop) {
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
-      (list, name) => optimistic.get(name)?.list === list ? optimistic.get(name) : null);
+    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders, pendingOrder);
     drag.validate();
     const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
     const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));

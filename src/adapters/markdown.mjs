@@ -48,11 +48,17 @@ export function visibleMessages(timelines) {
   }));
 }
 
-export function downloadMarkdown(page, title, messages) {
-  const url = page.URL.createObjectURL(new page.Blob([conversationMarkdown(title, messages)], { type: "text/markdown;charset=utf-8" }));
+export function markdownFilename(title) {
+  return titleText(title).replace(/[\\/:*?"<>|\x00-\x1f]/g, "-").slice(0, 100) + ".md";
+}
+
+export function downloadMarkdown(page, name, content) {
+  const url = page.URL.createObjectURL(new page.Blob([content], { type: "text/markdown;charset=utf-8" }));
   const link = page.document.createElement("a");
-  link.download = titleText(title).replace(/[\\/:*?"<>|\x00-\x1f]/g, "-").slice(0, 100) + ".md";
+  link.download = name;
   link.href = url;
+  page.document.body.append(link);
   link.click();
+  link.remove();
   page.setTimeout(() => page.URL.revokeObjectURL(url), 1000);
 }

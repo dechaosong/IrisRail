@@ -223,7 +223,7 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   }
   await sidebarSettings(page);
   await page.click('[role="radio"][aria-label="⋯ 菜单"]', "modal");
-  assert.ok(await page.evaluate(() => ui("modal", '[data-pick="rename"]').hidden &&
+  assert.ok(await page.evaluate(() => ui("modal", '[data-pick="rename"]').matches(':disabled:not([hidden])[aria-pressed=false]') &&
     ui("modal", '[data-pick="copy"]').getAttribute("aria-pressed") === "true"));
   await page.click('[data-pick="project-settings"]', "modal");
   await closeSettings(page);
@@ -249,6 +249,44 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   assert.deepEqual(await page.evaluate(menuBox), anchor);
   await page.press("Escape");
   assert.ok(await page.evaluate(() => !ui("row", '[role="menu"]')?.checkVisibility() && ui("row", '[data-action="more"]').matches(":focus")));
+}, { paired: true }));
+
+test("menu settings keep every action in its cell when a shortcut claims or releases it", { timeout }, t => withChat(t, async page => {
+  await sidebarSettings(page);
+  const menuTab = '[role=radio][aria-label="⋯ 菜单"]', iconTab = '[role=radio][aria-label="快捷图标"]';
+  await page.click(menuTab, "modal");
+  const cells = () => {
+    const grid = ui("modal", ".ir-quick-picks"), origin = grid.getBoundingClientRect();
+    return [...grid.children].map(button => {
+      const box = button.getBoundingClientRect();
+      return [button.dataset.pick, box.left - origin.left, box.top - origin.top, box.width, box.height];
+    });
+  };
+  for (const width of [500, 305]) {
+    await page.evaluate(width => { ui("modal", ".ir-sub-settings").style.width = `${width}px`; }, width);
+    const positions = await page.evaluate(cells);
+    assert.ok(positions.every(cell => cell[3] > 0 && cell[4] > 0));
+    const count = await page.evaluate(() => Number(ui("modal", ".ir-pick-bar output").value));
+    await page.click(iconTab, "modal");
+    await page.click("[data-pick=branch]", "modal");
+    await page.click(menuTab, "modal");
+    assert.deepEqual(await page.evaluate(cells), positions);
+    assert.deepEqual(await page.evaluate(() => {
+      const button = ui("modal", "[data-pick=branch]"), before = localStorage.getItem("irisrail.settings.v1");
+      button.click();
+      return [button.disabled, button.ariaPressed, button.hasAttribute("aria-keyshortcuts"), button.title,
+        Number(ui("modal", ".ir-pick-bar output").value), before === localStorage.getItem("irisrail.settings.v1")];
+    }), [true, "false", false, "已设为快捷图标", count - 1, true]);
+    for (const id of ["delete", "delete"]) {
+      await page.click(`[data-pick=${id}]`, "modal");
+      assert.deepEqual(await page.evaluate(cells), positions);
+    }
+    await page.click(iconTab, "modal");
+    await page.click("[data-pick=branch]", "modal");
+    await page.click(menuTab, "modal");
+    assert.ok(await page.evaluate(() => ui("modal", "[data-pick=branch]").matches(':enabled[aria-pressed=true]')));
+    assert.deepEqual(await page.evaluate(cells), positions);
+  }
 }, { paired: true }));
 
 test("the shortcut menu gives native snooze and settle buttons priority and filters commands independently of right-click", { timeout }, t => withChat(t, async page => {
@@ -278,6 +316,58 @@ test("the shortcut menu gives native snooze and settle buttons priority and filt
   await clickRowAction(page, moreAction);
   await page.evaluate(() => chooseItem("irisrail-customize"));
   await page.waitFor("从宿主菜单打开自定义设置", () => ui("modal", "dialog").open && ui("modal", '[aria-label="会话侧栏"]').ariaSelected === "true");
+}, { paired: true }));
+
+test("dragging settings orders both surfaces and offers the host delete only in the customizable menu", { timeout }, t => withChat(t, async page => {
+  await installHostMenu(page, true);
+  await sidebarSettings(page);
+  const picks = () => [...ui("modal", ".ir-quick-picks").querySelectorAll('[aria-pressed=true]:not([hidden])')].map(node => node.dataset.pick);
+  async function dragPick(from, to) {
+    const points = await page.evaluate((from, to) => [from, to].map(id => {
+      const button = ui("modal", `[data-pick="${id}"]`);
+      button.scrollIntoView({ block: "nearest" });
+      const box = button.getBoundingClientRect();
+      return [box.left + box.width / 2, box.top + box.height / 2];
+    }), from, to);
+    await page.mouse("mousePressed", ...points[0]);
+    await page.mouse("mouseMoved", ...points[1]);
+    await page.mouse("mouseReleased", ...points[1]);
+  }
+  assert.ok(await page.evaluate(() => ui("modal", "[data-pick=delete]").hidden));
+  await dragPick("unread", "archive");
+  assert.deepEqual(await page.evaluate(picks), ["unread", "archive"]);
+  await page.click('[aria-label="⋯ 菜单"][role=radio]', "modal");
+  assert.equal(await page.evaluate(() => ui("modal", "[data-pick=delete]").ariaPressed), "false");
+  await page.click("[data-pick=delete]", "modal");
+  await dragPick("export", "branch");
+  await page.evaluate(() => ui("modal", "[data-pick=delete]").focus());
+  await page.press("ArrowLeft", 1);
+  const order = await page.evaluate(picks);
+  assert.equal(order[0], "export");
+  assert.deepEqual(order.slice(-2), ["delete", "copy"]);
+  await closeSettings(page);
+  await page.send("Page.reload");
+  await page.waitFor("刷新后快捷顺序已载入", () => ui("row", '[data-action=unread]')?.parentElement.firstElementChild.dataset.action === "unread");
+  await installHostMenu(page, true);
+  await clickRowAction(page, moreAction);
+  assert.deepEqual(await page.evaluate(() => lastMenu.items.filter(item => ["irisrail-export", "delete", "copy"].includes(item.id)).map(item => item.id)),
+    ["irisrail-export", "delete", "copy"]);
+  await page.evaluate(() => chooseItem("delete"));
+  await page.waitFor("宿主收到删除命令后显示确认", () => hostResult === "delete" && document.querySelector("#fixture-delete:modal"));
+  await page.click('#fixture-delete [value="cancel"]');
+  assert.ok(await page.evaluate(() => document.querySelector("#live") && !document.querySelector("#fixture-delete:modal")));
+  await page.evaluate(() => { hostItems.find(item => item.id === "delete").disabled = true; });
+  await clickRowAction(page, moreAction);
+  assert.ok(await page.evaluate(() => lastMenu.items.find(item => item.id === "delete").disabled));
+  await page.evaluate(() => chooseItem(null));
+  await page.contextmenu("#live [data-sidebar-row]");
+  assert.equal(await page.evaluate(() => lastMenu.items.filter(item => item.id === "delete").length), 1);
+  await page.evaluate(() => { chooseItem(null); hostItems.find(item => item.id === "delete").disabled = false; });
+  await clickRowAction(page, moreAction);
+  await page.evaluate(() => chooseItem("delete"));
+  await page.waitFor("再次显示宿主确认", () => document.querySelector("#fixture-delete:modal"));
+  await page.click('#fixture-delete [value="delete"]');
+  await page.waitFor("确认后移除虚构会话", () => !document.querySelector("#live"));
 }, { paired: true }));
 
 test("a read pinned card keeps clickable shortcuts through repeated native hover and keyboard transitions", { timeout }, t => withChat(t, async page => {
@@ -863,7 +953,7 @@ test("Edge keeps the flat HUD and ready quotas through preload, through reconnec
 }, { paired: true }));
 
 test("Edge separates pool tabs onto a fixed second row and resets manual pool choice across environments", { timeout }, t => withChat(t, async (page, fixture) => {
-  const label = "Antigravity Pro ".repeat(10).trim();
+  const label = "Atlas Preview ".repeat(10).trim();
   fixture.quotas.demo_secondary.label = label;
   fixture.detail.projection.thread.modelSelection = { instanceId: "demo_secondary", model: "Claude-opus" };
   await page.evaluate(() => { choose("demo_secondary", "Claude-opus"); window.dispatchEvent(new Event("focus")); });
@@ -1205,6 +1295,18 @@ async function rowDropPoint(page, id, after = true) {
 const orderedRows = () => [...document.getElementById("test-thread-list").children].filter(row => row.checkVisibility())
   .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map(row => row.id);
 
+const rowBoxes = () => Object.fromEntries([...document.querySelector("#test-thread-list").children].map(row => {
+  const { x, y, width, height } = row.getBoundingClientRect();
+  return [row.id, [x, y, width, height]];
+}));
+
+async function dropWithoutJump(page, point, modifiers = 0) {
+  const preview = await page.evaluate(rowBoxes);
+  await dragMouse(page, "mouseReleased", ...point, modifiers);
+  assert.deepEqual(await page.evaluate(rowBoxes), preview);
+  return preview;
+}
+
 test("the static stripe and drag target follow the conversation head through single, double and expanded rows", { timeout }, t => withChat(t, async page => {
   await page.evaluate(addSidebarRows, [["sizing", "folder", "folder:heights", "footer"], ["neighbor", "folder", "folder:heights"]]);
   await page.evaluate(relationQueries);
@@ -1262,7 +1364,7 @@ test("Edge orders visible folder conversations by CSS, shares keyboard and drag 
     const [moved, next, last] = ["f1", "f2", "f3"].map(id => document.getElementById(id).getBoundingClientRect().top);
     return moved > tops[1] && next === tops[0] && last === tops[1];
   }, tops));
-  await dragMouse(page, "mouseReleased", ...target);
+  await dropWithoutJump(page, target);
   assert.equal(await page.evaluate(() => fixtureRowClicks), 1);
   assert.deepEqual(await page.evaluate(orderedRows), ["f2", "f3", "f1", "g1", "g2"]);
   assert.deepEqual(await page.evaluate(() => [...document.querySelector("#test-thread-list").children].map(row => row.id)),
@@ -1337,6 +1439,44 @@ test("Edge orders visible folder conversations by CSS, shares keyboard and drag 
   assert.ok(await page.evaluate(() => [...document.querySelector("#test-thread-list").children].every(row => !row.style.order)));
 }, { paired: true }));
 
+test("Edge reverses mixed-height drags and holds the drop when the native keys already match", { timeout }, t => withChat(t, async (page, fixture) => {
+  const ids = ["p1", "p2", "p3", "p4"];
+  await page.evaluate(addSidebarRows, [...ids.map(id => [id, "card", "pinned"]), ["f1", "folder", "folder:other"]]);
+  await page.evaluate(() => {
+    [56, 28, 72, 36].forEach((height, index) => {
+      document.querySelector(`#p${index + 1} [data-sidebar-row]`).style.height = `${height}px`;
+    });
+  });
+  await page.waitFor("置顶手柄就绪", () => document.querySelector("#p1[data-irisrail-sortable] .ir-row-grip"));
+  const initial = await page.evaluate(rowBoxes);
+  assert.deepEqual(ids.map(id => initial[id][3]), [56, 28, 72, 36]);
+  await startRowDrag(page, "p1");
+  async function moveTo(id, after, order) {
+    const point = await rowDropPoint(page, id, after);
+    await dragMouse(page, "mouseMoved", ...point, 0);
+    assert.deepEqual(await page.evaluate(orderedRows), [...order, "f1"]);
+    return point;
+  }
+  await moveTo("p4", true, ["p2", "p3", "p4", "p1"]);
+  await moveTo("p3", false, ["p2", "p1", "p3", "p4"]);
+  const outside = await moveTo("f1", true, ids);
+  assert.deepEqual(await page.evaluate(rowBoxes), initial);
+  await page.press("Escape");
+  await dragMouse(page, "mouseReleased", ...outside, 0);
+  assert.deepEqual(await page.evaluate(rowBoxes), initial);
+
+  await startRowDrag(page, "p1");
+  await moveTo("p4", true, ["p2", "p3", "p4", "p1"]);
+  const target = await moveTo("p3", false, ["p2", "p1", "p3", "p4"]);
+  const boxes = await dropWithoutJump(page, target);
+  await page.evaluate(() => document.querySelector("#p2").after(document.querySelector("#p1")));
+  await page.waitFor("宿主 DOM 追平后交回排序", () => !document.querySelector("#p1").style.order);
+  assert.deepEqual(await page.evaluate(rowBoxes), boxes);
+  assert.deepEqual(fixture.commands, []);
+}, { paired: true, threads: base => ["d", "b", "n", "t"].map((pinOrderKey, index) => ({
+  ...base, id: `p${index + 1}`, pinnedAt: 2, pinOrderKey
+})) }));
+
 test("Edge sends native pinned and active reorder commands and keeps the pending visual order until snapshots catch up", { timeout }, t => withChat(t, async (page, fixture) => {
   const original = fixture.data.threads[0];
   for (const [id, pinned, key] of [["p1", true, "b"], ["p2", true, "d"], ["p3", true, "n"], ["a1", false, "b"], ["a2", false, "b"], ["a3", false, "b"], ["a4", false, "n"]]) {
@@ -1369,7 +1509,7 @@ test("Edge sends native pinned and active reorder commands and keeps the pending
   const point = await rowDropPoint(page, "p3");
   await dragMouse(page, "mouseMoved", ...point, 0);
   await page.waitFor("置顶分区落点", () => document.querySelector(".ir-row-drop") && document.querySelector("#p1").dataset.irisrailDragging);
-  await dragMouse(page, "mouseReleased", ...point, 0);
+  const pinnedBoxes = await dropWithoutJump(page, point);
   await Promise.race([began.promise, delay(2000).then(() => assert.fail("no pinned reorder: " + JSON.stringify(fixture.commands)))]);
   assert.equal(fixture.commands.length, 1);
   const [pin] = fixture.commands;
@@ -1379,9 +1519,15 @@ test("Edge sends native pinned and active reorder commands and keeps the pending
   await page.evaluate(triggerRevision);
   assert.deepEqual(await page.evaluate(orderedRows), ["p2", "p3", "p1", "a1", "a2", "a3", "a4"]);
   fixture.data.threads.find(thread => thread.id === "p1").pinOrderKey = pin.orderKey;
+  fixture.data.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  await page.waitFor("快照先确认时，宿主重排行之前保持位置", () => document.querySelector("#p1[data-irisrail-sortable]") &&
+    document.querySelector("#p1").style.order && document.querySelector("#p3").getBoundingClientRect().bottom <= document.querySelector("#p1").getBoundingClientRect().top);
+  assert.deepEqual(await page.evaluate(rowBoxes), pinnedBoxes);
   await page.evaluate(() => document.querySelector("#p3").after(document.querySelector("#p1")));
   await page.evaluate(triggerRevision);
   await page.waitFor("快照确认后清除乐观排序", () => !document.querySelector("#p1").style.order);
+  assert.deepEqual(await page.evaluate(rowBoxes), pinnedBoxes);
   const firstWrite = Promise.withResolvers(), allowFirst = Promise.withResolvers();
   t.after(() => allowFirst.resolve(true));
   fixture.control.command = async body => {
@@ -1393,15 +1539,18 @@ test("Edge sends native pinned and active reorder commands and keeps the pending
   const active = await rowDropPoint(page, "a1", false);
   await dragMouse(page, "mouseMoved", ...active);
   await page.waitFor("活动分区落点", () => document.querySelector(".ir-row-drop") && document.querySelector("#a3").dataset.irisrailDragging);
-  await dragMouse(page, "mouseReleased", ...active);
+  const activeBoxes = await dropWithoutJump(page, active);
   const accepted = await Promise.race([firstWrite.promise, delay(2000).then(() => assert.fail("no active reorder: " + JSON.stringify(fixture.commands)))]);
   assert.equal(fixture.commands.length, 2);
   fixture.data.threads.find(thread => thread.id === "a3").activeOrderKey = accepted.orderKey;
   await page.evaluate(() => document.querySelector("#a1").before(document.querySelector("#a3")));
+  await page.waitFor("宿主 DOM 先追平时交回布局", () => !document.querySelector("#a3").style.order);
+  assert.deepEqual(await page.evaluate(rowBoxes), activeBoxes);
   allowFirst.resolve(true);
   await page.waitFor("部分失败按快照恢复", () => ui("notices", ".ir-notice").textContent.includes("fixture command rejected") &&
     !document.querySelector("#a3").style.order);
   assert.equal(fixture.commands.length, 3);
+  assert.deepEqual(await page.evaluate(rowBoxes), activeBoxes);
   assert.deepEqual(fixture.commands.map(({ type, threadId }) => [type, threadId]), [["thread.pin.reorder", "p1"],
     ["thread.active.reorder", "a3"], ["thread.active.reorder", "a1"]]);
   assert.deepEqual(await page.evaluate(orderedRows), ["p2", "p3", "p1", "a3", "a1", "a2", "a4"]);
@@ -1793,7 +1942,15 @@ function formalChild(base, id, parentThreadId, extra = {}) {
     relationshipToParent: "subagent", ...extra };
 }
 
+async function enableTaskPreview(page) {
+  await page.click(hud, "hud"); await page.click(gear, "hud");
+  const toggle = switchFor("在输入框上方显示子任务");
+  assert.equal(await page.evaluate(selector => ui("modal", selector).ariaChecked, toggle), "false");
+  await page.click(toggle, "modal"); await closeSettings(page);
+}
+
 test("sidebar and composer show the child environment's provider and refine it from the selected run", { timeout }, t => withChat(t, async (page, fixture) => {
+  await enableTaskPreview(page);
   const base = fixture.data.threads[0];
   fixture.config.providers.push({ instanceId: "shared", driver: "codex", displayName: "Local Codex" },
     { instanceId: "custom", driver: "custom", displayName: "Local Gateway" });
@@ -1802,7 +1959,7 @@ test("sidebar and composer show the child environment's provider and refine it f
   fixture.control.view = ref => ref.environmentId === "b" && !ref.detailOnly ? {
     shell: { sequence: 9, threads: [linked], projects: [] },
     config: { providers: [{ instanceId: "shared", driver: "claude-code", displayName: "Remote Claude" },
-      { instanceId: "pro", driver: "antigravity", displayName: "Antigravity Pro" },
+      { instanceId: "pro", driver: "antigravity", displayName: "Atlas Preview" },
       { instanceId: "ultra", driver: "antigravity", displayName: "Antigravity Ultra" }] }
   } : undefined;
   fixture.control.history = { environmentId: "b", projection: { thread: { id: "linked" }, runs: [
@@ -1820,10 +1977,15 @@ test("sidebar and composer show the child environment's provider and refine it f
     return [custom.title, custom.querySelector(".ir-provider-initials").textContent,
       getComputedStyle(ui("relation-links", '[data-brand=codex]'), "::before").maskImage.includes("data:image/svg+xml")];
   }), ["Local Gateway", "LG", true]);
+  assert.ok(await page.evaluate(() => {
+    const row = ui("relation-links", '[data-focus="a:local"]'), mark = row.querySelector(".ir-rel-mark");
+    return parseFloat(getComputedStyle(mark, "::before").height) <= parseFloat(getComputedStyle(row).fontSize) &&
+      mark.querySelector(".ir-provider-initials").offsetHeight < mark.offsetHeight && row.offsetHeight >= 26;
+  }));
   assert.equal(fixture.historyReads.length, 0);
   await page.click('[data-focus="b:linked"]', "relation-links");
   await page.waitFor("打开正确环境并按当前回合修正执行实例", () => location.pathname === "/b/linked" &&
-    ui("relation-links", '[data-focus="b:linked"] [data-brand=antigravity]')?.title === "Antigravity Pro" &&
+    ui("relation-links", '[data-focus="b:linked"] [data-brand=antigravity]')?.title === "Atlas Preview" &&
     ui("relation-links", '[data-focus="b:linked"] .ir-provider-initials').textContent === "AP" &&
     getComputedStyle(ui("relation-links", '[data-brand=antigravity]'), "::before").backgroundImage.includes("data:image/png"));
   assert.deepEqual(fixture.historyReads, [{ environmentId: "b", threadId: "linked" }]);
@@ -1834,6 +1996,7 @@ test("sidebar and composer show the child environment's provider and refine it f
 ] }));
 
 test("the parent composer previews two delegated tasks, shows hidden requests and keeps a manual collapse for the run", { timeout }, t => withChat(t, async (page, fixture) => {
+  await enableTaskPreview(page);
   const primary = () => [...document.querySelector('[data-irisrail-host="task-preview"]').shadowRoot.querySelectorAll(".ir-rel-item")]
     .map(node => node.dataset.focus);
   const refresh = async () => { fixture.data.snapshotSequence++; await page.evaluate(triggerRevision); };
@@ -1871,6 +2034,7 @@ test("the parent composer previews two delegated tasks, shows hidden requests an
 ] }));
 
 test("sidebar summaries survive navigation and only opening the target marks its result read", { timeout }, t => withChat(t, async (page, fixture) => {
+  await enableTaskPreview(page);
   await page.evaluate(relationQueries);
   await page.evaluate(addSidebarRows, [["other-parent", "folder", "folder:test"]]);
   await page.waitFor("两个父会话同时展示数量与最高优先级状态", () => linksFor()?.querySelector('[data-related="jobs"]')?.textContent === "子任务 51 项未读失败" &&
@@ -1879,7 +2043,7 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await page.press("Enter");
   const failed = '[data-focus="a:failure"]';
   const order = () => [...linksFor().querySelectorAll(".ir-rel-item")].map(node => node.dataset.focus);
-  assert.deepEqual(await page.evaluate(order), ["a:failure", "a:done", "a:running", "a:read-failure", "a:read-done"]);
+  assert.deepEqual(await page.evaluate(order), ["a:done", "a:failure", "a:running", "a:read-done", "a:read-failure"]);
   assert.ok(await page.evaluate(() => !linksFor().querySelector("details") && !document.querySelector('[data-irisrail-host=relations]')));
   await page.evaluate(() => {
     window.restoreGetState = fixturePanel.getState;
@@ -1893,7 +2057,7 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await page.click(failed, "relation-links");
   await page.waitFor("右栏打开后已读失败按时间下沉", () => fixturePanel.calls.at(-1)?.threadId === "failure" &&
     linksFor().querySelector('[data-focus="a:failure"]').dataset.group === "history" && !linksFor().querySelector(".ir-rel-detail"));
-  assert.deepEqual(await page.evaluate(order), ["a:done", "a:running", "a:failure", "a:read-failure", "a:read-done"]);
+  assert.deepEqual(await page.evaluate(order), ["a:done", "a:running", "a:read-done", "a:failure", "a:read-failure"]);
   await page.evaluate(() => linksFor("other-parent").querySelector('[data-related="jobs"]').click());
   const before = await page.evaluate(() => document.querySelector("#other-parent").getBoundingClientRect().y);
   await page.evaluate(() => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "other-parent" } }));
@@ -2040,8 +2204,8 @@ test("Edge expanded drawers preserve the row-head drag midpoint and the last out
   ]);
   await page.evaluate(relationQueries);
   for (const id of ["drag-b", "drag-c"]) {
-    await clickRowAction(page, moreAction, id);
-    await clickRowControl(page, '[role="menu"] [data-command="tasks"]', id);
+    await page.waitFor("展开按钮就绪", id => linksFor(id)?.querySelector("[data-related=jobs]"), id);
+    await page.evaluate(id => linksFor(id).querySelector("[data-related=jobs]").click(), id);
   }
   await page.waitFor("两个展开清单均在对应行下", () => ["drag-b", "drag-c"].every(id => linksFor(id)?.querySelectorAll(".ir-rel-item").length === 4));
   await startRowDrag(page, "drag-a");
@@ -2052,7 +2216,7 @@ test("Edge expanded drawers preserve the row-head drag midpoint and the last out
   });
   await dragMouse(page, "mouseMoved", ...target);
   await page.waitFor("按行头中线计算落点", () => document.querySelector(".ir-row-drop"));
-  await dragMouse(page, "mouseReleased", ...target);
+  await dropWithoutJump(page, target);
   await page.waitFor("抽屉打开时仍按行头排序", () => document.querySelector("#drag-b").getBoundingClientRect().top <
     document.querySelector("#drag-a").getBoundingClientRect().top);
   await startRowDrag(page, "drag-a");
@@ -2063,7 +2227,7 @@ test("Edge expanded drawers preserve the row-head drag midpoint and the last out
   target = [bottom[0], bottom[1] - 2];
   await dragMouse(page, "mouseMoved", ...target);
   await page.waitFor("抽屉底部指示线", edge => Math.abs(document.querySelector(".ir-row-drop")?.getBoundingClientRect().top - edge) < 1, bottom[1]);
-  await dragMouse(page, "mouseReleased", ...target);
+  await dropWithoutJump(page, target);
   await page.waitFor("末尾落点排序完成", () => document.querySelector("#drag-c").getBoundingClientRect().top <
     document.querySelector("#drag-a").getBoundingClientRect().top);
   assert.deepEqual(await page.evaluate(orderedRows), ["drag-b", "drag-c", "drag-a"]);
@@ -2132,8 +2296,7 @@ test("Edge MV3 bridges native right-panel navigation and activation without chan
   await page.click(hud, "hud");
   await page.click(gear, "hud");
   const previewSwitch = switchFor("在输入框上方显示子任务");
-  await page.click(previewSwitch, "modal");
-  await page.waitFor("关闭输入框预览只移除预览整行", () => !document.querySelector('[data-irisrail-host=task-preview]') &&
+  await page.waitFor("默认关闭输入框预览但保留侧栏和订阅", () => !document.querySelector('[data-irisrail-host=task-preview]') &&
     linksFor()?.querySelector('[data-related="jobs"]') && fixturePanel.count === 2);
   await page.click(previewSwitch, "modal");
   await page.waitFor("重新开启后恢复当前父会话预览", () => !!ui("task-preview", '[data-focus="preview"]'));
@@ -2900,7 +3063,6 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
   fixture.control.history = { projection: { thread: { id: "thread:1", title: "Fixture history" },
     messages: [{ role: "user", createdAt: "2026-11-30T09:00:00Z", content: "Question" },
       { role: "assistant", content: "```js\nconsole.log('history')\n```" }] } };
-  await page.enableDownloads();
   await page.evaluate(() => {
     document.querySelector("#live [data-sidebar-row]").addEventListener("contextmenu", event => {
       event.preventDefault();
@@ -2944,9 +3106,9 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
     .findIndex(button => button.textContent === "Export Markdown"));
   await page.click(`[data-irisrail-menu] button:nth-child(${exportIndex + 1})`);
   await page.waitFor("关闭原生菜单", () => !document.querySelector('[role="menu"]'));
-  const markdown = await page.downloaded("Fixture history.md");
-  assert.match(markdown, /## User · 2026-11-30T09:00:00.000Z/);
-  assert.ok(markdown.includes("```js\nconsole.log('history')\n```"));
+  await page.waitFor("读取完再选择保存位置", () => ui("export", "dialog")?.open && ui("export", '[aria-label="Choose save location…"]:enabled') &&
+    ui("export", ".ir-export-file").textContent === "Fixture history.md" && ui("export", "[role=status]").textContent === "2 messages");
+  await page.press("Escape");
   await page.click("#go-settings");
   await page.waitFor("外观页显示英文设置", () => ui("settings", '[aria-label="Privacy & Host"]'));
   await selectLanguage(page, "settings", "zh");
@@ -2959,14 +3121,62 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
 test("Edge exports visible unpaired messages with fenced code when full history is unavailable", { timeout }, t => withChat(t, async page => {
   await page.enableDownloads();
   await page.evaluate(() => {
+    window.showSaveFilePicker = undefined;
     document.querySelector("#timeline-sentinel").innerHTML = '<article data-message-id="first" data-message-role="assistant" data-created-at="2026-11-30T09:00:00Z">' +
       '<p>Visible answer</p><pre><code class="language-js">console.log(42);</code><button>Copy code</button></pre></article>';
   });
   await page.hover("#live [data-sidebar-row]");
   await clickRowAction(page, moreAction);
   await clickRowControl(page, '[role="menu"] [data-command="export"]');
+  await page.waitFor("可见范围和下载按钮", () => ui("export", "[role=status]")?.textContent === "仅导出当前可见消息");
+  await page.click('[aria-label="下载 Markdown"]', "export");
   const markdown = await page.downloaded("会话 thread-1.md");
   assert.match(markdown, /## Assistant · 2026-11-30T09:00:00.000Z\n\nVisible answer/);
   assert.ok(markdown.includes("```js\nconsole.log(42);\n```"));
   assert.doesNotMatch(markdown, /Copy code/);
 }, { rightPanel: true }));
+
+test("desktop menu export handles a replaced row, cancellation, write failure and confirmed file contents", { timeout }, t => withChat(t, async (page, fixture) => {
+  fixture.control.history = { projection: { thread: { id: "thread:1", title: "Demo: release" }, messages: [
+    { role: "user", text: "Question" }, { role: "assistant", text: "```js\nconsole.log('demo')\n```" }
+  ] } };
+  await installHostMenu(page, true);
+  await page.evaluate(() => {
+    window.pickMode = "cancel";
+    window.showSaveFilePicker = async options => {
+      if (!navigator.userActivation.isActive || options.suggestedName !== "Demo- release.md") throw new Error("invalid picker request");
+      if (pickMode === "cancel") throw new DOMException("Cancelled", "AbortError");
+      if (pickMode === "error") return { createWritable: async () => { throw new Error("write unavailable"); } };
+      const folder = await navigator.storage.getDirectory();
+      return folder.getFileHandle("chosen-location.md", { create: true });
+    };
+  });
+  const open = async () => {
+    await page.contextmenu("#live [data-sidebar-row]");
+    await page.evaluate(() => chooseItem("irisrail-export"));
+    await page.waitFor("选择文件位置前可见导出窗口", () => ui("export", '[aria-label="选择保存位置…"]:enabled'));
+  };
+  await page.contextmenu("#live [data-sidebar-row]");
+  await page.evaluate(() => {
+    const row = document.getElementById("live"), next = row.cloneNode(true);
+    for (const host of next.querySelectorAll("[data-irisrail-host]")) host.remove();
+    row.replaceWith(next);
+    chooseItem("irisrail-export");
+  });
+  await page.waitFor("原生菜单返回时仍导出原会话", () => ui("export", ".ir-export-file")?.textContent === "Demo- release.md");
+  await page.click('[aria-label="选择保存位置…"]', "export");
+  await page.waitFor("取消后退出且没有文件", async () => {
+    const files = await navigator.storage.getDirectory();
+    return !ui("export", "dialog") && (await Array.fromAsync(files.keys())).length === 0;
+  });
+  await page.evaluate(() => { window.pickMode = "error"; });
+  await open(); await page.click('[aria-label="选择保存位置…"]', "export");
+  await page.waitFor("保存失败时原地重试", () => ui("export", "[role=status]")?.textContent.includes("保存失败") && ui("export", "button:last-child:enabled"));
+  await page.evaluate(() => { window.pickMode = "file"; });
+  await page.click('[aria-label="选择保存位置…"]', "export");
+  await page.waitFor("写入完成才提示成功", () => !ui("export", "dialog") && ui("notices", ".ir-notice")?.textContent.includes("Markdown 已保存"));
+  assert.equal(await page.evaluate(async () => {
+    const folder = await navigator.storage.getDirectory();
+    return (await (await folder.getFileHandle("chosen-location.md")).getFile()).text();
+  }), "# Demo: release\n\n## User\n\nQuestion\n\n## Assistant\n\n```js\nconsole.log('demo')\n```\n");
+}, { paired: true }));

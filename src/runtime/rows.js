@@ -1,7 +1,7 @@
 import { realRows, slots, splitKey } from "../adapters/selectors.js";
 import { isRunning } from "../adapters/native-actions.mjs";
 import { timeMs } from "../adapters/metrics.mjs";
-import { folderVisualOrder, manualSection } from "../adapters/order.mjs";
+import { folderVisualOrder, manualSection, reorderItems } from "../adapters/order.mjs";
 import { shadowHost, element, iconButton, tooltip } from "./controls.js";
 import { rowStatus } from "./attention.js";
 import { commandNames } from "./row-commands.js";
@@ -193,7 +193,7 @@ export function sidebarOrdering() {
         for (const group of sections) {
           const byId = new Map(group.rows.map(row => [row.dataset.threadItem, row]));
           const ids = [...byId.keys()], desired = group.name.startsWith("folder:") ? saved[group.name] :
-            optimistic(list, group.name)?.ids;
+            optimistic(list, group.name, ids)?.ids;
           if (!desired?.length) continue;
           const sorted = folderVisualOrder(ids, desired).map(id => byId.get(id));
           group.slots.forEach((slot, index) => { ordered[slot] = sorted[index]; });
@@ -213,12 +213,10 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
   let drag;
   function cancel() {
     if (!drag) return;
-    const { events, handle, pointer, row, animation } = drag;
+    const { events, handle, pointer, row, group, animation } = drag;
     page.cancelAnimationFrame(animation);
-    for (const item of drag.offsets.keys()) {
-      item.removeAttribute("data-irisrail-moving");
-      item.style.removeProperty("--ir-drag-x"); item.style.removeProperty("--ir-drag-y");
-    }
+    group.list.removeAttribute("data-irisrail-preview");
+    for (const item of drag.children) item.style.removeProperty("--ir-preview-order");
     delete row.dataset.irisrailDragging;
     drag = null;
     events.abort();
@@ -241,37 +239,30 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
     if (!validate()) return;
     const area = drag.side.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
-    const { scroll, group, from, offsets } = drag;
-    const boxes = group.rows.map(row => {
-      const box = row.getBoundingClientRect(), offset = offsets.get(row) ?? 0;
-      const head = row.querySelector(slots.button).getBoundingClientRect();
-      return { left: box.left - (row === drag.row ? drag.dx : 0), width: box.width, top: box.top - offset,
-        bottom: box.bottom - offset, height: box.height, mid: (head.top + head.bottom) / 2 - offset };
-    });
-    const last = boxes.at(-1);
+    const { scroll, group, row, from } = drag;
+    const origin = row.getBoundingClientRect();
+    const siblings = group.rows.filter(item => item !== row);
+    const top = Math.min(origin.top, siblings[0].getBoundingClientRect().top);
+    const bottom = Math.max(origin.bottom, siblings.at(-1).getBoundingClientRect().bottom);
     const pointedRow = page.document.elementFromPoint(x, y)?.closest("li[data-thread-item]");
-    const inside = x >= area.left && x < area.right && y >= boxes[0].top - 16 && y <= last.bottom + 16 &&
+    const inside = x >= area.left && x < area.right && y >= top - 16 && y <= bottom + 16 &&
       (!pointedRow || group.rows.includes(pointedRow));
-    const before = boxes.findIndex(box => y < box.mid);
-    const slot = before < 0 ? boxes.length : before;
-    drag.to = inside ? slot - Number(slot > from) : from;
-    const origin = boxes[from];
-    drag.dx = x - drag.startX;
-    const stepDown = (boxes[from + 1]?.top ?? origin.bottom) - origin.top;
-    const stepUp = origin.bottom - (boxes[from - 1]?.bottom ?? origin.top);
-    for (const [index, row] of group.rows.entries()) {
-      const dy = row === drag.row ? y - drag.grabY - origin.top : index > from && index <= drag.to ? -stepDown :
-        index < from && index >= drag.to ? stepUp : 0;
-      if (dy !== (offsets.get(row) ?? 0) || row === drag.row) {
-        offsets.set(row, dy);
-        row.dataset.irisrailMoving = "true";
-        row.style.setProperty("--ir-drag-y", `${dy}px`);
-        if (row === drag.row) row.style.setProperty("--ir-drag-x", `${drag.dx}px`);
-      }
+    const before = siblings.findIndex(item => {
+      const head = item.querySelector(slots.button).getBoundingClientRect();
+      return y < (head.top + head.bottom) / 2;
+    });
+    const to = inside ? (before < 0 ? siblings.length : before) : from;
+    if (drag.to !== to) {
+      drag.to = to;
+      const layout = drag.baseline.slice();
+      const ordered = reorderItems(group.rows, from, to);
+      group.slots.forEach((slot, index) => { layout[slot] = ordered[index]; });
+      layout.forEach((item, index) => item.style.setProperty("--ir-preview-order", index));
+      group.list.dataset.irisrailPreview = "";
     }
-    if (drag.to === from) line.remove();
+    if (to === from) line.remove();
     else {
-      const box = boxes[slot] ?? last, edge = before < 0 ? box.bottom : box.top;
+      const box = row.getBoundingClientRect(), edge = to > from ? box.bottom : box.top;
       Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
       if (!line.isConnected) drag.side.append(line);
     }
@@ -295,8 +286,10 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
       event.stopPropagation();
       const handle = event.currentTarget, pointer = event.pointerId, events = new AbortController();
       const from = group.rows.indexOf(row);
-      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, offsets: new Map(), dx: 0,
-        startX: event.clientX, startY: event.clientY, grabY: event.clientY - row.getBoundingClientRect().top, children: [...group.list.children],
+      const children = [...group.list.children];
+      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from,
+        startX: event.clientX, startY: event.clientY, children,
+        baseline: children.slice().sort((left, right) => Number(page.getComputedStyle(left).order) - Number(page.getComputedStyle(right).order)),
         ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
       for (let node = group.list; node && drag.side.contains(node); node = node.parentElement) {
         if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(page.getComputedStyle(node).overflowY)) {
@@ -469,7 +462,6 @@ export function rowTools(document, act, startDrag, onMenuOpen) {
       if (!entry.model.sortable || event.target !== target) return;
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      pendingFocus = { key: entry.key, target, previous: row.previousElementSibling };
       void act(event.key === "ArrowUp" ? "up" : "down", row);
     }, { capture: true, signal });
     for (const type of ["pointerenter", "focusin"]) target.addEventListener(type, () => fit(entry), { signal });
@@ -540,6 +532,10 @@ export function rowTools(document, act, startDrag, onMenuOpen) {
       if (pendingFocus && ![document.body, pendingFocus.target].includes(document.activeElement)) pendingFocus = null;
     },
     closeMenu,
+    rememberReorderFocus(row) {
+      const target = entries.get(row)?.target;
+      if (document.activeElement === target) pendingFocus = { key: row.dataset.threadItem, target, previous: row.previousElementSibling };
+    },
     dispose() { resize.disconnect(); for (const entry of entries.values()) remove(entry); pendingFocus = null; }
   };
 }

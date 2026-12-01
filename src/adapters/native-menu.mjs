@@ -66,7 +66,8 @@ const nativeShortcutText = {
   settle: /^(?:(?:Un)?settle(?: thread)?|收尾(?:会话)?|取消收尾|重新打开(?:会话)?)$/i,
   "regenerate-title": /^(?:Regenerate title|重新生成标题)$/i,
   "filter-by-project": /^(?:Filter by project|按项目筛选)$/i,
-  "project-settings": /^(?:Project settings|项目设置)$/i
+  "project-settings": /^(?:Project settings|项目设置)$/i,
+  delete: /^(?:Delete(?: thread| conversation)?|删除(?:会话)?)$/i
 };
 
 export function showRowShortcuts(page, target, anchor, choices, signal, finish) {
@@ -166,7 +167,7 @@ export function extendRowMenus(page, sidebar, realRow, options, act, translate, 
     if (!hostRequest || hostRequest.id !== result?.requestId) return;
     const { row, key } = hostRequest;
     hostRequest = null;
-    if (result.action === "branch" || (row.dataset.threadItem === key && realRow(sidebar(), row) &&
+    if (result.action === "branch" || result.action === "export" || (row.dataset.threadItem === key && realRow(sidebar(), row) &&
         options(row).some(([name]) => name === result.action))) {
       void act(result.action, row, key);
     }

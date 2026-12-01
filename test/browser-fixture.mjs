@@ -241,18 +241,27 @@ export async function installHostMenu(page, desktop) {
     else window.fixtureWebMenu = show;
     document.querySelector("[data-slot=sidebar-inner]").addEventListener("contextmenu", event => {
       event.preventDefault();
-      void menu.show(hostItems, { x: event.clientX, y: event.clientY }, "mouse").then(id => { window.hostResult = id; });
+      const row = event.target.closest("li[data-thread-item]");
+      void menu.show(hostItems, { x: event.clientX, y: event.clientY }, "mouse").then(id => {
+        window.hostResult = id;
+        if (id !== "delete" || !row) return;
+        const dialog = document.createElement("dialog");
+        dialog.id = "fixture-delete";
+        dialog.innerHTML = '<form method="dialog">Delete this conversation? <button value="cancel">Cancel</button><button value="delete">Delete</button></form>';
+        dialog.addEventListener("close", () => {
+          if (dialog.returnValue === "delete") row.remove();
+          dialog.remove();
+        }, { once: true });
+        document.body.append(dialog);
+        dialog.showModal();
+      });
     });
   }, desktop);
   await page.waitFor("T3 菜单已接入", () => menuBound());
 }
 
 export function selectLanguage(page, host, value) {
-  return page.evaluate((host, value) => {
-    const control = ui(host, ".ir-language select");
-    control.value = value;
-    control.dispatchEvent(new Event("change", { bubbles: true }));
-  }, host, value);
+  return page.click(`.ir-language [data-lang="${value}"]`, host);
 }
 
 export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads, initialRowState = "completed-unread" } = {}) {

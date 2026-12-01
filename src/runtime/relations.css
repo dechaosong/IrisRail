@@ -23,13 +23,14 @@
 .ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;
   min-height: 26px; padding: 3px 4px; border-radius: 4px; }
 .ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }
-.ir-rel-mark { display: inline-grid; place-items: center; position: relative; flex: 0 0 23px; width: 23px; height: 20px; font-size: 9px; font-weight: 650; }
-.ir-rel-mark[data-brand]::before { content: ""; width: 17px; height: 17px; justify-self: start; background: center / contain no-repeat; }
+.ir-rel-mark { display: inline-grid; place-items: center start; position: relative; flex: 0 0 1.55em; height: 1.25em; }
+.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }
+.ir-rel-mark[data-brand]::before { content: ""; background: center / contain no-repeat; }
 .ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url("./providers/codex.svg") center / contain no-repeat; }
 .ir-rel-mark[data-brand=antigravity]::before { background-image: url("./providers/antigravity.png"); }
 .ir-rel-mark[data-brand=claude]::before { background-image: url("./providers/claude.svg"); }
-.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: -1px; border-radius: 8px; padding: 0 2px;
-  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); font: 650 8px/10px system-ui, sans-serif; }
+.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;
+  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }
 .ir-rel-title { flex: 1 1 0%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }
 [data-history] .ir-rel-title { color: inherit; }
 .ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
