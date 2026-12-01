@@ -90,7 +90,7 @@ test("requests outrank failures, seen terminal runs move to history and host-con
   assert.notEqual(resultToken(failed), resultToken({ ...failed, latestRunId: "retry" }));
   assert.notEqual(resultToken(failed), resultToken(complete));
   assert.equal(taskGroup({ ...failed, pendingRuntimeRequest: { kind: "user_input" } }, true), "me");
-  for (const [kind, expected] of [["command", "待我审查"], ["user_input", "待我答复"], ["auth_refresh", "需刷新鉴权"]]) {
+  for (const [kind, expected] of [["command", "待审批"], ["user_input", "待我答复"], ["auth_refresh", "需刷新鉴权"]]) {
     const ask = { ...failed, pendingRuntimeRequest: { kind } };
     assert.equal(taskLabel(ask, taskGroup(ask, true)), expected);
   }

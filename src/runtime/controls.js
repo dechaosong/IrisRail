@@ -135,6 +135,57 @@ export function boxOf(node) {
   return box.width > 0 && box.height > 0 ? box : null;
 }
 
+export function dragScrolling(start, place, { boundary, range } = {}) {
+  const page = start.ownerDocument.defaultView;
+  let scroll, point, frame;
+  for (let node = start; node; node = node.parentElement ?? node.getRootNode().host) {
+    if (node.scrollHeight > node.clientHeight &&
+        (node === start.ownerDocument.scrollingElement || /auto|scroll/.test(page.getComputedStyle(node).overflowY))) {
+      scroll = node; break;
+    }
+    if (node === boundary) break;
+  }
+  const viewport = scroll === start.ownerDocument.scrollingElement;
+  const scrollTarget = viewport ? start.ownerDocument : scroll;
+  let scrollTop = scroll?.scrollTop;
+  const anchor = scroll?.style.overflowAnchor;
+  if (scroll) scroll.style.overflowAnchor = "none";
+  function update() { if (point) place(point); }
+  function scrolled() {
+    if (scroll.scrollTop === scrollTop) return;
+    scrollTop = scroll.scrollTop;
+    update();
+  }
+  function step() {
+    frame = 0;
+    const box = viewport ? { left: 0, top: 0, right: page.innerWidth, bottom: page.innerHeight } : scroll.getBoundingClientRect();
+    const { clientX, clientY } = point;
+    if (clientX < box.left || clientX >= box.right || clientY < box.top - 96 || clientY > box.bottom + 96) return;
+    const edge = 28, speed = clientY < box.top + edge ? -Math.min(edge, box.top + edge - clientY) :
+      Math.min(edge, Math.max(0, clientY - box.bottom + edge));
+    if (!speed) return;
+    let distance = Math.ceil(Math.abs(speed) / 3);
+    if (range) {
+      const content = range.getBoundingClientRect();
+      const available = speed > 0 ? content.bottom - clientY : clientY - content.top;
+      distance = Math.min(distance, Math.max(0, Math.floor(available - 1)));
+    }
+    const before = scroll.scrollTop;
+    scroll.scrollTop += Math.sign(speed) * distance;
+    if (scroll.scrollTop !== before) { frame = page.requestAnimationFrame(step); scrolled(); }
+  }
+  scrollTarget?.addEventListener("scroll", scrolled);
+  page.addEventListener("resize", update);
+  return {
+    move(event) { point = event; if (scroll && !frame) frame = page.requestAnimationFrame(step); },
+    stop() {
+      page.cancelAnimationFrame(frame);
+      scrollTarget?.removeEventListener("scroll", scrolled); page.removeEventListener("resize", update);
+      if (scroll?.style.overflowAnchor === "none") scroll.style.overflowAnchor = anchor;
+    }
+  };
+}
+
 export const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
   status: "会话状态色条", actions: "更多会话操作 (⋯)",

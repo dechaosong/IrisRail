@@ -1,4 +1,4 @@
-import { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } from "./controls.js";
+import { element, control, icon, iconButton, shadowHost, featureLabels, loadValue, dragScrolling } from "./controls.js";
 import { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
 import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
@@ -18,9 +18,12 @@ const presets = {
 function normalizeChoices(settings) {
   settings.rowIcons = selectedCommands(Array.isArray(settings.rowIcons) ? settings.rowIcons : defaultIcons, iconChoices, 3);
   settings.menuActions = selectedCommands(Array.isArray(settings.menuActions) ? settings.menuActions : menuDefaults, menuChoices);
-  const layout = selectedCommands([...(Array.isArray(settings.menuLayout) ? settings.menuLayout : []), ...menuChoices], menuChoices);
-  let next = 0;
-  settings.menuLayout = layout.map(id => settings.menuActions.includes(id) ? settings.menuActions[next++] : id);
+  const saved = Array.isArray(settings.menuLayout) ? settings.menuLayout : [...defaultIcons, ...menuDefaults];
+  const layout = selectedCommands([...saved, ...menuChoices], menuChoices);
+  const icons = settings.rowIcons, menu = settings.menuActions.filter(id => !icons.includes(id));
+  let nextIcon = 0, nextMenu = 0;
+  settings.menuLayout = layout.map(id => icons.includes(id) ? icons[nextIcon++] : menu.includes(id) ? menu[nextMenu++] : id);
+  settings.menuActions = settings.menuLayout.filter(id => settings.menuActions.includes(id));
   settings.mutedSchedules = Array.isArray(settings.mutedSchedules) ? settings.mutedSchedules.filter(item =>
     typeof item?.environmentId === "string" && typeof item.taskId === "string") : [];
   return settings;
@@ -97,43 +100,81 @@ export function choiceGroup(document, label, options, choose, role = "radiogroup
 const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
 
 function bindPickOrdering(grid, move) {
-  let press, dropTarget, suppressClick = false;
-  const sortable = 'button[aria-pressed="true"]:enabled:not([hidden])';
-  const picked = node => node?.closest(sortable);
-  const selected = () => [...grid.querySelectorAll(sortable)];
+  let press, landing, suppressClick = false;
+  const sortable = 'button[aria-pressed="true"]:enabled';
+  const page = grid.ownerDocument.defaultView;
   function reset() {
-    if (press?.button.hasPointerCapture(press.pointer)) press.button.releasePointerCapture(press.pointer);
-    if (press) delete press.button.dataset.dragging;
-    if (dropTarget) delete dropTarget.dataset.drop;
-    press = dropTarget = null;
+    landing?.cancel(); landing = null;
+    if (!press) return;
+    const { button, pointer, cells, scroll } = press;
+    press = null;
+    scroll?.stop();
+    if (scroll) {
+      page.removeEventListener("blur", reset);
+      for (const cell of cells) cell.style.removeProperty("order");
+      button.style.removeProperty("translate");
+      delete button.dataset.dragging;
+    }
+    if (button.hasPointerCapture(pointer)) button.releasePointerCapture(pointer);
   }
-  function targetAt(event) {
-    const button = picked(grid.getRootNode().elementFromPoint(event.clientX, event.clientY));
-    return grid.contains(button) ? button : null;
+  function place(event) {
+    const { button, cells, from } = press, box = grid.getBoundingClientRect();
+    const x = event.clientX - box.left, y = event.clientY - box.top;
+    let to = from;
+    if (x >= 0 && x <= box.width && y >= 0 && y <= box.height) {
+      let nearest = Infinity;
+      for (const [index, cell] of press.order.entries()) {
+        const dx = x - cell.offsetLeft - cell.offsetWidth / 2, dy = y - cell.offsetTop - cell.offsetHeight / 2;
+        const distance = dx * dx + dy * dy;
+        if (distance < nearest) { nearest = distance; to = index; }
+      }
+    }
+    if (to !== press.to) {
+      press.to = to;
+      press.order = reorderItems(cells, from, to);
+      press.order.forEach((cell, index) => { cell.style.order = index; });
+    }
+    const slot = button.parentElement.getBoundingClientRect();
+    button.style.translate = `${event.clientX - slot.left - press.grabX}px ${event.clientY - slot.top - press.grabY}px`;
   }
   grid.addEventListener("pointerdown", event => {
+    if (press || !event.isPrimary || event.button !== 0) return;
     suppressClick = false;
-    const button = picked(event.target);
-    if (!button || press || !event.isPrimary || event.button !== 0) return;
-    press = { button, pointer: event.pointerId, x: event.clientX, y: event.clientY };
+    const button = event.target.closest(sortable);
+    if (!button) return;
+    reset();
+    const cells = [...grid.children], from = cells.indexOf(button.parentElement), box = button.getBoundingClientRect();
+    press = { button, pointer: event.pointerId, cells, order: cells, from, to: from, x: event.clientX, y: event.clientY,
+      grabX: event.clientX - box.left, grabY: event.clientY - box.top };
     button.setPointerCapture(event.pointerId);
   });
   grid.addEventListener("pointermove", event => {
     if (press?.pointer !== event.pointerId) return;
-    if (!suppressClick && Math.hypot(event.clientX - press.x, event.clientY - press.y) < 5) return;
-    suppressClick = true;
-    press.button.dataset.dragging = "";
-    if (dropTarget) delete dropTarget.dataset.drop;
-    dropTarget = targetAt(event);
-    if (dropTarget && dropTarget !== press.button) {
-      dropTarget.dataset.drop = selected().indexOf(dropTarget) < selected().indexOf(press.button) ? "before" : "after";
+    if (!press.scroll) {
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < 5) return;
+      suppressClick = true;
+      press.button.dataset.dragging = "";
+      press.scroll = dragScrolling(grid, place, { range: grid });
+      page.addEventListener("blur", reset);
     }
+    place(event); press.scroll.move(event);
   });
   grid.addEventListener("pointerup", event => {
     if (press?.pointer !== event.pointerId) return;
-    const from = press.button, to = suppressClick && targetAt(event);
+    if (press.scroll) place(event);
+    const { button, cells, from, to } = press;
+    const lifted = press.scroll && button.getBoundingClientRect();
     reset();
-    if (to && to !== from) move(from.dataset.pick, to.dataset.pick);
+    if (to !== from) move(button.dataset.pick, cells[to].firstElementChild.dataset.pick);
+    if (lifted && !page.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const slot = button.parentElement.getBoundingClientRect(), dx = lifted.left - slot.left, dy = lifted.top - slot.top;
+      if (Math.hypot(dx, dy) > .5) {
+        const animation = button.animate({ translate: [`${dx}px ${dy}px`, "0px 0px"], zIndex: ["2", "2"] },
+          { duration: 130, easing: "cubic-bezier(.2,.8,.25,1)" });
+        landing = animation;
+        animation.onfinish = () => { if (landing === animation) landing = null; };
+      }
+    }
   });
   for (const type of ["pointercancel", "lostpointercapture"]) grid.addEventListener(type, event => {
     if (press?.pointer === event.pointerId) reset();
@@ -143,13 +184,14 @@ function bindPickOrdering(grid, move) {
     suppressClick = false;
   }, true);
   grid.addEventListener("keydown", event => {
-    if (event.key === "Escape" && press) { event.stopPropagation(); reset(); return; }
-    const button = picked(event.target);
+    if (event.key === "Escape" && press) { event.preventDefault(); event.stopPropagation(); reset(); return; }
+    const button = event.target.closest(sortable);
     if (!button || !event.altKey || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
     event.preventDefault(); event.stopPropagation();
-    const buttons = selected(), next = buttons[buttons.indexOf(button) + (event.key === "ArrowLeft" ? -1 : 1)];
+    const buttons = [...grid.querySelectorAll(sortable)], next = buttons[buttons.indexOf(button) + (event.key === "ArrowLeft" ? -1 : 1)];
     if (next) move(button.dataset.pick, next.dataset.pick);
   });
+  return reset;
 }
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
@@ -199,10 +241,12 @@ function settingsCard(document, store, actions, prefix) {
     return panel;
   });
   const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
+  let cancelPick;
   tabBar.buttons.forEach((button, index) => {
     button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id);
   });
   function select(index) {
+    if (index !== 1) cancelPick?.();
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
     if (index === 4) void inspectHost();
     if (index === 1) actions.refreshSchedules();
@@ -239,52 +283,52 @@ function settingsCard(document, store, actions, prefix) {
       const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
         value => { scope = value; updatePicks(store.get()); });
       const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
+      counter.setAttribute("aria-label", "已选");
       bar.append(picker.group, counter);
-      const hint = element(document, "div", "ir-pick-hint", "拖动已选项排序，或按 Alt＋← / →。⋯ 中的灰色项已设为快捷图标。");
+      const hint = element(document, "div", "ir-pick-hint", "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。");
       const choices = element(document, "div", "ir-quick-picks");
       choices.setAttribute("role", "group");
-      bindPickOrdering(choices, (from, to) => {
-        const flags = store.get(), current = flags[scope];
-        const visible = current.filter(id => scope === "rowIcons" || !flags.rowIcons.includes(id));
-        const ordered = reorderItems(visible, visible.indexOf(from), visible.indexOf(to));
-        if (ordered === visible) return;
-        let index = 0;
-        use(scope, current.map(id => visible.includes(id) ? ordered[index++] : id));
+      cancelPick = bindPickOrdering(choices, (from, to) => {
+        const flags = store.get(), layout = flags.menuLayout;
+        const ordered = reorderItems(layout, layout.indexOf(from), layout.indexOf(to));
+        store.set({ menuLayout: ordered, rowIcons: ordered.filter(id => flags.rowIcons.includes(id)),
+          menuActions: ordered.filter(id => flags.menuActions.includes(id)), preset: "自定义" });
       });
       const buttons = new Map(menuChoices.map(id => {
         const button = control(document, "", commandNames[id], () => {
           const flags = store.get(), selected = flags[scope];
           if (button.disabled) return;
           if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
-          else if (scope === "menuActions") use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
-          else use(scope, [...selected, id]);
+          else use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
         });
-        button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]));
-        button.dataset.pick = id; choices.append(button);
+        const cell = element(document, "div", "ir-pick-cell"), grip = icon(document, "grip");
+        grip.classList.add("ir-pick-grip");
+        button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]), grip);
+        button.dataset.pick = id; cell.append(button); choices.append(cell);
         return [id, button];
       }));
       let previousPicks;
       function updatePicks(flags) {
         const signature = JSON.stringify([scope, flags.actions, flags.rowIcons, flags.menuActions, flags.menuLayout]);
         if (previousPicks === signature) return;
+        cancelPick();
         previousPicks = signature;
         mode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
         const direct = scope === "rowIcons", selected = flags[scope];
         choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
         counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
         const focus = choices.getRootNode().activeElement;
-        const ordered = direct ? [...selected, ...menuChoices.filter(id => !selected.includes(id))] : flags.menuLayout;
-        for (const [index, id] of ordered.entries()) {
-          const button = buttons.get(id);
-          if (choices.children[index] !== button) choices.insertBefore(button, choices.children[index]);
+        for (const [index, id] of flags.menuLayout.entries()) {
+          const button = buttons.get(id), cell = button.parentElement;
+          if (choices.children[index] !== cell) choices.insertBefore(cell, choices.children[index]);
           const occupied = !direct && flags.rowIcons.includes(id);
+          const menuOnly = direct && !iconChoices.includes(id);
           const chosen = !occupied && selected.includes(id);
-          button.hidden = direct && !iconChoices.includes(id);
           button.setAttribute("aria-pressed", String(chosen));
           if (chosen) button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
           else button.removeAttribute("aria-keyshortcuts");
-          button.disabled = occupied || (direct && !chosen && selected.length >= 3);
-          button.title = occupied ? "已设为快捷图标" : commandNames[id];
+          button.disabled = occupied || menuOnly || (direct && !chosen && selected.length >= 3);
+          button.title = menuOnly ? "仅可加入 ⋯ 菜单" : occupied ? "已设为快捷图标" : commandNames[id];
         }
         if (choices.contains(focus) && focus !== choices.getRootNode().activeElement) focus.focus({ preventScroll: true });
       }
@@ -501,7 +545,7 @@ function settingsCard(document, store, actions, prefix) {
     save.disabled = status.daemon !== "ready";
   }
   sync();
-  return { card, sync, select, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
+  return { card, sync, select, cancelPick, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
     focusTask: () => taskList.focus(), inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
 }
 
@@ -523,7 +567,7 @@ export function createSettings(document, store, actions) {
   dialog.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dialog.close(); }
   });
-  dialog.addEventListener("close", () => { if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
+  dialog.addEventListener("close", () => { modal.cancelPick(); if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
     const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
@@ -532,7 +576,7 @@ export function createSettings(document, store, actions) {
       column.append(embed.host);
       translateSurface(document, embed.shadow);
     }
-    else if (!column && embed.host.isConnected) embed.host.remove();
+    else if (!column) { inline.cancelPick(); if (embed.host.isConnected) embed.host.remove(); }
   }, open(button, tab, tasks) {
     trigger = button;
     modal.filterTasks(tasks);
@@ -541,5 +585,5 @@ export function createSettings(document, store, actions) {
     if (!dialog.open) { dialog.showModal(); modal.inspect(); }
     if (tasks) modal.focusTask(); else close.focus();
   },
-  dispose() { if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
+  dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
 }

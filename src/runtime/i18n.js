@@ -23,7 +23,8 @@ const english = {
   "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。": "Drag the stripe on the left to reorder within a group. Focus a conversation and press Alt+↑ / ↓ to move it.",
   "⋯ 菜单": "⋯ menu", "快捷操作设置": "Shortcut settings", "收尾会话": "Settle conversation", "取消会话收尾": "Unsettle conversation",
   "跟随 T3 语言": "Use T3 language", "已设为快捷图标": "Already a shortcut icon",
-  "拖动已选项排序，或按 Alt＋← / →。⋯ 中的灰色项已设为快捷图标。": "Drag selected actions to reorder, or use Alt + ← / →. Dimmed ⋯ actions are shortcut icons.",
+  "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。": "Click to select actions. Drag a selected action to any cell to reorder, or use Alt + ← / →.",
+  "仅可加入 ⋯ 菜单": "Available only in the ⋯ menu", "已选": "Selected",
   "删除会话": "Delete conversation",
   "重新生成标题": "Regenerate title", "按项目筛选": "Filter by project", "项目设置": "Project settings",
   "上移一位": "Move up", "下移一位": "Move down", "等待子任务": "Waiting for subtasks",
@@ -41,6 +42,7 @@ const english = {
   "受阻": "Blocked", "等待别人": "Waiting on others", "进行中": "In progress", "未运行": "Not started", "新结果": "New results", "已读记录": "Read history",
   "失败 · 未读": "Failed · unread", "失败 · 已读": "Failed · read", "已完成 · 已读": "Completed · read", "已完成 · 未读": "Completed · unread",
   "等待中": "Waiting", "等待子代理": "Waiting for a subagent", "已完成": "Completed", "收起": "Collapse", "耗时": "Elapsed",
+  "待审批": "Needs approval", "已读": "Read", "未读": "Unread",
   "当前进展": "Progress", "失败原因": "Failure reason", "回传结果": "Result",
   "正在读取…": "Loading…", "等待本轮回传结果。": "Waiting for the result of this run.",
   "仅有状态记录，可打开原对话查看。": "Only the status is available. Open the conversation for details.",
@@ -141,6 +143,7 @@ const english = {
 };
 
 const patterns = [
+  [/待审批 (\d+)/g, "$1 to approve"], [/运行中 (\d+)/g, "$1 running"], [/失败 (\d+)/g, "$1 failed"],
   [/共 (\d+) 条消息/g, (_, count) => `${count} message${count === "1" ? "" : "s"}`],
   [/其余 (\d+) 项/g, "$1 more"], [/(\d+) 项未读失败/g, "$1 unread failures"],
   [/(\d+) 待答复/g, "$1 awaiting reply"], [/(\d+) 待审查/g, "$1 awaiting review"],

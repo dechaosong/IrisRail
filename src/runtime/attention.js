@@ -46,8 +46,7 @@ export function resultToken(thread) {
   return run == null ? null : JSON.stringify([thread.status === "failed" ? "failed" : "completed", run]);
 }
 
-export function taskGroup(thread, seen = false) {
-  const status = rowStatus(thread);
+export function taskGroup(thread, seen = false, status = rowStatus(thread)) {
   if (status === "waiting-approval" || status === "waiting-input") return "me";
   if (status === "failed") return seen || timeMs(thread.lastVisitedAt) >= timeMs(thread.latestRunCompletedAt) ? "history" : "failure";
   if (status === "thread-wait") return "other";

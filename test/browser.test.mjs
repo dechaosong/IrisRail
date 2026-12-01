@@ -191,7 +191,7 @@ test("Edge limits named row actions to real conversations and invokes the native
 }));
 
 test("Edge keeps zero to three ordered icons and merges overflow and native picks exactly once", { timeout }, t => withChat(t, async page => {
-  const selected = () => [...ui("modal", "[data-pick]").parentElement.querySelectorAll('[data-pick][aria-pressed="true"]')].map(node => node.dataset.pick);
+  const selected = () => [...ui("modal", ".ir-quick-picks").querySelectorAll('[data-pick][aria-pressed="true"]')].map(node => node.dataset.pick);
   await sidebarSettings(page);
   assert.equal(await page.evaluate(() => ui("modal", ".ir-settings-head").matches("button, [aria-expanded]")), false);
   for (const [width, columns] of [[500, 4], [420, 3], [300, 2], [210, 1]]) {
@@ -200,7 +200,7 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
       container.style.width = width + "px";
       const items = [...grid.querySelectorAll("button:not([hidden])")];
       return [getComputedStyle(grid).gridTemplateColumns.split(" ").length, items.every(item =>
-        getComputedStyle(item.lastElementChild).whiteSpace === "nowrap" && item.offsetWidth === items[0].offsetWidth)];
+        getComputedStyle(item.querySelector("span")).whiteSpace === "nowrap" && item.offsetWidth === items[0].offsetWidth)];
     }, width);
     assert.deepEqual(layout, [columns, true]);
   }
@@ -213,13 +213,14 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   await closeSettings(page);
   await page.hover("#live [data-sidebar-row]");
   assert.deepEqual(await page.evaluate(visibleRowActions), ["more"]);
-  for (const [index, id] of ["pin", "rename", "archive"].entries()) {
+  const toolbar = ["archive", "rename", "pin"];
+  for (const [index, id] of toolbar.toReversed().entries()) {
     await sidebarSettings(page);
     await page.click(`[data-pick="${id}"]`, "modal");
     assert.equal((await page.evaluate(selected)).length, index + 1);
     await closeSettings(page);
     await page.hover("#live [data-sidebar-row]");
-    assert.deepEqual(await page.evaluate(visibleRowActions), [...["pin", "rename", "archive"].slice(0, index + 1), "more"]);
+    assert.deepEqual(await page.evaluate(visibleRowActions), [...toolbar.slice(-index - 1), "more"]);
   }
   await sidebarSettings(page);
   await page.click('[role="radio"][aria-label="⋯ 菜单"]', "modal");
@@ -236,11 +237,11 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   for (const [width, count] of [[260, 3], [208, 2], [185, 1], [160, 0]]) {
     await page.evaluate(width => { document.querySelector("#live").style.width = `${width}px`; }, width);
     await page.hover("#live [data-sidebar-row]");
-    assert.deepEqual(await page.evaluate(visibleRowActions), [...["pin", "rename", "archive"].slice(0, count), "more"], `${width}px`);
+    assert.deepEqual(await page.evaluate(visibleRowActions), [...toolbar.slice(0, count), "more"], `${width}px`);
   }
   await clickRowAction(page, moreAction);
   const narrow = await page.evaluate(commands);
-  assert.deepEqual(narrow.slice(0, 3), ["pin", "rename", "archive"]);
+  assert.deepEqual(narrow.slice(0, 3), toolbar);
   assert.equal(new Set(narrow).size, narrow.length);
   const menuBox = () => { const { x, y } = ui("row", '[role="menu"]').getBoundingClientRect(); return [x, y]; };
   const anchor = await page.evaluate(menuBox);
@@ -257,18 +258,21 @@ test("menu settings keep every action in its cell when a shortcut claims or rele
   await page.click(menuTab, "modal");
   const cells = () => {
     const grid = ui("modal", ".ir-quick-picks"), origin = grid.getBoundingClientRect();
-    return [...grid.children].map(button => {
+    return [...grid.querySelectorAll("[data-pick]")].map(button => {
       const box = button.getBoundingClientRect();
       return [button.dataset.pick, box.left - origin.left, box.top - origin.top, box.width, box.height];
     });
   };
-  for (const width of [500, 305]) {
+  for (const width of [500, 420, 305, 210]) {
     await page.evaluate(width => { ui("modal", ".ir-sub-settings").style.width = `${width}px`; }, width);
     const positions = await page.evaluate(cells);
+    assert.equal(new Set(positions.map(([id]) => id)).size, 20);
     assert.ok(positions.every(cell => cell[3] > 0 && cell[4] > 0));
     const count = await page.evaluate(() => Number(ui("modal", ".ir-pick-bar output").value));
     await page.click(iconTab, "modal");
+    assert.deepEqual(await page.evaluate(cells), positions);
     await page.click("[data-pick=branch]", "modal");
+    assert.deepEqual(await page.evaluate(cells), positions);
     await page.click(menuTab, "modal");
     assert.deepEqual(await page.evaluate(cells), positions);
     assert.deepEqual(await page.evaluate(() => {
@@ -287,6 +291,96 @@ test("menu settings keep every action in its cell when a shortcut claims or rele
     assert.ok(await page.evaluate(() => ui("modal", "[data-pick=branch]").matches(':enabled[aria-pressed=true]')));
     assert.deepEqual(await page.evaluate(cells), positions);
   }
+}, { paired: true }));
+
+test("the settings grid carries the label and icon across a disabled cell and a gap, with reversible previews", { timeout }, t => withChat(t, async page => {
+  await sidebarSettings(page);
+  await page.click("[data-pick=branch]", "modal");
+  await page.evaluate(() => {
+    ui("modal", ".ir-sub-settings").style.width = "420px";
+    ui("modal", ".ir-quick-picks").scrollIntoView({ block: "center" });
+    window.addEventListener("pointerdown", event => { window.pickPointer = event.pointerId; }, { capture: true });
+  });
+  const geometry = () => {
+    const button = ui("modal", "[data-pick=archive]"), grid = ui("modal", ".ir-quick-picks");
+    const rect = node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return { label: rect(button.querySelector("span")), icon: rect(button.querySelector("svg")), grip: rect(button.lastChild),
+      cells: [...grid.querySelectorAll("button")].map(item => ({ id: item.dataset.pick, disabled: item.disabled, ...rect(item.parentElement) }))
+        .sort((left, right) => left.y - right.y || left.x - right.x),
+      saved: localStorage.getItem("irisrail.settings.v1"), dragging: button.hasAttribute("data-dragging") };
+  };
+  const initial = await page.evaluate(geometry), target = initial.cells[4];
+  assert.ok(target.disabled && target.y > initial.cells[0].y);
+  const gap = [target.x - 1, target.y + target.height / 2];
+  assert.ok(await page.evaluate(point => ui("modal", ".ir-quick-picks").getRootNode().elementFromPoint(...point)
+    .matches(".ir-quick-picks"), gap));
+  const expected = initial.cells.map(item => item.id);
+  expected.splice(4, 0, expected.shift());
+  for (const method of ["Escape", "pointercancel", "drop"]) {
+    const handle = method === "drop" ? initial.grip : initial.label;
+    assert.ok(handle.width > 0);
+    const start = [handle.x + handle.width / 2, handle.y + handle.height / 2];
+    await page.mouse("mousePressed", ...start);
+    for (const point of [[start[0] + 7, start[1] + 2], [start[0] + 12, start[1] + 5], gap]) {
+      await page.mouse("mouseMoved", ...point);
+      const preview = await page.evaluate(geometry);
+      assert.ok(preview.dragging);
+      for (const part of ["label", "icon"]) {
+        assert.ok(Math.abs(preview[part].x - initial[part].x - point[0] + start[0]) < 1);
+        assert.ok(Math.abs(preview[part].y - initial[part].y - point[1] + start[1]) < 1);
+      }
+      assert.equal(initial.saved, preview.saved);
+    }
+    const preview = await page.evaluate(geometry);
+    assert.deepEqual(preview.cells.map(item => item.id), expected);
+    if (method === "Escape") await page.press("Escape");
+    if (method === "pointercancel") await page.evaluate(() => ui("modal", "[data-pick=archive]")
+      .dispatchEvent(new PointerEvent("pointercancel", { pointerId: pickPointer, bubbles: true })));
+    await page.mouse("mouseReleased", ...gap);
+    const after = await page.evaluate(geometry);
+    assert.ok(!after.dragging && await page.evaluate(() => ui("modal", "dialog").open));
+    if (method === "drop") {
+      assert.deepEqual(after.cells, preview.cells);
+      const { rowIcons, menuLayout } = JSON.parse(after.saved);
+      assert.deepEqual(rowIcons, ["unread", "branch", "archive"]);
+      assert.deepEqual(menuLayout, expected);
+    } else {
+      assert.deepEqual(after.cells, initial.cells);
+      assert.equal(after.saved, initial.saved);
+    }
+  }
+  await page.click('[aria-label="⋯ 菜单"][role=radio]', "modal");
+  assert.deepEqual((await page.evaluate(geometry)).cells.map(item => item.id), expected);
+}, { paired: true }));
+
+test("a one-column settings grid scrolls while a selected action stays under a stationary pointer", { timeout }, t => withChat(t, async page => {
+  await sidebarSettings(page);
+  const { start, end, before } = await page.evaluate(() => {
+    const dialog = ui("modal", "dialog"), grid = ui("modal", ".ir-quick-picks");
+    ui("modal", ".ir-sub-settings").style.width = "210px";
+    dialog.style.maxHeight = "330px";
+    grid.scrollIntoView({ block: "start" });
+    const label = ui("modal", "[data-pick=archive] span").getBoundingClientRect();
+    const x = label.x + 2;
+    return { start: [x, label.y + 3], end: [x, dialog.getBoundingClientRect().bottom - 6], before: dialog.scrollTop };
+  });
+  await page.mouse("mousePressed", ...start);
+  await page.mouse("mouseMoved", ...end);
+  await page.waitFor("一列时自动滚动并保持抓取位置", (before, end) => {
+    const label = ui("modal", "[data-pick=archive] span").getBoundingClientRect();
+    return ui("modal", "dialog").scrollTop > before + 50 && Math.abs(label.y + 3 - end[1]) < 1;
+  }, before, end);
+  await page.waitFor("滚动停在网格末尾", end => {
+    const grid = ui("modal", ".ir-quick-picks"), gap = grid.getBoundingClientRect().bottom - end[1];
+    return gap >= 0 && gap < 2 && Number(ui("modal", "[data-pick=archive]").parentElement.style.order) === 19;
+  }, end);
+  const atEnd = await page.evaluate(() => ui("modal", "dialog").scrollTop);
+  await page.mouse("mouseReleased", ...end);
+  assert.deepEqual(await page.evaluate(() => [JSON.parse(localStorage.getItem("irisrail.settings.v1")).menuLayout.at(-1),
+    ui("modal", "dialog").scrollTop]), ["archive", atEnd]);
 }, { paired: true }));
 
 test("the shortcut menu gives native snooze and settle buttons priority and filters commands independently of right-click", { timeout }, t => withChat(t, async page => {
@@ -333,7 +427,10 @@ test("dragging settings orders both surfaces and offers the host delete only in 
     await page.mouse("mouseMoved", ...points[1]);
     await page.mouse("mouseReleased", ...points[1]);
   }
-  assert.ok(await page.evaluate(() => ui("modal", "[data-pick=delete]").hidden));
+  assert.deepEqual(await page.evaluate(() => {
+    const item = ui("modal", "[data-pick=delete]");
+    return [item.checkVisibility(), item.disabled, item.title];
+  }), [true, true, "仅可加入 ⋯ 菜单"]);
   await dragPick("unread", "archive");
   assert.deepEqual(await page.evaluate(picks), ["unread", "archive"]);
   await page.click('[aria-label="⋯ 菜单"][role=radio]', "modal");
@@ -1302,8 +1399,27 @@ const rowBoxes = () => Object.fromEntries([...document.querySelector("#test-thre
 
 async function dropWithoutJump(page, point, modifiers = 0) {
   const preview = await page.evaluate(rowBoxes);
+  await page.evaluate(() => {
+    const row = document.querySelector("[data-irisrail-dragging]"), head = row.querySelector("[data-sidebar-row]");
+    const top = () => head.getBoundingClientRect().top;
+    const before = top(), slot = row.getBoundingClientRect().top;
+    window.rowLanding = null;
+    window.addEventListener("pointerup", () => {
+      const animation = row.getAnimations().find(item => item.effect.getKeyframes().some(frame => "--ir-row-drag-y" in frame));
+      if (!animation) { window.rowLanding = { before, slot, start: top(), end: top() }; return; }
+      animation.pause(); animation.currentTime = 0;
+      const start = top();
+      animation.currentTime = animation.effect.getTiming().duration / 2;
+      const middle = top();
+      animation.finish();
+      window.rowLanding = { before, slot, start, middle, end: top() };
+    }, { once: true, capture: true });
+  });
   await dragMouse(page, "mouseReleased", ...point, modifiers);
   assert.deepEqual(await page.evaluate(rowBoxes), preview);
+  const { before, slot, start, middle, end } = await page.evaluate(() => rowLanding);
+  assert.ok(Math.abs(start - before) < 1 && Math.abs(end - slot) < 1, `head: ${before} → ${start} → ${end}, slot ${slot}`);
+  if (Math.abs(before - slot) > 1) assert.ok(middle > Math.min(start, end) && middle < Math.max(start, end));
   return preview;
 }
 
@@ -1330,14 +1446,57 @@ test("the static stripe and drag target follow the conversation head through sin
     assert.ok(metrics.cover && metrics.inHead && metrics.centerError < .1 && metrics.outerHeight > height);
     assert.equal(metrics.animation, "none");
     for (const [x, y] of metrics.points) {
+      const paint = () => {
+        const row = document.querySelector("#sizing");
+        return [row.querySelector(".truncate"), row.querySelector("[data-sidebar-row]"), linksFor("sizing").querySelector(".ir-rel-item")]
+          .map(node => node.getBoundingClientRect().top);
+      };
+      const initial = await page.evaluate(paint);
       await page.mouse("mouseMoved", x, y);
       await dragMouse(page, "mousePressed", x, y, 0);
-      await dragMouse(page, "mouseMoved", x + 6, y);
-      assert.ok(await page.evaluate(() => document.querySelector("#sizing").hasAttribute("data-irisrail-dragging")));
+      for (const delta of [6, 12, 8]) {
+        await dragMouse(page, "mouseMoved", x, y + delta);
+        assert.ok(await page.evaluate(() => document.querySelector("#sizing").hasAttribute("data-irisrail-dragging")));
+        const tops = await page.evaluate(paint);
+        assert.ok(tops.every((top, index) => Math.abs(top - initial[index] - delta) < 1), JSON.stringify({ height, delta, tops, initial }));
+      }
       await page.press("Escape"); await dragMouse(page, "mouseReleased", x + 6, y);
+      assert.deepEqual(await page.evaluate(paint), initial);
     }
   }
 }, { paired: true, threads: base => [{ ...base, id: "sizing" }, { ...base, id: "neighbor" }, formalChild(base, "child", "sizing")] }));
+
+test("the lifted title paints beyond its layout slot in a content-visibility sidebar, including with reduced motion", { timeout }, t => withChat(t, async page => {
+  await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await page.evaluate(addSidebarRows, ["lift-a", "lift-b", "lift-c"].map(id => [id, "folder", "folder:lift"]));
+  await page.evaluate(() => {
+    const style = document.createElement("style");
+    style.textContent = ":where(#test-thread-list > li) { content-visibility:auto } #lift-a .truncate {pointer-events:auto}";
+    document.head.append(style);
+    document.querySelector("#lift-a [data-sidebar-row]").style.height = "58px";
+  });
+  await page.waitFor("原生渲染优化下手柄就绪", () => document.querySelector("#lift-a .ir-row-grip"));
+  const start = await startRowDrag(page, "lift-a"), target = await rowDropPoint(page, "lift-b");
+  await dragMouse(page, "mouseMoved", ...target, 0);
+  const slot = await page.evaluate(() => document.querySelector("#lift-a").getBoundingClientRect().top);
+  const titleBefore = await page.evaluate(() => document.querySelector("#lift-a .truncate").getBoundingClientRect().top);
+  const middle = await page.evaluate(() => document.querySelector("#lift-c").getBoundingClientRect().top - 1);
+  await dragMouse(page, "mouseMoved", start[0], middle, 0);
+  assert.ok(await page.evaluate((slot, titleBefore, distance) => {
+    const row = document.querySelector("#lift-a"), title = row.querySelector(".truncate"), box = title.getBoundingClientRect();
+    const y = box.bottom - 1;
+    return getComputedStyle(row).contentVisibility === "visible" && row.getBoundingClientRect().top === slot &&
+      y > row.getBoundingClientRect().bottom && Math.abs(box.top - titleBefore - distance) < 1 &&
+      title.contains(document.elementFromPoint(box.x + box.width / 2, y));
+  }, slot, titleBefore, middle - target[1]));
+  const neighbors = await page.evaluate(rowBoxes);
+  await dragMouse(page, "mouseReleased", start[0], middle, 0);
+  assert.deepEqual(await page.evaluate(rowBoxes), neighbors);
+  assert.deepEqual(await page.evaluate(() => {
+    const row = document.querySelector("#lift-a");
+    return [row.querySelector("[data-sidebar-row]").getBoundingClientRect().top, row.hasAttribute("data-irisrail-landing"), getComputedStyle(row).contentVisibility];
+  }), [slot, false, "auto"]);
+}, { paired: true }));
 
 test("Edge orders visible folder conversations by CSS, shares keyboard and drag order, and preserves hidden threads", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(addSidebarRows, [
@@ -2004,9 +2163,9 @@ test("the parent composer previews two delegated tasks, shows hidden requests an
   assert.deepEqual(await page.evaluate(primary), ["a:review", "a:run"]);
   assert.deepEqual(await page.evaluate(() => [ui("task-preview", '[data-focus="preview"]').textContent,
     ui("task-preview", '[data-focus="remaining"]').textContent, document.querySelectorAll("[data-side-chat-pane] [data-irisrail-host=task-preview]").length]),
-  ["子任务 5", "其余 3 项1 项未读失败", 0]);
+  ["子任务 5 待审批 1 运行中 2 失败 1", "其余 3 项 运行中 1 失败 1", 0]);
   await page.click('[data-focus="remaining"]', "task-preview");
-  assert.deepEqual(await page.evaluate(primary), ["a:review", "a:run", "a:failure", "a:older", "a:read"]);
+  assert.deepEqual(await page.evaluate(primary), ["a:review", "a:run", "a:older", "a:failure", "a:read"]);
   await page.click('[data-focus="a:failure"]', "task-preview");
   await page.waitFor("从预览直接打开原生右栏", () => document.querySelector("[data-side-chat-pane]").dataset.sideChatPane === "failure" &&
     ui("task-preview", '[data-focus="a:failure"]')?.getAttribute("aria-current") === "true" &&
@@ -2014,12 +2173,12 @@ test("the parent composer previews two delegated tasks, shows hidden requests an
   await page.click('[data-focus="preview"]', "task-preview");
   for (const id of ["older", "run"]) fixture.data.threads.find(thread => thread.id === id).pendingRuntimeRequest = { kind: "user_input", id: `ask-${id}` };
   await refresh();
-  await page.waitFor("手动收起后只更新待处理数", () => ui("task-preview", '[data-focus="preview"]').ariaExpanded === "false" &&
-    ui("task-preview", ".ir-rel-pending").textContent === "3 项等我" && !ui("task-preview", ".ir-rel-item"));
+  await page.waitFor("手动收起后只保留审批提示", () => ui("task-preview", '[data-focus="preview"]').ariaExpanded === "false" &&
+    ui("task-preview", '[data-focus="preview"]').textContent === "子任务 5 待审批 1" && !ui("task-preview", ".ir-rel-item"));
   fixture.data.threads[0].activeRunId = "next-parent-run";
   await refresh();
-  await page.waitFor("新一轮重新预览，余项标出被折叠的提问", () => ui("task-preview", '[data-focus="preview"]').ariaExpanded === "true" &&
-    ui("task-preview", '[data-focus="remaining"]').textContent.includes("1 项等我"));
+  await page.waitFor("新一轮重新预览，余项不把答复算作审批", () => ui("task-preview", '[data-focus="preview"]').ariaExpanded === "true" &&
+    ui("task-preview", '[data-focus="remaining"]').textContent === "其余 3 项");
   assert.equal((await page.evaluate(primary)).length, 2);
   await page.click('[data-related="chats"]', "relation-links");
   assert.equal(await page.evaluate(() => document.querySelector('[data-irisrail-host=relation-links]').shadowRoot.querySelectorAll('[data-group=chats]').length), 2);
@@ -2037,13 +2196,24 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await enableTaskPreview(page);
   await page.evaluate(relationQueries);
   await page.evaluate(addSidebarRows, [["other-parent", "folder", "folder:test"]]);
-  await page.waitFor("两个父会话同时展示数量与最高优先级状态", () => linksFor()?.querySelector('[data-related="jobs"]')?.textContent === "子任务 51 项未读失败" &&
-    linksFor("other-parent")?.querySelector('[data-related="jobs"]')?.textContent === "子任务 22 项等我");
+  await page.waitFor("父行同时展示审批、运行、失败，提问不计入审批", () => linksFor()?.querySelector('[data-related="jobs"]')?.textContent === "子任务 6 待审批 1 运行中 1 失败 1" &&
+    linksFor("other-parent")?.querySelector('[data-related="jobs"]')?.textContent === "子任务 6 待审批 1");
   await page.evaluate(() => linksFor().querySelector('[data-related="jobs"]').focus());
   await page.press("Enter");
   const failed = '[data-focus="a:failure"]';
   const order = () => [...linksFor().querySelectorAll(".ir-rel-item")].map(node => node.dataset.focus);
-  assert.deepEqual(await page.evaluate(order), ["a:done", "a:failure", "a:running", "a:read-done", "a:read-failure"]);
+  assert.deepEqual(await page.evaluate(order), ["a:review", "a:running", "a:done", "a:failure", "a:read-done", "a:read-failure"]);
+  assert.deepEqual(await page.evaluate(() => [...linksFor().querySelectorAll(".ir-rel-status")].map(node =>
+    [node.textContent, node.firstElementChild.dataset.status])), [
+    ["待审批", "waiting-approval"], ["进行中", "running"], ["已完成 · 未读", "completed"], ["失败 · 未读", "failed"],
+    ["已完成 · 已读", "completed"], ["失败 · 已读", "failed"]
+  ]);
+  assert.ok(await page.evaluate(() => {
+    const root = linksFor(), badge = root.querySelector(".ir-rel-badge"), count = root.querySelector(".ir-rel-count");
+    const tones = [...root.querySelectorAll(".ir-rel-outcome")].map(node => getComputedStyle(node).color);
+    return badge.getBoundingClientRect().left - count.getBoundingClientRect().right >= 8 &&
+      new Set(tones.slice(0, 4)).size === 4 && tones[3] !== tones[5];
+  }));
   assert.ok(await page.evaluate(() => !linksFor().querySelector("details") && !document.querySelector('[data-irisrail-host=relations]')));
   await page.evaluate(() => {
     window.restoreGetState = fixturePanel.getState;
@@ -2057,8 +2227,14 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await page.click(failed, "relation-links");
   await page.waitFor("右栏打开后已读失败按时间下沉", () => fixturePanel.calls.at(-1)?.threadId === "failure" &&
     linksFor().querySelector('[data-focus="a:failure"]').dataset.group === "history" && !linksFor().querySelector(".ir-rel-detail"));
-  assert.deepEqual(await page.evaluate(order), ["a:done", "a:running", "a:read-done", "a:failure", "a:read-failure"]);
+  assert.deepEqual(await page.evaluate(order), ["a:review", "a:running", "a:done", "a:read-done", "a:failure", "a:read-failure"]);
+  assert.equal(await page.evaluate(() => linksFor().querySelector('[data-related="jobs"]').textContent), "子任务 6 待审批 1 运行中 1");
   await page.evaluate(() => linksFor("other-parent").querySelector('[data-related="jobs"]').click());
+  assert.deepEqual(await page.evaluate(() => [...linksFor("other-parent").querySelectorAll(".ir-rel-outcome")].map(node =>
+    [node.textContent, node.dataset.status])), [
+    ["待审批", "waiting-approval"], ["待我答复", "waiting-input"], ["需刷新鉴权", "waiting-approval"],
+    ["受阻", "blocked"], ["等待子任务", "thread-wait"], ["未运行", "idle"]
+  ]);
   const before = await page.evaluate(() => document.querySelector("#other-parent").getBoundingClientRect().y);
   await page.evaluate(() => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "other-parent" } }));
   await page.waitFor("切换后保留两个父会话的展开状态", () => ui("task-preview", '[data-focus="a:other-job"]') &&
@@ -2069,15 +2245,33 @@ test("sidebar summaries survive navigation and only opening the target marks its
   child.latestRunId = "r2"; fixture.data.snapshotSequence++;
   await page.evaluate(triggerRevision);
   await page.waitFor("新失败回合再次未读", selector => linksFor().querySelector(selector)?.dataset.group === "failure", failed);
+  await page.click(hud, "hud"); await page.click(gear, "hud");
+  await selectLanguage(page, "modal", "en");
+  await page.waitFor("英文显示三种计数且明细保留已读状态", () => linksFor().querySelector('[data-related="jobs"]').textContent ===
+    "Subtasks 6 1 to approve 1 running 1 failed" && linksFor().querySelector('[data-focus="a:read-done"] small').textContent === "Completed · Read");
+  await closeSettings(page);
+  assert.ok(await page.evaluate(() => {
+    const toggle = linksFor().querySelector('[data-related="jobs"]');
+    toggle.style.width = "130px";
+    const bounds = toggle.getBoundingClientRect(), badges = [...toggle.querySelectorAll("small")].map(node => node.getBoundingClientRect());
+    const fits = badges.every(box => box.left >= bounds.left && box.right <= bounds.right + 1) && badges.at(-1).top > badges[0].top;
+    toggle.style.removeProperty("width");
+    return fits;
+  }));
   await page.evaluate(selector => linksFor().querySelector(selector).focus(), failed);
   await page.press("Escape");
   assert.ok(await page.evaluate(() => linksFor().activeElement?.dataset.related === "jobs"));
-}, { paired: true, rightPanel: true, initialRowState: "failed", threads: base => [
+}, { paired: true, rightPanel: true, initialRowState: "waiting-approval", threads: base => [
+  formalChild(base, "review", base.id, { status: "running", pendingRuntimeRequest: { kind: "command" } }),
   formalChild(base, "failure", base.id, { status: "failed", latestRunId: "r1" }),
   formalChild(base, "running", base.id, { status: "running" }), formalChild(base, "done", base.id, { latestRunId: "success" }),
   formalChild(base, "read-failure", base.id, { status: "failed", lastVisitedAt: 450, latestRunCompletedAt: 400, createdAt: 1 }),
   formalChild(base, "read-done", base.id, { lastVisitedAt: 450, latestRunCompletedAt: 390, createdAt: 300 }),
-  { ...base, id: "other-parent" }, formalChild(base, "other-job", "other-parent", { pendingRuntimeRequest: { kind: "user_input" } }),
+  { ...base, id: "other-parent" }, formalChild(base, "other-job", "other-parent", { pendingRuntimeRequest: { kind: "user_input", createdAt: 300 } }),
+  formalChild(base, "other-auth", "other-parent", { pendingRuntimeRequest: { kind: "auth_refresh", createdAt: 100 } }),
+  formalChild(base, "other-blocked", "other-parent", { status: "waiting" }),
+  formalChild(base, "other-waiting", "other-parent", { status: "running", blockedOnThreadWait: true }),
+  formalChild(base, "other-idle", "other-parent", { status: "idle", latestRunId: null, latestRunCompletedAt: null }),
   formalChild(base, "other-review", "other-parent", { pendingRuntimeRequest: { kind: "command" } })
 ] }));
 
@@ -3018,7 +3212,7 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
   await page.evaluate(() => choose("demo_secondary", "gemini-fast"));
   await page.evaluate(triggerRevision);
   await page.waitFor("有效的 Antigravity 配额双窗口", () => ui("hud", '.ir-hud [data-part=week]')?.textContent === "周43%");
-  await page.waitFor("父行标明一项待答复且未展开清单", () => linksFor()?.querySelector('[data-related="jobs"]')?.textContent === "子任务 231 待答复" &&
+  await page.waitFor("父行只标一项运行中，待答复留在清单", () => linksFor()?.querySelector('[data-related="jobs"]')?.textContent === "子任务 23 运行中 1" &&
     !linksFor().querySelector(".ir-rel-list"));
   await page.click(hud, "hud");
   await page.waitFor("同步中副标", () => ui("hud", ".ir-child-usage").innerText.includes("正在汇总…"));

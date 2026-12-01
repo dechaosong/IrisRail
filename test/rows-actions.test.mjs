@@ -440,6 +440,21 @@ test("sidebar preferences migrate disabled features, cap personal icons and keep
   assert.ok(!Object.hasOwn(JSON.parse(storage.getItem("irisrail.settings.v1")), "relationPlacement"));
 });
 
+test("the shared action grid preserves both visible orders from legacy settings, including overlapping picks", () => {
+  const rowIcons = ["unread", "archive", "branch"], menuActions = ["branch", "tasks", "archive", "chats", "unread", "rename", "delete"];
+  const menuLayout = ["branch", "tasks", "archive", "chats", "unread", "pin", "rename", "delete"];
+  let json = JSON.stringify({ rowIcons, menuActions, menuLayout });
+  const storage = { getItem: () => json, setItem: (_, value) => { json = value; } };
+  const store = settingsStore(storage), saved = store.get(), layout = saved.menuLayout;
+  assert.equal(new Set(layout).size, 20);
+  assert.deepEqual(layout.filter(id => rowIcons.includes(id)), rowIcons);
+  assert.deepEqual(saved.rowIcons, rowIcons);
+  assert.deepEqual(saved.menuActions.filter(id => !rowIcons.includes(id)), ["tasks", "chats", "rename", "delete"]);
+  store.set({ rowIcons: ["unread", "branch"] });
+  assert.deepEqual(settingsStore(storage).get().menuLayout, layout);
+  assert.deepEqual(store.get().menuActions, layout.filter(id => menuActions.includes(id)));
+});
+
 test("right panel discovers feature-compatible exports once across concurrent same-origin callers", async () => {
   const names = ["https://app.test/assets/rightPanelStore-valid.js", "https://app.test/assets/rightPanelStore-other.js",
     "https://foreign.test/assets/rightPanelStore-foreign.js", "https://app.test/other/rightPanelStore-other.js"];

@@ -2,7 +2,7 @@ import { realRows, slots, splitKey } from "../adapters/selectors.js";
 import { isRunning } from "../adapters/native-actions.mjs";
 import { timeMs } from "../adapters/metrics.mjs";
 import { folderVisualOrder, manualSection, reorderItems } from "../adapters/order.mjs";
-import { shadowHost, element, iconButton, tooltip } from "./controls.js";
+import { shadowHost, element, iconButton, tooltip, dragScrolling } from "./controls.js";
 import { rowStatus } from "./attention.js";
 import { commandNames } from "./row-commands.js";
 import { showRowShortcuts } from "../adapters/native-menu.mjs";
@@ -210,14 +210,22 @@ export function sidebarOrdering() {
 
 export function rowDrag(page, sidebar, currentGroup, commit) {
   const line = element(page.document, "div", "ir-row-drop");
-  let drag;
+  let drag, landing;
+  function finishLanding() {
+    if (!landing) return;
+    landing.animation.cancel();
+    delete landing.row.dataset.irisrailLanding;
+    landing = null;
+  }
   function cancel() {
+    finishLanding();
     if (!drag) return;
-    const { events, handle, pointer, row, group, animation } = drag;
-    page.cancelAnimationFrame(animation);
+    const { events, handle, pointer, row, group, scroll } = drag;
+    scroll?.stop();
     group.list.removeAttribute("data-irisrail-preview");
     for (const item of drag.children) item.style.removeProperty("--ir-preview-order");
     delete row.dataset.irisrailDragging;
+    row.style.removeProperty("--ir-row-drag-y");
     drag = null;
     events.abort();
     line.remove();
@@ -239,7 +247,7 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
     if (!validate()) return;
     const area = drag.side.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
-    const { scroll, group, row, from } = drag;
+    const { group, row, from } = drag;
     const origin = row.getBoundingClientRect();
     const siblings = group.rows.filter(item => item !== row);
     const top = Math.min(origin.top, siblings[0].getBoundingClientRect().top);
@@ -260,23 +268,14 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
       layout.forEach((item, index) => item.style.setProperty("--ir-preview-order", index));
       group.list.dataset.irisrailPreview = "";
     }
+    const box = row.getBoundingClientRect();
+    row.style.setProperty("--ir-row-drag-y", `${inside ? y - drag.grabY - box.top : 0}px`);
     if (to === from) line.remove();
     else {
-      const box = row.getBoundingClientRect(), edge = to > from ? box.bottom : box.top;
+      const edge = to > from ? box.bottom : box.top;
       Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
       if (!line.isConnected) drag.side.append(line);
     }
-    if (!scroll || event.type === "pointerup") return;
-    const bounds = scroll.getBoundingClientRect(), edge = 28;
-    if (x < bounds.left || x >= bounds.right) return;
-    const speed = y < bounds.top + edge ? -Math.min(edge, bounds.top + edge - y) :
-      Math.min(edge, Math.max(0, y - bounds.bottom + edge));
-    if (!speed || y < bounds.top - 96 || y > bounds.bottom + 96) return;
-    drag.animation = page.requestAnimationFrame(() => {
-      const previous = scroll.scrollTop;
-      scroll.scrollTop += Math.sign(speed) * Math.ceil(Math.abs(speed) / 3);
-      if (scroll.scrollTop !== previous) place(event);
-    });
   }
   return {
     start(event, row, lifted) {
@@ -284,18 +283,14 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
       const group = currentGroup(row);
       if (!group || group.rows.length < 2) return;
       event.stopPropagation();
-      const handle = event.currentTarget, pointer = event.pointerId, events = new AbortController();
+      const handle = event.currentTarget, head = handle.parentElement, pointer = event.pointerId, events = new AbortController();
       const from = group.rows.indexOf(row);
       const children = [...group.list.children];
+      finishLanding();
       drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from,
-        startX: event.clientX, startY: event.clientY, children,
+        startX: event.clientX, startY: event.clientY, grabY: event.clientY - row.getBoundingClientRect().top, children,
         baseline: children.slice().sort((left, right) => Number(page.getComputedStyle(left).order) - Number(page.getComputedStyle(right).order)),
         ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
-      for (let node = group.list; node && drag.side.contains(node); node = node.parentElement) {
-        if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(page.getComputedStyle(node).overflowY)) {
-          drag.scroll = node; break;
-        }
-      }
       const on = (type, run) => page.addEventListener(type, run, { capture: true, signal: events.signal });
       on("pointermove", move => {
         if (move.pointerId !== pointer) return;
@@ -305,18 +300,29 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
           lifted();
           handle.setPointerCapture(pointer);
           row.dataset.irisrailDragging = "true";
+          drag.scroll = dragScrolling(group.list, place, { boundary: drag.side });
         }
         move.stopPropagation(); move.preventDefault();
-        page.cancelAnimationFrame(drag.animation); place(move);
+        drag.scroll.move(move); place(move);
       });
       on("pointerup", up => {
         if (up.pointerId !== pointer) return;
         if (!drag.active) { cancel(); return; }
         up.stopPropagation();
+        const liftedTop = head.getBoundingClientRect().top;
         place(up);
-        const finished = drag;
+        if (!drag) return;
+        const { to } = drag;
         cancel();
-        if (finished && finished.to !== from) void commit(row, finished.to);
+        if (to !== from) void commit(row, to);
+        const offset = liftedTop - head.getBoundingClientRect().top;
+        if (head.isConnected && Math.abs(offset) > .5 && !page.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          row.dataset.irisrailLanding = "";
+          const animation = row.animate({ "--ir-row-drag-y": [`${offset}px`, "0px"] },
+            { duration: 130, easing: "cubic-bezier(.2,.8,.25,1)" });
+          landing = { row, animation };
+          animation.onfinish = () => { if (landing?.animation === animation) finishLanding(); };
+        }
       });
       on("pointercancel", event => { if (event.pointerId === pointer) cancel(); });
       on("keydown", event => { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); cancel(); } });

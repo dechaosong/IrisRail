@@ -198,19 +198,24 @@ svg { display: block; flex: none; }
 .ir-row-menu [aria-haspopup=menu]::after { content: "›"; float: inline-end; color: var(--ir-dim); }
 .ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }
+.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }
 .ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }
-.ir-quick-picks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 @container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }
-.ir-quick-picks button { display: flex; min-width: 0; align-items: center; gap: 5px; height: 29px; padding: 0 7px;
+.ir-pick-cell { position: relative; min-width: 0; }
+.ir-pick-cell:has(> [data-dragging])::before { content: ""; position: absolute; inset: 0; border-radius: 6px;
+  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }
+.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;
   border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }
 .ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }
+.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }
 .ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);
   border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }
-.ir-quick-picks button[data-dragging] { cursor: grabbing; opacity: .65; }
-.ir-quick-picks button[data-drop=before] { border-inline-start: 3px solid var(--primary); }
-.ir-quick-picks button[data-drop=after] { border-inline-end: 3px solid var(--primary); }
+.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);
+  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }
 .ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }
 .ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);
   border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }

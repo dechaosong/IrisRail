@@ -5,7 +5,10 @@ import { resultToken, rowStatus, taskGroup } from "./attention.js";
 import { element, icon, shadowHost } from "./controls.js";
 
 const kinds = { jobs: "子任务", chats: "关联聊天" };
-const priority = ["review", "me", "results", "failure", "running", "blocked", "other", "inactive", "history", "read-failure"];
+const priority = ["review", "me", "running", "results", "failure", "blocked", "other", "inactive", "history", "read-failure"];
+const summaryStates = [
+  ["review", "waiting-approval", "待审批"], ["running", "running", "运行中"], ["failure", "failed", "失败"]
+];
 
 function scopedProjection(snapshot, ref) {
   return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId)
@@ -56,22 +59,24 @@ export function selectedRelationHistory(readHistory, changed) {
 export function taskLabel(thread, group) {
   if (group === "me") {
     if (thread.pendingRuntimeRequest?.kind === "auth_refresh") return "需刷新鉴权";
-    return thread.pendingRuntimeRequest?.kind === "user_input" ? "待我答复" : "待我审查";
+    if (thread.pendingRuntimeRequest?.kind === "user_input") return "待我答复";
+    return thread.pendingRuntimeRequest ? "待审批" : "待我审查";
   }
-  if (group === "history") return thread.status === "failed" ? "失败 · 已读" : "已完成";
-  return { failure: "失败 · 未读", results: "已完成 · 未读", other: "等待子任务", blocked: "受阻",
+  if (group === "history") return thread.status === "failed" ? "失败" : "已完成";
+  return { failure: "失败", results: "已完成", other: "等待子任务", blocked: "受阻",
     running: "进行中", inactive: "未运行" }[group];
 }
 
-function summaryBadge(jobs) {
-  const requests = jobs.filter(view => view.group === "me");
-  if (requests.length) {
-    const replies = requests.filter(view => view.label === "待我答复").length;
-    const text = replies === requests.length ? `${replies} 待答复` : replies ? `${requests.length} 项等我` : `${requests.length} 待审查`;
-    return { text, className: "ir-rel-pending" };
-  }
-  const failed = jobs.filter(view => view.group === "failure").length;
-  if (failed) return { text: `${failed} 项未读失败`, className: "ir-rel-failed" };
+function taskRank(thread, group) {
+  if (group === "history" && thread.status === "failed") return "read-failure";
+  if (group === "me" && !["user_input", "auth_refresh"].includes(thread.pendingRuntimeRequest?.kind)) return "review";
+  return group;
+}
+
+function summaryCounts(jobs) {
+  const counts = { review: 0, running: 0, failure: 0 };
+  for (const { rank } of jobs) if (Object.hasOwn(counts, rank)) counts[rank]++;
+  return counts;
 }
 
 export function createRelations(document, { rightOpen, deleteSideChat, readHistory, openSource, canLocateRun, openRun, onRead, generationFor }) {
@@ -121,6 +126,18 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
     node.addEventListener("click", event => action(node, event));
     return node;
   }
+  function countButton(label, counts, open, action, id, className) {
+    const node = button(undefined, action, id, className);
+    node.setAttribute("aria-expanded", String(open));
+    node.append(element(document, "span", "ir-rel-count", label));
+    for (const [rank, status, text] of summaryStates) {
+      if (!counts?.[rank]) continue;
+      const badge = element(document, "small", "ir-rel-badge", `${text} ${counts[rank]}`);
+      badge.dataset.status = status;
+      node.append(" ", badge);
+    }
+    return node;
+  }
   function refocus(root, id, scroll = false) {
     const target = id && [...root.querySelectorAll("[data-focus]")].find(node => node.dataset.focus === id);
     if (!target) return false;
@@ -136,14 +153,16 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
   }
   function itemViews(parentKey, kind, withBadges = true) {
     const views = (groups.get(parentKey)?.[kind] ?? []).map(({ key, thread }) => {
-      const group = kind === "jobs" ? taskGroup(thread, seenResult(key, thread)) : null;
+      const status = kind === "jobs" ? rowStatus(thread) : null;
+      const group = status && taskGroup(thread, seenResult(key, thread), status);
       const badge = withBadges && group ? executor(key, thread) : null;
       const label = group ? taskLabel(thread, group) : null;
-      const rank = group === "history" && thread.status === "failed" ? "read-failure" : label === "待我审查" ? "review" : group;
+      const rank = taskRank(thread, group);
+      const tone = rank === "results" || rank === "history" ? "completed" : status;
       const actionAt = group === "me" ? thread.pendingRuntimeRequest?.createdAt :
         ["results", "failure", "history"].includes(group) ? thread.latestRunCompletedAt : thread.latestRunStartedAt;
       const at = timeMs(actionAt) || timeMs(thread.updatedAt) || timeMs(thread.createdAt) || 0;
-      return { key, title: thread.title || thread.id, group, badge, rank, at,
+      return { key, title: thread.title || thread.id, group, badge, rank, tone, at,
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
     });
@@ -170,7 +189,16 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
     const name = plain("span", item.title, "ir-rel-title");
     name.title = item.title;
     node.append(mark, name);
-    if (item.label) node.append(element(document, "small", "", item.label));
+    if (item.label) {
+      const status = element(document, "small", "ir-rel-status");
+      const outcome = element(document, "span", "ir-rel-outcome", item.label);
+      outcome.dataset.status = item.tone;
+      status.append(outcome);
+      if (["results", "failure", "history"].includes(item.group)) {
+        status.append(" · ", element(document, "span", "", item.group === "history" ? "已读" : "未读"));
+      }
+      node.append(status);
+    }
     if (item.badge) node.append(plain("span", item.badge.name, "ir-rel-sr"));
     node.dataset.group = item.group ?? "chats";
     if (item.current) node.setAttribute("aria-current", "true");
@@ -219,29 +247,19 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
     }
     const ordered = itemViews(routeKey, "jobs"), active = ordered.filter(view => view.group === "me" || view.group === "running").slice(0, 2);
     const open = previewOpen ?? active.length > 0, remaining = ordered.filter(view => !active.includes(view));
-    const waiting = rowStatus(parent) === "thread-wait";
-    const signature = JSON.stringify([identity, ordered, open, restOpen, waiting]);
+    const signature = JSON.stringify([identity, ordered, open, restOpen]);
     if (previewSignature === signature) return;
     previewSignature = signature;
     const focus = preview.shadow.activeElement?.dataset.focus;
-    function toggle(label, expanded, id, change, folded) {
-      const node = button(undefined, change, id, "ir-preview-toggle");
-      node.setAttribute("aria-expanded", String(expanded));
-      node.append(element(document, "span", "", label));
-      const review = folded.filter(view => view.group === "me").length, failed = folded.filter(view => view.group === "failure").length;
-      if (review) node.append(element(document, "small", "ir-rel-pending", `${review} 项等我`));
-      if (failed) node.append(element(document, "small", "ir-rel-failed", `${failed} 项未读失败`));
-      return node;
-    }
-    const header = toggle(`子任务 ${ordered.length}`, open, "preview", () => {
+    const header = countButton(`子任务 ${ordered.length}`, summaryCounts(ordered), open, () => {
       previewOpen = !open; restOpen = false; refreshPreview();
-    }, open ? [] : ordered);
-    if (waiting) header.append(element(document, "small", "ir-rel-wait-label", "等待子任务"));
+    }, "preview", "ir-preview-toggle");
     const content = element(document, "div", "ir-preview-list");
     if (open) {
       for (const item of active.length ? active : ordered) content.append(relationItem(routeKey, item));
       if (active.length && remaining.length) {
-        content.append(toggle(`其余 ${remaining.length} 项`, restOpen, "remaining", () => { restOpen = !restOpen; refreshPreview(); }, restOpen ? [] : remaining));
+        content.append(countButton(`其余 ${remaining.length} 项`, restOpen ? null : summaryCounts(remaining), restOpen,
+          () => { restOpen = !restOpen; refreshPreview(); }, "remaining", "ir-preview-toggle"));
         if (restOpen) for (const item of remaining) content.append(relationItem(routeKey, item));
       }
     }
@@ -276,10 +294,10 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
       }
       if (entry.host.parentNode !== row) row.append(entry.host);
       const jobs = group?.jobs.length ? itemViews(key, "jobs", view?.kind === "jobs") : [];
-      const badge = summaryBadge(jobs), kind = view?.kind;
+      const counts = summaryCounts(jobs), kind = view?.kind;
       const items = kind === "jobs" ? jobs : kind === "chats" ? itemViews(key, kind) : [];
       const data = kind === "origin" && originData(key, view), request = data?.request;
-      const signature = JSON.stringify([jobs.length, group?.chats.length, badge, kind, items, request?.token,
+      const signature = JSON.stringify([jobs.length, group?.chats.length, counts, kind, items, request?.token,
         request?.error, data?.source?.key, data?.source?.thread.title, data?.canJump]);
       if (signature === entry.signature && entry.value === request?.value) continue;
       entry.signature = signature;
@@ -288,12 +306,10 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
       const links = element(document, "div", "ir-rel-links");
       for (const tab of Object.keys(kinds)) {
         if (!group?.[tab].length) continue;
-        const toggle = button(`${kinds[tab]} ${group[tab].length}`, trigger => {
+        const toggle = countButton(`${kinds[tab]} ${group[tab].length}`, tab === "jobs" ? counts : null, kind === tab, trigger => {
           if (kind === tab) { fold(key); refresh(); } else openList(key, tab, trigger);
         }, tab);
         toggle.dataset.related = tab;
-        toggle.setAttribute("aria-expanded", String(kind === tab));
-        if (tab === "jobs" && badge) toggle.append(element(document, "small", badge.className, badge.text));
         links.append(toggle);
       }
       const content = element(document, "div", "ir-rel-list");
