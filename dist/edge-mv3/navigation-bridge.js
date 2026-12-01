@@ -198,7 +198,7 @@ function rightThreadRequests({ discover, navigate, current }) {
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -208,6 +208,7 @@ function rightThreadRequests({ discover, navigate, current }) {
           const store = fullWidth ? null : await discover();
           if (stale()) return "superseded";
           if (!store) {
+            if (panelOnly) return "failed";
             await navigate({ environmentId, threadId: childThreadId }, false);
             return stale() ? "superseded" : fullWidth ? "main" : "fallback";
           }
@@ -230,10 +231,136 @@ function rightThreadRequests({ discover, navigate, current }) {
 
 return { rightThreadEvents, rightPanelAccess, rightThreadRequests };
 })();
+modules["src/adapters/host-menu.mjs"] = (() => {
+const rowMenuEvents = {
+  prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
+};
+const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
+  settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
+  "project-settings": ["project-settings"] };
+const hostApiAsset = /\/assets\/toast-[\w-]+\.js$/;
+
+function findHostAsset(page, pattern, candidates = [
+  ...page.performance.getEntriesByType("resource").map(entry => entry.name),
+  ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
+]) {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const url = new URL(raw, page.location.href);
+      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
+    } catch {}
+  }
+  return null;
+}
+
+async function hostConfirmsSideChatDelete(page) {
+  const asset = findHostAsset(page, hostApiAsset);
+  if (!asset) return false;
+  try {
+    const settings = await (await import(asset)).S().persistence.getClientSettings();
+    return settings?.confirmThreadDelete !== false;
+  } catch { return false; }
+}
+
+function bindHostRowMenu(page, signal) {
+  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
+    tasks: "list", chats: "message-square", origin: "git-branch", context: "info", mute: "bell",
+    archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
+  let preparing, restore, pending, expiry, resources;
+  async function connect(candidates) {
+    if (preparing || restore || signal.aborted) return;
+    const asset = findHostAsset(page, hostApiAsset, candidates);
+    if (!asset) return;
+    preparing = true;
+    try {
+      const menu = (await import(asset)).S?.()?.contextMenu;
+      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
+      const original = menu.show;
+      async function show(items, ...args) {
+        const request = pending;
+        pending = null;
+        if (!request) return original.call(this, items, ...args);
+        const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
+        const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          detail: JSON.stringify({ requestId: request.requestId, ...data })
+        }));
+        if (request.personal && Array.isArray(request.choices)) {
+          if (!single) { report({}); return null; }
+          const menuItems = [];
+          for (const [id, label, disabled] of request.choices) {
+            const native = items.find(item => (Object.hasOwn(shortcutIds, id) && shortcutIds[id].includes(item.id)) ||
+              (id === "archive" && item.id === "archive") || (id === "unread" && item.id === "mark-unread"));
+            if (Object.hasOwn(shortcutIds, id)) {
+              if (native) menuItems.push({ ...native, separatorBefore: false, disabled: !!(native.disabled || disabled) });
+            } else if (Object.hasOwn(icons, id)) {
+              menuItems.push({ id: `irisrail-${id}`, label, icon: native?.icon ?? icons[id],
+                disabled: !!(disabled || native?.disabled || (id === "branch" && items.some(item => item.id === "delete" && item.disabled))),
+                separatorBefore: id === "customize" && menuItems.length > 0 });
+            }
+          }
+          try {
+            const result = await original.call(this, menuItems, ...args);
+            const selected = menuItems.find(item => item.id === result && !item.disabled);
+            const action = selected?.id.startsWith("irisrail-") ? selected.id.slice("irisrail-".length) : null;
+            if (!signal.aborted) report({ action });
+            return action || signal.aborted ? null : result;
+          } catch (error) { report({}); throw error; }
+        }
+        if (Object.hasOwn(shortcutIds, request.shortcut)) {
+          const item = single && items.find(item => shortcutIds[request.shortcut].includes(item.id) && !item.disabled);
+          report({ available: !!item });
+          if (!item) return null;
+          if (!item.children) return item.id;
+          return original.call(this, item.children, ...args);
+        }
+        const readOnly = items.some(item => item.id === "delete" && item.disabled);
+        const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
+          (name !== "unread" || !items.some(item => item.id === "mark-unread")))
+          .map(([name, label]) => ({ id: `irisrail-${name}`, label, icon: icons[name], ...(name === "branch" && readOnly && { disabled: true }) }));
+        if (additions.length) additions[0].separatorBefore = true;
+        const result = await original.call(this, additions.length ? [...items, ...additions] : items, ...args);
+        const selected = additions.find(item => item.id === result && !item.disabled);
+        if (!signal.aborted) report({ action: selected?.id.slice("irisrail-".length) });
+        return selected ? null : result;
+      }
+      menu.show = show;
+      restore = () => { if (menu.show === show) menu.show = original; };
+      resources?.disconnect();
+    } catch {} finally { preparing = false; }
+  }
+  document.addEventListener(rowMenuEvents.prepare, event => {
+    if (!restore || event.defaultPrevented) return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    event.preventDefault();
+    pending = request;
+    page.clearTimeout(expiry);
+    expiry = page.setTimeout(() => {
+      if (pending?.personal) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+        detail: JSON.stringify({ requestId: pending.requestId })
+      }));
+      pending = null;
+    }, 0);
+  }, { signal });
+  if (page.PerformanceObserver) {
+    resources = new page.PerformanceObserver(list => { void connect(list.getEntries().map(entry => entry.name)); });
+    resources.observe({ type: "resource" });
+  }
+  signal.addEventListener("abort", () => {
+    pending = null; page.clearTimeout(expiry); resources?.disconnect(); restore?.();
+  }, { once: true });
+  void connect();
+}
+
+return { rowMenuEvents, shortcutIds, findHostAsset, hostConfirmsSideChatDelete, bindHostRowMenu };
+})();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
+const { hostConfirmsSideChatDelete } = modules["src/adapters/host-menu.mjs"];
 
 function routeRef(href) {
   const route = composerRoute(href);
@@ -293,7 +420,7 @@ let rightRequestId = 0;
 
 function subagentNavigation(page, notify) {
   const document = page.document, access = rightPanelAccess(page);
-  let listeners, stopDirect, bridged, latest;
+  let listeners, stopDirect, bridged, pending;
   const requests = rightThreadRequests({
     discover: access.discover, current: () => routeRef(page.location.href),
     navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
@@ -311,14 +438,18 @@ function subagentNavigation(page, notify) {
     }
     if (!bridged && !isolated && !stopDirect) stopDirect = access.observe();
   }
-  function complete(requestId, status) {
-    if (!listeners || requestId !== latest) return;
+  function complete(requestId, status, hostConfirms = false) {
+    if (requestId !== pending?.id) return;
+    page.clearTimeout(pending.timeout);
+    pending.resolve({ status, hostConfirms });
+    pending = null;
     if (status === "failed") notify("T3 未能打开子任务");
   }
   return {
     enable(enabled, render) {
       if (!!enabled === !!listeners) return;
       if (!enabled) {
+        if (pending) complete(pending.id, "superseded");
         listeners.abort(); listeners = null;
         requests.cancel();
         stopDirect?.(); stopDirect = null;
@@ -331,7 +462,7 @@ function subagentNavigation(page, notify) {
       document.addEventListener(rightThreadEvents.change, render, { signal });
       document.addEventListener(rightThreadEvents.ready, connect, { signal });
       document.addEventListener(rightThreadEvents.result, event => {
-        try { const { requestId, status } = JSON.parse(event.detail); complete(requestId, status); } catch {}
+        try { const { requestId, status, hostConfirms } = JSON.parse(event.detail); complete(requestId, status, hostConfirms === true); } catch {}
       }, { signal });
       connect();
     },
@@ -346,14 +477,20 @@ function subagentNavigation(page, notify) {
       } catch {}
       return null;
     },
-    open(environmentId, parentThreadId, childThreadId, fullWidth) {
-      if (!listeners) return;
-      latest = ++rightRequestId;
-      const request = { requestId: latest, environmentId, parentThreadId, childThreadId, fullWidth };
+    async open(environmentId, parentThreadId, childThreadId, fullWidth, panelOnly = false) {
+      if (!listeners) return { status: "superseded" };
+      if (pending) complete(pending.id, "superseded");
+      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth, panelOnly };
+      const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
+        timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
-      }))) return;
-      void requests.open(request).then(status => complete(request.requestId, status));
+      }))) return result;
+      void requests.open(request).then(async status => {
+        const hostConfirms = panelOnly && status === "opened" && await hostConfirmsSideChatDelete(page);
+        complete(request.requestId, status, hostConfirms);
+      });
+      return result;
     }
   };
 }
@@ -449,85 +586,10 @@ function bindNotifications(page, signal, reveal) {
 
 return { notificationPermission, requestNotificationPermission, showNotification, deliverNotification, bindNotifications };
 })();
-modules["src/adapters/host-menu.mjs"] = (() => {
-const rowMenuEvents = {
-  prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
-};
-
-function findHostAsset(page, pattern, candidates = [
-  ...page.performance.getEntriesByType("resource").map(entry => entry.name),
-  ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
-]) {
-  for (const raw of candidates) {
-    if (!raw) continue;
-    try {
-      const url = new URL(raw, page.location.href);
-      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
-    } catch {}
-  }
-  return null;
-}
-
-function bindHostRowMenu(page, signal) {
-  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square" };
-  const assetPattern = /\/assets\/toast-[\w-]+\.js$/;
-  let preparing, restore, pending, expiry, resources;
-  async function connect(candidates) {
-    if (preparing || restore || signal.aborted) return;
-    const asset = findHostAsset(page, assetPattern, candidates);
-    if (!asset) return;
-    preparing = true;
-    try {
-      const menu = (await import(asset)).S?.()?.contextMenu;
-      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
-      const original = menu.show;
-      async function show(items, ...args) {
-        const request = pending;
-        pending = null;
-        if (!request) return original.call(this, items, ...args);
-        const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
-        const readOnly = items.some(item => item.id === "delete" && item.disabled);
-        const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
-          (name !== "unread" || !items.some(item => item.id === "mark-unread")))
-          .map(([name, label]) => ({ id: `irisrail-${name}`, label, icon: icons[name], ...(name === "branch" && readOnly && { disabled: true }) }));
-        const result = await original.call(this, additions.length ? [...additions, ...items] : items, ...args);
-        const selected = additions.find(item => item.id === result && !item.disabled);
-        if (!signal.aborted) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
-          detail: JSON.stringify({ requestId: request.requestId, action: selected?.id.slice("irisrail-".length) })
-        }));
-        return selected ? null : result;
-      }
-      menu.show = show;
-      restore = () => { if (menu.show === show) menu.show = original; };
-      resources?.disconnect();
-    } catch {} finally { preparing = false; }
-  }
-  document.addEventListener(rowMenuEvents.prepare, event => {
-    if (!restore || event.defaultPrevented) return;
-    let request;
-    try { request = JSON.parse(event.detail); } catch { return; }
-    if (!Array.isArray(request?.choices)) return;
-    event.preventDefault();
-    pending = request;
-    page.clearTimeout(expiry);
-    expiry = page.setTimeout(() => { pending = null; }, 0);
-  }, { signal });
-  if (page.PerformanceObserver) {
-    resources = new page.PerformanceObserver(list => { void connect(list.getEntries().map(entry => entry.name)); });
-    resources.observe({ type: "resource" });
-  }
-  signal.addEventListener("abort", () => {
-    pending = null; page.clearTimeout(expiry); resources?.disconnect(); restore?.();
-  }, { once: true });
-  void connect();
-}
-
-return { rowMenuEvents, findHostAsset, bindHostRowMenu };
-})();
 modules["packaging/edge/navigation-bridge.js"] = (() => {
 const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
 const { bindNotifications } = modules["src/adapters/notifications.mjs"];
-const { bindHostRowMenu, findHostAsset } = modules["src/adapters/host-menu.mjs"];
+const { bindHostRowMenu, findHostAsset, hostConfirmsSideChatDelete } = modules["src/adapters/host-menu.mjs"];
 const { navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
 
@@ -564,9 +626,10 @@ function startBridge() {
     if (!Number.isSafeInteger(requestId) || typeof fullWidth !== "boolean" || parentThreadId === childThreadId ||
         ![environmentId, parentThreadId, childThreadId].every(id => typeof id === "string" && id.length)) return;
     event.preventDefault();
-    void rightRequests.open(request).then(status => {
+    void rightRequests.open(request).then(async status => {
+      const hostConfirms = request.panelOnly === true && status === "opened" && await hostConfirmsSideChatDelete(self);
       if (!signal.aborted) document.dispatchEvent(new CustomEvent(rightThreadEvents.result, {
-        detail: JSON.stringify({ requestId, status })
+        detail: JSON.stringify({ requestId, status, hostConfirms })
       }));
     });
   });

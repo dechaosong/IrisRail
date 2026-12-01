@@ -10,6 +10,6 @@
     "test": "node --test test/*.test.mjs",
     "check": "npm run build && npm test"
   },
-  "files": ["bin/", "src/", "dist/", "packaging/", "scripts/", "test/", "README.md", "README_EN.md", "LICENSE"],
+  "files": ["bin/", "src/", "dist/", "packaging/", "scripts/", "test/", "docs/images/", "README.md", "README_EN.md", "LICENSE"],
   "license": "MIT"
 }

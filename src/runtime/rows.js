@@ -2,9 +2,11 @@ import { realRows, slots, splitKey } from "../adapters/selectors.js";
 import { isRunning } from "../adapters/native-actions.mjs";
 import { timeMs } from "../adapters/metrics.mjs";
 import { folderVisualOrder, manualSection } from "../adapters/order.mjs";
-import { subagentBadge } from "../adapters/subagents.mjs";
-import { shadowHost, element, icon, iconButton, statusLabel, tooltip } from "./controls.js";
-import { canMarkUnread, isUnread, rowStatus } from "./attention.js";
+import { shadowHost, element, iconButton, tooltip } from "./controls.js";
+import { rowStatus } from "./attention.js";
+import { commandNames } from "./row-commands.js";
+import { showRowShortcuts } from "../adapters/native-menu.mjs";
+import { t } from "./i18n.js";
 
 function formatDuration(milliseconds) {
   const seconds = Math.floor(milliseconds / 1000);
@@ -79,7 +81,7 @@ function domStatus(row, surface, time, status, feedback, authority) {
   if (previous && authority !== previous.authority) next.override = undefined;
   else if (badge && badge !== previous?.badge) next.override = badge;
   else if (!badge && previous?.badge) next.override = time && previous.badge === "completed-unread" ? "idle" : undefined;
-  if (["waiting-approval", "waiting-input", "failed"].includes(status) ||
+  if (["waiting-approval", "waiting-input", "failed", "thread-wait"].includes(status) ||
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
   return next.override ?? (status !== "idle" || authority ? status : null);
@@ -213,6 +215,10 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
     if (!drag) return;
     const { events, handle, pointer, row, animation } = drag;
     page.cancelAnimationFrame(animation);
+    for (const item of drag.offsets.keys()) {
+      item.removeAttribute("data-irisrail-moving");
+      item.style.removeProperty("--ir-drag-x"); item.style.removeProperty("--ir-drag-y");
+    }
     delete row.dataset.irisrailDragging;
     drag = null;
     events.abort();
@@ -235,27 +241,39 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
     if (!validate()) return;
     const area = drag.side.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
-    const { scroll } = drag;
-    if (x < area.left - 120 || x > area.right + 160) { drag.to = drag.from; line.remove(); return; }
-    const boxes = drag.group.rows.map(row => row.getBoundingClientRect());
+    const { scroll, group, from, offsets } = drag;
+    const boxes = group.rows.map(row => {
+      const box = row.getBoundingClientRect(), offset = offsets.get(row) ?? 0;
+      const head = row.querySelector(slots.button).getBoundingClientRect();
+      return { left: box.left - (row === drag.row ? drag.dx : 0), width: box.width, top: box.top - offset,
+        bottom: box.bottom - offset, height: box.height, mid: (head.top + head.bottom) / 2 - offset };
+    });
     const last = boxes.at(-1);
     const pointedRow = page.document.elementFromPoint(x, y)?.closest("li[data-thread-item]");
-    const otherGroup = pointedRow && !drag.group.rows.includes(pointedRow) && currentGroup(pointedRow);
-    if (otherGroup || y < boxes[0].top - 96 || y > last.bottom + 96) { drag.to = drag.from; line.remove(); }
-    else {
-      const before = drag.group.rows.findIndex((row, index) => {
-        const head = row.querySelector(slots.button)?.getBoundingClientRect() ?? boxes[index];
-        return y < (head.top + head.bottom) / 2;
-      });
-      const slot = before < 0 ? boxes.length : before;
-      drag.to = slot - Number(slot > drag.from);
-      if (drag.to === drag.from) line.remove();
-      else {
-        const box = boxes[slot] ?? last;
-        const edge = before < 0 ? box.bottom : box.top;
-        Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
-        if (!line.isConnected) drag.side.append(line);
+    const inside = x >= area.left && x < area.right && y >= boxes[0].top - 16 && y <= last.bottom + 16 &&
+      (!pointedRow || group.rows.includes(pointedRow));
+    const before = boxes.findIndex(box => y < box.mid);
+    const slot = before < 0 ? boxes.length : before;
+    drag.to = inside ? slot - Number(slot > from) : from;
+    const origin = boxes[from];
+    drag.dx = x - drag.startX;
+    const stepDown = (boxes[from + 1]?.top ?? origin.bottom) - origin.top;
+    const stepUp = origin.bottom - (boxes[from - 1]?.bottom ?? origin.top);
+    for (const [index, row] of group.rows.entries()) {
+      const dy = row === drag.row ? y - drag.grabY - origin.top : index > from && index <= drag.to ? -stepDown :
+        index < from && index >= drag.to ? stepUp : 0;
+      if (dy !== (offsets.get(row) ?? 0) || row === drag.row) {
+        offsets.set(row, dy);
+        row.dataset.irisrailMoving = "true";
+        row.style.setProperty("--ir-drag-y", `${dy}px`);
+        if (row === drag.row) row.style.setProperty("--ir-drag-x", `${drag.dx}px`);
       }
+    }
+    if (drag.to === from) line.remove();
+    else {
+      const box = boxes[slot] ?? last, edge = before < 0 ? box.bottom : box.top;
+      Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
+      if (!line.isConnected) drag.side.append(line);
     }
     if (!scroll || event.type === "pointerup") return;
     const bounds = scroll.getBoundingClientRect(), edge = 28;
@@ -270,27 +288,37 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
     });
   }
   return {
-    start(event, row) {
-      event.stopPropagation();
-      event.preventDefault();
+    start(event, row, lifted) {
       if (drag || event.button !== 0 || !event.isPrimary) return;
       const group = currentGroup(row);
       if (!group || group.rows.length < 2) return;
+      event.stopPropagation();
       const handle = event.currentTarget, pointer = event.pointerId, events = new AbortController();
       const from = group.rows.indexOf(row);
-      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, children: [...group.list.children],
+      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, offsets: new Map(), dx: 0,
+        startX: event.clientX, startY: event.clientY, grabY: event.clientY - row.getBoundingClientRect().top, children: [...group.list.children],
         ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
       for (let node = group.list; node && drag.side.contains(node); node = node.parentElement) {
         if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(page.getComputedStyle(node).overflowY)) {
           drag.scroll = node; break;
         }
       }
-      row.dataset.irisrailDragging = "true";
-      handle.setPointerCapture(pointer);
       const on = (type, run) => page.addEventListener(type, run, { capture: true, signal: events.signal });
-      on("pointermove", move => { if (move.pointerId === pointer) { move.stopPropagation(); page.cancelAnimationFrame(drag.animation); place(move); } });
+      on("pointermove", move => {
+        if (move.pointerId !== pointer) return;
+        if (!drag.active) {
+          if (Math.hypot(move.clientX - drag.startX, move.clientY - drag.startY) < 5) return;
+          drag.active = true;
+          lifted();
+          handle.setPointerCapture(pointer);
+          row.dataset.irisrailDragging = "true";
+        }
+        move.stopPropagation(); move.preventDefault();
+        page.cancelAnimationFrame(drag.animation); place(move);
+      });
       on("pointerup", up => {
         if (up.pointerId !== pointer) return;
+        if (!drag.active) { cancel(); return; }
         up.stopPropagation();
         place(up);
         const finished = drag;
@@ -314,316 +342,204 @@ export function sharedClock(tick, timers = globalThis) {
   };
 }
 
-const newestSubagents = 6;
-
-export function subagentDrawers(document, open, redraw) {
-  const expandedParents = new Set(), showAll = new Set(), entries = new Map(), suppressed = new Set();
-  let groups = new Map(), previews = new Map(), activeChild;
-  const active = thread => ["running", "waiting-input", "waiting-approval"].includes(rowStatus(thread));
-  function remove(row, entry) {
-    entry.listeners.abort();
-    entry.host.remove();
-    entries.delete(row);
-  }
-  function make(row, parentKey) {
-    const { host, shadow } = shadowHost(document, "subagents");
-    const listeners = new AbortController(), { signal } = listeners;
-    for (const type of ["click", "auxclick", "dblclick", "pointerdown", "keydown", "contextmenu"]) {
-      host.addEventListener(type, event => event.stopPropagation(), { signal });
-    }
-    const list = element(document, "div", "ir-subagents");
-    const { environmentId, threadId } = splitKey(parentKey);
-    const activate = event => {
-      if (event.type === "auxclick" && event.button !== 1) return;
-      const button = event.target.closest(".ir-subagent");
-      if (!button) return;
-      event.preventDefault();
-      open(environmentId, threadId, button.dataset.childThread, event.type === "auxclick" || event.metaKey || event.ctrlKey);
-    };
-    for (const type of ["click", "auxclick"]) list.addEventListener(type, activate, { signal });
-    const more = element(document, "button", "ir-subagent-more");
-    more.type = "button";
-    more.addEventListener("click", () => {
-      if (showAll.has(parentKey)) showAll.delete(parentKey); else showAll.add(parentKey);
-      redraw();
-    }, { signal });
-    shadow.append(list);
-    list.append(more);
-    row.append(host);
-    return { host, list, more, listeners, children: new Map(), parentKey };
-  }
-  function childButton(threadId) {
-    const button = element(document, "button", "ir-subagent");
-    button.type = "button";
-    button.dataset.childThread = threadId;
-    const dot = element(document, "span", "ir-subagent-status");
-    const badge = element(document, "span", "ir-subagent-badge");
-    const title = element(document, "span", "ir-subagent-title");
-    title.translate = false;
-    const elapsed = element(document, "span", "ir-elapsed");
-    button.append(dot, badge, title, elapsed);
-    return { button, dot, badge, title, elapsed };
-  }
-  function setText(node, value) { if (node.textContent !== value) node.textContent = value; }
-  return {
-    toggle(row) {
-      const key = row.dataset.threadItem;
-      const children = groups.get(key);
-      if (!children?.length || !row.isConnected || row.closest("[inert]")) return;
-      const opening = !expandedParents.delete(key);
-      const revealEarlier = opening && children.findIndex(child => child.key === activeChild) >= newestSubagents;
-      if (opening) expandedParents.add(key);
-      else if (children.some(({ thread }) => active(thread))) suppressed.add(key);
-      if (revealEarlier) showAll.add(key); else showAll.delete(key);
-      redraw();
-      if (revealEarlier) entries.get(row)?.children.get(activeChild)?.button.scrollIntoView({ block: "nearest", inline: "nearest" });
-    },
-    pill(key) {
-      const children = groups.get(key);
-      if (!children?.length) return null;
-      return {
-        count: children.length, expanded: expandedParents.has(key),
-        running: children.some(({ thread }) => active(thread)),
-        active: !expandedParents.has(key) && children.some(child => child.key === activeChild)
-      };
-    },
-    render(rows, nextGroups, currentChild, providers, now, expand) {
-      groups = nextGroups;
-      activeChild = currentChild;
-      previews = new Map();
-      for (const [key, children] of groups) {
-        const latest = children.find(({ thread }) => active(thread));
-        if (expand === "running" && latest && !suppressed.has(key)) previews.set(key, latest);
-      }
-      for (const key of suppressed) if (!groups.get(key)?.some(({ thread }) => active(thread))) suppressed.delete(key);
-      const open = key => expandedParents.has(key) || previews.has(key);
-      const visible = new Set(rows), parents = new Set(rows.map(row => row.dataset.threadItem));
-      for (const key of expandedParents) if (!groups.has(key) || !parents.has(key)) {
-        expandedParents.delete(key); showAll.delete(key);
-      }
-      for (const [row, entry] of entries) {
-        if (!visible.has(row) || entry.parentKey !== row.dataset.threadItem || !open(entry.parentKey)) remove(row, entry);
-      }
-      let running = false;
-      for (const row of rows) {
-        const key = row.dataset.threadItem;
-        if (!open(key)) continue;
-        const entry = entries.get(row) ?? make(row, key);
-        entries.set(row, entry);
-        if (entry.host.parentNode !== row) row.append(entry.host);
-        const children = groups.get(key), all = showAll.has(key), overflow = children.length - newestSubagents;
-        const preview = !expandedParents.has(key);
-        setRowAttribute(entry.host, "data-preview", preview && "true");
-        const shown = preview ? [previews.get(key)] : all ? children : children.slice(0, newestSubagents);
-        const keys = new Set(shown.map(child => child.key));
-        for (const [id, ui] of entry.children) if (!keys.has(id)) {
-          ui.button.remove();
-          entry.children.delete(id);
-        }
-        let next = entry.list.firstElementChild;
-        const catalog = providers(splitKey(key).environmentId);
-        for (const { key: id, thread } of shown) {
-          const ui = entry.children.get(id) ?? childButton(thread.id);
-          entry.children.set(id, ui);
-          if (ui.button !== next) entry.list.insertBefore(ui.button, next);
-          next = ui.button.nextElementSibling;
-          const state = rowStatus(thread), label = statusLabel(state, thread.pendingRuntimeRequest);
-          ui.button.dataset.status = state;
-          setRowAttribute(ui.button, "aria-current", id === activeChild && "true");
-          ui.dot.title = label;
-          ui.dot.setAttribute("aria-label", label);
-          const badge = thread.relationshipToParent === "side_chat" ? { text: "侧聊", name: "侧边聊天" } : subagentBadge(thread.providerInstanceId, catalog);
-          ui.badge.hidden = !badge;
-          setText(ui.badge, badge?.text ?? "");
-          ui.badge.title = badge?.name ?? "";
-          const title = thread.title?.trim() || "未命名子任务";
-          setText(ui.title, title);
-          ui.title.title = title;
-          setText(ui.elapsed, duration(thread, now));
-          ui.elapsed.hidden = !ui.elapsed.textContent;
-        }
-        entry.more.hidden = preview || overflow <= 0;
-        entry.more.setAttribute("aria-expanded", String(all));
-        setText(entry.more, all ? "收起较早项" : `展开更早 ${overflow} 条`);
-        if (!running && shown.some(({ thread }) => active(thread)) &&
-            entry.host.checkVisibility({ visibilityProperty: true })) running = true;
-      }
-      return running;
-    },
-    dispose() {
-      for (const [row, entry] of entries) remove(row, entry);
-      expandedParents.clear();
-      showAll.clear();
-    }
-  };
-}
-
-export function rowTools(document, act, startDrag, toggleSubagents) {
+export function rowTools(document, act, startDrag, onMenuOpen) {
   const entries = new Map();
-  let pendingFocus;
-  function make(row) {
+  const page = document.defaultView;
+  let openEntry, pendingFocus;
+  function closeMenu(focus = false, hidePopover = true) {
+    if (!openEntry) return;
+    const { menu, more, host, menuEvents } = openEntry;
+    openEntry = null;
+    menuEvents?.abort(); host.removeAttribute("data-open");
+    if (hidePopover && menu.matches(":popover-open")) menu.hidePopover();
+    more.setAttribute("aria-expanded", "false");
+    if (focus && more.isConnected) more.focus({ preventScroll: true });
+  }
+  function fit(entry) {
+    const { host, target, slot, more, buttons, model } = entry;
+    if (!host.isConnected || !host.getClientRects().length) return;
+    const siblings = host.parentElement, head = siblings.matches(".contents") ? siblings.parentElement : siblings;
+    const style = page.getComputedStyle(head), px = value => parseFloat(value) || 0;
+    const nativeActions = slot?.querySelector(":scope > .items-stretch:has(> button)");
+    const controls = [...target.querySelectorAll("button")].filter(node => node.offsetWidth &&
+      (nativeActions?.contains(node) || page.getComputedStyle(node).pointerEvents !== "none"));
+    const native = new Set();
+    for (const button of controls) {
+      if (button.querySelector(".lucide-pin,.lucide-pin-off")) native.add("pin");
+      else if (slot?.contains(button)) {
+        if (button.querySelector(".lucide-check,.lucide-undo2")) native.add("settle");
+        if (button.querySelector(".lucide-clock,.lucide-alarm-clock-off")) native.add("snooze");
+      }
+    }
+    const bounds = slot?.getBoundingClientRect();
+    const overhang = bounds ? Math.max(0, (nativeActions?.offsetWidth ?? 0) - bounds.width,
+      ...controls.filter(node => slot.contains(node)).map(node => bounds.left - node.getBoundingClientRect().left)) : 0;
+    const peers = [...siblings.children].filter(node => node !== slot && node !== host && node.offsetWidth &&
+      !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
+    const title = peers.find(node => node.matches(".truncate,.flex-1")) ?? peers.find(node => node.tagName === "SPAN" && !node.querySelector("svg"));
+    const fixed = peers.filter(node => node !== title).reduce((width, node) => width + node.getBoundingClientRect().width, 0);
+    const space = head.clientWidth - px(style.paddingInlineStart) - px(style.paddingInlineEnd) - (bounds?.width ?? 0) - overhang -
+      fixed - px(style.columnGap) * (peers.length + Number(!!slot));
+    const titleBelow = target.matches(cardKind) && siblings !== target && siblings.nextElementSibling?.querySelector(".truncate");
+    const iconWidth = 21, minimumTitle = 64, preferredTitle = titleBelow ? 80 : 104;
+    host.style.marginInlineEnd = overhang ? `${overhang}px` : "";
+    more.hidden = space < minimumTitle + iconWidth;
+    let remaining = Math.max(0, Math.floor((space - preferredTitle - iconWidth) / (iconWidth + 1)));
+    entry.direct = native;
+    for (const [id, button] of buttons) {
+      button.hidden = !model.applicable(id) || native.has(id) || remaining === 0;
+      if (!button.hidden) { remaining--; entry.direct.add(id); }
+    }
+  }
+  function menuChoices(entry) {
+    const { model, buttons } = entry;
+    return [...new Set([...buttons.keys(), ...model.shortcuts, "customize"])].filter(id => !entry.openDirect.has(id) && model.applicable(id))
+      .map(id => [id, model.labels[id] ?? commandNames[id], !!model.disabled[id]]);
+  }
+  function syncMenu(entry) {
+    const { menu, model } = entry, menuItems = menuChoices(entry);
+    const signature = JSON.stringify(menuItems);
+    if (entry.menuSignature !== signature) {
+      const focus = menu.querySelector(":focus")?.dataset.command;
+      menu.replaceChildren(...menuItems.map(([id, label, disabled]) => {
+        const button = element(document, "button", "", label);
+        button.type = "button"; button.dataset.command = id; button.disabled = disabled;
+        button.setAttribute("role", "menuitem");
+        if (id === "copy" || (id === "snooze" && !model.labels.snooze)) button.setAttribute("aria-haspopup", "menu");
+        return button;
+      }));
+      entry.menuSignature = signature;
+      if (focus) (menu.querySelector(`[data-command="${focus}"]:enabled`) ?? menu.querySelector("button:enabled"))?.focus();
+    }
+  }
+  function make(row, target) {
     const { host, shadow } = shadowHost(document, "row");
+    const listeners = new AbortController(), { signal } = listeners;
+    const entry = { row, key: row.dataset.threadItem, host, target, listeners, buttons: new Map() };
     const tools = element(document, "div", "ir-row-actions");
     tools.setAttribute("role", "toolbar"); tools.setAttribute("aria-label", "会话操作");
     const strip = element(document, "div", "ir-action-strip");
-    const page = document.defaultView;
-    let timer, pinned = false;
-    const setOpen = open => {
-      page.clearTimeout(timer);
-      setRowAttribute(tools, "data-open", open && "true");
-      more.setAttribute("aria-expanded", String(open));
-    };
-    const more = iconButton(document, "more", "更多会话操作", event => {
-      pinned = !pinned;
-      setOpen(pinned);
-      if (event.detail === 0 && pinned) strip.querySelector("button:not([hidden]):not(:disabled)")?.focus();
+    const menu = element(document, "div", "ir-row-menu");
+    menu.popover = "auto"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "更多会话操作");
+    const more = iconButton(document, "more", "更多会话操作", () => {
+      if (openEntry === entry) { closeMenu(true); return; }
+      closeMenu(); fit(entry);
+      const anchor = more.getBoundingClientRect();
+      entry.openDirect = new Set(entry.direct);
+      openEntry = entry; host.dataset.open = ""; more.setAttribute("aria-expanded", "true");
+      onMenuOpen(row);
+      entry.menuEvents = new AbortController();
+      const choices = menuChoices(entry).map(([id, label, disabled]) => [id, t(document, label), disabled]);
+      if (showRowShortcuts(page, target, anchor, choices, entry.menuEvents.signal, id => {
+        closeMenu(); if (id && entry.model.applicable(id)) void act(id, row, entry.key, more);
+      })) return;
+      syncMenu(entry); menu.showPopover();
+      menu.style.left = Math.max(4, Math.min(page.innerWidth - menu.offsetWidth - 4, anchor.right - menu.offsetWidth)) + "px";
+      menu.style.top = Math.max(4, anchor.bottom + menu.offsetHeight + 4 <= page.innerHeight ? anchor.bottom + 3 : anchor.top - menu.offsetHeight - 3) + "px";
+      menu.querySelector("button:enabled")?.focus({ preventScroll: true });
     });
     more.dataset.action = "more";
-    more.setAttribute("aria-expanded", "false");
-    tools.addEventListener("pointerenter", () => setOpen(true));
-    tools.addEventListener("pointerleave", () => {
-      if (!pinned) timer = page.setTimeout(() => setOpen(strip.matches(":focus-within")), 120);
+    more.setAttribute("aria-expanded", "false"); more.setAttribute("aria-haspopup", "menu");
+    menu.addEventListener("beforetoggle", event => {
+      if (event.newState === "closed" && openEntry === entry) closeMenu(false, false);
     });
-    tools.addEventListener("focusout", () => page.queueMicrotask(() => {
-      if (!pinned && !tools.matches(":hover, :focus-within")) setOpen(false);
-    }));
-    tools.addEventListener("keydown", event => {
-      if (event.key === "Escape" && !row.dataset.irisrailDragging) {
-        event.preventDefault(); more.focus(); pinned = false; setOpen(false);
-      }
+    menu.addEventListener("click", event => {
+      const button = event.target.closest("button:enabled");
+      if (button) { closeMenu(true); void act(button.dataset.command, row, entry.key, more); }
     });
-    const listeners = new AbortController(), { signal } = listeners;
-    row.addEventListener("pointerleave", () => { pinned = false; setOpen(false); }, { signal });
-    const buttons = new Map();
-    for (const [name, label] of [["archive", "归档会话"], ["unread", "标为未读"], ["export", "导出 Markdown"]]) {
-      const button = iconButton(document, name, label, () => { pinned = false; setOpen(false); void act(name, row); });
-      button.dataset.action = name;
-      strip.append(button); buttons.set(name, button);
-    }
-    for (const type of ["click", "dblclick", "pointerdown", "keydown", "contextmenu"]) host.addEventListener(type, event => event.stopPropagation());
-    const grip = iconButton(document, "grip", "拖动调整顺序", event => event.preventDefault());
-    grip.addEventListener("pointerdown", event => startDrag(event, row));
-    grip.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
-    grip.addEventListener("keydown", event => {
+    menu.addEventListener("keydown", event => {
+      if (event.key === "Escape") { event.preventDefault(); closeMenu(true); return; }
+      if (event.key === "Tab") { closeMenu(true); return; }
+      const items = [...menu.querySelectorAll("button:enabled")], index = items.indexOf(event.target);
+      const next = { Home: 0, End: items.length - 1, ArrowDown: (index + 1) % items.length,
+        ArrowUp: (index + items.length - 1) % items.length }[event.key];
+      if (next !== undefined) { event.preventDefault(); items[next]?.focus(); }
+    });
+    for (const type of ["click", "dblclick", "pointerdown", "keydown"]) host.addEventListener(type, event => event.stopPropagation());
+    menu.addEventListener("contextmenu", event => event.stopPropagation());
+    const grip = target.querySelector(":scope > .ir-row-grip") ?? element(document, "span", "ir-row-grip");
+    grip.setAttribute("aria-hidden", "true");
+    let suppressClick = false;
+    target.addEventListener("pointerdown", () => { suppressClick = false; }, { capture: true, signal });
+    grip.addEventListener("pointerdown", event => startDrag(event, row, () => { suppressClick = true; }), { signal });
+    target.addEventListener("click", event => {
+      if (suppressClick) { suppressClick = false; event.preventDefault(); event.stopImmediatePropagation(); }
+    }, { capture: true, signal });
+    target.addEventListener("keydown", event => {
+      if (!entry.model.sortable || event.target !== target) return;
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
-      event.preventDefault();
-      host.dataset.restoreFocus = "";
-      pendingFocus = { key: row.dataset.threadItem, host };
-      void Promise.resolve(act(event.key === "ArrowUp" ? "up" : "down", row)).then(() => {
-        if (pendingFocus?.host === host && !grip.disabled && grip.matches(":focus")) {
-          delete host.dataset.restoreFocus;
-          pendingFocus = undefined;
-        }
-      });
-    });
-    grip.dataset.action = "grip";
-    grip.tabIndex = -1;
-    strip.prepend(grip);
-    tools.append(more, strip);
-    shadow.append(tools);
-    return { host, tools, buttons, grip, setAvailable(available) {
-      host.dataset.actions = String(available);
-      tools.hidden = !available;
-      if (!available && (pinned || tools.dataset.open)) { pinned = false; setOpen(false); }
-    }, close() { listeners.abort(); page.clearTimeout(timer); host.remove(); } };
+      event.preventDefault(); event.stopImmediatePropagation();
+      pendingFocus = { key: entry.key, target, previous: row.previousElementSibling };
+      void act(event.key === "ArrowUp" ? "up" : "down", row);
+    }, { capture: true, signal });
+    for (const type of ["pointerenter", "focusin"]) target.addEventListener(type, () => fit(entry), { signal });
+    tools.append(strip, more); shadow.append(tools, menu);
+    return Object.assign(entry, { tools, strip, more, menu, grip, originalKeys: target.getAttribute("aria-keyshortcuts") });
   }
-  function removePill(entry) {
-    entry?.pillListeners?.abort();
-    entry?.pill?.remove();
-    if (entry) { entry.pill = null; entry.pillListeners = null; }
+  function remove(entry) {
+    if (openEntry === entry) closeMenu();
+    setRowAttribute(entry.target, "aria-keyshortcuts", entry.originalKeys);
+    entry.row.removeAttribute("data-irisrail-sortable");
+    entry.listeners.abort(); entry.grip.remove(); entry.host.remove(); entries.delete(entry.row);
+    resize.unobserve(entry.row);
+    if (entry.slot) resize.unobserve(entry.slot);
   }
+  const resize = new page.ResizeObserver(records => {
+    const rows = new Set(records.map(({ target }) => target.closest("li[data-thread-item]")));
+    for (const row of rows) if (entries.has(row)) fit(entries.get(row));
+  });
   return {
-    render(rows, threads, flags, options, subagents) {
-      if (pendingFocus && (!flags.actions || !flags.order)) {
-        delete pendingFocus.host.dataset.restoreFocus;
-        pendingFocus = undefined;
-      }
+    render(rows, flags, options) {
       const visible = new Set(rows);
-      for (const [row, entry] of entries) if (!visible.has(row)) {
-        removePill(entry);
-        entry.close();
-        entries.delete(row);
-      }
+      for (const [row, entry] of entries) if (!visible.has(row) || entry.key !== row.dataset.threadItem ||
+          entry.target !== row.querySelector(slots.button)) remove(entry);
       for (const row of rows) {
-        const button = row.querySelector(slots.button);
-        const slot = statusSlot(button);
-        const entry = entries.get(row);
-        const first = button?.firstElementChild;
-        const fallback = button?.matches(folderKind + ", " + slimKind) &&
-          (first?.matches("div.flex, div.items-center, div.contents") ? first : button);
-        const children = flags.subagents && subagents(row.dataset.threadItem);
-        if ((!slot && !fallback) || (!flags.actions && !children)) {
-          removePill(entry);
-          entry?.close();
-          entries.delete(row);
-          continue;
+        const target = row.querySelector(slots.button);
+        if (!target?.matches(`${cardKind},${slimKind},${folderKind}`)) continue;
+        const model = options(row), slot = statusSlot(target);
+        const first = target.firstElementChild, fallback = first?.matches("div.flex, div.items-center, div.contents") ? first : target;
+        let ui = entries.get(row);
+        if (!flags.actions && !model.sortable) { if (ui) remove(ui); continue; }
+        if (!ui) { ui = make(row, target); entries.set(row, ui); resize.observe(row); }
+        ui.model = model;
+        if (ui.slot !== slot) {
+          if (ui.slot) resize.unobserve(ui.slot);
+          ui.slot = slot;
+          if (slot) resize.observe(slot);
         }
-        const ui = entry ?? make(row);
-        if (!entry) entries.set(row, ui);
-        if (slot ? slot.previousElementSibling !== ui.host : fallback.lastElementChild !== ui.host) {
+        if (model.sortable && ui.grip.parentNode !== target) target.append(ui.grip);
+        if (!model.sortable && ui.grip.isConnected) ui.grip.remove();
+        if (flags.actions && (slot ? slot.previousElementSibling !== ui.host : ui.host.parentElement !== fallback)) {
           if (slot) slot.before(ui.host); else fallback.append(ui.host);
-          const wrapper = ui.host.parentElement, page = document.defaultView;
-          const layout = page.getComputedStyle(wrapper).display === "contents" ? wrapper.parentElement : wrapper;
-          ui.host.style.setProperty("--ir-row-gap", page.getComputedStyle(layout).columnGap);
         }
-        const key = row.dataset.threadItem, thread = threads.get(key);
-        if (children) {
-          if (!ui.pill) {
-            ui.pillListeners = new AbortController();
-            ui.pill = element(document, "button", "ir-button ir-subagent-pill");
-            ui.pill.type = "button";
-            ui.pill.addEventListener("click", event => { event.preventDefault(); toggleSubagents(row); }, { signal: ui.pillListeners.signal });
-            ui.tools.before(ui.pill);
+        if (!flags.actions && ui.host.isConnected) { if (openEntry === ui) closeMenu(); ui.host.remove(); }
+        setRowAttribute(row, "data-irisrail-sortable", model.sortable && "true");
+        setRowAttribute(target, "aria-keyshortcuts", model.sortable ?
+          [ui.originalKeys, "Alt+ArrowUp Alt+ArrowDown"].filter(Boolean).join(" ") : ui.originalKeys);
+        if (ui.iconOrder !== flags.rowIcons.join(",")) {
+          ui.buttons.clear(); ui.strip.replaceChildren();
+          for (const id of flags.rowIcons) {
+            const item = iconButton(document, id, commandNames[id], () => { void act(id, row, ui.key, item); });
+            item.dataset.action = id; ui.strip.append(item); ui.buttons.set(id, item);
           }
-          const { count, expanded, running, active } = children;
-          const label = `${expanded ? "收起" : "展开"} ${count} 个关联子任务${running ? "，有运行中或待处理任务" : ""}${active ? "，当前有选中项" : ""}`;
-          if (ui.pill.textContent !== String(count)) {
-            ui.pill.replaceChildren(icon(document, "branch"), document.createTextNode(count));
-          }
-          tooltip(ui.pill, label);
-          ui.pill.setAttribute("aria-label", label);
-          ui.pill.setAttribute("aria-expanded", String(expanded));
-          setRowAttribute(ui.pill, "data-running", running && "true");
-          setRowAttribute(ui.pill, "data-active", active && "true");
-        } else removePill(ui);
-        setRowAttribute(ui.host, "data-has-pill", children && "true");
-        const settings = options(row, thread);
-        ui.grip.hidden = !flags.actions || !flags.order || !settings.order;
-        ui.grip.disabled = !settings.canMove("up") && !settings.canMove("down");
-        ui.grip.tabIndex = ui.grip.disabled ? -1 : 0;
-        const renderedState = row.dataset.irisrailState;
-        const alreadyUnread = renderedState ? renderedState === "completed-unread" : isUnread(thread);
-        const running = isRunning(thread) || renderedState === "running";
-        const enabled = { archive: flags.rowArchive, unread: flags.rowUnread, export: flags.exportMarkdown };
-        for (const [name, item] of ui.buttons) {
-          item.hidden = !flags.actions || !enabled[name];
-          if (name === "export") { item.disabled = settings.busy; continue; }
-          item.disabled = settings.busy || (name === "archive" ? (!thread && !settings.connectFirst) || running :
-            running || (settings.paired && !canMarkUnread(thread, renderedState)));
-          if (name === "unread") {
-            tooltip(item, running ? "会话运行中，完成后可标为未读" : settings.paired && alreadyUnread ? "当前已是未读状态" :
-              settings.paired && !canMarkUnread(thread, renderedState) ? "当前会话暂无可标未读的完成回合" : "标为未读");
-          }
+          ui.iconOrder = flags.rowIcons.join(",");
         }
-        ui.setAvailable([ui.grip, ...ui.buttons.values()].some(button => !button.hidden && !button.disabled));
-        if (pendingFocus?.key === key) {
-          const focused = document.activeElement;
-          if (focused && ![document.body, ui.host, pendingFocus.host].includes(focused)) {
-            delete pendingFocus.host.dataset.restoreFocus;
-            pendingFocus = undefined;
-          } else if (!ui.grip.hidden && !ui.grip.disabled) {
-            ui.host.dataset.restoreFocus = "";
-            ui.grip.focus({ preventScroll: true });
-            delete ui.host.dataset.restoreFocus;
-            delete pendingFocus.host.dataset.restoreFocus;
-            pendingFocus = undefined;
-          }
+        for (const [id, item] of ui.buttons) {
+          item.disabled = !!model.disabled[id];
+          const label = model.labels[id] ?? commandNames[id];
+          setRowAttribute(item, "aria-label", label);
+          tooltip(item, model.tips[id] ?? label);
+        }
+        fit(ui);
+        if (openEntry === ui && ui.menu.matches(":popover-open")) syncMenu(ui);
+        if (pendingFocus?.key === ui.key && (pendingFocus.target !== target || pendingFocus.previous !== row.previousElementSibling)) {
+          if (document.activeElement === document.body) target.focus({ preventScroll: true });
+          pendingFocus = null;
         }
       }
+      if (pendingFocus && ![document.body, pendingFocus.target].includes(document.activeElement)) pendingFocus = null;
     },
-    dispose() {
-      for (const entry of entries.values()) { removePill(entry); entry.close(); }
-      entries.clear();
-    }
+    closeMenu,
+    dispose() { resize.disconnect(); for (const entry of entries.values()) remove(entry); pendingFocus = null; }
   };
 }

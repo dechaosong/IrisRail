@@ -198,7 +198,7 @@ function rightThreadRequests({ discover, navigate, current }) {
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -208,6 +208,7 @@ function rightThreadRequests({ discover, navigate, current }) {
           const store = fullWidth ? null : await discover();
           if (stale()) return "superseded";
           if (!store) {
+            if (panelOnly) return "failed";
             await navigate({ environmentId, threadId: childThreadId }, false);
             return stale() ? "superseded" : fullWidth ? "main" : "fallback";
           }
@@ -230,10 +231,136 @@ function rightThreadRequests({ discover, navigate, current }) {
 
 return { rightThreadEvents, rightPanelAccess, rightThreadRequests };
 })();
+modules["src/adapters/host-menu.mjs"] = (() => {
+const rowMenuEvents = {
+  prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
+};
+const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
+  settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
+  "project-settings": ["project-settings"] };
+const hostApiAsset = /\/assets\/toast-[\w-]+\.js$/;
+
+function findHostAsset(page, pattern, candidates = [
+  ...page.performance.getEntriesByType("resource").map(entry => entry.name),
+  ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
+]) {
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const url = new URL(raw, page.location.href);
+      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
+    } catch {}
+  }
+  return null;
+}
+
+async function hostConfirmsSideChatDelete(page) {
+  const asset = findHostAsset(page, hostApiAsset);
+  if (!asset) return false;
+  try {
+    const settings = await (await import(asset)).S().persistence.getClientSettings();
+    return settings?.confirmThreadDelete !== false;
+  } catch { return false; }
+}
+
+function bindHostRowMenu(page, signal) {
+  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
+    tasks: "list", chats: "message-square", origin: "git-branch", context: "info", mute: "bell",
+    archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
+  let preparing, restore, pending, expiry, resources;
+  async function connect(candidates) {
+    if (preparing || restore || signal.aborted) return;
+    const asset = findHostAsset(page, hostApiAsset, candidates);
+    if (!asset) return;
+    preparing = true;
+    try {
+      const menu = (await import(asset)).S?.()?.contextMenu;
+      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
+      const original = menu.show;
+      async function show(items, ...args) {
+        const request = pending;
+        pending = null;
+        if (!request) return original.call(this, items, ...args);
+        const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
+        const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          detail: JSON.stringify({ requestId: request.requestId, ...data })
+        }));
+        if (request.personal && Array.isArray(request.choices)) {
+          if (!single) { report({}); return null; }
+          const menuItems = [];
+          for (const [id, label, disabled] of request.choices) {
+            const native = items.find(item => (Object.hasOwn(shortcutIds, id) && shortcutIds[id].includes(item.id)) ||
+              (id === "archive" && item.id === "archive") || (id === "unread" && item.id === "mark-unread"));
+            if (Object.hasOwn(shortcutIds, id)) {
+              if (native) menuItems.push({ ...native, separatorBefore: false, disabled: !!(native.disabled || disabled) });
+            } else if (Object.hasOwn(icons, id)) {
+              menuItems.push({ id: `irisrail-${id}`, label, icon: native?.icon ?? icons[id],
+                disabled: !!(disabled || native?.disabled || (id === "branch" && items.some(item => item.id === "delete" && item.disabled))),
+                separatorBefore: id === "customize" && menuItems.length > 0 });
+            }
+          }
+          try {
+            const result = await original.call(this, menuItems, ...args);
+            const selected = menuItems.find(item => item.id === result && !item.disabled);
+            const action = selected?.id.startsWith("irisrail-") ? selected.id.slice("irisrail-".length) : null;
+            if (!signal.aborted) report({ action });
+            return action || signal.aborted ? null : result;
+          } catch (error) { report({}); throw error; }
+        }
+        if (Object.hasOwn(shortcutIds, request.shortcut)) {
+          const item = single && items.find(item => shortcutIds[request.shortcut].includes(item.id) && !item.disabled);
+          report({ available: !!item });
+          if (!item) return null;
+          if (!item.children) return item.id;
+          return original.call(this, item.children, ...args);
+        }
+        const readOnly = items.some(item => item.id === "delete" && item.disabled);
+        const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
+          (name !== "unread" || !items.some(item => item.id === "mark-unread")))
+          .map(([name, label]) => ({ id: `irisrail-${name}`, label, icon: icons[name], ...(name === "branch" && readOnly && { disabled: true }) }));
+        if (additions.length) additions[0].separatorBefore = true;
+        const result = await original.call(this, additions.length ? [...items, ...additions] : items, ...args);
+        const selected = additions.find(item => item.id === result && !item.disabled);
+        if (!signal.aborted) report({ action: selected?.id.slice("irisrail-".length) });
+        return selected ? null : result;
+      }
+      menu.show = show;
+      restore = () => { if (menu.show === show) menu.show = original; };
+      resources?.disconnect();
+    } catch {} finally { preparing = false; }
+  }
+  document.addEventListener(rowMenuEvents.prepare, event => {
+    if (!restore || event.defaultPrevented) return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    event.preventDefault();
+    pending = request;
+    page.clearTimeout(expiry);
+    expiry = page.setTimeout(() => {
+      if (pending?.personal) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+        detail: JSON.stringify({ requestId: pending.requestId })
+      }));
+      pending = null;
+    }, 0);
+  }, { signal });
+  if (page.PerformanceObserver) {
+    resources = new page.PerformanceObserver(list => { void connect(list.getEntries().map(entry => entry.name)); });
+    resources.observe({ type: "resource" });
+  }
+  signal.addEventListener("abort", () => {
+    pending = null; page.clearTimeout(expiry); resources?.disconnect(); restore?.();
+  }, { once: true });
+  void connect();
+}
+
+return { rowMenuEvents, shortcutIds, findHostAsset, hostConfirmsSideChatDelete, bindHostRowMenu };
+})();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
+const { hostConfirmsSideChatDelete } = modules["src/adapters/host-menu.mjs"];
 
 function routeRef(href) {
   const route = composerRoute(href);
@@ -293,7 +420,7 @@ let rightRequestId = 0;
 
 function subagentNavigation(page, notify) {
   const document = page.document, access = rightPanelAccess(page);
-  let listeners, stopDirect, bridged, latest;
+  let listeners, stopDirect, bridged, pending;
   const requests = rightThreadRequests({
     discover: access.discover, current: () => routeRef(page.location.href),
     navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
@@ -311,14 +438,18 @@ function subagentNavigation(page, notify) {
     }
     if (!bridged && !isolated && !stopDirect) stopDirect = access.observe();
   }
-  function complete(requestId, status) {
-    if (!listeners || requestId !== latest) return;
+  function complete(requestId, status, hostConfirms = false) {
+    if (requestId !== pending?.id) return;
+    page.clearTimeout(pending.timeout);
+    pending.resolve({ status, hostConfirms });
+    pending = null;
     if (status === "failed") notify("T3 未能打开子任务");
   }
   return {
     enable(enabled, render) {
       if (!!enabled === !!listeners) return;
       if (!enabled) {
+        if (pending) complete(pending.id, "superseded");
         listeners.abort(); listeners = null;
         requests.cancel();
         stopDirect?.(); stopDirect = null;
@@ -331,7 +462,7 @@ function subagentNavigation(page, notify) {
       document.addEventListener(rightThreadEvents.change, render, { signal });
       document.addEventListener(rightThreadEvents.ready, connect, { signal });
       document.addEventListener(rightThreadEvents.result, event => {
-        try { const { requestId, status } = JSON.parse(event.detail); complete(requestId, status); } catch {}
+        try { const { requestId, status, hostConfirms } = JSON.parse(event.detail); complete(requestId, status, hostConfirms === true); } catch {}
       }, { signal });
       connect();
     },
@@ -346,14 +477,20 @@ function subagentNavigation(page, notify) {
       } catch {}
       return null;
     },
-    open(environmentId, parentThreadId, childThreadId, fullWidth) {
-      if (!listeners) return;
-      latest = ++rightRequestId;
-      const request = { requestId: latest, environmentId, parentThreadId, childThreadId, fullWidth };
+    async open(environmentId, parentThreadId, childThreadId, fullWidth, panelOnly = false) {
+      if (!listeners) return { status: "superseded" };
+      if (pending) complete(pending.id, "superseded");
+      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth, panelOnly };
+      const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
+        timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
-      }))) return;
-      void requests.open(request).then(status => complete(request.requestId, status));
+      }))) return result;
+      void requests.open(request).then(async status => {
+        const hostConfirms = panelOnly && status === "opened" && await hostConfirmsSideChatDelete(page);
+        complete(request.requestId, status, hostConfirms);
+      });
+      return result;
     }
   };
 }
@@ -455,8 +592,81 @@ function quotaPace(window, now, quotaMode = "remaining", stale = false) {
 
 return { tokenBreakdown, windowKind, quotaPace };
 })();
+modules["src/adapters/quota-cache.mjs"] = (() => {
+const quotaCacheKey = "irisrail.quotas.cache.v1";
+
+const hasQuota = account => Number.isFinite(account?.creditsBalance) || Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
+const isAntigravity = driver => driver === "antigravity" || driver === "antigravity-acp";
+function quotaFreshUntil(account) {
+  const checked = Date.parse(account.checkedAt);
+  let expires = checked + 300000;
+  if (isAntigravity(account.driver)) {
+    for (const pool of Object.values(account.pools ?? {})) for (const window of pool.windows) {
+      const reset = Date.parse(window.resetsAt);
+      if (reset > checked) expires = Math.min(expires, reset);
+    }
+  }
+  return expires;
+}
+const missingScope = account => !account?.quotaScope && (isAntigravity(account?.driver) || account?.pools?.gemini || account?.pools?.["claude-gpt"]);
+const verifiedReading = account => hasQuota(account) && !missingScope(account);
+const unconfirmed = (id, account) => ({ instanceId: id, driver: account.driver ?? "antigravity", label: account.label, status: "pendingVerification" });
+
+function staleQuotas(quotas, refreshFailed = false) {
+  const result = [];
+  for (const [id, account] of Object.entries(quotas ?? {})) {
+    if (verifiedReading(account)) result.push([id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]);
+    else if (hasQuota(account) || account?.status === "pendingVerification") result.push([id, unconfirmed(id, account)]);
+  }
+  return Object.fromEntries(result);
+}
+
+function retainQuotas(previous, next) {
+  let result = next;
+  for (const [id, account] of Object.entries(next)) {
+    const old = previous?.[id];
+    let value;
+    if (hasQuota(account) && missingScope(account)) value = unconfirmed(id, account);
+    else if (verifiedReading(old) && !missingScope(account) && old.quotaScope === account.quotaScope &&
+        ["idle", "loading", "unavailable", "failed"].includes(account.status)) {
+      value = { ...account, ...old, status: "ready", stale: true, refreshFailed: ["unavailable", "failed"].includes(account.status) };
+    } else continue;
+    if (result === next) result = { ...next };
+    result[id] = value;
+  }
+  return result;
+}
+
+const safe = value => typeof value === "string" && !value.includes("@") ? value : undefined;
+function quotaCache(storage) {
+  let environments;
+  try { environments = JSON.parse(storage.getItem(quotaCacheKey)) ?? {}; }
+  catch (error) { if (!(error instanceof SyntaxError)) throw error; environments = {}; }
+  return {
+    read(environmentId) { return staleQuotas(environments[environmentId], true); },
+    save(environmentId, quotas) {
+      const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => verifiedReading(account)).map(([id, account]) => [
+        id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver }),
+          plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits,
+          pools: Object.fromEntries(Object.entries(account.pools ?? {}).map(([key, pool]) => [key, {
+            label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
+              windowDurationMins, modelIds }) => ({ id, kind, label: safe(label), usedPercent, remainingPercent, checkedAt, resetsAt,
+              windowDurationMins, modelIds }))
+          }])) }
+      ]));
+      if (JSON.stringify(environments[environmentId]) === JSON.stringify(accounts)) return;
+      environments = { ...environments, [environmentId]: accounts };
+      try { storage.setItem(quotaCacheKey, JSON.stringify(environments)); }
+      catch (error) { if (!["QuotaExceededError", "SecurityError"].includes(error.name)) throw error; }
+    }
+  };
+}
+
+return { quotaCacheKey, hasQuota, isAntigravity, quotaFreshUntil, staleQuotas, retainQuotas, quotaCache };
+})();
 modules["src/adapters/metrics.mjs"] = (() => {
 const { tokenBreakdown, windowKind } = modules["src/adapters/usage.mjs"];
+const { isAntigravity } = modules["src/adapters/quota-cache.mjs"];
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -700,8 +910,10 @@ function subscriptionView(frame, selection, managed = false, selectedPool) {
   const label = account?.label ?? provider?.displayName ?? id;
   const proxy = provider?.proxy || provider?.driver === "magpie";
   const status = managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) : proxy ? "proxy" : account?.status;
-  if (!id || (managed && !account) || ["proxy", "unverified", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
-    return { account, label, status, windows: [] };
+  const needsReading = managed && isAntigravity(account?.driver ?? provider?.driver) &&
+    ["idle", "loading", "failed", "unavailable", "noSource", "reconnecting"].includes(status);
+  if (!id || (managed && !account) || ["proxy", "unverified", "pendingVerification", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
+    return { account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
   }
   const preferred = /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
   const pools = account?.pools;
@@ -718,7 +930,7 @@ function subscriptionView(frame, selection, managed = false, selectedPool) {
     if (kind) kinds.add(kind);
     windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
   }
-  return { account, label, status, pool, poolKey, otherPool, windows,
+  return { account, label, status: needsReading && !windows.length ? "pendingVerification" : status, pool, poolKey, otherPool, windows,
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }
 
@@ -787,10 +999,62 @@ function groupExecutionChildren(threads) {
   return groupChildren(threads, ({ relationshipToParent }) => relationshipToParent === "subagent" || relationshipToParent === "workflow_step");
 }
 
-const abbreviations = {
-  "sample-proxy": "MC", demo_secondary: "AP", fixture_pro_1m: "AP",
-  antigravity: "AU", fixture_ultra: "AU", codex: "CD"
-};
+function isDelegatedJob(thread) {
+  return thread?.creationSource === "mcp" && (thread.relationshipToParent === "subagent" ||
+    (!thread.relationshipToParent && !!thread.delegatedFrom?.threadId));
+}
+
+function relationSource(key, threads) {
+  const thread = threads.get(key), ref = splitKey(key);
+  if (!thread || !ref) return null;
+  const delegated = thread.delegatedFrom;
+  if (isDelegatedJob(thread) && delegated?.threadId) {
+    const sourceKey = `${delegated.environmentId}:${delegated.threadId}`, source = threads.get(sourceKey);
+    if (!delegated.environmentId || !source || source.deletedAt || sourceKey === key ||
+        thread.id !== ref.threadId || source.id !== delegated.threadId) return null;
+    return { key: sourceKey, thread: source, ref: splitKey(sourceKey), runId: null };
+  }
+  if (foreign(thread, ref.environmentId)) return null;
+  const fork = thread.forkedFrom;
+  const sourceId = thread.parentThreadId ?? (fork?.type === "run" ? fork.threadId : null) ?? thread.delegatedFrom?.threadId;
+  if (!sourceId || sourceId === ref.threadId) return null;
+  const sourceKey = `${ref.environmentId}:${sourceId}`, source = threads.get(sourceKey);
+  if (!source || source.deletedAt) return null;
+  return { key: sourceKey, thread: source, ref: splitKey(sourceKey),
+    runId: fork?.type === "run" && fork.threadId === sourceId ? fork.runId ?? null : null };
+}
+
+function groupRelations(threads) {
+  const groups = new Map();
+  for (const [key, thread] of threads) {
+    const kind = thread.relationshipToParent;
+    const job = isDelegatedJob(thread);
+    if ((!job && kind !== "side_chat" && kind !== "fork") || thread.archivedAt || thread.deletedAt) continue;
+    const { environmentId } = splitKey(key);
+    const seen = new Set([key]);
+    let ancestor = relationSource(key, threads);
+    while (ancestor && !seen.has(ancestor.key) && (childKinds.has(ancestor.thread.relationshipToParent) || isDelegatedJob(ancestor.thread)) &&
+        !ancestor.thread.archivedAt) {
+      seen.add(ancestor.key);
+      ancestor = relationSource(ancestor.key, threads);
+    }
+    const parent = ancestor?.key ?? (!thread.delegatedFrom && !thread.parentThreadId && thread.rootThreadId ? `${environmentId}:${thread.rootThreadId}` : null);
+    if (!parent || seen.has(parent) || !host(threads.get(parent), splitKey(parent).environmentId) || isDelegatedJob(threads.get(parent))) continue;
+    if (!groups.has(parent)) groups.set(parent, { jobs: [], chats: [] });
+    groups.get(parent)[job ? "jobs" : "chats"].push({ key, thread });
+  }
+  for (const { jobs, chats } of groups.values()) {
+    for (const entries of [jobs, chats]) entries.sort((left, right) =>
+      sortTime(right.thread) - sortTime(left.thread) || left.key.localeCompare(right.key));
+  }
+  return groups;
+}
+
+const providerMarks = new Map([
+  ["codex", "codex"], ["openai", "codex"],
+  ["claude", "claude"], ["claude-code", "claude"], ["claudeAgent", "claude"],
+  ["antigravity", "antigravity"], ["antigravity-acp", "antigravity"]
+]);
 
 function subagentBadge(instanceId, providers = []) {
   if (!instanceId) return null;
@@ -799,137 +1063,15 @@ function subagentBadge(instanceId, providers = []) {
   const name = label && /^[\p{L}\p{N} _().,:/·+-]{1,80}$/u.test(label) ? label :
     /^[\w.-]{1,80}$/.test(instanceId) ? instanceId : null;
   if (!name) return null;
-  const words = name.match(/[\p{L}\p{N}]+/gu) ?? [];
-  const id = instanceId.toLowerCase();
-  const text = Object.hasOwn(abbreviations, id) ? abbreviations[id] : (words.length > 1 ?
-    words.slice(0, 3).map(word => [...word][0]).join("") : [...(words[0] ?? "")].slice(0, 3).join("")).toUpperCase();
-  return text ? { text, name } : null;
+  let words = name.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (words.length === 1) words = words[0].replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").split(" ");
+  const text = (words.length > 1 ? words.slice(0, 2).map(word => [...word][0]).join("") :
+    [...(words[0] ?? "")].slice(0, 2).join("")).toUpperCase();
+  const mark = providerMarks.get(provider?.driver || instanceId);
+  return text ? { text, name, ...(mark && { mark }) } : null;
 }
 
-return { groupSubagents, groupExecutionChildren, subagentBadge };
-})();
-modules["src/adapters/quota-cache.mjs"] = (() => {
-const quotaCacheKey = "irisrail.quotas.cache.v1";
-
-const hasQuota = account => Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
-
-function staleQuotas(quotas, refreshFailed = false) {
-  return Object.fromEntries(Object.entries(quotas ?? {}).filter(([, account]) => hasQuota(account)).map(([id, account]) =>
-    [id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]));
-}
-
-function retainQuotas(previous, next) {
-  let result = next;
-  for (const [id, account] of Object.entries(next)) {
-    const old = previous?.[id];
-    if (!hasQuota(old) || !["idle", "loading", "unavailable", "failed"].includes(account.status)) continue;
-    if (result === next) result = { ...next };
-    result[id] = { ...account, ...old, status: "ready", stale: true,
-      refreshFailed: ["unavailable", "failed"].includes(account.status) };
-  }
-  return result;
-}
-
-const safe = value => typeof value === "string" && !value.includes("@") ? value : undefined;
-function quotaCache(storage) {
-  let environments;
-  try { environments = JSON.parse(storage.getItem(quotaCacheKey)) ?? {}; }
-  catch (error) { if (!(error instanceof SyntaxError)) throw error; environments = {}; }
-  return {
-    read(environmentId) { return staleQuotas(environments[environmentId], true); },
-    save(environmentId, quotas) {
-      const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => hasQuota(account)).map(([id, account]) => [
-        id, { plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits,
-          pools: Object.fromEntries(Object.entries(account.pools).map(([key, pool]) => [key, {
-            label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
-              windowDurationMins, modelIds }) => ({ id, kind, label: safe(label), usedPercent, remainingPercent, checkedAt, resetsAt,
-              windowDurationMins, modelIds }))
-          }])) }
-      ]));
-      if (JSON.stringify(environments[environmentId]) === JSON.stringify(accounts)) return;
-      environments = { ...environments, [environmentId]: accounts };
-      try { storage.setItem(quotaCacheKey, JSON.stringify(environments)); }
-      catch (error) { if (!["QuotaExceededError", "SecurityError"].includes(error.name)) throw error; }
-    }
-  };
-}
-
-return { quotaCacheKey, hasQuota, staleQuotas, retainQuotas, quotaCache };
-})();
-modules["src/adapters/host-menu.mjs"] = (() => {
-const rowMenuEvents = {
-  prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
-};
-
-function findHostAsset(page, pattern, candidates = [
-  ...page.performance.getEntriesByType("resource").map(entry => entry.name),
-  ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
-]) {
-  for (const raw of candidates) {
-    if (!raw) continue;
-    try {
-      const url = new URL(raw, page.location.href);
-      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
-    } catch {}
-  }
-  return null;
-}
-
-function bindHostRowMenu(page, signal) {
-  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square" };
-  const assetPattern = /\/assets\/toast-[\w-]+\.js$/;
-  let preparing, restore, pending, expiry, resources;
-  async function connect(candidates) {
-    if (preparing || restore || signal.aborted) return;
-    const asset = findHostAsset(page, assetPattern, candidates);
-    if (!asset) return;
-    preparing = true;
-    try {
-      const menu = (await import(asset)).S?.()?.contextMenu;
-      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
-      const original = menu.show;
-      async function show(items, ...args) {
-        const request = pending;
-        pending = null;
-        if (!request) return original.call(this, items, ...args);
-        const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
-        const readOnly = items.some(item => item.id === "delete" && item.disabled);
-        const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
-          (name !== "unread" || !items.some(item => item.id === "mark-unread")))
-          .map(([name, label]) => ({ id: `irisrail-${name}`, label, icon: icons[name], ...(name === "branch" && readOnly && { disabled: true }) }));
-        const result = await original.call(this, additions.length ? [...additions, ...items] : items, ...args);
-        const selected = additions.find(item => item.id === result && !item.disabled);
-        if (!signal.aborted) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
-          detail: JSON.stringify({ requestId: request.requestId, action: selected?.id.slice("irisrail-".length) })
-        }));
-        return selected ? null : result;
-      }
-      menu.show = show;
-      restore = () => { if (menu.show === show) menu.show = original; };
-      resources?.disconnect();
-    } catch {} finally { preparing = false; }
-  }
-  document.addEventListener(rowMenuEvents.prepare, event => {
-    if (!restore || event.defaultPrevented) return;
-    let request;
-    try { request = JSON.parse(event.detail); } catch { return; }
-    if (!Array.isArray(request?.choices)) return;
-    event.preventDefault();
-    pending = request;
-    page.clearTimeout(expiry);
-    expiry = page.setTimeout(() => { pending = null; }, 0);
-  }, { signal });
-  if (page.PerformanceObserver) {
-    resources = new page.PerformanceObserver(list => { void connect(list.getEntries().map(entry => entry.name)); });
-    resources.observe({ type: "resource" });
-  }
-  signal.addEventListener("abort", () => {
-    pending = null; page.clearTimeout(expiry); resources?.disconnect(); restore?.();
-  }, { once: true });
-  void connect();
-}
-
-return { rowMenuEvents, findHostAsset, bindHostRowMenu };
+return { groupSubagents, groupExecutionChildren, isDelegatedJob, relationSource, groupRelations, subagentBadge };
 })();
 modules["src/adapters/native-menu.mjs"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
@@ -992,6 +1134,55 @@ async function nativeRowAction(page, button, matches, stillCurrent) {
   return true;
 }
 
+const nativeShortcutText = {
+  rename: /^(?:Rename(?: thread| conversation)?|重命名(?:会话)?)$/i,
+  pin: /^(?:(?:Un)?pin(?: thread| conversation)?|(?:取消)?置顶(?:会话)?)$/i,
+  copy: /^(?:Copy|复制)\s*[›▶]?$/i,
+  snooze: /^(?:Snooze|Wake thread|暂缓|唤醒(?:会话)?)\s*[›▶]?$/i,
+  settle: /^(?:(?:Un)?settle(?: thread)?|收尾(?:会话)?|取消收尾|重新打开(?:会话)?)$/i,
+  "regenerate-title": /^(?:Regenerate title|重新生成标题)$/i,
+  "filter-by-project": /^(?:Filter by project|按项目筛选)$/i,
+  "project-settings": /^(?:Project settings|项目设置)$/i
+};
+
+function showRowShortcuts(page, target, anchor, choices, signal, finish) {
+  const document = page.document, requestId = page.crypto.randomUUID();
+  if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+    detail: JSON.stringify({ requestId, personal: true, choices }), cancelable: true
+  }))) return false;
+  document.addEventListener(rowMenuEvents.result, event => {
+    let result;
+    try { result = JSON.parse(event.detail); } catch { return; }
+    if (result?.requestId === requestId) finish(result.action);
+  }, { signal });
+  target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
+    clientX: Math.round(anchor.left), clientY: Math.round(anchor.bottom) }));
+  return true;
+}
+
+async function nativeRowShortcut(page, target, id, anchor, stillCurrent) {
+  if (!target || !Object.hasOwn(nativeShortcutText, id) || !stillCurrent()) return false;
+  const document = page.document, requestId = page.crypto.randomUUID(), listeners = new AbortController();
+  const receipt = new Promise(resolve => {
+    document.addEventListener(rowMenuEvents.result, event => {
+      let result;
+      try { result = JSON.parse(event.detail); } catch { return; }
+      if (result?.requestId === requestId) resolve(result.available === true);
+    }, { signal: listeners.signal });
+  });
+  try {
+    if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+      detail: JSON.stringify({ requestId, shortcut: id }), cancelable: true
+    }))) return nativeRowAction(page, target, text => nativeShortcutText[id].test(text.trim()), stillCurrent);
+    const box = (anchor ?? target).getBoundingClientRect();
+    target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
+      clientX: Math.round(box.left), clientY: Math.round(box.bottom) }));
+    let timer;
+    try { return await Promise.race([receipt, new Promise(resolve => { timer = page.setTimeout(() => resolve(false), 700); })]); }
+    finally { page.clearTimeout(timer); }
+  } finally { listeners.abort(); }
+}
+
 async function archiveInPalette(page, binding, stillCurrent) {
   if (!binding || !stillCurrent()) return "unavailable";
   const doc = page.document;
@@ -1022,7 +1213,7 @@ async function archiveInPalette(page, binding, stillCurrent) {
   return "chosen";
 }
 
-function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
+function extendRowMenus(page, sidebar, realRow, options, act, translate, signal, onMenuOpen) {
   const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
   let pending, extension, hostRequest;
   function clear() { extension?.group.remove(); extension = null; }
@@ -1063,6 +1254,7 @@ function extendRowMenus(page, sidebar, realRow, options, act, translate, signal)
     if (!row || !realRow(sidebar(), row)) return;
     const choices = options(row).map(([name, label]) => [name, translate(label)]);
     if (!choices.length) return;
+    onMenuOpen(row);
     const requestId = page.crypto.randomUUID();
     if (!document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
       detail: JSON.stringify({ requestId, choices }), cancelable: true
@@ -1109,7 +1301,7 @@ function extendRowMenus(page, sidebar, realRow, options, act, translate, signal)
   return sync;
 }
 
-return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, archiveInPalette, extendRowMenus };
+return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, showRowShortcuts, nativeRowShortcut, archiveInPalette, extendRowMenus };
 })();
 modules["src/adapters/snapshots.mjs"] = (() => {
 const { retainQuotas, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
@@ -1135,11 +1327,22 @@ function rowData(thread) {
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
     providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
+    ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
+      { executorInstanceId: thread.providerInstanceId }),
     creationSource: thread.creationSource,
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
     relationshipToParent: lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
       lineage?.relationshipToParent ?? thread.relationshipToParent,
+    ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
+      forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
+    }),
+    ...(thread.blockedOnThreadWait === true && {
+      blockedOnThreadWait: true,
+      waitingChildIds: [...new Set((thread.pendingBackgroundTasks ?? []).filter(task =>
+        task.kind === "subagent" && task.childThreadId && (!task.runId || task.runId === thread.activeRunId)
+      ).map(task => task.childThreadId))]
+    }),
     delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
     pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
   };
@@ -1177,12 +1380,25 @@ function applyShellEvent(shell, event, after = shell?.sequence) {
   return shell;
 }
 
+function scheduledRuns({ thread, runs = [], messages = [] }) {
+  const starters = new Map();
+  for (const message of messages) {
+    if (message.threadId === thread.id && message.role === "user" && message.scheduledTaskId) starters.set(message.id, message);
+  }
+  if (!starters.size) return [];
+  return runs.flatMap(run => {
+    const starter = starters.get(run.userMessageId);
+    return run.threadId === thread.id && starter && (starter.runId == null || starter.runId === run.id)
+      ? [{ runId: run.id, scheduledTaskId: starter.scheduledTaskId }] : [];
+  });
+}
+
 function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
   const thread = snapshot.projection.thread;
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    ...modelData(thread), ...projectionMetrics(snapshot.projection)
+    ...modelData(thread), ...projectionMetrics(snapshot.projection), scheduledRuns: scheduledRuns(snapshot.projection)
   };
 }
 
@@ -1513,6 +1729,23 @@ function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor,
 
 return { databaseName, protocolHeader, shellData, applyShellEvent, threadData, configData, readCache, httpReader, readLiveDetail, createSnapshotTracker };
 })();
+modules["src/adapters/scheduled-tasks.mjs"] = (() => {
+async function readScheduledTasks(rpc, environmentId, signal) {
+  const snapshot = await rpc.first("scheduledTasks.subscribe", {}, signal);
+  if (!Array.isArray(snapshot?.tasks)) throw new Error("T3 未返回自动任务目录");
+  return snapshot.tasks.map(({ id, title, threadId }) => ({ environmentId, taskId: id, label: title, threadId }));
+}
+
+function scheduledTasksForThread(tasks, ref, frame) {
+  if (!ref?.environmentId || !ref.threadId) return [];
+  const sameThread = frame?.ref?.environmentId === ref.environmentId && frame.ref.threadId === ref.threadId;
+  const observed = new Set(sameThread ? frame.detail?.scheduledRuns?.map(run => run.scheduledTaskId) : []);
+  return tasks.filter(task => task.environmentId === ref.environmentId &&
+    (task.threadId === ref.threadId || observed.has(task.taskId)));
+}
+
+return { readScheduledTasks, scheduledTasksForThread };
+})();
 modules["src/adapters/rpc.mjs"] = (() => {
 const { configData, protocolHeader } = modules["src/adapters/snapshots.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
@@ -1582,6 +1815,11 @@ function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers = {}, 
           for (const frame of Array.isArray(payload) ? payload : [payload]) {
             const request = pending.get(String(frame.requestId));
             if (!request) continue;
+            if (frame._tag === "Chunk" && request.first) {
+              if (frame.values.length) request.interrupt(null, frame.values[0]);
+              else peer.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+              continue;
+            }
             if (frame._tag === "Chunk" && request.chunk) {
               clearTimeout(request.timeout);
               for (const value of frame.values) request.chunk(value);
@@ -1598,25 +1836,31 @@ function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers = {}, 
     if (!opening && socket?.readyState !== 1) opening = open().finally(() => { opening = null; });
     return opening ?? socket;
   }
-  async function request(tag, payload, chunk) {
+  async function request(tag, payload, chunk, first = false, signal) {
+    signal?.throwIfAborted();
     const peer = await ready();
+    signal?.throwIfAborted();
     const id = String(++sequence);
     return new Promise((resolve, reject) => {
-      const item = { chunk, finish(error, value) {
+      const abort = () => item.interrupt(signal.reason);
+      const item = { chunk, first, finish(error, value) {
         pending.delete(id);
         clearTimeout(item.timeout);
+        signal?.removeEventListener("abort", abort);
         if (error) reject(error); else resolve(value);
-      } };
-      item.timeout = setTimeout(() => {
-        item.finish(new Error("等待 T3 响应超时"));
+      }, interrupt(error, value) {
+        item.finish(error, value);
         if (peer.readyState === 1) peer.send(JSON.stringify({ _tag: "Interrupt", requestId: id, interruptors: [] }));
-      }, 15000);
+      } };
+      item.timeout = setTimeout(() => item.interrupt(new Error("等待 T3 响应超时")), 15000);
+      signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, item);
       try { peer.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); }
       catch (error) { item.finish(error); }
     });
   }
-  return { ready, request, close() { closed = true; socket?.close(); } };
+  return { ready, request, first: (tag, payload, signal) => request(tag, payload, null, true, signal),
+    close() { closed = true; socket?.close(); } };
 }
 
 return { applyConfig, createRpc };
@@ -1624,6 +1868,7 @@ return { applyConfig, createRpc };
 modules["src/adapters/connections.mjs"] = (() => {
 const { httpReader } = modules["src/adapters/snapshots.mjs"];
 const { applyConfig, createRpc } = modules["src/adapters/rpc.mjs"];
+const { readScheduledTasks } = modules["src/adapters/scheduled-tasks.mjs"];
 
 function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
@@ -1646,7 +1891,8 @@ function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
     }
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...reader, environmentId, fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
+    return { ...reader, environmentId, listScheduledTasks: signal => readScheduledTasks(transport(), environmentId, signal),
+      fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.verified = environmentId => identity === environmentId && !closed;
   resolve.close = () => { closed = true; rpc?.close(); };
@@ -1902,7 +2148,7 @@ const english = {
   "IrisRail 设置": "IrisRail settings", "IrisRail 设置分类": "IrisRail settings categories", "展开或折叠 IrisRail 设置": "Toggle IrisRail settings",
   "关闭设置": "Close settings", "打开设置": "Open settings", "语言": "Language",
   "完整增强": "Full", "专注极简": "Focus", "静默省电": "Power saver", "自定义": "Custom", "场景预设": "Preset",
-  "输入框底部": "Composer HUD", "选择要看的指标": "Choose which metrics to show",
+  "输入框": "Composer", "选择要看的指标": "Choose which metrics to show",
   "会话侧栏": "Sidebar", "调整会话列表": "Customize the conversation list",
   "套餐配额": "Subscription quota", "查看账号与限额": "View accounts and limits",
   "本机连接": "Local connection", "连接桌面环境": "Connect the desktop environment",
@@ -1911,14 +2157,41 @@ const english = {
   "显示上下文占用": "Show context usage", "圆环表示本轮上下文已占用的比例。": "The ring shows how much of this turn’s context window is used.",
   "显示输出速度 (TPS)": "Show output speed (TPS)", "显示每秒输出的 token 数，流式估算带有 ≈。": "Show output tokens per second. Live estimates are marked ≈.",
   "显示缓存命中率": "Show cache hit rate", "显示累计输入中从缓存读取的比例。": "Show the share of input tokens read from cache.",
-  "显示关联子任务": "Show related subtasks", "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。": "Group delegated subtasks under their parent and open them in the right panel.",
+  "显示关联子任务": "Show subtasks and related chats", "从父会话查看委派任务的结果、聊天分支与侧聊。": "View delegated results, chat branches and side chats from the parent conversation.",
+  "在输入框上方显示子任务": "Show subtasks above the composer",
+  "有子任务时，最多预览两条待处理或运行中的任务，其余收起。": "Preview up to two subtasks that need attention or are running. Expand to see the rest.",
   "会话状态色条": "Conversation status colors", "用每行左侧的颜色区分运行、等待和完成。": "Distinguish running, waiting and completed conversations by color.",
   "更多会话操作 (⋯)": "More conversation actions (⋯)",
-  "指向或聚焦会话时在右侧显示 ⋯ 按钮，展开可执行勾选的会话操作。": "Hover or focus a conversation to reveal ⋯ on the right. Open it to use the enabled actions.",
-  "显示拖动手柄，支持在分区内手动排序。": "Show the drag handle for manual ordering within a section.",
-  "在 ⋯ 菜单中显示归档按钮。": "Show Archive in the ⋯ menu.",
-  "在 ⋯ 和原生右键菜单中显示标为未读操作。": "Show Mark unread in the ⋯ and native context menus.",
-  "在 ⋯ 和原生右键菜单中显示 Markdown 下载操作。": "Show Export Markdown in the ⋯ and native context menus.",
+  "行尾入口": "Row actions", "图标＋⋯": "Icons + ⋯", "指向或聚焦会话时显示快捷操作。": "Show shortcuts when a conversation is hovered or focused.",
+  "快捷图标": "Shortcut icons", "按选择顺序显示，空间不足的图标移入 ⋯。": "Icons follow selection order. Extra icons move into ⋯ when space is tight.",
+  "⋯ 中的原生快捷项": "T3 shortcuts in ⋯", "追加 IrisRail 操作": "Append IrisRail actions",
+  "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。": "Keep every T3 menu item and append applicable IrisRail actions.",
+  "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。": "Drag the stripe on the left to reorder within a group. Focus a conversation and press Alt+↑ / ↓ to move it.",
+  "⋯ 菜单": "⋯ menu", "快捷操作设置": "Shortcut settings", "收尾会话": "Settle conversation", "取消会话收尾": "Unsettle conversation",
+  "重新生成标题": "Regenerate title", "按项目筛选": "Filter by project", "项目设置": "Project settings",
+  "上移一位": "Move up", "下移一位": "Move down", "等待子任务": "Waiting for subtasks",
+  "重命名会话": "Rename conversation", "置顶会话": "Pin conversation", "取消置顶": "Unpin conversation",
+  "暂缓": "Snooze", "唤醒会话": "Wake conversation", "复制": "Copy", "自定义快捷操作…": "Customize shortcuts…",
+  "查看上下文窗口": "View context window", "查看子任务": "View subtasks", "查看关联聊天": "View related chats", "查看来源会话": "View source conversation",
+  "T3 继续显示运行中计时与未读徽章。": "T3 shows running timers and unread badges.",
+  "自动任务的完成提醒…": "Scheduled completion alerts…", "自动任务的完成提醒": "Scheduled completion alerts",
+  "自动任务": "Scheduled task", "暂无自动任务": "No scheduled tasks", "暂时无法读取自动任务": "Scheduled tasks are unavailable",
+  "静音这项任务的成功完成提醒": "Mute successful completions for this task", "静音完成提醒": "Mute completion alerts", "恢复完成提醒": "Unmute completion alerts",
+  "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。": "Applies to successful IrisRail notifications. Approvals, questions and failures follow your notification settings.",
+  "子任务与关联聊天": "Subtasks and related chats", "子任务": "Subtasks", "关联聊天": "Related chats", "聊天分支": "Chat branch",
+  "此会话尚未委派子任务。": "No subtasks have been delegated.", "此会话尚无侧聊或聊天分支。": "No side chats or branches yet.",
+  "需要我处理": "Needs my action", "待我审查": "Needs my review", "待我答复": "Needs my reply", "未读失败": "Unread failures",
+  "受阻": "Blocked", "等待别人": "Waiting on others", "进行中": "In progress", "未运行": "Not started", "新结果": "New results", "已读记录": "Read history",
+  "失败 · 未读": "Failed · unread", "失败 · 已读": "Failed · read", "已完成 · 已读": "Completed · read", "已完成 · 未读": "Completed · unread",
+  "等待中": "Waiting", "等待子代理": "Waiting for a subagent", "已完成": "Completed", "收起": "Collapse", "耗时": "Elapsed",
+  "当前进展": "Progress", "失败原因": "Failure reason", "回传结果": "Result",
+  "正在读取…": "Loading…", "等待本轮回传结果。": "Waiting for the result of this run.",
+  "仅有状态记录，可打开原对话查看。": "Only the status is available. Open the conversation for details.",
+  "执行实例未知": "Unknown provider instance", "暂时读不到本轮结果": "Could not load this run’s result", "暂时读不到分支起点": "Could not load the branch point",
+  "展开父会话所在的侧栏分组即可查看详情。": "Expand the parent conversation’s sidebar group to see the details.",
+  "返回清单": "Back to list", "去原对话处理": "Respond in conversation", "打开原对话": "Open conversation",
+  "来源会话": "Source conversation", "分支起点": "Branch point", "定位到分支起点": "Go to branch point", "关闭": "Close",
+  "T3 未能打开来源会话": "Could not open the source conversation", "已打开来源会话，该回合尚未载入时间线": "Source conversation opened. That turn is not loaded in the timeline.",
   "后台待处理与完成提醒": "Background alerts", "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。": "Send system notifications for approvals, replies and completion when the window is in the background.",
   "隐藏本机设备名": "Hide the local device name", "收起本机会话的设备图标与名称，远端设备名照常显示。": "Hide the device icon and name for local conversations.",
   "静息会话时间": "Idle conversation time", "上次运行总耗时": "Last run duration", "默认相对时间": "Relative time", "隐藏": "Hide",
@@ -1956,6 +2229,8 @@ const english = {
   "充裕": "Healthy", "适中": "Moderate", "偏紧": "Low", "告急": "Critical", "等待重置": "Awaiting reset",
   "5h 窗口": "5h window", "周额度": "Weekly quota", "周": "Week", "剩余": "Remaining", "已用": "Used", "缓存": "Cache",
   "上次读数": "Last reading", "刚刚更新": "Just updated", "刚刚": "just now", "重试": "Retry", "过期配额": "Expired quota",
+  "额度待确认": "Quota not yet verified", "正在重连本机 T3": "Reconnecting to local T3", "此 T3 环境需要配对": "Pairing required for this environment",
+  "查看连接": "View connection", "本次额度读取失败": "Quota refresh failed", "正在同步最新额度": "Refreshing quota",
   "会话操作": "Conversation actions", "更多会话操作": "More conversation actions", "归档会话": "Archive conversation",
   "创建聊天分支": "Create chat branch", "请先连接此会话所在的 T3 环境": "Connect to this conversation’s T3 environment first.",
   "聊天分支已创建，可从侧栏打开": "Chat branch created. Open it from the sidebar.",
@@ -1966,6 +2241,8 @@ const english = {
   "完成未读": "Completed and unread", "失败": "Failed", "空闲": "Idle",
   "未命名子任务": "Untitled subtask", "收起较早项": "Hide older items", "侧聊": "Side", "侧边聊天": "Side chat",
   "在侧边聊天中提问": "Ask in side chat", "无法将引用填入侧栏输入框": "Could not insert the quote in the side chat",
+  "删除侧聊": "Delete side chat", "这会永久清除它的对话记录。": "This permanently clears its conversation history.",
+  "此侧聊的原生删除按钮暂不可用": "The native delete button for this side chat is unavailable.",
   "T3 未能打开子任务": "T3 could not open the subtask", "T3 未能打开提醒中的会话": "T3 could not open the conversation from the notification",
   "已导出当前可见消息": "Exported the visible messages", "无法读取此会话的消息": "Could not read messages for this conversation",
   "关闭提示": "Dismiss", "撤销": "Undo", "撤销归档": "Undo archive", "已归档会话": "Conversation archived", "已恢复会话": "Conversation restored",
@@ -1983,9 +2260,10 @@ const english = {
   "隐私与宿主": "Privacy & Host", "本机隐私与会话维护": "Local privacy and conversation maintenance",
   "拦截 T3 遥测": "Block T3 telemetry", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。": "Block telemetry requests from current desktop windows and opt out on future launches.",
   "关闭后台 CLI 更新检查": "Disable background CLI update checks", "更新 T3 设置中的 CLI 自动检查开关。": "Update the automatic CLI check in T3 settings.",
-  "连接安全": "Connection security", "检查监听地址、外部中继开关和活跃的非本机配对。": "Check the listen address, relay setting and active external pairings.",
-  "仅本机回环": "Loopback only", "存在非回环监听": "Non-loopback listener", "监听地址待核实": "Listener unverified",
-  "外部中继已开启": "External relay enabled", "未开启外部中继": "External relay disabled", "配对状态待核实": "Pairings unverified", "无活跃外部配对": "No active external pairings",
+  "连接与配对": "Connections and pairing", "监听范围": "Listening interfaces", "仅本机回环": "Local loopback only", "含网络接口": "Includes a network interface",
+  "其他设备能否直连，还取决于网络和防火墙。": "Direct access from another device depends on the network and firewall.",
+  "外部中继": "External relay", "已开启": "On", "已关闭": "Off", "T3 可通过中继连接关联环境，也可直接连接。": "T3 can connect linked environments through a relay or directly.",
+  "外部配对授权": "External pairing grants", "统计来自非本机回环地址、仍在有效期内的授权。设备在线状态未知。": "Counts valid grants from non-loopback addresses. Device online status is unknown.",
   "需要连接 IrisRail 本机守护": "Connect the IrisRail local daemon to use host controls.",
   "历史残留清理与空间压缩": "Purge deleted data & compact storage",
   "自动备份后清除已删除会话的本地缓存明细，并压缩回收磁盘空间。": "Back up the database, clear local data from deleted conversations, and reclaim disk space.",
@@ -2002,16 +2280,19 @@ const english = {
 };
 
 const patterns = [
-  [/⚠ 本次刷新失败 · 沿用 (.+?)缓存（已失效）/g, "⚠ Refresh failed · Cached from $1 (expired)"],
-  [/正在同步最新额度 · 当前显示 (.+?)读数/g, "Syncing latest quota · Reading from $1"],
+  [/其余 (\d+) 项/g, "$1 more"], [/(\d+) 项未读失败/g, "$1 unread failures"],
+  [/(\d+) 待答复/g, "$1 awaiting reply"], [/(\d+) 待审查/g, "$1 awaiting review"],
+  [/(\d+) 条有效授权/g, (_, count) => `${count} valid grant${count === "1" ? "" : "s"}`],
   [/关联子任务（(\d+)）/g, "Related subtasks ($1)"],
+  [/(\d+) 项等我/g, "$1 need my action"], [/T3 会话菜单中暂时没有「(.+?)」/g, "Unavailable in the T3 conversation menu: $1"],
   [/其中 (\d+) 个已产生用量/g, "$1 with usage data"],
   [/(展开|收起) (\d+) 个关联子任务/g, (_, action, count) => (action === "展开" ? "Show " : "Hide ") + count + " related subtasks"],
   [/，有运行中或待处理任务/g, ", active or pending"], [/，当前有选中项/g, ", contains the selected subtask"],
   [/展开更早 (\d+) 条/g, "Show $1 older"], [/最近 (\d+) 个完成回合/g, "Last $1 completed turns"],
   [/第 (\d+) 轮/g, "Turn $1"], [/ 输出 tokens/g, " output tokens"], [/峰值 /g, "Peak "], [/均值 /g, "Avg "],
   [/\b(Pro|Plus|Team|Business|Enterprise|Free) 套餐/g, "$1 plan"],
-  [/可重置 (\d+) 次/g, "$1 resets available"], [/(\d+)分前/g, "$1m ago"],
+  [/可重置 (\d+) 次/g, "$1 resets available"], [/(\d+)分前更新/g, "Updated $1m ago"], [/(\d+)分前/g, "$1m ago"],
+  [/占总窗口 (<?[\d.]+%)/g, "$1 of the context window"],
   [/本周期时间已过 (\d+%)/g, "$1 of period elapsed"], [/本周期时间剩余 (\d+%)/g, "$1 of period remaining"],
   [/(\d+)月(\d+)日 /g, "$1/$2 "], [/重置于 /g, "Resets "],
   [/本周期额度已用尽/g, "Period quota exhausted"],
@@ -2020,7 +2301,7 @@ const patterns = [
   [/已过 (\d+%)/g, "$1 elapsed"], [/节奏充裕/g, "On pace"],
   [/预计提前耗尽/g, "Expected to run out early"], [/距重置 /g, "Until reset "], [/额度已耗尽/g, "Quota exhausted"],
   [/立即刷新 /g, "Refresh "], [/上下文已用 /g, "Context used "],
-  [/归档「(.+?)」？/g, "Archive “$1”?"], [/(\d+) 个活跃外部配对/g, "$1 active external pairings"],
+  [/归档「(.+?)」？/g, "Archive “$1”?"],
   [/(\d+) 个待清理会话/g, (_, count) => `${count} conversation${count === "1" ? "" : "s"} pending cleanup`],
   [/清理完成：已清除 (\d+) 个已删会话的 (\d+) 条明细，释放 ([\d.]+ MB)/g,
     (_, threads, records, space) => `Removed ${records} record${records === "1" ? "" : "s"} from ${threads} deleted conversation${threads === "1" ? "" : "s"} and reclaimed ${space}`],
@@ -2149,7 +2430,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .15; filter: saturate(.2); }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .35; }\n.ir-context-bar i[data-active=true][data-focused] { opacity: 1; filter: brightness(1.2) saturate(1.15);\n  box-shadow: 0 0 8px var(--ir-segment, var(--primary)), inset 0 0 0 1px rgb(255 255 255 / .55);\n  position: relative; z-index: 2; min-width: 3px; }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-context-hints { display: grid; color: var(--ir-dim); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }\n.ir-context-hints > span { grid-area: 1 / 1; visibility: hidden; }\n.ir-context-hints > [data-active] { visibility: visible; }\n.ir-context-hints:not([hidden]) + .ir-token-grid { margin-top: 2px; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; transition: opacity 120ms ease; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-preset-name { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; padding: 2px 8px;\n  border-radius: 999px; border: 1px solid var(--ir-line); background: var(--ir-soft); }\n.ir-settings-head[aria-expanded=false] > svg:last-child { transform: rotate(-90deg); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: -4px 16px 8px 22px; border-inline-start: 1px solid var(--ir-line); }\n.ir-sub-settings .ir-setting-row { padding: 8px 0 8px 12px; }\n.ir-sub-settings[data-enabled=false] { opacity: .55; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: inline-flex; position: relative; align-items: center; flex: 0 0 auto; }\n:host([data-irisrail-host=row]:not([data-has-pill])) { width: 0; min-height: 18px; margin-inline-start: calc(-1 * var(--ir-row-gap, 0px)); }\n.ir-subagent-pill {\n  display: inline-flex; align-items: center; gap: 3px; padding: 0 4px; margin-inline-end: 3px;\n  min-height: 17px; font-size: 10px; white-space: nowrap; color: var(--ir-dim); background: var(--ir-soft);\n}\n.ir-subagent-pill svg { width: 11px; height: 11px; }\n.ir-subagent-pill[data-running=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent);\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 30%, transparent); }\n.ir-subagent-pill[data-active=true] { color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }\n:host([data-irisrail-host=subagents]) { display: block; min-width: 0; }\n.ir-subagents { margin: 1px 4px 4px 12px; padding: 1px 0 1px 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-subagent {\n  width: 100%; display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px; border-radius: 5px;\n  font-size: 11px; text-align: start;\n}\n.ir-subagent:focus-visible { outline-offset: -2px; }\n.ir-subagent[aria-current=true] { background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-subagent-status { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--ir-state); }\n.ir-subagent[data-status=idle] .ir-subagent-status { opacity: .45; }\n.ir-subagent-badge { flex: none; color: var(--ir-dim); border: 1px solid var(--ir-line); border-radius: 4px; padding-inline: 2px; font-size: 9px; }\n.ir-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-subagent-more { border-radius: 4px; padding: 2px 5px; font-size: 10px; color: var(--ir-dim); }\n.ir-row-actions { display: none; position: absolute; z-index: 12; inset-inline-end: 100%; top: 50%; transform: translateY(-50%);\n  align-items: center; border-radius: 999px; background: var(--ir-glass); backdrop-filter: blur(12px);\n  box-shadow: inset 0 0 0 1px var(--ir-line), 0 2px 6px var(--ir-shadow);\n}\n:host-context([data-sidebar-row]:is(:hover,:focus-within)):host([data-actions=true]) .ir-row-actions,\n:host-context([data-irisrail-dragging=true]):host([data-actions=true]) .ir-row-actions,\n:host([data-actions=true][data-restore-focus]) .ir-row-actions { display: inline-flex; }\n.ir-row-actions .ir-icon { border-radius: 6px; width: 20px; height: 20px; flex-basis: 20px; }\n.ir-row-actions [data-action=more] { order: 1; border-radius: 999px; }\n.ir-action-strip { display: flex; align-items: center; gap: 1px; max-width: 0; visibility: hidden; overflow: clip;\n  transition: max-width 140ms cubic-bezier(.22, 1, .36, 1), visibility 0s linear 140ms; }\n.ir-action-strip > button { flex: none; }\n.ir-row-actions[data-open=true] .ir-action-strip, .ir-action-strip:focus-within,\n.ir-row-actions:has([data-action=more]:focus-visible) .ir-action-strip,\n:host-context([data-irisrail-alt]) .ir-action-strip,\n:host-context([data-irisrail-dragging=true]) .ir-action-strip,\n:host([data-restore-focus]) .ir-action-strip {\n  max-width: 96px; padding-inline-start: 2px; visibility: visible; transition-delay: 0s;\n}\n.ir-row-actions [data-action=grip]:not(:disabled) { cursor: grab; touch-action: none; }\n.ir-row-actions [data-action=grip]:active:not(:disabled) { cursor: grabbing; }\n@container irisrail-row (max-width: 139px) {\n  .ir-subagent-pill { gap: 2px; padding-inline: 2px; margin-inline-end: 1px; }\n}\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; }\n.ir-settings-top > .ir-pills { flex: none; }\n.ir-settings-top > .ir-pills button { padding-inline: 5px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-credit-line { align-items: baseline; }\n.ir-credit-label { display: grid; justify-items: start; gap: 1px; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-pairing { margin: 0; padding: 13px 16px; border-block: 1px solid var(--ir-line); min-width: 0; container: ir-pairing / inline-size; }\n.ir-pairing h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }\n.ir-pairing dl { margin: 0; padding: 0 10px; border: 1px solid var(--ir-line); border-radius: 8px; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n@container ir-pairing (max-width: 17rem) {\n  .ir-audit-field { grid-template-columns: minmax(0, 1fr); }\n  .ir-audit-value { text-align: start; }\n}\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-modal .ir-settings-head { padding-right: 44px; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-quick-picks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-quick-picks button { display: flex; min-width: 0; align-items: center; gap: 5px; height: 29px; padding: 0 7px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-quick-picks button[aria-pressed=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }\n.ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);\n  border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }\n.ir-schedule-controls label { display: inline-flex; align-items: center; gap: 4px; }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; }\n.ir-language { position: relative; display: inline-flex; align-items: center; flex: none; color: var(--ir-dim); }\n.ir-language select { appearance: none; color: inherit; font: inherit; font-size: 12px; cursor: pointer;\n  padding: 4px 19px 4px 23px; border-radius: 6px; border: 1px solid var(--ir-line); background: transparent; }\n.ir-language:is(:hover,:focus-within) { color: var(--foreground); }\n.ir-language select:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-language option { color: var(--foreground); background: var(--popover); }\n.ir-language svg { position: absolute; pointer-events: none; width: 13px; height: 13px; inset-inline-start: 6px; }\n.ir-language svg:last-child { width: 11px; height: 11px; inset-inline-start: auto; inset-inline-end: 5px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; align-items: center; gap: 5px; min-height: 21px; }\n.ir-rel-links .ir-rel-link::before, .ir-preview-toggle::before {\n  content: \"\"; width: 5px; height: 5px; flex: none; border: solid currentColor; border-width: 0 1.3px 1.3px 0;\n  transform: rotate(-45deg); margin-inline: 2px;\n}\n.ir-rel-links [aria-expanded=true]::before, .ir-preview-toggle[aria-expanded=true]::before { transform: rotate(45deg); }\n.ir-rel-links small, .ir-preview-toggle small, .ir-rel-item small { font-size: 11px; white-space: nowrap; }\n.ir-rel-pending, .ir-rel-item[data-group=me] small { color: var(--color-violet-500, #9458c5); }\n.ir-rel-failed, .ir-rel-item[data-group=failure] small { color: var(--color-red-500, #cd4848); }\n.ir-rel-wait-label, .ir-rel-item[data-group=other] small { color: var(--color-cyan-600, #09849a); }\n.ir-rel-list { margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-delete { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 5px; color: var(--ir-dim); }\n.ir-rel-delete:is(:hover,:focus-visible) { color: var(--destructive, #c74943); background: var(--ir-soft); }\n.ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 3px 4px; border-radius: 4px; }\n.ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-rel-mark { display: inline-grid; place-items: center; position: relative; flex: 0 0 23px; width: 23px; height: 20px; font-size: 9px; font-weight: 650; }\n.ir-rel-mark[data-brand]::before { content: \"\"; width: 17px; height: 17px; justify-self: start; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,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\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: -1px; border-radius: 8px; padding: 0 2px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); font: 650 8px/10px system-ui, sans-serif; }\n.ir-rel-title { flex: 1 1 0%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding: 3px 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -2158,10 +2439,21 @@ function shadowHost(document, kind) {
 }
 
 const paths = {
+  globe: "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M2 12h20M12 2c5 5 5 15 0 20-5-5-5-15 0-20Z",
+  trash: "M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 6l1 14h10l1-14M10 10v6m4-6v6",
   branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   export: "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4",
   chat: "M20 11a7 7 0 0 1-7 7H8l-4 3v-6a7 7 0 0 1 6-11h3a7 7 0 0 1 7 7ZM9 11h.01m4 0h.01m4 0h.01",
   archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
+  rename: "m14 5 5 5 M4 20l4-1L20 7l-4-4L4 15z",
+  pin: "m9 3 10 6-2 1-3 5 1 3-10-6 3-1 3-6z M8 14l-4 7",
+  tasks: "m2 7 2 2 3-4 M10 7h11 M3 14h2 M10 14h11 M3 19h2 M10 19h8",
+  chats: "M3 4h15v11H8l-5 4z M20 8h2v13l-5-3h-5",
+  origin: "m10 5-7 6 7 6 M4 11h8a7 7 0 0 1 7 7", copy: "M8 8h12v13H8z M5 16H3V3h12v2",
+  snooze: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20 M12 6v6l4 2", settle: "m4 12 5 5 11-11",
+  "regenerate-title": "M4 10a8 8 0 1 1 1 8 M4 4v6h6", "filter-by-project": "M3 5h18l-7 8v5l-4 2v-7z",
+  "project-settings": "M3 6h7l2 3h9v10H3z", mute: "M19 14V9a7 7 0 0 0-7-7 M5 9v5l-2 3h13 M10 20h4 M3 3l18 18",
+  up: "m5 14 7-7 7 7", down: "m5 10 7 7 7-7", context: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20 M12 2v10l7 6",
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
   grip: "M9 5h.01 M15 5h.01 M9 12h.01 M15 12h.01 M9 19h.01 M15 19h.01",
@@ -2253,28 +2545,25 @@ function boxOf(node) {
 const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
   status: "会话状态色条", actions: "更多会话操作 (⋯)",
-  subagents: "显示关联子任务", notify: "后台待处理与完成提醒",
+  subagents: "显示关联子任务", composerSubtasks: "在输入框上方显示子任务", notify: "后台待处理与完成提醒",
   hideLocalMachine: "隐藏本机设备名"
 };
-const rowActionLabels = {
-  order: "拖动调整顺序", rowArchive: "归档会话", rowUnread: "标为未读", exportMarkdown: "导出 Markdown"
-};
-
 const statusLabels = {
   "waiting-approval": "等待审批", "waiting-input": "等待输入", running: "运行中",
-  failed: "失败", "completed-unread": "完成未读", idle: "空闲"
+  failed: "失败", "completed-unread": "完成未读", idle: "空闲", "thread-wait": "等待子任务", blocked: "受阻"
 };
 
 function statusLabel(status, request) {
   return status === "waiting-approval" && request?.kind === "auth_refresh" ? "需刷新鉴权" : statusLabels[status];
 }
 
-return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, featureLabels, rowActionLabels, statusLabels, statusLabel };
+return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, featureLabels, statusLabels, statusLabel };
 })();
 modules["src/runtime/attention.js"] = (() => {
 const { isRunning } = modules["src/adapters/native-actions.mjs"];
 const { timeMs } = modules["src/adapters/metrics.mjs"];
 const { splitKey } = modules["src/adapters/selectors.js"];
+const { isDelegatedJob, relationSource } = modules["src/adapters/subagents.mjs"];
 
 const approvals = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission", "dynamic_tool_call", "auth_refresh"]);
 const childKinds = new Set(["subagent", "side_chat", "workflow_step"]);
@@ -2304,6 +2593,8 @@ function rowStatus(thread) {
   if (!thread) return "idle";
   const status = requestStatus(thread.pendingRuntimeRequest);
   if (status) return status;
+  if (thread.blockedOnThreadWait === true && isRunning(thread)) return "thread-wait";
+  if (thread.status === "waiting" || thread.activityRunStatus === "waiting") return "blocked";
   if (isRunning(thread)) return "running";
   if (thread.status === "failed") return "failed";
   if (thread.interactionMode === "plan" && thread.hasActionableProposedPlan === true &&
@@ -2311,24 +2602,53 @@ function rowStatus(thread) {
   return isUnread(thread) ? "completed-unread" : "idle";
 }
 
+function resultToken(thread) {
+  if (!thread || isRunning(thread) || (thread.status !== "failed" && thread.status !== "completed" && !isCompletedRun(thread))) return null;
+  const run = thread.latestRunId ?? thread.latestRunCompletedAt;
+  return run == null ? null : JSON.stringify([thread.status === "failed" ? "failed" : "completed", run]);
+}
+
+function taskGroup(thread, seen = false) {
+  const status = rowStatus(thread);
+  if (status === "waiting-approval" || status === "waiting-input") return "me";
+  if (status === "failed") return seen || timeMs(thread.lastVisitedAt) >= timeMs(thread.latestRunCompletedAt) ? "history" : "failure";
+  if (status === "thread-wait") return "other";
+  if (status === "blocked") return "blocked";
+  if (status === "running") return "running";
+  if (thread.status === "completed" || isCompletedRun(thread)) {
+    return seen || timeMs(thread.lastVisitedAt) >= timeMs(thread.latestRunCompletedAt) ? "history" : "results";
+  }
+  return "inactive";
+}
+
 const visible = (thread, now) => !thread.archivedAt && !thread.deletedAt && !thread.settledAt && !(timeMs(thread.snoozedUntil) > now);
 const compare = (a, b) => attentionOrder.indexOf(a.status) - attentionOrder.indexOf(b.status) || b.at - a.at ||
   (a.key < b.key ? -1 : Number(a.key !== b.key));
 
-function attentionRows(threads, now = Date.now()) {
+function attentionRows(threads, now = Date.now(), seenResult = () => false) {
   const parents = new Map(), hidden = new Set(), candidates = new Map();
   for (const [key, thread] of threads) {
     const { environmentId } = splitKey(key);
     const lineage = childKinds.has(thread.relationshipToParent);
     const delegated = thread.delegatedFrom;
     const owner = delegated && threads.get(`${delegated.environmentId}:${delegated.threadId}`);
-    if (lineage || (owner && !owner.archivedAt && !owner.deletedAt)) hidden.add(key);
+    if (lineage || (thread.relationshipToParent !== "fork" && owner && !owner.archivedAt && !owner.deletedAt)) hidden.add(key);
+    if (isDelegatedJob(thread) && delegated?.threadId) {
+      const source = relationSource(key, threads);
+      if (source) parents.set(key, source.key);
+      continue;
+    }
+    if (delegated?.environmentId && delegated.environmentId !== environmentId) continue;
     if (lineage && thread.parentThreadId) parents.set(key, `${environmentId}:${thread.parentThreadId}`);
     else if (owner && delegated.environmentId === environmentId) parents.set(key, `${environmentId}:${delegated.threadId}`);
+    else if (lineage && thread.rootThreadId) parents.set(key, `${environmentId}:${thread.rootThreadId}`);
   }
   for (const [key, thread] of threads) {
     if (!visible(thread, now)) continue;
-    const status = hidden.has(key) ? requestStatus(thread.pendingRuntimeRequest) : rowStatus(thread);
+    const childStatus = hidden.has(key) && isDelegatedJob(thread) ?
+      taskGroup(thread, seenResult(key, thread)) : null;
+    const status = hidden.has(key) ? requestStatus(thread.pendingRuntimeRequest) ??
+      (childStatus === "failure" ? "failed" : childStatus === "me" ? rowStatus(thread) : undefined) : rowStatus(thread);
     if (!attentionOrder.includes(status)) continue;
     const request = requestStatus(thread.pendingRuntimeRequest) === status ? thread.pendingRuntimeRequest : undefined;
     const at = timeMs(request?.createdAt) || timeMs(status === "completed-unread" ? thread.latestRunCompletedAt : thread.updatedAt) ||
@@ -2356,16 +2676,36 @@ function attentionRows(threads, now = Date.now()) {
   return [...candidates.values()].sort(compare);
 }
 
-return { attentionOrder, isCompletedRun, isUnread, canMarkUnread, rowStatus, attentionRows };
+return { attentionOrder, isCompletedRun, isUnread, canMarkUnread, rowStatus, resultToken, taskGroup, attentionRows };
+})();
+modules["src/runtime/row-commands.js"] = (() => {
+const commandNames = {
+  archive: "归档会话", unread: "标为未读", branch: "创建聊天分支", rename: "重命名会话", pin: "置顶会话",
+  snooze: "暂缓", copy: "复制", settle: "收尾会话", "regenerate-title": "重新生成标题", "filter-by-project": "按项目筛选",
+  "project-settings": "项目设置", tasks: "查看子任务", chats: "查看关联聊天", origin: "查看来源会话",
+  context: "查看上下文窗口", mute: "静音完成提醒", export: "导出 Markdown", up: "上移一位", down: "下移一位",
+  customize: "自定义快捷操作…"
+};
+const iconChoices = Object.keys(commandNames).filter(id => id !== "customize");
+const extensionChoices = ["branch", "tasks", "chats", "origin", "context", "mute", "export"];
+const menuDefaults = [...extensionChoices, "rename", "snooze", "copy"];
+
+function selectedCommands(value, choices, limit = choices.length) {
+  return [...new Set(value)].filter(id => choices.includes(id)).slice(0, limit);
+}
+
+return { commandNames, iconChoices, extensionChoices, menuDefaults, selectedCommands };
 })();
 modules["src/runtime/rows.js"] = (() => {
 const { realRows, slots, splitKey } = modules["src/adapters/selectors.js"];
 const { isRunning } = modules["src/adapters/native-actions.mjs"];
 const { timeMs } = modules["src/adapters/metrics.mjs"];
 const { folderVisualOrder, manualSection } = modules["src/adapters/order.mjs"];
-const { subagentBadge } = modules["src/adapters/subagents.mjs"];
-const { shadowHost, element, icon, iconButton, statusLabel, tooltip } = modules["src/runtime/controls.js"];
-const { canMarkUnread, isUnread, rowStatus } = modules["src/runtime/attention.js"];
+const { shadowHost, element, iconButton, tooltip } = modules["src/runtime/controls.js"];
+const { rowStatus } = modules["src/runtime/attention.js"];
+const { commandNames } = modules["src/runtime/row-commands.js"];
+const { showRowShortcuts } = modules["src/adapters/native-menu.mjs"];
+const { t } = modules["src/runtime/i18n.js"];
 
 function formatDuration(milliseconds) {
   const seconds = Math.floor(milliseconds / 1000);
@@ -2440,7 +2780,7 @@ function domStatus(row, surface, time, status, feedback, authority) {
   if (previous && authority !== previous.authority) next.override = undefined;
   else if (badge && badge !== previous?.badge) next.override = badge;
   else if (!badge && previous?.badge) next.override = time && previous.badge === "completed-unread" ? "idle" : undefined;
-  if (["waiting-approval", "waiting-input", "failed"].includes(status) ||
+  if (["waiting-approval", "waiting-input", "failed", "thread-wait"].includes(status) ||
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
   return next.override ?? (status !== "idle" || authority ? status : null);
@@ -2574,6 +2914,10 @@ function rowDrag(page, sidebar, currentGroup, commit) {
     if (!drag) return;
     const { events, handle, pointer, row, animation } = drag;
     page.cancelAnimationFrame(animation);
+    for (const item of drag.offsets.keys()) {
+      item.removeAttribute("data-irisrail-moving");
+      item.style.removeProperty("--ir-drag-x"); item.style.removeProperty("--ir-drag-y");
+    }
     delete row.dataset.irisrailDragging;
     drag = null;
     events.abort();
@@ -2596,27 +2940,39 @@ function rowDrag(page, sidebar, currentGroup, commit) {
     if (!validate()) return;
     const area = drag.side.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
-    const { scroll } = drag;
-    if (x < area.left - 120 || x > area.right + 160) { drag.to = drag.from; line.remove(); return; }
-    const boxes = drag.group.rows.map(row => row.getBoundingClientRect());
+    const { scroll, group, from, offsets } = drag;
+    const boxes = group.rows.map(row => {
+      const box = row.getBoundingClientRect(), offset = offsets.get(row) ?? 0;
+      const head = row.querySelector(slots.button).getBoundingClientRect();
+      return { left: box.left - (row === drag.row ? drag.dx : 0), width: box.width, top: box.top - offset,
+        bottom: box.bottom - offset, height: box.height, mid: (head.top + head.bottom) / 2 - offset };
+    });
     const last = boxes.at(-1);
     const pointedRow = page.document.elementFromPoint(x, y)?.closest("li[data-thread-item]");
-    const otherGroup = pointedRow && !drag.group.rows.includes(pointedRow) && currentGroup(pointedRow);
-    if (otherGroup || y < boxes[0].top - 96 || y > last.bottom + 96) { drag.to = drag.from; line.remove(); }
-    else {
-      const before = drag.group.rows.findIndex((row, index) => {
-        const head = row.querySelector(slots.button)?.getBoundingClientRect() ?? boxes[index];
-        return y < (head.top + head.bottom) / 2;
-      });
-      const slot = before < 0 ? boxes.length : before;
-      drag.to = slot - Number(slot > drag.from);
-      if (drag.to === drag.from) line.remove();
-      else {
-        const box = boxes[slot] ?? last;
-        const edge = before < 0 ? box.bottom : box.top;
-        Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
-        if (!line.isConnected) drag.side.append(line);
+    const inside = x >= area.left && x < area.right && y >= boxes[0].top - 16 && y <= last.bottom + 16 &&
+      (!pointedRow || group.rows.includes(pointedRow));
+    const before = boxes.findIndex(box => y < box.mid);
+    const slot = before < 0 ? boxes.length : before;
+    drag.to = inside ? slot - Number(slot > from) : from;
+    const origin = boxes[from];
+    drag.dx = x - drag.startX;
+    const stepDown = (boxes[from + 1]?.top ?? origin.bottom) - origin.top;
+    const stepUp = origin.bottom - (boxes[from - 1]?.bottom ?? origin.top);
+    for (const [index, row] of group.rows.entries()) {
+      const dy = row === drag.row ? y - drag.grabY - origin.top : index > from && index <= drag.to ? -stepDown :
+        index < from && index >= drag.to ? stepUp : 0;
+      if (dy !== (offsets.get(row) ?? 0) || row === drag.row) {
+        offsets.set(row, dy);
+        row.dataset.irisrailMoving = "true";
+        row.style.setProperty("--ir-drag-y", `${dy}px`);
+        if (row === drag.row) row.style.setProperty("--ir-drag-x", `${drag.dx}px`);
       }
+    }
+    if (drag.to === from) line.remove();
+    else {
+      const box = boxes[slot] ?? last, edge = before < 0 ? box.bottom : box.top;
+      Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
+      if (!line.isConnected) drag.side.append(line);
     }
     if (!scroll || event.type === "pointerup") return;
     const bounds = scroll.getBoundingClientRect(), edge = 28;
@@ -2631,27 +2987,37 @@ function rowDrag(page, sidebar, currentGroup, commit) {
     });
   }
   return {
-    start(event, row) {
-      event.stopPropagation();
-      event.preventDefault();
+    start(event, row, lifted) {
       if (drag || event.button !== 0 || !event.isPrimary) return;
       const group = currentGroup(row);
       if (!group || group.rows.length < 2) return;
+      event.stopPropagation();
       const handle = event.currentTarget, pointer = event.pointerId, events = new AbortController();
       const from = group.rows.indexOf(row);
-      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, children: [...group.list.children],
+      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from, offsets: new Map(), dx: 0,
+        startX: event.clientX, startY: event.clientY, grabY: event.clientY - row.getBoundingClientRect().top, children: [...group.list.children],
         ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
       for (let node = group.list; node && drag.side.contains(node); node = node.parentElement) {
         if (node.scrollHeight > node.clientHeight && /auto|scroll/.test(page.getComputedStyle(node).overflowY)) {
           drag.scroll = node; break;
         }
       }
-      row.dataset.irisrailDragging = "true";
-      handle.setPointerCapture(pointer);
       const on = (type, run) => page.addEventListener(type, run, { capture: true, signal: events.signal });
-      on("pointermove", move => { if (move.pointerId === pointer) { move.stopPropagation(); page.cancelAnimationFrame(drag.animation); place(move); } });
+      on("pointermove", move => {
+        if (move.pointerId !== pointer) return;
+        if (!drag.active) {
+          if (Math.hypot(move.clientX - drag.startX, move.clientY - drag.startY) < 5) return;
+          drag.active = true;
+          lifted();
+          handle.setPointerCapture(pointer);
+          row.dataset.irisrailDragging = "true";
+        }
+        move.stopPropagation(); move.preventDefault();
+        page.cancelAnimationFrame(drag.animation); place(move);
+      });
       on("pointerup", up => {
         if (up.pointerId !== pointer) return;
+        if (!drag.active) { cancel(); return; }
         up.stopPropagation();
         place(up);
         const finished = drag;
@@ -2675,321 +3041,578 @@ function sharedClock(tick, timers = globalThis) {
   };
 }
 
-const newestSubagents = 6;
-
-function subagentDrawers(document, open, redraw) {
-  const expandedParents = new Set(), showAll = new Set(), entries = new Map(), suppressed = new Set();
-  let groups = new Map(), previews = new Map(), activeChild;
-  const active = thread => ["running", "waiting-input", "waiting-approval"].includes(rowStatus(thread));
-  function remove(row, entry) {
-    entry.listeners.abort();
-    entry.host.remove();
-    entries.delete(row);
-  }
-  function make(row, parentKey) {
-    const { host, shadow } = shadowHost(document, "subagents");
-    const listeners = new AbortController(), { signal } = listeners;
-    for (const type of ["click", "auxclick", "dblclick", "pointerdown", "keydown", "contextmenu"]) {
-      host.addEventListener(type, event => event.stopPropagation(), { signal });
-    }
-    const list = element(document, "div", "ir-subagents");
-    const { environmentId, threadId } = splitKey(parentKey);
-    const activate = event => {
-      if (event.type === "auxclick" && event.button !== 1) return;
-      const button = event.target.closest(".ir-subagent");
-      if (!button) return;
-      event.preventDefault();
-      open(environmentId, threadId, button.dataset.childThread, event.type === "auxclick" || event.metaKey || event.ctrlKey);
-    };
-    for (const type of ["click", "auxclick"]) list.addEventListener(type, activate, { signal });
-    const more = element(document, "button", "ir-subagent-more");
-    more.type = "button";
-    more.addEventListener("click", () => {
-      if (showAll.has(parentKey)) showAll.delete(parentKey); else showAll.add(parentKey);
-      redraw();
-    }, { signal });
-    shadow.append(list);
-    list.append(more);
-    row.append(host);
-    return { host, list, more, listeners, children: new Map(), parentKey };
-  }
-  function childButton(threadId) {
-    const button = element(document, "button", "ir-subagent");
-    button.type = "button";
-    button.dataset.childThread = threadId;
-    const dot = element(document, "span", "ir-subagent-status");
-    const badge = element(document, "span", "ir-subagent-badge");
-    const title = element(document, "span", "ir-subagent-title");
-    title.translate = false;
-    const elapsed = element(document, "span", "ir-elapsed");
-    button.append(dot, badge, title, elapsed);
-    return { button, dot, badge, title, elapsed };
-  }
-  function setText(node, value) { if (node.textContent !== value) node.textContent = value; }
-  return {
-    toggle(row) {
-      const key = row.dataset.threadItem;
-      const children = groups.get(key);
-      if (!children?.length || !row.isConnected || row.closest("[inert]")) return;
-      const opening = !expandedParents.delete(key);
-      const revealEarlier = opening && children.findIndex(child => child.key === activeChild) >= newestSubagents;
-      if (opening) expandedParents.add(key);
-      else if (children.some(({ thread }) => active(thread))) suppressed.add(key);
-      if (revealEarlier) showAll.add(key); else showAll.delete(key);
-      redraw();
-      if (revealEarlier) entries.get(row)?.children.get(activeChild)?.button.scrollIntoView({ block: "nearest", inline: "nearest" });
-    },
-    pill(key) {
-      const children = groups.get(key);
-      if (!children?.length) return null;
-      return {
-        count: children.length, expanded: expandedParents.has(key),
-        running: children.some(({ thread }) => active(thread)),
-        active: !expandedParents.has(key) && children.some(child => child.key === activeChild)
-      };
-    },
-    render(rows, nextGroups, currentChild, providers, now, expand) {
-      groups = nextGroups;
-      activeChild = currentChild;
-      previews = new Map();
-      for (const [key, children] of groups) {
-        const latest = children.find(({ thread }) => active(thread));
-        if (expand === "running" && latest && !suppressed.has(key)) previews.set(key, latest);
-      }
-      for (const key of suppressed) if (!groups.get(key)?.some(({ thread }) => active(thread))) suppressed.delete(key);
-      const open = key => expandedParents.has(key) || previews.has(key);
-      const visible = new Set(rows), parents = new Set(rows.map(row => row.dataset.threadItem));
-      for (const key of expandedParents) if (!groups.has(key) || !parents.has(key)) {
-        expandedParents.delete(key); showAll.delete(key);
-      }
-      for (const [row, entry] of entries) {
-        if (!visible.has(row) || entry.parentKey !== row.dataset.threadItem || !open(entry.parentKey)) remove(row, entry);
-      }
-      let running = false;
-      for (const row of rows) {
-        const key = row.dataset.threadItem;
-        if (!open(key)) continue;
-        const entry = entries.get(row) ?? make(row, key);
-        entries.set(row, entry);
-        if (entry.host.parentNode !== row) row.append(entry.host);
-        const children = groups.get(key), all = showAll.has(key), overflow = children.length - newestSubagents;
-        const preview = !expandedParents.has(key);
-        setRowAttribute(entry.host, "data-preview", preview && "true");
-        const shown = preview ? [previews.get(key)] : all ? children : children.slice(0, newestSubagents);
-        const keys = new Set(shown.map(child => child.key));
-        for (const [id, ui] of entry.children) if (!keys.has(id)) {
-          ui.button.remove();
-          entry.children.delete(id);
-        }
-        let next = entry.list.firstElementChild;
-        const catalog = providers(splitKey(key).environmentId);
-        for (const { key: id, thread } of shown) {
-          const ui = entry.children.get(id) ?? childButton(thread.id);
-          entry.children.set(id, ui);
-          if (ui.button !== next) entry.list.insertBefore(ui.button, next);
-          next = ui.button.nextElementSibling;
-          const state = rowStatus(thread), label = statusLabel(state, thread.pendingRuntimeRequest);
-          ui.button.dataset.status = state;
-          setRowAttribute(ui.button, "aria-current", id === activeChild && "true");
-          ui.dot.title = label;
-          ui.dot.setAttribute("aria-label", label);
-          const badge = thread.relationshipToParent === "side_chat" ? { text: "侧聊", name: "侧边聊天" } : subagentBadge(thread.providerInstanceId, catalog);
-          ui.badge.hidden = !badge;
-          setText(ui.badge, badge?.text ?? "");
-          ui.badge.title = badge?.name ?? "";
-          const title = thread.title?.trim() || "未命名子任务";
-          setText(ui.title, title);
-          ui.title.title = title;
-          setText(ui.elapsed, duration(thread, now));
-          ui.elapsed.hidden = !ui.elapsed.textContent;
-        }
-        entry.more.hidden = preview || overflow <= 0;
-        entry.more.setAttribute("aria-expanded", String(all));
-        setText(entry.more, all ? "收起较早项" : `展开更早 ${overflow} 条`);
-        if (!running && shown.some(({ thread }) => active(thread)) &&
-            entry.host.checkVisibility({ visibilityProperty: true })) running = true;
-      }
-      return running;
-    },
-    dispose() {
-      for (const [row, entry] of entries) remove(row, entry);
-      expandedParents.clear();
-      showAll.clear();
-    }
-  };
-}
-
-function rowTools(document, act, startDrag, toggleSubagents) {
+function rowTools(document, act, startDrag, onMenuOpen) {
   const entries = new Map();
-  let pendingFocus;
-  function make(row) {
+  const page = document.defaultView;
+  let openEntry, pendingFocus;
+  function closeMenu(focus = false, hidePopover = true) {
+    if (!openEntry) return;
+    const { menu, more, host, menuEvents } = openEntry;
+    openEntry = null;
+    menuEvents?.abort(); host.removeAttribute("data-open");
+    if (hidePopover && menu.matches(":popover-open")) menu.hidePopover();
+    more.setAttribute("aria-expanded", "false");
+    if (focus && more.isConnected) more.focus({ preventScroll: true });
+  }
+  function fit(entry) {
+    const { host, target, slot, more, buttons, model } = entry;
+    if (!host.isConnected || !host.getClientRects().length) return;
+    const siblings = host.parentElement, head = siblings.matches(".contents") ? siblings.parentElement : siblings;
+    const style = page.getComputedStyle(head), px = value => parseFloat(value) || 0;
+    const nativeActions = slot?.querySelector(":scope > .items-stretch:has(> button)");
+    const controls = [...target.querySelectorAll("button")].filter(node => node.offsetWidth &&
+      (nativeActions?.contains(node) || page.getComputedStyle(node).pointerEvents !== "none"));
+    const native = new Set();
+    for (const button of controls) {
+      if (button.querySelector(".lucide-pin,.lucide-pin-off")) native.add("pin");
+      else if (slot?.contains(button)) {
+        if (button.querySelector(".lucide-check,.lucide-undo2")) native.add("settle");
+        if (button.querySelector(".lucide-clock,.lucide-alarm-clock-off")) native.add("snooze");
+      }
+    }
+    const bounds = slot?.getBoundingClientRect();
+    const overhang = bounds ? Math.max(0, (nativeActions?.offsetWidth ?? 0) - bounds.width,
+      ...controls.filter(node => slot.contains(node)).map(node => bounds.left - node.getBoundingClientRect().left)) : 0;
+    const peers = [...siblings.children].filter(node => node !== slot && node !== host && node.offsetWidth &&
+      !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
+    const title = peers.find(node => node.matches(".truncate,.flex-1")) ?? peers.find(node => node.tagName === "SPAN" && !node.querySelector("svg"));
+    const fixed = peers.filter(node => node !== title).reduce((width, node) => width + node.getBoundingClientRect().width, 0);
+    const space = head.clientWidth - px(style.paddingInlineStart) - px(style.paddingInlineEnd) - (bounds?.width ?? 0) - overhang -
+      fixed - px(style.columnGap) * (peers.length + Number(!!slot));
+    const titleBelow = target.matches(cardKind) && siblings !== target && siblings.nextElementSibling?.querySelector(".truncate");
+    const iconWidth = 21, minimumTitle = 64, preferredTitle = titleBelow ? 80 : 104;
+    host.style.marginInlineEnd = overhang ? `${overhang}px` : "";
+    more.hidden = space < minimumTitle + iconWidth;
+    let remaining = Math.max(0, Math.floor((space - preferredTitle - iconWidth) / (iconWidth + 1)));
+    entry.direct = native;
+    for (const [id, button] of buttons) {
+      button.hidden = !model.applicable(id) || native.has(id) || remaining === 0;
+      if (!button.hidden) { remaining--; entry.direct.add(id); }
+    }
+  }
+  function menuChoices(entry) {
+    const { model, buttons } = entry;
+    return [...new Set([...buttons.keys(), ...model.shortcuts, "customize"])].filter(id => !entry.openDirect.has(id) && model.applicable(id))
+      .map(id => [id, model.labels[id] ?? commandNames[id], !!model.disabled[id]]);
+  }
+  function syncMenu(entry) {
+    const { menu, model } = entry, menuItems = menuChoices(entry);
+    const signature = JSON.stringify(menuItems);
+    if (entry.menuSignature !== signature) {
+      const focus = menu.querySelector(":focus")?.dataset.command;
+      menu.replaceChildren(...menuItems.map(([id, label, disabled]) => {
+        const button = element(document, "button", "", label);
+        button.type = "button"; button.dataset.command = id; button.disabled = disabled;
+        button.setAttribute("role", "menuitem");
+        if (id === "copy" || (id === "snooze" && !model.labels.snooze)) button.setAttribute("aria-haspopup", "menu");
+        return button;
+      }));
+      entry.menuSignature = signature;
+      if (focus) (menu.querySelector(`[data-command="${focus}"]:enabled`) ?? menu.querySelector("button:enabled"))?.focus();
+    }
+  }
+  function make(row, target) {
     const { host, shadow } = shadowHost(document, "row");
+    const listeners = new AbortController(), { signal } = listeners;
+    const entry = { row, key: row.dataset.threadItem, host, target, listeners, buttons: new Map() };
     const tools = element(document, "div", "ir-row-actions");
     tools.setAttribute("role", "toolbar"); tools.setAttribute("aria-label", "会话操作");
     const strip = element(document, "div", "ir-action-strip");
-    const page = document.defaultView;
-    let timer, pinned = false;
-    const setOpen = open => {
-      page.clearTimeout(timer);
-      setRowAttribute(tools, "data-open", open && "true");
-      more.setAttribute("aria-expanded", String(open));
-    };
-    const more = iconButton(document, "more", "更多会话操作", event => {
-      pinned = !pinned;
-      setOpen(pinned);
-      if (event.detail === 0 && pinned) strip.querySelector("button:not([hidden]):not(:disabled)")?.focus();
+    const menu = element(document, "div", "ir-row-menu");
+    menu.popover = "auto"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "更多会话操作");
+    const more = iconButton(document, "more", "更多会话操作", () => {
+      if (openEntry === entry) { closeMenu(true); return; }
+      closeMenu(); fit(entry);
+      const anchor = more.getBoundingClientRect();
+      entry.openDirect = new Set(entry.direct);
+      openEntry = entry; host.dataset.open = ""; more.setAttribute("aria-expanded", "true");
+      onMenuOpen(row);
+      entry.menuEvents = new AbortController();
+      const choices = menuChoices(entry).map(([id, label, disabled]) => [id, t(document, label), disabled]);
+      if (showRowShortcuts(page, target, anchor, choices, entry.menuEvents.signal, id => {
+        closeMenu(); if (id && entry.model.applicable(id)) void act(id, row, entry.key, more);
+      })) return;
+      syncMenu(entry); menu.showPopover();
+      menu.style.left = Math.max(4, Math.min(page.innerWidth - menu.offsetWidth - 4, anchor.right - menu.offsetWidth)) + "px";
+      menu.style.top = Math.max(4, anchor.bottom + menu.offsetHeight + 4 <= page.innerHeight ? anchor.bottom + 3 : anchor.top - menu.offsetHeight - 3) + "px";
+      menu.querySelector("button:enabled")?.focus({ preventScroll: true });
     });
     more.dataset.action = "more";
-    more.setAttribute("aria-expanded", "false");
-    tools.addEventListener("pointerenter", () => setOpen(true));
-    tools.addEventListener("pointerleave", () => {
-      if (!pinned) timer = page.setTimeout(() => setOpen(strip.matches(":focus-within")), 120);
+    more.setAttribute("aria-expanded", "false"); more.setAttribute("aria-haspopup", "menu");
+    menu.addEventListener("beforetoggle", event => {
+      if (event.newState === "closed" && openEntry === entry) closeMenu(false, false);
     });
-    tools.addEventListener("focusout", () => page.queueMicrotask(() => {
-      if (!pinned && !tools.matches(":hover, :focus-within")) setOpen(false);
-    }));
-    tools.addEventListener("keydown", event => {
-      if (event.key === "Escape" && !row.dataset.irisrailDragging) {
-        event.preventDefault(); more.focus(); pinned = false; setOpen(false);
-      }
+    menu.addEventListener("click", event => {
+      const button = event.target.closest("button:enabled");
+      if (button) { closeMenu(true); void act(button.dataset.command, row, entry.key, more); }
     });
-    const listeners = new AbortController(), { signal } = listeners;
-    row.addEventListener("pointerleave", () => { pinned = false; setOpen(false); }, { signal });
-    const buttons = new Map();
-    for (const [name, label] of [["archive", "归档会话"], ["unread", "标为未读"], ["export", "导出 Markdown"]]) {
-      const button = iconButton(document, name, label, () => { pinned = false; setOpen(false); void act(name, row); });
-      button.dataset.action = name;
-      strip.append(button); buttons.set(name, button);
-    }
-    for (const type of ["click", "dblclick", "pointerdown", "keydown", "contextmenu"]) host.addEventListener(type, event => event.stopPropagation());
-    const grip = iconButton(document, "grip", "拖动调整顺序", event => event.preventDefault());
-    grip.addEventListener("pointerdown", event => startDrag(event, row));
-    grip.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");
-    grip.addEventListener("keydown", event => {
+    menu.addEventListener("keydown", event => {
+      if (event.key === "Escape") { event.preventDefault(); closeMenu(true); return; }
+      if (event.key === "Tab") { closeMenu(true); return; }
+      const items = [...menu.querySelectorAll("button:enabled")], index = items.indexOf(event.target);
+      const next = { Home: 0, End: items.length - 1, ArrowDown: (index + 1) % items.length,
+        ArrowUp: (index + items.length - 1) % items.length }[event.key];
+      if (next !== undefined) { event.preventDefault(); items[next]?.focus(); }
+    });
+    for (const type of ["click", "dblclick", "pointerdown", "keydown"]) host.addEventListener(type, event => event.stopPropagation());
+    menu.addEventListener("contextmenu", event => event.stopPropagation());
+    const grip = target.querySelector(":scope > .ir-row-grip") ?? element(document, "span", "ir-row-grip");
+    grip.setAttribute("aria-hidden", "true");
+    let suppressClick = false;
+    target.addEventListener("pointerdown", () => { suppressClick = false; }, { capture: true, signal });
+    grip.addEventListener("pointerdown", event => startDrag(event, row, () => { suppressClick = true; }), { signal });
+    target.addEventListener("click", event => {
+      if (suppressClick) { suppressClick = false; event.preventDefault(); event.stopImmediatePropagation(); }
+    }, { capture: true, signal });
+    target.addEventListener("keydown", event => {
+      if (!entry.model.sortable || event.target !== target) return;
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
-      event.preventDefault();
-      host.dataset.restoreFocus = "";
-      pendingFocus = { key: row.dataset.threadItem, host };
-      void Promise.resolve(act(event.key === "ArrowUp" ? "up" : "down", row)).then(() => {
-        if (pendingFocus?.host === host && !grip.disabled && grip.matches(":focus")) {
-          delete host.dataset.restoreFocus;
-          pendingFocus = undefined;
-        }
-      });
-    });
-    grip.dataset.action = "grip";
-    grip.tabIndex = -1;
-    strip.prepend(grip);
-    tools.append(more, strip);
-    shadow.append(tools);
-    return { host, tools, buttons, grip, setAvailable(available) {
-      host.dataset.actions = String(available);
-      tools.hidden = !available;
-      if (!available && (pinned || tools.dataset.open)) { pinned = false; setOpen(false); }
-    }, close() { listeners.abort(); page.clearTimeout(timer); host.remove(); } };
+      event.preventDefault(); event.stopImmediatePropagation();
+      pendingFocus = { key: entry.key, target, previous: row.previousElementSibling };
+      void act(event.key === "ArrowUp" ? "up" : "down", row);
+    }, { capture: true, signal });
+    for (const type of ["pointerenter", "focusin"]) target.addEventListener(type, () => fit(entry), { signal });
+    tools.append(strip, more); shadow.append(tools, menu);
+    return Object.assign(entry, { tools, strip, more, menu, grip, originalKeys: target.getAttribute("aria-keyshortcuts") });
   }
-  function removePill(entry) {
-    entry?.pillListeners?.abort();
-    entry?.pill?.remove();
-    if (entry) { entry.pill = null; entry.pillListeners = null; }
+  function remove(entry) {
+    if (openEntry === entry) closeMenu();
+    setRowAttribute(entry.target, "aria-keyshortcuts", entry.originalKeys);
+    entry.row.removeAttribute("data-irisrail-sortable");
+    entry.listeners.abort(); entry.grip.remove(); entry.host.remove(); entries.delete(entry.row);
+    resize.unobserve(entry.row);
+    if (entry.slot) resize.unobserve(entry.slot);
   }
+  const resize = new page.ResizeObserver(records => {
+    const rows = new Set(records.map(({ target }) => target.closest("li[data-thread-item]")));
+    for (const row of rows) if (entries.has(row)) fit(entries.get(row));
+  });
   return {
-    render(rows, threads, flags, options, subagents) {
-      if (pendingFocus && (!flags.actions || !flags.order)) {
-        delete pendingFocus.host.dataset.restoreFocus;
-        pendingFocus = undefined;
-      }
+    render(rows, flags, options) {
       const visible = new Set(rows);
-      for (const [row, entry] of entries) if (!visible.has(row)) {
-        removePill(entry);
-        entry.close();
-        entries.delete(row);
-      }
+      for (const [row, entry] of entries) if (!visible.has(row) || entry.key !== row.dataset.threadItem ||
+          entry.target !== row.querySelector(slots.button)) remove(entry);
       for (const row of rows) {
-        const button = row.querySelector(slots.button);
-        const slot = statusSlot(button);
-        const entry = entries.get(row);
-        const first = button?.firstElementChild;
-        const fallback = button?.matches(folderKind + ", " + slimKind) &&
-          (first?.matches("div.flex, div.items-center, div.contents") ? first : button);
-        const children = flags.subagents && subagents(row.dataset.threadItem);
-        if ((!slot && !fallback) || (!flags.actions && !children)) {
-          removePill(entry);
-          entry?.close();
-          entries.delete(row);
-          continue;
+        const target = row.querySelector(slots.button);
+        if (!target?.matches(`${cardKind},${slimKind},${folderKind}`)) continue;
+        const model = options(row), slot = statusSlot(target);
+        const first = target.firstElementChild, fallback = first?.matches("div.flex, div.items-center, div.contents") ? first : target;
+        let ui = entries.get(row);
+        if (!flags.actions && !model.sortable) { if (ui) remove(ui); continue; }
+        if (!ui) { ui = make(row, target); entries.set(row, ui); resize.observe(row); }
+        ui.model = model;
+        if (ui.slot !== slot) {
+          if (ui.slot) resize.unobserve(ui.slot);
+          ui.slot = slot;
+          if (slot) resize.observe(slot);
         }
-        const ui = entry ?? make(row);
-        if (!entry) entries.set(row, ui);
-        if (slot ? slot.previousElementSibling !== ui.host : fallback.lastElementChild !== ui.host) {
+        if (model.sortable && ui.grip.parentNode !== target) target.append(ui.grip);
+        if (!model.sortable && ui.grip.isConnected) ui.grip.remove();
+        if (flags.actions && (slot ? slot.previousElementSibling !== ui.host : ui.host.parentElement !== fallback)) {
           if (slot) slot.before(ui.host); else fallback.append(ui.host);
-          const wrapper = ui.host.parentElement, page = document.defaultView;
-          const layout = page.getComputedStyle(wrapper).display === "contents" ? wrapper.parentElement : wrapper;
-          ui.host.style.setProperty("--ir-row-gap", page.getComputedStyle(layout).columnGap);
         }
-        const key = row.dataset.threadItem, thread = threads.get(key);
-        if (children) {
-          if (!ui.pill) {
-            ui.pillListeners = new AbortController();
-            ui.pill = element(document, "button", "ir-button ir-subagent-pill");
-            ui.pill.type = "button";
-            ui.pill.addEventListener("click", event => { event.preventDefault(); toggleSubagents(row); }, { signal: ui.pillListeners.signal });
-            ui.tools.before(ui.pill);
+        if (!flags.actions && ui.host.isConnected) { if (openEntry === ui) closeMenu(); ui.host.remove(); }
+        setRowAttribute(row, "data-irisrail-sortable", model.sortable && "true");
+        setRowAttribute(target, "aria-keyshortcuts", model.sortable ?
+          [ui.originalKeys, "Alt+ArrowUp Alt+ArrowDown"].filter(Boolean).join(" ") : ui.originalKeys);
+        if (ui.iconOrder !== flags.rowIcons.join(",")) {
+          ui.buttons.clear(); ui.strip.replaceChildren();
+          for (const id of flags.rowIcons) {
+            const item = iconButton(document, id, commandNames[id], () => { void act(id, row, ui.key, item); });
+            item.dataset.action = id; ui.strip.append(item); ui.buttons.set(id, item);
           }
-          const { count, expanded, running, active } = children;
-          const label = `${expanded ? "收起" : "展开"} ${count} 个关联子任务${running ? "，有运行中或待处理任务" : ""}${active ? "，当前有选中项" : ""}`;
-          if (ui.pill.textContent !== String(count)) {
-            ui.pill.replaceChildren(icon(document, "branch"), document.createTextNode(count));
-          }
-          tooltip(ui.pill, label);
-          ui.pill.setAttribute("aria-label", label);
-          ui.pill.setAttribute("aria-expanded", String(expanded));
-          setRowAttribute(ui.pill, "data-running", running && "true");
-          setRowAttribute(ui.pill, "data-active", active && "true");
-        } else removePill(ui);
-        setRowAttribute(ui.host, "data-has-pill", children && "true");
-        const settings = options(row, thread);
-        ui.grip.hidden = !flags.actions || !flags.order || !settings.order;
-        ui.grip.disabled = !settings.canMove("up") && !settings.canMove("down");
-        ui.grip.tabIndex = ui.grip.disabled ? -1 : 0;
-        const renderedState = row.dataset.irisrailState;
-        const alreadyUnread = renderedState ? renderedState === "completed-unread" : isUnread(thread);
-        const running = isRunning(thread) || renderedState === "running";
-        const enabled = { archive: flags.rowArchive, unread: flags.rowUnread, export: flags.exportMarkdown };
-        for (const [name, item] of ui.buttons) {
-          item.hidden = !flags.actions || !enabled[name];
-          if (name === "export") { item.disabled = settings.busy; continue; }
-          item.disabled = settings.busy || (name === "archive" ? (!thread && !settings.connectFirst) || running :
-            running || (settings.paired && !canMarkUnread(thread, renderedState)));
-          if (name === "unread") {
-            tooltip(item, running ? "会话运行中，完成后可标为未读" : settings.paired && alreadyUnread ? "当前已是未读状态" :
-              settings.paired && !canMarkUnread(thread, renderedState) ? "当前会话暂无可标未读的完成回合" : "标为未读");
-          }
+          ui.iconOrder = flags.rowIcons.join(",");
         }
-        ui.setAvailable([ui.grip, ...ui.buttons.values()].some(button => !button.hidden && !button.disabled));
-        if (pendingFocus?.key === key) {
-          const focused = document.activeElement;
-          if (focused && ![document.body, ui.host, pendingFocus.host].includes(focused)) {
-            delete pendingFocus.host.dataset.restoreFocus;
-            pendingFocus = undefined;
-          } else if (!ui.grip.hidden && !ui.grip.disabled) {
-            ui.host.dataset.restoreFocus = "";
-            ui.grip.focus({ preventScroll: true });
-            delete ui.host.dataset.restoreFocus;
-            delete pendingFocus.host.dataset.restoreFocus;
-            pendingFocus = undefined;
-          }
+        for (const [id, item] of ui.buttons) {
+          item.disabled = !!model.disabled[id];
+          const label = model.labels[id] ?? commandNames[id];
+          setRowAttribute(item, "aria-label", label);
+          tooltip(item, model.tips[id] ?? label);
+        }
+        fit(ui);
+        if (openEntry === ui && ui.menu.matches(":popover-open")) syncMenu(ui);
+        if (pendingFocus?.key === ui.key && (pendingFocus.target !== target || pendingFocus.previous !== row.previousElementSibling)) {
+          if (document.activeElement === document.body) target.focus({ preventScroll: true });
+          pendingFocus = null;
         }
       }
+      if (pendingFocus && ![document.body, pendingFocus.target].includes(document.activeElement)) pendingFocus = null;
+    },
+    closeMenu,
+    dispose() { resize.disconnect(); for (const entry of entries.values()) remove(entry); pendingFocus = null; }
+  };
+}
+
+return { duration, promptDuration, relativeTimestamp, rowSection, decorateRows, sidebarOrdering, rowDrag, sharedClock, rowTools };
+})();
+modules["src/runtime/relations.js"] = (() => {
+const { isDelegatedJob, relationSource, subagentBadge } = modules["src/adapters/subagents.mjs"];
+const { slots, splitKey } = modules["src/adapters/selectors.js"];
+const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { resultToken, rowStatus, taskGroup } = modules["src/runtime/attention.js"];
+const { element, icon, shadowHost } = modules["src/runtime/controls.js"];
+
+const kinds = { jobs: "子任务", chats: "关联聊天" };
+const priority = ["me", "failure", "results", "blocked", "other", "running", "inactive", "history"];
+
+function scopedProjection(snapshot, ref) {
+  return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId)
+    ? snapshot.projection : null;
+}
+
+function forkPoint(snapshot, ref, runId) {
+  const projection = scopedProjection(snapshot, ref);
+  const run = runId && projection?.runs?.find(item => item.id === runId && (!item.threadId || item.threadId === ref.threadId));
+  if (!run) return null;
+  const message = run.userMessageId && projection.messages?.find(item => item.id === run.userMessageId && item.role === "user" &&
+    (!item.threadId || item.threadId === ref.threadId) && (item.runId === runId || (item.runId == null && item.threadId === ref.threadId)));
+  const text = typeof message?.text === "string" ? message.text.trim().replace(/\s+/gu, " ") : "";
+  const excerpt = [...text].slice(0, 100).join("");
+  return { ordinal: Number.isSafeInteger(run.ordinal) && run.ordinal > 0 ? run.ordinal : null,
+    messageId: message?.id ?? null, excerpt: excerpt.length < text.length ? `${excerpt}…` : excerpt };
+}
+
+function runProviderInstance(snapshot, ref, runId) {
+  return scopedProjection(snapshot, ref)?.runs?.find(run =>
+    run.id === runId && (!run.threadId || run.threadId === ref.threadId))?.providerInstanceId;
+}
+
+function selectedRelationHistory(readHistory, changed) {
+  let request;
+  function clear() {
+    request?.controller.abort();
+    request = null;
+  }
+  function select(key, token, project) {
+    if (request && request.key === key && request.token === token) return request;
+    clear();
+    if (!token || !readHistory) return null;
+    const controller = new AbortController(), ref = splitKey(key);
+    const current = { key, token, controller };
+    request = current;
+    Promise.resolve().then(() => controller.signal.aborted ? null : readHistory(ref, controller.signal)).then(snapshot => {
+      if (request === current) current.value = project(snapshot, ref);
+    }).catch(() => { current.error = true; current.value = undefined; }).finally(() => {
+      if (request !== current) return;
+      changed();
+    });
+    return current;
+  }
+  return { clear, select };
+}
+
+function taskLabel(thread, group) {
+  if (group === "me") {
+    if (thread.pendingRuntimeRequest?.kind === "auth_refresh") return "需刷新鉴权";
+    return thread.pendingRuntimeRequest?.kind === "user_input" ? "待我答复" : "待我审查";
+  }
+  if (group === "history") return thread.status === "failed" ? "失败 · 已读" : "已完成";
+  return { failure: "失败 · 未读", results: "已完成 · 未读", other: "等待子任务", blocked: "受阻",
+    running: "进行中", inactive: "未运行" }[group];
+}
+
+function summaryBadge(jobs) {
+  const requests = jobs.filter(view => view.group === "me");
+  if (requests.length) {
+    const replies = requests.filter(view => view.label === "待我答复").length;
+    const text = replies === requests.length ? `${replies} 待答复` : replies ? `${requests.length} 项等我` : `${requests.length} 待审查`;
+    return { text, className: "ir-rel-pending" };
+  }
+  const failed = jobs.filter(view => view.group === "failure").length;
+  if (failed) return { text: `${failed} 项未读失败`, className: "ir-rel-failed" };
+}
+
+function createRelations(document, { rightOpen, deleteSideChat, readHistory, openSource, canLocateRun, openRun, onRead, generationFor }) {
+  const entries = new Map(), expanded = new Map(), readTokens = new Map(), runInstances = new Map();
+  const preview = shadowHost(document, "task-preview");
+  let threads = new Map(), groups = new Map(), rows = [], flags = {}, providers, routeKey, activeChild;
+  let previewIdentity, previewOpen, restOpen = false, previewSignature, pendingFocus;
+  const storeKey = key => `irisrail.relationRead.v1:${key}`;
+  const epoch = key => generationFor?.(splitKey(key).environmentId);
+  const openedRun = selectedRelationHistory(readHistory, refresh);
+
+  function seenResult(key, thread) {
+    const token = resultToken(thread);
+    if (!token) return false;
+    if (!readTokens.has(key)) {
+      try { readTokens.set(key, document.defaultView.localStorage.getItem(storeKey(key))); }
+      catch { readTokens.set(key, null); }
+    }
+    return readTokens.get(key) === token;
+  }
+  function trackOpenedTask() {
+    const key = activeChild ?? routeKey, thread = threads.get(key);
+    if ((!flags.subagents && !flags.composerSubtasks) || !isDelegatedJob(thread)) { openedRun.clear(); return; }
+    const runId = thread.activeRunId ?? thread.latestRunId;
+    const generation = epoch(key);
+    const data = openedRun.select(key, runId && JSON.stringify([runId, generation]), (snapshot, ref) => runProviderInstance(snapshot, ref, runId));
+    if (data?.value) runInstances.set(key, { id: runId, epoch: generation, instanceId: data.value });
+    const token = resultToken(thread);
+    if (!token || taskGroup(thread) === "me" || seenResult(key, thread)) return;
+    readTokens.set(key, token);
+    try { document.defaultView.localStorage.setItem(storeKey(key), token); } catch { /* Still read in this window. */ }
+    document.defaultView.queueMicrotask(onRead);
+  }
+  function fold(parentKey) {
+    expanded.get(parentKey)?.history?.clear();
+    expanded.delete(parentKey);
+  }
+  function plain(tag, text, className = "") {
+    const node = element(document, tag, className, text);
+    node.translate = false;
+    return node;
+  }
+  function button(text, action, focusId, className = "ir-rel-link") {
+    const node = element(document, "button", className, text);
+    node.type = "button";
+    node.dataset.focus = focusId;
+    node.addEventListener("click", event => action(node, event));
+    return node;
+  }
+  function refocus(root, id, scroll = false) {
+    const target = id && [...root.querySelectorAll("[data-focus]")].find(node => node.dataset.focus === id);
+    if (!target) return false;
+    if (scroll) target.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    target.focus({ preventScroll: true });
+    return true;
+  }
+  function executor(key, thread) {
+    const run = runInstances.get(key);
+    const instanceId = run && run.id === (thread.activeRunId ?? thread.latestRunId) && run.epoch === epoch(key) ?
+      run.instanceId : thread.executorInstanceId ?? thread.providerInstanceId;
+    return subagentBadge(instanceId, providers?.(splitKey(key).environmentId));
+  }
+  function itemViews(parentKey, kind, withBadges = true) {
+    const views = (groups.get(parentKey)?.[kind] ?? []).map(({ key, thread }) => {
+      const group = kind === "jobs" ? taskGroup(thread, seenResult(key, thread)) : null;
+      const badge = withBadges && group ? executor(key, thread) : null;
+      return { key, title: thread.title || thread.id, group, badge, ended: group === "history" ? timeMs(thread.latestRunCompletedAt) || 0 : 0,
+        label: group ? taskLabel(thread, group) : null, sideChat: thread.relationshipToParent === "side_chat",
+        current: key === activeChild && parentKey === routeKey };
+    });
+    return kind === "jobs" && withBadges ? views.sort((left, right) => priority.indexOf(left.group) - priority.indexOf(right.group) || right.ended - left.ended) : views;
+  }
+  function openOriginal(parentKey, childKey, event) {
+    event.preventDefault();
+    const thread = threads.get(childKey), ref = splitKey(childKey), parent = splitKey(parentKey);
+    if (!thread) return;
+    if (ref.environmentId !== parent.environmentId) openSource(ref);
+    else rightOpen(ref.environmentId, parent.threadId, ref.threadId, event.ctrlKey || event.metaKey || event.button === 1);
+  }
+  function relationItem(parentKey, item) {
+    const node = button(undefined, (_, event) => openOriginal(parentKey, item.key, event), item.key, "ir-rel-item");
+    node.addEventListener("auxclick", event => { if (event.button === 1) openOriginal(parentKey, item.key, event); });
+    const mark = plain("span", undefined, "ir-rel-mark");
+    mark.setAttribute("aria-hidden", "true");
+    if (item.badge) {
+      mark.title = item.badge.name;
+      if (item.badge.mark) mark.dataset.brand = item.badge.mark;
+      else mark.append(icon(document, "tasks"));
+      mark.append(plain("span", item.badge.text, "ir-provider-initials"));
+    } else mark.append(icon(document, item.group ? "tasks" : item.sideChat ? "chat" : "branch"));
+    const name = plain("span", item.title, "ir-rel-title");
+    name.title = item.title;
+    node.append(mark, name);
+    if (item.label) node.append(element(document, "small", "", item.label));
+    if (item.badge) node.append(plain("span", item.badge.name, "ir-rel-sr"));
+    node.dataset.group = item.group ?? "chats";
+    if (item.current) node.setAttribute("aria-current", "true");
+    return node;
+  }
+  function originData(key, view) {
+    const source = relationSource(key, threads);
+    const request = view.history.select(source.key, source.runId,
+      (snapshot, ref) => forkPoint(snapshot, ref, source.runId));
+    const canJump = source.runId && (request?.value?.messageId || canLocateRun?.(source.ref, source.runId));
+    return { source, request, canJump };
+  }
+  function originBody(parentKey, view, { source, request, canJump }) {
+    const body = element(document, "div", "ir-rel-detail");
+    const block = element(document, "div", "ir-rel-source");
+    const link = button(undefined, () => openSource(source.ref), "source");
+    link.append(plain("span", source.thread.title || source.ref.threadId));
+    block.append(element(document, "h3", "", "来源会话"), link);
+    if (source.runId) {
+      const point = request?.value;
+      block.append(element(document, "h3", "", "分支起点"));
+      if (point?.ordinal) block.append(element(document, "p", "ir-rel-muted", `第 ${point.ordinal} 轮`));
+      if (point?.excerpt) block.append(plain("p", point.excerpt));
+      if (!point?.ordinal && !point?.excerpt) block.append(plain("code", source.runId));
+      if (canJump) block.append(button("定位到分支起点", () => openRun(source.ref, source.runId, point?.messageId ?? undefined), "run"));
+      if (request?.error) block.append(element(document, "p", "ir-rel-muted", "暂时读不到分支起点"));
+    }
+    body.append(block);
+    const actions = element(document, "div", "ir-rel-detail-actions");
+    if (request?.error) actions.append(button("重试", () => { view.history.clear(); refreshRows(); }, "retry"));
+    actions.append(button("收起", () => {
+      fold(parentKey); refresh(); rows.find(row => row.dataset.threadItem === parentKey)?.querySelector(slots.button)?.focus({ preventScroll: true });
+    }, "close"));
+    body.append(actions);
+    return body;
+  }
+  function refreshPreview() {
+    const parent = threads.get(routeKey);
+    const shell = flags.composerSubtasks && groups.get(routeKey)?.jobs.length && [...document.querySelectorAll('[data-slot="composer-shell"] > [data-slot="composer-host"]')]
+      .find(node => !node.closest("[data-side-chat-pane], [inert]") && node.checkVisibility())?.parentElement;
+    if (!shell || !parent) { preview.host.remove(); previewSignature = undefined; return; }
+    if (preview.host.nextElementSibling !== shell) shell.before(preview.host);
+    const identity = JSON.stringify([routeKey, parent.activeRunId ?? parent.latestRunId ?? null]);
+    if (identity !== previewIdentity) {
+      previewIdentity = identity; previewOpen = undefined; restOpen = false;
+    }
+    const ordered = itemViews(routeKey, "jobs"), active = ordered.filter(view => view.group === "me" || view.group === "running").slice(0, 2);
+    const open = previewOpen ?? active.length > 0, remaining = ordered.filter(view => !active.includes(view));
+    const waiting = rowStatus(parent) === "thread-wait";
+    const signature = JSON.stringify([identity, ordered, open, restOpen, waiting]);
+    if (previewSignature === signature) return;
+    previewSignature = signature;
+    const focus = preview.shadow.activeElement?.dataset.focus;
+    function toggle(label, expanded, id, change, folded) {
+      const node = button(undefined, change, id, "ir-preview-toggle");
+      node.setAttribute("aria-expanded", String(expanded));
+      node.append(element(document, "span", "", label));
+      const review = folded.filter(view => view.group === "me").length, failed = folded.filter(view => view.group === "failure").length;
+      if (review) node.append(element(document, "small", "ir-rel-pending", `${review} 项等我`));
+      if (failed) node.append(element(document, "small", "ir-rel-failed", `${failed} 项未读失败`));
+      return node;
+    }
+    const header = toggle(`子任务 ${ordered.length}`, open, "preview", () => {
+      previewOpen = !open; restOpen = false; refreshPreview();
+    }, open ? [] : ordered);
+    if (waiting) header.append(element(document, "small", "ir-rel-wait-label", "等待子任务"));
+    const content = element(document, "div", "ir-preview-list");
+    if (open) {
+      for (const item of active.length ? active : ordered) content.append(relationItem(routeKey, item));
+      if (active.length && remaining.length) {
+        content.append(toggle(`其余 ${remaining.length} 项`, restOpen, "remaining", () => { restOpen = !restOpen; refreshPreview(); }, restOpen ? [] : remaining));
+        if (restOpen) for (const item of remaining) content.append(relationItem(routeKey, item));
+      }
+    }
+    preview.shadow.replaceChildren(header, content);
+    if (focus && !refocus(preview.shadow, focus)) header.focus({ preventScroll: true });
+  }
+  function refreshRows() {
+    const visible = new Set(rows);
+    for (const [row, entry] of entries) {
+      if (visible.has(row) && entry.key === row.dataset.threadItem && flags.subagents &&
+          (groups.has(entry.key) || expanded.get(entry.key)?.kind === "origin")) continue;
+      entry.host.remove(); entries.delete(row);
+    }
+    if (!flags.subagents) return;
+    for (const row of rows) {
+      const key = row.dataset.threadItem, group = groups.get(key), view = expanded.get(key);
+      if (!group && view?.kind !== "origin") continue;
+      let entry = entries.get(row);
+      if (!entry) {
+        entry = { ...shadowHost(document, "relation-links"), key };
+        for (const type of ["click", "auxclick", "dblclick", "pointerdown", "contextmenu"]) entry.host.addEventListener(type, event => event.stopPropagation());
+        entry.host.addEventListener("keydown", event => {
+          event.stopPropagation();
+          if (event.key !== "Escape" || !expanded.has(key)) return;
+          event.preventDefault();
+          const { kind } = expanded.get(key);
+          fold(key);
+          refresh();
+          if (!refocus(entry.shadow, kind)) row.querySelector(slots.button)?.focus({ preventScroll: true });
+        });
+        entries.set(row, entry);
+      }
+      if (entry.host.parentNode !== row) row.append(entry.host);
+      const jobs = group?.jobs.length ? itemViews(key, "jobs", view?.kind === "jobs") : [];
+      const badge = summaryBadge(jobs), kind = view?.kind;
+      const items = kind === "jobs" ? jobs : kind === "chats" ? itemViews(key, kind) : [];
+      const data = kind === "origin" && originData(key, view), request = data?.request;
+      const signature = JSON.stringify([jobs.length, group?.chats.length, badge, kind, items, request?.token,
+        request?.error, data?.source?.key, data?.source?.thread.title, data?.canJump]);
+      if (signature === entry.signature && entry.value === request?.value) continue;
+      entry.signature = signature;
+      entry.value = request?.value;
+      const focus = entry.shadow.activeElement?.dataset.focus;
+      const links = element(document, "div", "ir-rel-links");
+      for (const tab of Object.keys(kinds)) {
+        if (!group?.[tab].length) continue;
+        const toggle = button(`${kinds[tab]} ${group[tab].length}`, trigger => {
+          if (kind === tab) { fold(key); refresh(); } else openList(key, tab, trigger);
+        }, tab);
+        toggle.dataset.related = tab;
+        toggle.setAttribute("aria-expanded", String(kind === tab));
+        if (tab === "jobs" && badge) toggle.append(element(document, "small", badge.className, badge.text));
+        links.append(toggle);
+      }
+      const content = element(document, "div", "ir-rel-list");
+      if (kind === "origin") content.append(originBody(key, view, data));
+      else for (const item of items) {
+        const wrap = element(document, "div", "ir-rel-entry");
+        if (item.group === "history") wrap.dataset.history = "";
+        wrap.append(relationItem(key, item));
+        if (item.sideChat) {
+          const remove = button(undefined, (_, event) => {
+            if (event.isTrusted) void deleteSideChat(key, item.key);
+          }, `delete:${item.key}`, "ir-rel-delete");
+          remove.setAttribute("aria-label", "删除侧聊");
+          remove.title = "删除侧聊";
+          remove.append(icon(document, "trash"));
+          wrap.append(remove);
+        }
+        content.append(wrap);
+      }
+      entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind ? [content] : []));
+      if (focus && !refocus(entry.shadow, focus)) refocus(entry.shadow, kind);
+    }
+    if (pendingFocus) {
+      const { parentKey, id, row } = pendingFocus;
+      const target = entries.get(row) ?? [...entries.values()].find(entry => entry.key === parentKey && entry.host.getClientRects().length);
+      if (target?.key === parentKey && target.host.getBoundingClientRect().right > 0 && refocus(target.shadow, id, true)) pendingFocus = null;
+    }
+  }
+  function refresh() { trackOpenedTask(); refreshRows(); refreshPreview(); }
+  function focusRequest(parentKey, id, trigger) {
+    pendingFocus = { parentKey, id, row: trigger?.getRootNode().host?.closest("[data-thread-item]") };
+  }
+  function openList(parentKey, kind = "jobs", trigger) {
+    if (!flags.subagents || !groups.get(parentKey)?.[kind]?.length) return false;
+    fold(parentKey);
+    expanded.set(parentKey, { kind, epoch: epoch(parentKey) });
+    focusRequest(parentKey, kind, trigger);
+    refresh();
+    return true;
+  }
+  function openOrigin(key, trigger) {
+    const source = relationSource(key, threads);
+    if (!flags.subagents || !source) return false;
+    fold(key);
+    expanded.set(key, { kind: "origin", epoch: epoch(key), sourceKey: source.key, sourceEpoch: epoch(source.key),
+      history: selectedRelationHistory(readHistory, () => { validate(); refreshRows(); }) });
+    focusRequest(key, "source", trigger);
+    refresh();
+    return true;
+  }
+  function validate() {
+    for (const [key, view] of expanded) {
+      const { kind } = view;
+      if (!flags.subagents || view.epoch !== epoch(key) ||
+          (kind === "origin" ? relationSource(key, threads)?.key !== view.sourceKey || epoch(view.sourceKey) !== view.sourceEpoch :
+            !groups.get(key)?.[kind]?.length)) fold(key);
+    }
+  }
+  return { openList, openOrigin, seenResult,
+    render(nextRows, state) {
+      if (routeKey !== state.routeKey || !state.flags.subagents) pendingFocus = null;
+      ({ threads, groups, routeKey, flags, providers, activeChild } = state);
+      rows = nextRows;
+      for (const key of runInstances.keys()) if (!threads.has(key)) runInstances.delete(key);
+      validate(); refresh();
     },
     dispose() {
-      for (const entry of entries.values()) { removePill(entry); entry.close(); }
-      entries.clear();
+      openedRun.clear();
+      for (const key of expanded.keys()) fold(key);
+      for (const entry of entries.values()) entry.host.remove();
+      entries.clear(); preview.host.remove();
     }
   };
 }
 
-return { duration, promptDuration, relativeTimestamp, rowSection, decorateRows, sidebarOrdering, rowDrag, sharedClock, subagentDrawers, rowTools };
+return { forkPoint, runProviderInstance, selectedRelationHistory, taskLabel, createRelations };
 })();
 modules["src/runtime/notifications.js"] = (() => {
 const { attentionRows } = modules["src/runtime/attention.js"];
@@ -3012,47 +3635,91 @@ function coveredByHost(entry, mode) {
     (status === "waiting-approval" && thread.pendingRuntimeRequest && !["user_input", "auth_refresh"].includes(thread.pendingRuntimeRequest.kind));
 }
 
+function completionToken(thread) {
+  return [thread.latestRunId ?? null, timeMs(thread.latestRunCompletedAt)];
+}
+
 function eventToken({ thread, status, request, childKey }) {
   if (request) return JSON.stringify([childKey, request.id ?? request.kind, request.id ? null : request.createdAt]);
-  if (status === "completed-unread") return timeMs(thread.latestRunCompletedAt);
+  if (status === "completed-unread") return completionToken(thread);
   return thread.latestRunId ?? thread.latestRunCompletedAt ?? status;
+}
+
+function taskForRun(detail, runId) {
+  return detail?.scheduledRuns?.find(run => run.runId === runId)?.scheduledTaskId;
+}
+
+function hasMutedTask(ids, taskId) {
+  return ids instanceof Set ? ids.has(taskId) : ids?.includes(taskId);
 }
 
 function notificationTracker(deliver) {
   const environments = new Map();
+  async function complete(frame, state, thread, value, event) {
+    const { mutedScheduledTaskIds: muted, readDetail } = state.options;
+    const runId = thread.latestRunId, environmentId = frame.ref.environmentId;
+    if (!runId || !(muted?.size || muted?.length)) {
+      deliver(value);
+      return;
+    }
+    const knownTask = frame.ref.threadId === thread.id ? taskForRun(frame.detail, runId) : undefined;
+    if (knownTask || !readDetail) {
+      if (!hasMutedTask(muted, knownTask)) deliver(value);
+      return;
+    }
+    let taskId;
+    try { taskId = taskForRun(await readDetail({ environmentId, threadId: thread.id }), runId); }
+    catch { taskId = undefined; }
+    const policy = state.options;
+    if (environments.get(environmentId) === state && state.completions.get(value.key) === event &&
+        policy.enabled && policy.background && !nativeModes.has(policy.nativeMode) &&
+        (policy.canDeliver?.() ?? true) && !hasMutedTask(policy.mutedScheduledTaskIds, taskId)) deliver(value);
+  }
   return {
     forget: id => environments.delete(id),
-    accept(frame, { enabled, background, nativeMode, now }) {
-      if (frame.shellSource !== "live" || !frame.shell) return;
+    accept(frame, options) {
+      const { enabled, background, nativeMode, now } = options;
       const id = frame.ref.environmentId, generation = frame.connectionGeneration;
       let state = environments.get(id);
+      if (frame.shellSource !== "live" || !frame.shell) {
+        if (state && state.generation !== generation) environments.delete(id);
+        return;
+      }
       const baseline = !state || state.generation !== generation;
       if (baseline) {
         state = { generation, seen: new Map(), sequence: -1 };
         environments.set(id, state);
       }
+      state.options = options;
       if (frame.shell.sequence <= state.sequence) return;
       state.sequence = frame.shell.sequence;
       const threads = new Map(frame.shell.threads.map(thread => [`${id}:${thread.id}`, thread]));
+      const pending = [];
+      state.completions = new Map();
       for (const entry of attentionRows(threads, now)) {
         const { key, status, request, thread } = entry;
         const event = JSON.stringify([status, eventToken(entry)]);
+        const completion = status === "completed-unread";
+        if (completion && !thread.latestRunStopRequested) state.completions.set(key, event);
         const seen = state.seen.get(key) ?? new Set();
         state.seen.set(key, seen);
         if (!seen.has(event) && !baseline && enabled && background && !coveredByHost(entry, nativeMode) &&
-            (status !== "completed-unread" || !thread.latestRunStopRequested)) {
-          const title = status === "completed-unread" ? "会话已完成" : status === "failed" ? "会话失败" : statusLabel(status, request);
+            (!completion || !thread.latestRunStopRequested)) {
+          const title = completion ? "会话已完成" : status === "failed" ? "会话失败" : statusLabel(status, request);
           const body = thread.title?.replace(/[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[邮箱]") || "打开会话";
-          deliver({ key, title, body });
+          const value = { key, title, body };
+          if (completion) pending.push(complete(frame, state, thread, value, event));
+          else deliver(value);
         }
         seen.add(event);
       }
       for (const [key, thread] of threads) {
         if (!thread.latestRunCompletedAt) continue;
         const seen = state.seen.get(key) ?? new Set();
-        seen.add(JSON.stringify(["completed-unread", timeMs(thread.latestRunCompletedAt)]));
+        seen.add(JSON.stringify(["completed-unread", completionToken(thread)]));
         state.seen.set(key, seen);
       }
+      if (pending.length) return Promise.all(pending);
     }
   };
 }
@@ -3064,35 +3731,49 @@ const version = "0.8.0";
 return { version };
 })();
 modules["src/runtime/settings.js"] = (() => {
-const { element, control, icon, iconButton, shadowHost, featureLabels, rowActionLabels, loadValue } = modules["src/runtime/controls.js"];
+const { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } = modules["src/runtime/controls.js"];
+const { iconChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } = modules["src/runtime/row-commands.js"];
 const { translateSurface } = modules["src/runtime/i18n.js"];
 const { version } = modules["src/version.mjs"];
 
 const storageKey = "irisrail.settings.v1";
-const rowActionDefaults = { order: true, rowArchive: true, rowUnread: true, exportMarkdown: false };
+const defaultIcons = ["archive", "unread"];
+const rowActionDefaults = { order: true, extendMenu: true };
 const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults, notify: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
   "完整增强": { ...basic, idleTime: "duration", powerSave: false },
-  "专注极简": { ...basic, actions: false, order: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
+  "专注极简": { ...basic, actions: false, order: false, extendMenu: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
   "静默省电": { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, false])),
-    ...rowActionDefaults, order: false, idleTime: "relative", powerSave: true }
+    ...rowActionDefaults, order: false, extendMenu: false, idleTime: "relative", powerSave: true }
 };
+function normalizeChoices(settings) {
+  settings.rowIcons = selectedCommands(Array.isArray(settings.rowIcons) ? settings.rowIcons : defaultIcons, iconChoices, 3);
+  settings.menuActions = selectedCommands(Array.isArray(settings.menuActions) ? settings.menuActions : menuDefaults, iconChoices);
+  settings.mutedSchedules = Array.isArray(settings.mutedSchedules) ? settings.mutedSchedules.filter(item =>
+    typeof item?.environmentId === "string" && typeof item.taskId === "string") : [];
+  return settings;
+}
 function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto", subagentExpand: "running" };
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto",
+      rowIcons: defaultIcons, menuActions: menuDefaults, mutedSchedules: [] };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
+    if (!Object.hasOwn(saved, "composerSubtasks") && typeof saved.subagents === "boolean") result.composerSubtasks = saved.subagents;
+    if (!Array.isArray(saved.menuActions) && Array.isArray(saved.nativeShortcuts)) result.menuActions = [...extensionChoices, ...saved.nativeShortcuts];
     if (stored && !Object.hasOwn(saved, "idleTime")) {
       result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
     }
-    const legacyExport = stored && !Object.hasOwn(saved, "rowArchive") && saved.exportMarkdown === true;
-    if (legacyExport) result.exportMarkdown = false;
-    if (legacyExport || ["fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
+    if (stored && !Object.hasOwn(saved, "rowIcons")) {
+      result.rowIcons = [...defaultIcons, "branch"].filter(id => (id !== "archive" || saved.rowArchive !== false) && (id !== "unread" || saved.rowUnread !== false));
+      if (saved.actions === false && !Object.hasOwn(saved, "extendMenu")) { result.extendMenu = false; result.order = false; }
+    }
+    if (["relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
     }
-    return withIdleFlags(result);
+    return withIdleFlags(normalizeChoices(result));
   };
   let value = read();
   const listeners = new Set();
@@ -3106,7 +3787,7 @@ function settingsStore(storage) {
       else if ((duration === false && next.idleTime === "duration") ||
           (hideNativeTimestamp === false && next.idleTime === "hidden")) next.idleTime = "relative";
     }
-    const { duration: derivedDuration, hideNativeTimestamp: derivedHidden, ...saved } = withIdleFlags(next);
+    const { duration: derivedDuration, hideNativeTimestamp: derivedHidden, ...saved } = withIdleFlags(normalizeChoices(next));
     storage.setItem(storageKey, JSON.stringify(saved));
     publish({ ...saved, duration: derivedDuration, hideNativeTimestamp: derivedHidden });
   }
@@ -3142,17 +3823,15 @@ function choiceGroup(document, label, options, choose, role = "radiogroup") {
     });
   } };
 }
-const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
+const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
-  subagents: "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。",
+  subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
+  composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用每行左侧的颜色区分运行、等待和完成。",
-  actions: "指向或聚焦会话时在右侧显示 ⋯ 按钮，展开可执行勾选的会话操作。",
-  order: "显示拖动手柄，支持在分区内手动排序。",
-  rowArchive: "在 ⋯ 菜单中显示归档按钮。",
-  rowUnread: "在 ⋯ 和原生右键菜单中显示标为未读操作。",
-  exportMarkdown: "在 ⋯ 和原生右键菜单中显示 Markdown 下载操作。",
+  extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
+  order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
   hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
@@ -3160,21 +3839,27 @@ const stateText = { ready: "已就绪", connected: "已连接", connecting: "连
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
   proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
-  idle: "等待读取", loading: "正在读取", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
+  idle: "等待读取", loading: "正在读取", pendingVerification: "额度待确认", reconnecting: "正在重连本机 T3",
+  pairingRequired: "此 T3 环境需要配对", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
 
 const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
 function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
 
 function settingsCard(document, store, actions, prefix) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
-  const head = control(document, "", "展开或折叠 IrisRail 设置", () => { body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden)); });
-  head.className = "ir-settings-head";
-  const summary = element(document, "span", "ir-preset-name");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`), summary, icon(document, "chevron"));
-  const language = choiceGroup(document, "语言", [["auto", "Auto"], ["zh", "中文"], ["en", "EN"]], lang => store.set({ lang }));
+  const head = element(document, "div", "ir-settings-head");
+  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`));
+  const language = element(document, "select");
+  language.setAttribute("aria-label", "语言");
+  for (const [value, name] of [["auto", "Auto"], ["zh", "中文"], ["en", "English"]]) {
+    const option = element(document, "option", "", name);
+    option.value = value; option.translate = false; language.append(option);
+  }
+  language.addEventListener("change", () => store.set({ lang: language.value }));
+  const languageControl = element(document, "label", "ir-language");
+  languageControl.append(icon(document, "globe"), language, icon(document, "chevron"));
   const top = element(document, "header", "ir-settings-top");
-  top.append(head, language.group);
-  head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
+  top.append(head, languageControl);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
   preset.group.classList.add("ir-presets");
@@ -3185,16 +3870,13 @@ function settingsCard(document, store, actions, prefix) {
     return panel;
   });
   const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
-  const descriptions = ["选择要看的指标", "调整会话列表", "查看账号与限额", "连接桌面环境", "本机隐私与会话维护"];
   tabBar.buttons.forEach((button, index) => {
     button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id);
-    const copy = element(document, "span", "ir-setting-copy");
-    copy.append(element(document, "span", "ir-setting-label", tabs[index]), element(document, "small", "ir-setting-hint", descriptions[index]));
-    button.replaceChildren(copy);
   });
   function select(index) {
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
     if (index === 4) void inspectHost();
+    if (index === 1) actions.refreshSchedules();
   }
   select(0);
   const syncers = [];
@@ -3206,7 +3888,7 @@ function settingsCard(document, store, actions, prefix) {
     return line;
   }
   const row = (index, label, hint, widget) => settingRow(panels[index], label, hint, widget);
-  function feature(parent, key, label, nested = false) {
+  function feature(parent, key, label) {
     const toggle = control(document, "", label, () => {
       const value = !store.get()[key];
       use(key, value);
@@ -3214,34 +3896,100 @@ function settingsCard(document, store, actions, prefix) {
     });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
     toggle.append(element(document, "span")); settingRow(parent, label, hints[key], toggle);
-    syncers.push(flags => {
-      toggle.setAttribute("aria-checked", String(flags[key]));
-      if (nested) toggle.disabled = !flags.actions;
-    });
+    syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
   }
   for (const [key, label] of Object.entries(featureLabels)) {
-    const parent = panels[["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1];
-    feature(parent, key, label);
-    if (key === "actions") {
+    const parent = panels[["hud", "quota", "context", "tps", "cache", "composerSubtasks"].includes(key) ? 0 : 1];
+    if (key !== "actions") feature(parent, key, label);
+    else {
+      const mode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
+      settingRow(parent, "行尾入口", "指向或聚焦会话时显示快捷操作。", mode.group);
       const sub = element(document, "div", "ir-sub-settings");
       parent.append(sub);
-      for (const [name, text] of Object.entries(rowActionLabels)) feature(sub, name, text, true);
-      syncers.push(flags => { sub.dataset.enabled = String(!!flags.actions); });
+      let scope = "rowIcons";
+      const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
+        value => { scope = value; updatePicks(store.get()); });
+      const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
+      bar.append(picker.group, counter);
+      const choices = element(document, "div", "ir-quick-picks");
+      choices.setAttribute("role", "group");
+      const buttons = iconChoices.map(id => {
+        const button = control(document, "", commandNames[id], () => {
+          const selected = store.get()[scope];
+          if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
+          else if (scope === "menuActions" || selected.length < 3) use(scope, [...selected, id]);
+        });
+        button.append(icon(document, id), element(document, "span", "", commandNames[id]));
+        button.dataset.pick = id; choices.append(button);
+        return button;
+      });
+      function updatePicks(flags) {
+        mode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
+        const direct = scope === "rowIcons", selected = flags[scope];
+        choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
+        counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
+        for (const button of buttons) {
+          const id = button.dataset.pick, chosen = selected.includes(id);
+          button.hidden = !direct && flags.rowIcons.includes(id);
+          button.setAttribute("aria-pressed", String(chosen));
+          button.disabled = direct && !chosen && selected.length >= 3;
+        }
+      }
+      sub.append(bar, choices);
+      syncers.push(updatePicks);
+      feature(parent, "extendMenu", "追加 IrisRail 操作");
+      feature(parent, "order", "拖动调整顺序");
     }
   }
   const idleTime = choiceGroup(document, "静息会话时间", [
     ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
   ], value => use("idleTime", value));
-  row(1, "静息会话时间", "运行中计时与未读徽章始终由 T3 显示；子任务抽屉内始终显示各子任务耗时。", idleTime.group);
+  row(1, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
-  const expand = choiceGroup(document, "子任务展开方式", [["running", "运行中自动预览"], ["manual", "始终手动展开"]], value => use("subagentExpand", value));
-  row(1, "子任务展开方式", "有活跃子任务时预览最新一条。", expand.group);
+  const taskControls = element(document, "div", "ir-schedule-controls");
+  const taskList = element(document, "select"), muteLabel = element(document, "label"), mute = element(document, "input");
+  taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
+  muteLabel.append(mute, document.createTextNode("静音这项任务的成功完成提醒"));
+  taskControls.append(taskList, muteLabel);
+  row(1, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
+  let taskFilter, scheduleSignature, availableTasks = [];
+  const taskKey = task => JSON.stringify([task.environmentId, task.taskId]);
+  const selectedTask = () => availableTasks.find(task => taskKey(task) === taskList.value);
+  function syncMute() {
+    const selected = selectedTask();
+    muteLabel.hidden = !selected;
+    mute.checked = !!selected && actions.taskMuted(selected);
+  }
+  taskList.addEventListener("change", syncMute);
+  mute.addEventListener("change", () => { const task = selectedTask(); if (task) actions.setTaskMuted(task, mute.checked); });
+  function syncSchedules() {
+    const entries = actions.schedules();
+    availableTasks = entries.flatMap(entry => entry.list).filter(task => !taskFilter || taskFilter.has(taskKey(task)));
+    const placeholder = entries.some(entry => entry.pending) ? "正在读取…" :
+      entries.some(entry => entry.failed) ? "暂时无法读取自动任务" : "暂无自动任务";
+    const signature = JSON.stringify([availableTasks, availableTasks.length ? null : placeholder]);
+    if (signature !== scheduleSignature) {
+      scheduleSignature = signature;
+      const previous = taskList.value;
+      taskList.replaceChildren();
+      taskList.disabled = !availableTasks.length;
+      if (!availableTasks.length) taskList.append(element(document, "option", "", placeholder));
+      const multiEnvironment = new Set(availableTasks.map(task => task.environmentId)).size > 1;
+      for (const task of availableTasks) {
+        const option = element(document, "option", "", multiEnvironment ? `${task.label} · ${task.environmentId}` : task.label);
+        option.value = taskKey(task); option.translate = false; taskList.append(option);
+      }
+      if (availableTasks.some(task => taskKey(task) === previous)) taskList.value = previous;
+    }
+    syncMute();
+  }
+  syncers.push(syncSchedules);
   const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
   row(2, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
-  syncers.push(flags => { windows.sync(flags.quotaWindow); expand.sync(flags.subagentExpand); language.sync(flags.lang); });
+  syncers.push(flags => { windows.sync(flags.quotaWindow); language.value = flags.lang; });
   const accounts = element(document, "div", "ir-accounts");
   row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
   let accountSignature;
@@ -3290,7 +4038,6 @@ function settingsCard(document, store, actions, prefix) {
     finally { pairing = false; sync(); }
   });
   pair.prepend(icon(document, "bolt")); pair.classList.add("ir-connect"); panels[3].append(pair, message);
-  const hostStatus = element(document, "span", "ir-service-state");
   const diskStatus = element(document, "small", "ir-note");
   const hostMessage = element(document, "output", "ir-host-callout");
   hostMessage.setAttribute("aria-live", "polite");
@@ -3344,7 +4091,22 @@ function settingsCard(document, store, actions, prefix) {
   }
   hostSwitch("blockTelemetry", "拦截 T3 遥测", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。");
   hostSwitch("disableProviderUpdateChecks", "关闭后台 CLI 更新检查", "更新 T3 设置中的 CLI 自动检查开关。");
-  row(4, "连接安全", "检查监听地址、外部中继开关和活跃的非本机配对。", hostStatus);
+  const connections = element(document, "section", "ir-pairing");
+  connections.append(element(document, "h3", "", "连接与配对"));
+  const fields = element(document, "dl");
+  connections.append(fields);
+  const audit = [
+    ["监听范围", "其他设备能否直连，还取决于网络和防火墙。"],
+    ["外部中继", "T3 可通过中继连接关联环境，也可直接连接。"],
+    ["外部配对授权", "统计来自非本机回环地址、仍在有效期内的授权。设备在线状态未知。"]
+  ].map(([label, hint]) => {
+    const field = element(document, "div", "ir-audit-field");
+    const value = element(document, "dd", "ir-audit-value");
+    field.append(element(document, "dt", "", label), value, element(document, "dd", "ir-setting-hint", hint));
+    fields.append(field);
+    return value;
+  });
+  panels[4].append(connections);
   const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
   const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }));
   const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");
@@ -3361,11 +4123,11 @@ function settingsCard(document, store, actions, prefix) {
       host = null;
       if (connected && !panels[4].hidden && card.isConnected) document.defaultView.queueMicrotask(() => inspectHost());
     }
-    const status = !connected ? "需要连接 IrisRail 本机守护" : !host ? "等待数据" :
-      [host.loopbackOnly === true ? "仅本机回环" : host.loopbackOnly === false ? "存在非回环监听" : "监听地址待核实",
-        host.linkedEnvironmentsEnabled ? "外部中继已开启" : "未开启外部中继",
-        host.externalPairs == null ? "配对状态待核实" : host.externalPairs ? `${host.externalPairs} 个活跃外部配对` : "无活跃外部配对"].join(" · ");
-    hostStatus.textContent = status;
+    const unknown = connected ? "等待数据" : "需要连接 IrisRail 本机守护";
+    const values = [host?.loopbackOnly === true ? "仅本机回环" : host?.loopbackOnly === false ? "含网络接口" : unknown,
+      host?.linkedEnvironmentsEnabled === true ? "已开启" : host?.linkedEnvironmentsEnabled === false ? "已关闭" : unknown,
+      host?.externalPairs == null ? unknown : `${host.externalPairs} 条有效授权`];
+    audit.forEach((node, index) => { if (node.textContent !== values[index]) node.textContent = values[index]; });
     clean.disabled = hostBusy || !connected || host?.deletedThreads == null;
     clean.setAttribute("aria-busy", String(cleaning));
     clean.setAttribute("aria-label", cleaning ? busyLabel : cleanLabel);
@@ -3377,7 +4139,7 @@ function settingsCard(document, store, actions, prefix) {
   body.append(preset.group, tabBar.group, ...panels); card.append(top, body);
   function sync() {
     const flags = store.get(), status = actions.status();
-    summary.textContent = store.label(); preset.sync(store.label());
+    preset.sync(store.label());
     for (const callback of syncers) callback(flags);
     const states = [status.daemon, status.desktop, status.connection, status.source?.state ?? "disabled"];
     states.forEach((value, index) => { statusNodes[index].textContent = stateText[value] ?? "等待数据"; statusNodes[index].dataset.state = value; });
@@ -3386,7 +4148,8 @@ function settingsCard(document, store, actions, prefix) {
     save.disabled = status.daemon !== "ready";
   }
   sync();
-  return { card, sync, inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
+  return { card, sync, select, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
+    focusTask: () => taskList.focus(), inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
 }
 
 function createSettings(document, store, actions) {
@@ -3417,7 +4180,14 @@ function createSettings(document, store, actions) {
       translateSurface(document, embed.shadow);
     }
     else if (!column && embed.host.isConnected) embed.host.remove();
-  }, open(button) { trigger = button; sync(); if (!dialog.open) { dialog.showModal(); modal.inspect(); } close.focus(); },
+  }, open(button, tab, tasks) {
+    trigger = button;
+    modal.filterTasks(tasks);
+    if (tab) modal.select(tabs.indexOf(tab));
+    sync();
+    if (!dialog.open) { dialog.showModal(); modal.inspect(); }
+    if (tasks) modal.focusTask(); else close.focus();
+  },
   dispose() { if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
 }
 
@@ -3430,6 +4200,7 @@ const { modelDisplay } = modules["src/adapters/selection.mjs"];
 const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
 const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
 const { quotaPace, windowKind } = modules["src/adapters/usage.mjs"];
+const { quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
@@ -3438,10 +4209,12 @@ const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
 const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
 const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
-const observed = (at, stale) => {
+const observed = (at, stale, withUpdated) => {
   const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
   if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
-  return `${stale ? "上次读数 · " : ""}${minutes ? `${minutes}分前` : "刚刚更新"}`;
+  const age = minutes ? `${minutes}分前` : "刚刚";
+  const stamp = withUpdated ? `${age}更新` : age;
+  return stale ? `上次读数 · ${stamp}` : stamp;
 };
 function resetTime(at, now) {
   const reset = new Date(at ?? NaN).getTime();
@@ -3547,6 +4320,9 @@ function createComposer(document, actions) {
     return { node, title, name, badge };
   }
   const contextSection = section("上下文窗口");
+  contextSection.name.tabIndex = -1;
+  contextSection.name.setAttribute("role", "heading");
+  contextSection.name.setAttribute("aria-level", "2");
   const compactButton = control(document, "填入 /compact", "填入 /compact", () => {
     const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
     if (result) actions.notify(result); else open(false);
@@ -3555,32 +4331,29 @@ function createComposer(document, actions) {
   const contextTotals = element(document, "div", "ir-context-totals");
   const contextPercent = element(document, "span", "ir-context-percent");
   const contextCounts = element(document, "span", "ir-metric-value");
-  contextTotals.append(contextPercent, contextCounts);
+  const thresholdLabel = element(document, "span", "ir-metric-value");
+  thresholdLabel.hidden = true;
+  contextTotals.append(contextPercent, contextCounts, thresholdLabel);
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
   contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
-  const contextHints = element(document, "div", "ir-context-hints");
-  let activeHint;
-  function describeContext(nodes, kind) {
-    const hint = element(document, "span");
-    hint.id = `ir-context-hint-${kind}`;
-    contextHints.append(hint);
+  let hoveredContext, focusedContext;
+  function bindContext(nodes, kind) {
     for (const node of nodes) {
-      node.setAttribute("aria-describedby", hint.id);
-      const show = () => focusContext(node.dataset.tone, hint);
-      const hide = () => { if (activeHint === hint) focusContext(); };
-      node.addEventListener("pointerenter", show);
-      node.addEventListener("pointerleave", hide);
-      node.addEventListener("focus", show);
-      node.addEventListener("blur", hide);
+      node.addEventListener("pointerenter", () => { hoveredContext = kind; focusContext(); });
+      node.addEventListener("pointerleave", () => { hoveredContext = undefined; focusContext(); });
+      node.addEventListener("focus", () => { hoveredContext = undefined; focusedContext = kind; focusContext(); });
+      node.addEventListener("blur", () => { focusedContext = undefined; focusContext(); });
     }
-    return hint;
   }
   const segments = new Map(Object.keys(segmentLabels).map(kind => {
     const fill = element(document, "i"), item = element(document, "span", "ir-legend-item");
-    const label = document.createTextNode("");
+    const number = element(document, "span", "ir-legend-number");
+    const quantity = element(document, "span"), share = element(document, "span", "ir-legend-share");
+    number.append(quantity, share);
     const dot = element(document, "i");
-    item.append(dot, label);
+    item.append(dot, document.createTextNode(segmentLabels[kind]), number);
+    item.setAttribute("role", "group");
     item.dataset.tone = kind;
     item.tabIndex = 0;
     fill.dataset.tone = kind;
@@ -3588,32 +4361,39 @@ function createComposer(document, actions) {
     fill.style.width = "0%";
     contextBar.append(fill);
     legend.append(item);
-    return [kind, { fill, item, label, hint: describeContext([fill, item], kind) }];
+    bindContext([fill, item], kind);
+    return [kind, { fill, item, quantity, share }];
   }));
-  function focusContext(kind, hint) {
-    activeHint?.removeAttribute("data-active");
-    activeHint = hint;
-    if (hint) hint.dataset.active = "";
+  function focusContext() {
+    const kind = hoveredContext ?? focusedContext;
+    const tick = model.context && ticks.find(node => node.dataset.kind === kind && !node.hidden && !contextBar.hidden);
+    contextCounts.hidden = !!tick;
+    thresholdLabel.hidden = !tick;
+    if (tick) thresholdLabel.textContent = tickLabel(tick);
     const section = contextSection.node, previous = segments.get(section.dataset.focusTone);
     previous?.fill.removeAttribute("data-focused");
     previous?.item.removeAttribute("data-focused");
-    if (kind) {
+    if (segments.has(kind) && !segments.get(kind).item.hidden) {
       const { fill, item } = segments.get(kind);
       section.dataset.focusTone = kind;
       fill.dataset.focused = item.dataset.focused = "true";
     } else delete section.dataset.focusTone;
   }
   const thresholds = element(document, "div", "ir-thresholds");
+  function tickLabel(tick) {
+    return tick.dataset.kind === "guide" ? "压缩参考 65%" : `自动压缩阈值 ${pct(model.context.autoCompactThreshold ?? 80)}`;
+  }
   const ticks = ["guide", "auto"].map(kind => {
     const tick = element(document, "span", "ir-threshold");
     tick.dataset.kind = kind;
     tick.tabIndex = 0;
     thresholds.append(tick);
-    return { tick, hint: describeContext([tick], kind) };
+    bindContext([tick], kind);
+    return tick;
   });
   contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
-  contextSection.node.append(contextTotals, contextBar, legend, contextHints, tokenGrid);
+  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
   const overview = section("会话概览");
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
@@ -3633,7 +4413,8 @@ function createComposer(document, actions) {
   const quotaBanner = element(document, "div", "ir-quota-banner");
   const quotaNotice = element(document, "span");
   const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
-  quotaBanner.append(quotaNotice, retry);
+  const viewConnection = control(document, "查看连接", "查看连接", event => actions.settings(event.currentTarget, "本机连接"));
+  quotaBanner.append(quotaNotice, retry, viewConnection);
   const quotaBody = element(document, "div", "ir-quota-body"), quotaStamp = element(document, "small", "ir-note");
   const quotaMeta = element(document, "div", "ir-quota-meta");
   quotaBody.id = "ir-quota-pools";
@@ -3657,19 +4438,26 @@ function createComposer(document, actions) {
     const above = box.top - area.height - 6;
     panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
   }
-  function open(yes) {
+  function open(yes, focusTarget = gear) {
     if (yes && host.isConnected) {
       const opening = !panel.matches(":popover-open");
       if (opening) panel.showPopover();
-      detail(); positionPanel(); gear.focus({ preventScroll: true });
+      detail(); positionPanel(); focusTarget.focus({ preventScroll: true });
       if (opening) actions.onOpen?.();
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
     } else {
       if (panel.matches(":popover-open")) panel.hidePopover();
+      hoveredContext = focusedContext = undefined;
       focusContext();
       clearInterval(timer);
     }
     summary.setAttribute("aria-expanded", String(yes));
+  }
+  function show() {
+    if (!host.isConnected || summary.hidden || !(model.context || model.breakdown)) return false;
+    open(true, contextSection.name);
+    panel.scrollTop = 0;
+    return true;
   }
   document.addEventListener("pointerdown", event => {
     if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
@@ -3701,7 +4489,6 @@ function createComposer(document, actions) {
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
     legend.hidden = !context?.segments?.length;
-    contextHints.hidden = contextBar.hidden && legend.hidden;
     if (context) {
       const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
       contextCounts.textContent = text(contextCount);
@@ -3712,29 +4499,28 @@ function createComposer(document, actions) {
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
         const auto = context.autoCompactThreshold ?? 80;
         for (const [index, mark] of [65, auto].entries()) {
-          const { tick, hint } = ticks[index];
+          const tick = ticks[index];
           tick.style.left = `${mark}%`;
           tick.hidden = index === 0 && mark === auto;
-          const label = `${index === 0 ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
-          tick.setAttribute("aria-label", label);
-          if (hint.textContent !== label) hint.textContent = label;
+          tick.setAttribute("aria-label", tickLabel(tick));
         }
       }
       const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
-      for (const [kind, { fill, item, label, hint }] of segments) {
+      for (const [kind, { fill, item, quantity, share }] of segments) {
         const amount = segmentTokens.get(kind) ?? 0;
         const width = percent != null && context.usedTokens ? percent * amount / context.usedTokens : 0;
         fill.style.width = `${width}%`;
         fill.dataset.active = String(width > 0);
         item.hidden = !amount;
-        if (!amount && contextSection.node.dataset.focusTone === kind) focusContext();
-        const prefix = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}`;
-        const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
-        const text = amount ? prefix + compact(amount) : "";
-        if (label.data !== text) label.data = text;
-        const description = amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "";
-        if (hint.textContent !== description) hint.textContent = description;
+        if (!amount) continue;
+        const estimate = context.estimated ? "≈" : "";
+        const percentOfWindow = context.maxTokens ? amount * 100 / context.maxTokens : null;
+        const portion = percentOfWindow == null ? "" : percentOfWindow < .1 ? "<0.1%" : pct(percentOfWindow);
+        quantity.textContent = estimate + compact(amount);
+        share.textContent = portion;
+        item.setAttribute("aria-label", `${segmentLabels[kind]} ${estimate}${tokens(amount)} tokens${portion ? ` · 占总窗口 ${portion}` : ""}${context.estimated ? " · 按可见会话结构估算" : ""}`);
       }
+      focusContext();
     }
     tokenGrid.replaceChildren();
     if (breakdown) {
@@ -3765,21 +4551,31 @@ function createComposer(document, actions) {
     }
     quotaSection.name.textContent = [label ?? "套餐配额", pool?.label ?? account?.plan].filter(Boolean).join(" · ");
     quotaSection.name.title = quotaSection.name.textContent;
-    const [healthText, healthTone] = quotaHealth(windows);
+    const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
+    const hasCredits = account?.creditsBalance != null;
+    const hasReading = hasCredits || windows.length > 0;
+    const pending = refreshing || account?.refreshing;
+    const needsPairing = ["pairingRequired", "reconnect"].includes(frame?.quotaState);
+    const reconnecting = frame?.quotaState === "reconnecting";
+    const failed = !pending && !reconnecting && !needsPairing &&
+      (account?.refreshFailed || ["failed", "unavailable"].includes(account?.status));
+    const stale = account?.stale || failed || pending || reconnecting || needsPairing ||
+      (managed && account?.status === "ready" && quotaFreshUntil(account) <= Date.now());
+    const [healthText, healthTone] = quotaHealth(stale ? [] : windows);
     quotaSection.badge.textContent = healthText;
     quotaSection.badge.dataset.tone = healthTone;
-    const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
-    const pending = refreshing || account?.refreshing;
-    const failed = !pending && account?.refreshFailed;
-    quotaBanner.hidden = !windows.length || (!failed && !pending);
-    quotaBanner.dataset.failed = String(!!failed);
+    quotaBanner.hidden = status === "proxy" || !(needsPairing || reconnecting || failed || (pending && hasReading));
+    quotaBanner.dataset.failed = String(!!(failed || needsPairing));
     retry.hidden = !failed;
     retry.disabled = !frame?.canRetryQuota;
-    if (!quotaBanner.hidden) {
-      const age = observed(checkedAt).replace("刚刚更新", "刚刚") || "上次读数";
-      quotaNotice.textContent = failed ? `⚠ 本次刷新失败 · 沿用 ${age}缓存（已失效）` :
-        `正在同步最新额度 · 当前显示 ${age}读数`;
-    } else if (account?.stale || windows.length) quotaStamp.textContent = observed(checkedAt, account?.stale);
+    viewConnection.hidden = !needsPairing;
+    if (reconnecting || needsPairing) quotaNotice.textContent = quotaStatusText(frame.quotaState);
+    else if (failed) quotaNotice.textContent = "本次额度读取失败";
+    else if (pending) quotaNotice.textContent = "正在同步最新额度";
+    if (hasReading && (otherPool || !hasCredits)) {
+      quotaStamp.textContent = observed(checkedAt, stale, !otherPool);
+      quotaStamp.title = checkedAt ?? "";
+    }
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
     const ordered = [...windows].sort((a, b) => Number(windowKind(b) === "five") - Number(windowKind(a) === "five"));
     const now = Date.now(), cards = element(document, "div", "ir-quota-windows");
@@ -3787,7 +4583,7 @@ function createComposer(document, actions) {
     if (ordered.length) quotaBody.append(cards);
     for (const item of ordered) {
       const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
-      const pace = quotaPace(item, now, flags.quotaMode, account?.stale || item.stale);
+      const pace = quotaPace(item, now, flags.quotaMode, stale || item.stale);
       const line = element(document, "div", "ir-quota-line");
       line.dataset.warning = warning(item.remainingPercent);
       const card = element(document, "div", "ir-quota-window");
@@ -3817,10 +4613,17 @@ function createComposer(document, actions) {
       const note = [item.account, item.source].filter(Boolean).join(" · ");
       if (note) card.append(element(document, "small", "ir-note", note));
     }
-    if (account?.creditsBalance != null) {
-      const line = element(document, "div", "ir-quota-line");
-      const amount = element(document, "b", "", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
-      line.append(document.createTextNode("可用点数"), amount); quotaBody.append(line);
+    if (hasCredits) {
+      const line = element(document, "div", "ir-quota-line ir-credit-line");
+      const label = element(document, "div", "ir-credit-label", "可用点数");
+      const amount = element(document, "b", "ir-credit-value", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
+      const stamp = !otherPool && observed(checkedAt, stale, true);
+      if (stamp) {
+        const note = element(document, "small", "ir-note", stamp);
+        note.title = checkedAt ?? "";
+        label.append(note);
+      }
+      line.append(label, amount); quotaBody.append(line);
     }
     if (account?.resetCredits != null) quotaBody.append(element(document, "small", "ir-note", `可重置 ${account.resetCredits} 次`));
     if (status === "proxy") {
@@ -3830,7 +4633,7 @@ function createComposer(document, actions) {
     } else if (account?.externalUsage) {
       const link = element(document, "a", "", account.externalUsage.label);
       link.href = account.externalUsage.url; link.target = "_blank"; link.rel = "noreferrer"; quotaBody.append(link);
-    } else if (!quotaBody.childElementCount) {
+    } else if (!quotaBody.childElementCount && (quotaBanner.hidden || status === "pendingVerification")) {
       quotaBody.append(element(document, "small", "ir-note", quotaStatusText(status)));
     }
     quotaSection.badge.hidden = !quotaSection.badge.textContent;
@@ -3940,7 +4743,7 @@ function createComposer(document, actions) {
     const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : flags.quotaWindow === "urgent" ? [urgent] : [five, week])
       .filter(item => flags.quota && item);
     const quotaLabel = flags.quota && managed && !quotas.length &&
-      ["loading", "failed", "unavailable", "reconnect", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
+      ["loading", "pendingVerification", "failed", "unavailable", "reconnecting", "reconnect", "pairingRequired", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
     const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
     const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
@@ -3976,7 +4779,7 @@ function createComposer(document, actions) {
     if (panel.matches(":popover-open")) detail();
     layout();
   }
-  return { mount, render, layout, isOpen: () => panel.matches(":popover-open"), dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
+  return { mount, render, layout, show, isOpen: () => panel.matches(":popover-open"), dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
 }
 
 return { createComposer };
@@ -3989,7 +4792,7 @@ function desktopClient(page, changed) {
   const abort = new AbortController();
   async function request(path, body, signal) {
     if (!key) throw new Error("请先启用 IrisRail 本机守护");
-    const usedKey = key, address = endpoint;
+    const usedKey = key, address = endpoint, generation = state.connectionGeneration;
     const method = body === undefined ? "GET" : "POST";
     const lifetime = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
     async function send(credential) {
@@ -4006,8 +4809,9 @@ function desktopClient(page, changed) {
     }
     try { return await send(usedKey); }
     catch (error) {
+      const quotaRead = path === "refresh-quota" && generation === state.connectionGeneration && body?.environmentId === state.environmentId;
       if (!lifetime.aborted && endpoint === address && key && key !== usedKey &&
-          (method === "GET" || (path === "view" && error.status === 401))) return send(key);
+          (method === "GET" || ((path === "view" || quotaRead) && error.status === 401))) return send(key);
       throw error;
     }
   }
@@ -4072,6 +4876,7 @@ function desktopClient(page, changed) {
     connection(environmentId) {
       if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
+        listScheduledTasks: signal => request(`scheduled-tasks?environmentId=${encodeURIComponent(environmentId)}`, undefined, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
@@ -4146,17 +4951,21 @@ return { historyMessages, conversationMarkdown, visibleMessages, downloadMarkdow
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
 const { sameRef, navigateChecked, navigateThread, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
+const { rightThreadEvents } = modules["src/adapters/right-panel.mjs"];
 const { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
-const { groupExecutionChildren, groupSubagents } = modules["src/adapters/subagents.mjs"];
+const { groupExecutionChildren, groupRelations, relationSource } = modules["src/adapters/subagents.mjs"];
 const { createSnapshotTracker, readLiveDetail } = modules["src/adapters/snapshots.mjs"];
+const { scheduledTasksForThread } = modules["src/adapters/scheduled-tasks.mjs"];
 const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
 const { activeOrderKey, planReorder, reorderItems, saveFolderOrder } = modules["src/adapters/order.mjs"];
 const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/adapters/native-actions.mjs"];
-const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, unreadLabel } = modules["src/adapters/native-menu.mjs"];
-const { bindHostRowMenu } = modules["src/adapters/host-menu.mjs"];
+const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } = modules["src/adapters/native-menu.mjs"];
+const { bindHostRowMenu, shortcutIds } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
-const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } = modules["src/runtime/rows.js"];
+const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } = modules["src/runtime/rows.js"];
+const { commandNames, extensionChoices } = modules["src/runtime/row-commands.js"];
+const { createRelations } = modules["src/runtime/relations.js"];
 const { element, control, icon, loadValue, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { attentionRows, canMarkUnread, rowStatus } = modules["src/runtime/attention.js"];
 const { notificationTracker } = modules["src/runtime/notifications.js"];
@@ -4167,10 +4976,10 @@ const { desktopClient } = modules["src/runtime/desktop-client.js"];
 
 const { version } = modules["src/version.mjs"];
 
-const { quotaCache, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
+const { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
 const { downloadMarkdown, historyMessages, visibleMessages } = modules["src/adapters/markdown.mjs"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);\n}\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;\n  width: 3px; border-radius: 3px; background: var(--ir-state); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]) { --ir-row-tint: 16%; }\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before { visibility: hidden; }\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul[data-irisrail-ordered] { display: flex; flex-direction: column; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\n\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button:not(:first-child)) { position: relative; }\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0 > button:not(:first-child) {\n  position: absolute; inset-inline-end: 0; inset-block: 0; align-content: center;\n}\n:is([data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) [data-irisrail-host=\"row\"] + span.ml-auto.shrink-0:has(> button[class~=\"group-any-hover/sidebar-row:static\"]) {\n  padding-inline-end: 28px;\n}\n\nli[data-irisrail-dragging=true] > [data-sidebar-row] { background-color: color-mix(in srgb, var(--primary) 12%, transparent); }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-state]:not([data-irisrail-state=\"idle\"], [inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);\n}\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-state, var(--muted-foreground)); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]) { --ir-row-tint: 16%; }\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul[data-irisrail-ordered] { display: flex; flex-direction: column; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: min(calc(100% - 4px), clamp(20px, 62%, 46px));\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, var(--ir-stripe-height))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\nli[data-irisrail-moving] { translate: var(--ir-drag-x, 0px) var(--ir-drag-y, 0px); }\nli[data-irisrail-dragging] { position: relative; z-index: 25; pointer-events: none; cursor: grabbing;\n  background: var(--sidebar, var(--background)); border-radius: 6px; box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
 const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
 const folderOrderKey = "irisrail.folderOrder.v1";
@@ -4201,7 +5010,7 @@ function install(page = window, desktop) {
   const settings = settingsStore(storage), recentQuotas = quotaCache(storage);
   let flags = settings.get();
   localizeShadow(document, flags.lang);
-  let threads = new Map(), subagents = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
+  let threads = new Map(), related = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
@@ -4313,35 +5122,68 @@ function install(page = window, desktop) {
       if (permission === "unavailable") notify("此窗口暂时无法发送系统通知");
     }, subscriptions.signal);
   }
-  const refreshing = new Set(), refreshFailures = new Set();
+  const refreshing = new Set(), refreshFailures = new Map();
+  const scheduleCatalogs = new Map();
   const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  const mutedTasks = id => flags.mutedSchedules.filter(item => item.environmentId === id).map(item => item.taskId);
+  const taskMuted = task => mutedTasks(task.environmentId).includes(task.taskId);
+  function setTaskMuted(task, mute) {
+    const tasks = flags.mutedSchedules.filter(item => item.environmentId !== task.environmentId || item.taskId !== task.taskId);
+    if (mute) tasks.push({ environmentId: task.environmentId, taskId: task.taskId });
+    settings.set({ mutedSchedules: tasks });
+  }
+  function schedulesFor(ref) {
+    if (!ref) return [];
+    const catalog = scheduleCatalogs.get(ref.environmentId);
+    return catalog?.generation === connectionGeneration(ref.environmentId) ?
+      scheduledTasksForThread(catalog.list, ref, frames.get(ref.environmentId)) : [];
+  }
+  function refreshRowSchedules(row) {
+    void fetchSchedules(splitKey(row.dataset.threadItem)?.environmentId, true);
+  }
+  async function fetchSchedules(id, force = false) {
+    if (!id || disposed) return;
+    const generation = connectionGeneration(id), previous = scheduleCatalogs.get(id);
+    if (previous?.generation === generation && !force) return;
+    previous?.controller.abort();
+    const controller = new AbortController(), entry = { generation, controller, pending: true, list: previous?.generation === generation ? previous.list : [] };
+    scheduleCatalogs.set(id, entry);
+    const signal = AbortSignal.any([subscriptions.signal, controller.signal, AbortSignal.timeout(8000)]);
+    try {
+      const link = connection(id) ?? await sameOrigin(id, signal);
+      if (link?.environmentId === id && link.listScheduledTasks) entry.list = await link.listScheduledTasks(signal);
+      else entry.failed = true;
+    } catch { entry.failed = true; }
+    finally {
+      entry.pending = false;
+      if (!disposed && scheduleCatalogs.get(id) === entry && generation === connectionGeneration(id)) render();
+    }
+  }
   function quotaState(id, selected = selectedModel(current())) {
     if (!desktop) return;
     const status = desktop.status(), frame = frames.get(id), generation = connectionGeneration(id);
     const provider = frame?.config?.providers?.find(item => item.instanceId === selected?.instanceId);
     if (provider?.proxy || provider?.driver === "magpie" || frame?.quotas?.[selected?.instanceId]?.status === "proxy") return "proxy";
     if (status.connection === "reconnect") return "reconnect";
-    if (status.daemon === "waiting" || (status.connection === "connecting" && status.environmentId === id)) return "loading";
+    if (status.daemon === "offline" || (id && status.environmentId === id && ["connecting", "disconnected"].includes(status.connection))) return "reconnecting";
+    if (status.daemon === "waiting") return "loading";
+    if (status.daemon === "ready" && status.connection === "disconnected" && !status.environmentId) return "pairingRequired";
     if (generation) {
       if (frame?.connectionGeneration !== generation) return "loading";
       if (!Object.hasOwn(frame, "quotas")) return frame.viewStatus === "failed" ? "failed" : "loading";
-    } else if (status.daemon === "offline" && status.environmentId === id && id) return "failed";
+    }
     return "noSource";
   }
   async function refreshQuota(instanceId) {
     const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
     if (!instanceId || !desktop || refreshing.has(key)) return;
+    const previous = frames.get(environmentId)?.quotas?.[instanceId];
     refreshing.add(key); refreshFailures.delete(key); render();
     try {
-      if (!connection(environmentId)) {
-        await desktop.wake?.();
-        if (!connection(environmentId)) {
-          refreshFailures.add(key); notifyDesktopUnavailable(); return;
-        }
-      }
+      if (!await waitConnection(environmentId)) return;
       await desktop.request("refresh-quota", { environmentId, instanceId });
       refresh(true);
-    } catch (error) { refreshFailures.add(key); notify(error.message); }
+    } catch { refreshFailures.set(key, { checkedAt: previous?.checkedAt, quotaScope: previous?.quotaScope }); }
     finally { refreshing.delete(key); render(); }
   }
   const center = createSettings(document, settings, {
@@ -4355,36 +5197,123 @@ function install(page = window, desktop) {
         label: provider.displayName ?? provider.instanceId, refreshable: false,
         status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
     },
-    refreshQuota, enableNotifications, notify,
+    schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
+    refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
+    taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),
     pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
   const hud = createComposer(document, { refreshQuota, notify,
-    onOpen: () => render(), settings: button => center.open(button) });
+    onOpen() {
+      render();
+      const ref = current(), generation = connectionGeneration(ref?.environmentId);
+      if (!flags.quota || !generation) return;
+      const frame = frames.get(ref.environmentId);
+      const account = frame?.quotas?.[selectedModel(ref, frame)?.instanceId];
+      if (frame?.connectionGeneration === generation && account?.status === "ready" &&
+          !account.refreshing && quotaFreshUntil(account) <= Date.now()) refresh(true);
+    }, settings: (button, tab) => center.open(button, tab) });
   const ordering = sidebarOrdering(), optimistic = new Map();
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
-  const drawers = subagentDrawers(document, right.open, render);
-  const tools = rowTools(document, act, drag.start, drawers.toggle);
+  let pendingSideDelete;
+  const relations = createRelations(document, { rightOpen: right.open, deleteSideChat, readHistory, openSource, openRun, generationFor: connectionGeneration,
+    canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
+  function syncClock() {
+    clock(!disposed && !flags.powerSave && !document.hidden && flags.hud && [...threads.values()].some(isRunning));
+  }
+  const tools = rowTools(document, act, drag.start, refreshRowSchedules);
   const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
-    if (!flags.actions) return [];
-    const key = row.dataset.threadItem, thread = threads.get(key), ref = splitKey(key);
-    const canUnread = flags.rowUnread && !isRunning(thread) &&
-      (connection(ref?.environmentId) ? canMarkUnread(thread, row.dataset.irisrailState) : !desktopWindow);
-    return [...(ref ? [["branch", "创建聊天分支"]] : []), ...(canUnread ? [["unread", "标为未读"]] : []),
-      ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
-  }, act, value => t(document, value), subscriptions.signal);
+    if (!flags.extendMenu) return [];
+    const model = rowModel(row);
+    const ids = [...model.extras];
+    if (model.allowUnread) ids.push("unread");
+    return ids.map(id => [id, model.labels[id] ?? commandNames[id]]);
+  }, act, value => t(document, value), subscriptions.signal, refreshRowSchedules);
 
+  function rowModel(row) {
+    const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
+    const state = row.dataset.irisrailState, running = isRunning(thread) || state === "running" || state === "thread-wait";
+    const paired = !!connection(ref?.environmentId);
+    const unread = !running && (paired ? canMarkUnread(thread, state) : !desktopWindow);
+    const extras = ref ? ["branch"] : [], labels = {}, tips = {};
+    if (thread?.pinnedAt) labels.pin = "取消置顶";
+    if (thread?.settledAt) labels.settle = "取消会话收尾";
+    if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
+    if (running) tips.unread = "会话运行中，完成后可标为未读";
+    else if (paired && !unread) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
+    if (flags.subagents) {
+      const group = related.get(key);
+      if (group?.jobs.length) extras.push("tasks");
+      if (group?.chats.length) extras.push("chats");
+      if (relationSource(key, threads)) extras.push("origin");
+    }
+    if (flags.context && flags.hud && sameRef(ref, current()) && visibleFrame(ref)?.detail?.context) extras.push("context");
+    const schedules = schedulesFor(ref);
+    if (schedules.length) {
+      extras.push("mute");
+      labels.mute = schedules.length > 1 ? "自动任务的完成提醒…" : taskMuted(schedules[0]) ? "恢复完成提醒" : "静音完成提醒";
+    }
+    extras.push("export");
+    const busyRow = busy.has(key), canConnect = desktopWindow && !paired;
+    const group = sortableGroup(row), index = group?.rows.indexOf(row);
+    function applicable(id) {
+      if (extensionChoices.includes(id)) return extras.includes(id);
+      if (id === "up") return !!group && index > 0;
+      if (id === "down") return !!group && index < group.rows.length - 1;
+      if (id === "filter-by-project" || id === "project-settings") return !!thread?.projectId;
+      return true;
+    }
+    return { extras, labels, tips, applicable, allowUnread: unread, shortcuts: flags.menuActions, sortable: !!group,
+      disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || (paired && !unread),
+        branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
+  }
+  async function readHistory(ref, lifetime) {
+    const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(15000)].filter(Boolean));
+    const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+    if (!link?.history || link.environmentId !== ref.environmentId) throw new Error("无法读取此会话的消息");
+    return link.history(ref.threadId, signal);
+  }
+  async function openSource(ref) {
+    try { await navigateChecked(`${ref.environmentId}:${ref.threadId}`, page, subscriptions.signal); return true; }
+    catch { if (!disposed) notify("T3 未能打开来源会话"); return false; }
+  }
+  function checkpointNode(ref, runId, messageId) {
+    if (!sameRef(ref, current())) return;
+    const selector = messageId ? `[data-message-id="${page.CSS.escape(messageId)}"]` : `[data-run-id="${page.CSS.escape(runId)}"]`;
+    return mainTimelines().flatMap(node => [...node.querySelectorAll(selector)]).find(node => !node.closest(excludedChat));
+  }
+  async function openRun(ref, runId, messageId) {
+    if (!await openSource(ref) || !sameRef(ref, current())) return;
+    const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(1800)]);
+    function locate() {
+      if (disposed || !sameRef(ref, current())) return true;
+      const node = checkpointNode(ref, runId, messageId);
+      if (!node) return false;
+      node.scrollIntoView({ block: "center", behavior: "instant" });
+      node.dataset.irisrailCheckpoint = "true";
+      page.setTimeout(() => node.removeAttribute("data-irisrail-checkpoint"), 2200);
+      return true;
+    }
+    if (locate()) return;
+    const observer = new page.MutationObserver(() => { if (locate()) { observer.disconnect(); signal.removeEventListener("abort", stop); } });
+    function stop() {
+      observer.disconnect();
+      if (!disposed && sameRef(ref, current()) && !locate()) notify("已打开来源会话，该回合尚未载入时间线");
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    observer.observe(document.body, { subtree: true, childList: true });
+  }
   function layout() {
     const prefs = preferences(), side = sidebar();
     return { boring: prefs.boring || !!side?.querySelector(slots.folder), working: prefs.working || !!side?.querySelector(slots.working) };
   }
   function sortableGroup(row) {
     const group = groups.get(row);
-    if (!flags.actions || !flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
+    if (!flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
     if (group.name.startsWith("folder:")) return group;
     return !optimistic.has(group.name) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
   }
@@ -4531,13 +5460,32 @@ function install(page = window, desktop) {
     else await link.fork(buildCommand("thread.fork", ref.threadId, options));
     return true;
   }
-  async function act(action, row, key = row?.dataset.threadItem) {
-    if (!flags.actions || (action !== "branch" && (!row?.isConnected || row.closest("[inert]"))) ||
-      (action === "archive" && !flags.rowArchive) || (action === "unread" && !flags.rowUnread)) return;
+  async function act(action, row, key = row?.dataset.threadItem, anchor) {
+    const move = action === "up" || action === "down";
+    if ((move ? !flags.order : !flags.actions && !flags.extendMenu) ||
+        (action !== "branch" && (!row?.isConnected || row.dataset.threadItem !== key || row.closest("[inert]")))) return;
     const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
+    if (action === "customize") { center.open(anchor, "会话侧栏"); return; }
+    if (action === "mute") {
+      const tasks = schedulesFor(ref);
+      if (tasks.length === 1) setTaskMuted(tasks[0], !taskMuted(tasks[0]));
+      else if (tasks.length) center.open(anchor, "会话侧栏", tasks);
+      return;
+    }
+    if (flags.subagents && ["tasks", "chats"].includes(action)) { relations.openList(key, action === "tasks" ? "jobs" : "chats", anchor); return; }
+    if (flags.subagents && action === "origin") { relations.openOrigin(key, anchor); return; }
+    if (action === "context") { if (flags.hud && flags.context && sameRef(ref, current())) hud.show(); return; }
     if (action === "export") { await exportThread(ref); return; }
-    if (action === "up" || action === "down") {
+    if (Object.hasOwn(shortcutIds, action)) {
+      const revision = routeRevision;
+      const valid = () => !disposed && revision === routeRevision && row.isConnected && row.dataset.threadItem === key && !row.closest("[inert]");
+      if (!await nativeRowShortcut(page, row.querySelector(slots.button), action, anchor, valid) && valid()) {
+        notify(`T3 会话菜单中暂时没有「${commandNames[action]}」`);
+      }
+      return;
+    }
+    if (move) {
       const index = groups.get(row)?.rows.indexOf(row);
       if (index !== undefined) await reorder(row, index + (action === "up" ? -1 : 1));
       return;
@@ -4548,7 +5496,7 @@ function install(page = window, desktop) {
       if (action === "branch") {
         const revision = routeRevision, target = page.crypto.randomUUID();
         if (desktopWindow && !await waitConnection(ref.environmentId)) { notifyDesktopUnavailable(); return; }
-        if (!await forkChat(ref, { targetThreadId: target }, () => flags.actions && !disposed)) return;
+        if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
         clearNotice();
         if (!disposed && revision === routeRevision) {
           try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
@@ -4614,9 +5562,7 @@ function install(page = window, desktop) {
     const watch = watches.get(ref.environmentId);
     if (!watch) { refresh(true); return; }
     if (!id) return;
-    if (watch.threadId === ref.threadId && watch.instanceId === id && watch.model === selected.model) return;
-    const account = visibleFrame(ref)?.quotas?.[id];
-    if (watch.pending || !account || ["idle", "unavailable", "unauthenticated", "interactionRequired"].includes(account.status) || account.stale) refresh(true);
+    if (watch.threadId !== ref.threadId || watch.draftId !== ref.draftId || watch.instanceId !== id || watch.model !== selected.model) refresh(true);
   }
   const followup = shadowHost(document, "followup");
   const followupLabel = "在侧边聊天中提问";
@@ -4632,7 +5578,7 @@ function install(page = window, desktop) {
     return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
   }
   async function exportThread(ref) {
-    if (!flags.exportMarkdown || !ref?.threadId || !ref.environmentId) return;
+    if (!ref?.threadId || !ref.environmentId) return;
     const title = threads.get(ref.environmentId + ":" + ref.threadId)?.title;
     let history, unavailable;
     try {
@@ -4728,6 +5674,44 @@ function install(page = window, desktop) {
     return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
       node.dataset.sideChatPane === target && !node.closest("[inert]") && boxOf(node));
   }
+  async function deleteSideChat(parentKey, key) {
+    const parent = splitKey(parentKey), child = splitKey(key);
+    const eligible = () => !disposed && flags.subagents && parent.environmentId === child.environmentId &&
+      related.get(parentKey)?.chats.some(item => item.key === key && item.thread.relationshipToParent === "side_chat");
+    if (pendingSideDelete || !eligible()) return;
+    const request = new AbortController();
+    pendingSideDelete = request;
+    const atTarget = () => sameRef(parent, current()) && right.active(parent) === key;
+    let arrived = atTarget();
+    document.addEventListener(rightThreadEvents.change, () => {
+      if (atTarget()) arrived = true;
+      else if (arrived) {
+        request.abort();
+        pendingSideDelete = null;
+      }
+    }, { signal: request.signal });
+    try {
+      const { status, hostConfirms } = await right.open(parent.environmentId, parent.threadId, child.threadId, false, true);
+      if (status !== "opened") return;
+      const currentTarget = () => !request.signal.aborted && eligible() && atTarget();
+      const deadline = Date.now() + 2500;
+      while (currentTarget() && Date.now() < deadline) {
+        const pane = sidePane(child.threadId);
+        const header = pane?.querySelector(":scope > div > h2")?.parentElement;
+        const button = header?.querySelector(':scope > button:is([aria-label="Delete side chat"],[aria-label="删除侧聊"],:has(svg.lucide-trash-2),:has(svg.lucide-trash))');
+        if (button && !button.disabled && boxOf(button)) {
+          if (!hostConfirms && !page.confirm(`${t(document, "删除侧聊")}「${threads.get(key).title}」？\n${t(document, "这会永久清除它的对话记录。")}`)) return;
+          if (currentTarget() && button.isConnected && !button.disabled && sidePane(child.threadId) === pane) button.click();
+          return;
+        }
+        await new Promise(resolve => page.setTimeout(resolve, 50));
+      }
+      if (currentTarget()) notify("此侧聊的原生删除按钮暂不可用");
+    } finally {
+      request.abort();
+      if (pendingSideDelete === request) pendingSideDelete = null;
+    }
+  }
   async function fillFollowup(ref, target, text) {
     const deadline = Date.now() + 2500;
     while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
@@ -4765,7 +5749,7 @@ function install(page = window, desktop) {
     page.getSelection().removeAllRanges();
     followupBusy = true;
     try {
-      const children = subagents.get(ref.environmentId + ":" + ref.threadId);
+      const children = related.get(ref.environmentId + ":" + ref.threadId)?.chats;
       const existing = children?.find(child => child.thread.relationshipToParent === "side_chat" && sidePane(child.thread.id));
       const resumed = existing?.thread.id ?? (requestedSide && sameRef(requestedSide.ref, ref) &&
         sidePane(requestedSide.target) ? requestedSide.target : undefined);
@@ -4876,19 +5860,21 @@ function install(page = window, desktop) {
     const visible = visibleFrame(ref), selected = selectedModel(ref, visible);
     const now = Date.now(), side = sidebar();
     measureText(ref, key, thread, now);
-    const local = localEnvironment(), waiting = attentionRows(threads, now);
+    const local = localEnvironment(), waiting = attentionRows(threads, now, relations.seenResult);
     decorateRows(side, threads, flags, promptDurations, local, !!connection(local), rowFeedback, (key, thread, entry) => {
       const frame = frames.get(splitKey(key)?.environmentId);
       return frame?.shellSource === "live" ? JSON.stringify([frame.connectionGeneration, rowStatus(thread), thread?.status,
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.actions && flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
+    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
       (list, name) => optimistic.get(name)?.list === list ? optimistic.get(name) : null);
     drag.validate();
     const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
     const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
     const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
+    const failure = refreshFailures.get(refreshKey);
+    if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
     const hudFrame = desktop ? { ...visible, quotas: account && refreshFailures.has(refreshKey) ?
       { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
       quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
@@ -4897,19 +5883,11 @@ function install(page = window, desktop) {
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
     center.sync();
     syncMenu();
-    const rows = realRows(side), activeChild = childKeys.has(key) ? key : right.active(ref);
-    const childRunning = drawers.render(rows, flags.subagents ? subagents : new Map(), activeChild,
-      id => frames.get(id)?.config?.providers, now, flags.subagentExpand);
-    tools.render(rows, threads, flags, row => {
-      const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
-      const group = groups.get(row), sortable = sortableGroup(row), index = group?.rows.indexOf(row);
-      return { busy: busy.has(id), paired: !!paired, connectFirst: desktopWindow && !paired,
-        order: group?.rows.length > 1 && (group.name.startsWith("folder:") ||
-          group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId))),
-        canMove: direction => !!sortable && !busy.has(id) && (direction === "up" ? index > 0 : index < group.rows.length - 1) };
-    }, drawers.pill);
-    clock(!flags.powerSave && !document.hidden && (childRunning ||
-      (flags.hud && [...threads.values()].some(isRunning))));
+    const rows = realRows(side);
+    relations.render(rows, { threads, groups: related, routeKey: key, flags,
+      activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers });
+    tools.render(rows, flags, rowModel);
+    syncClock();
   }
   function collectThreads() {
     const complete = new Map();
@@ -4921,8 +5899,9 @@ function install(page = window, desktop) {
         if (!item.shellOmitsIdleSubagents) complete.set(key, thread);
       }
     }
-    subagents = groupSubagents(complete);
-    childKeys = new Set([...subagents.values()].flatMap(children => children.map(child => child.key)));
+    related = groupRelations(complete);
+    childKeys = new Set([...related.values()].flatMap(({ jobs, chats }) =>
+      [...jobs, ...chats.filter(child => child.thread.relationshipToParent === "side_chat")].map(child => child.key)));
     executionChildren = groupExecutionChildren(complete);
     for (const child of childDetails.keys()) if (!threads.has(child)) childDetails.delete(child);
     promptDurations = new Map();
@@ -4942,7 +5921,17 @@ function install(page = window, desktop) {
       recentQuotas.save(environmentId, frame.quotas);
     }
     collectThreads();
-    notifications.accept(frame, { enabled: flags.notify, background: document.hidden || !document.hasFocus(), nativeMode: preferences().notificationMode });
+    if (frame.shellSource === "live") void fetchSchedules(environmentId);
+    const background = () => document.hidden || !document.hasFocus();
+    notifications.accept(frame, { enabled: flags.notify, background: background(), nativeMode: preferences().notificationMode,
+      get mutedScheduledTaskIds() { return mutedTasks(environmentId); },
+      canDeliver: () => !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
+        !["notifications", "notifications-and-sound"].includes(preferences().notificationMode),
+      readDetail: async ref => {
+        const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(8000)]);
+        const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, ref, signal);
+      } });
     reconcileOrder(frame);
     const ref = current();
     if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
@@ -4963,7 +5952,7 @@ function install(page = window, desktop) {
     if (disposed || (!force && document.hidden && (!flags.notify || desktop))) return;
     const changed = page.location.href !== lastHref;
     if (changed) {
-      routeRevision++; lastHref = page.location.href; drag.cancel();
+      routeRevision++; lastHref = page.location.href; drag.cancel(); tools.closeMenu();
       document.dispatchEvent(new page.Event("irisrail:read-selection:v1")); render();
     }
     if (!changed && !force && Date.now() - lastRefresh < 5000) return;
@@ -4979,6 +5968,7 @@ function install(page = window, desktop) {
     for (const [id, watch] of watches) {
       if (!environments.has(id)) {
         watch.tracker.stop(); watches.delete(id); notifications.forget(id);
+        scheduleCatalogs.get(id)?.controller.abort(); scheduleCatalogs.delete(id);
         removed = frames.delete(id) || removed;
       }
     }
@@ -4990,8 +5980,10 @@ function install(page = window, desktop) {
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
       const active = ref?.environmentId === id ? selected : null;
+      const draftId = active?.isDraft ? ref.draftId : undefined;
       const instanceId = active?.instanceId, model = active?.model, generation = connectionGeneration(id);
-      const same = threadId === watch.threadId && instanceId === watch.instanceId && model === watch.model && generation === watch.generation;
+      const sameConversation = threadId === watch.threadId && draftId === watch.draftId && generation === watch.generation;
+      const same = sameConversation && instanceId === watch.instanceId && model === watch.model;
       const shellRevision = desktop?.status().environmentId === id ? desktop.status().shellRevision : null;
       const readShell = generation && shellRevision && (generation !== watch.generation || shellRevision !== watch.shellRevision);
       watch.shellRevision = shellRevision;
@@ -4999,8 +5991,17 @@ function install(page = window, desktop) {
         watch.dirty ||= force;
         if (generation && (force || readShell)) void watch.tracker.refreshShell(id, generation);
       } else {
-        Object.assign(watch, { threadId, instanceId, model, generation });
+        const previousInstance = watch.instanceId;
+        Object.assign(watch, { threadId, draftId, instanceId, model, generation });
         readWatch(watch, { environmentId: id, threadId, instanceId, model }, generation);
+        if (sameConversation && generation && flags.hud && flags.quota && instanceId !== previousInstance) {
+          const accounts = frames.get(id)?.quotas, destination = accounts?.[instanceId];
+          if (isAntigravity(accounts?.[previousInstance]?.driver) && isAntigravity(destination?.driver) && !destination.refreshing) {
+            const fresh = destination.status === "ready" && !destination.stale && quotaFreshUntil(destination) > Date.now();
+            const failed = destination.refreshFailed || ["unavailable", "failed"].includes(destination.status);
+            if (fresh || failed) void refreshQuota(instanceId);
+          }
+        }
       }
     }
   }
@@ -5036,9 +6037,6 @@ function install(page = window, desktop) {
     attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
-  const alt = event => setAlt(event.altKey);
-  function setAlt(active) { document.documentElement.toggleAttribute("data-irisrail-alt", active); }
-  on(page, "keydown", alt, true); on(page, "keyup", alt, true); on(page, "blur", () => setAlt(false));
   on(document, "scroll", hud.layout, true);
   on(document, "wheel", () => { wheelAt = Date.now(); }, true);
   on(page, "pointerdown", event => {
@@ -5083,7 +6081,7 @@ function install(page = window, desktop) {
     flags = next;
     localizeShadow(document, flags.lang);
     if (quote) page.queueMicrotask(positionQuote);
-    right.enable(flags.subagents, render);
+    right.enable(flags.subagents || flags.composerSubtasks, render);
     center.sync();
     render();
     if (!flags.powerSave) refresh(false);
@@ -5110,14 +6108,14 @@ function install(page = window, desktop) {
     desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    hideFollowup(); setAlt(false); drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
+    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:state", () => { render(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  right.enable(flags.subagents, render);
+  right.enable(flags.subagents || flags.composerSubtasks, render);
   mount(); render(); refresh(true);
   return true;
 }

@@ -362,7 +362,9 @@ test("daemon retries a saved grant after refusal and timeout, with one descripto
   };
   const daemon = await startDaemon(daemonOptions(dir, { ...env.options, fetcher }));
   t.after(() => { gate.resolve(); return daemon.close(); });
-  assert.equal(daemon.status().connection, "disconnected");
+  assert.equal(daemon.status().connection, "connecting");
+  assert.equal(daemon.status().environmentId, "a");
+  assert.equal(daemon.status().connectionGeneration, undefined);
   await daemon.tick();
   await next();
   await daemon.tick();

@@ -8,6 +8,7 @@ import { buildCommand } from "../adapters/native-actions.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
 import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
+import { readScheduledTasks } from "../adapters/scheduled-tasks.mjs";
 
 const execute = promisify(execFile);
 export const scopes = ["orchestration:read", "orchestration:operate", "diagnostics:read"];
@@ -70,7 +71,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
   now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile } = {}) {
   let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
   let configLive, liveShell, shellLive, fallback, shellRevision = 0;
-  let restoring, restorePending = true;
+  let restoring, restoringEnvironment, restorePending = true;
   const retries = new Set(), details = new Map();
   function reset(nextState) {
     generation++;
@@ -80,6 +81,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     rpc?.close();
     quotas?.close();
     record = reader = rpc = config = quotas = null;
+    restoringEnvironment = null;
     connectionGeneration = null;
     configLive = shellLive = false;
     liveShell = fallback = null;
@@ -201,7 +203,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     restoring = (async () => {
       const saved = await store.get();
       if (generation !== epoch) return;
-      if (!saved) { restorePending = false; return; }
+      if (!saved) { restorePending = false; if (restoringEnvironment) reset("disconnected"); return; }
       const origin = URL.parse(saved.origin);
       if (!Number.isFinite(saved.expiresAt) || saved.expiresAt <= now() || !saved.environmentId || !saved.token ||
           origin?.origin !== saved.origin || !["http:", "https:"].includes(origin?.protocol) || !loopbackHosts.includes(origin.hostname)) {
@@ -209,6 +211,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
         reset("reconnect");
         return;
       }
+      if (restoringEnvironment !== saved.environmentId) { restoringEnvironment = saved.environmentId; changed(); }
       await descriptor(saved.origin, saved.environmentId);
       if (generation !== epoch) return;
       restorePending = false;
@@ -279,7 +282,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       return saved;
     },
     origin: () => record?.origin,
-    status: () => ({ connection: state, environmentId: record?.environmentId ?? null,
+    status: () => ({ connection: restoringEnvironment ? "connecting" : state, environmentId: record?.environmentId ?? restoringEnvironment ?? null,
       ...(connectionGeneration && { connectionGeneration, shellRevision }) }),
     async pair(expected) {
       if (restoring) await restoring;
@@ -316,6 +319,13 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       const publicConfig = config && { ...config, providers: config.providers.map(({ usageLimits, ...provider }) => provider),
         usageLimitSources: sources(config.usageLimitSources) };
       return { shell, ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
+    },
+    async listScheduledTasks(environmentId, signal) {
+      ensure(environmentId);
+      const epoch = connectionGeneration;
+      const tasks = await authorized(readScheduledTasks(rpc, environmentId, signal));
+      if (epoch !== connectionGeneration) throw new Error("环境连接已更换");
+      return tasks;
     },
     async history({ environmentId, threadId }) {
       ensure(environmentId);

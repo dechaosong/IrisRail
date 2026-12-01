@@ -1,20 +1,43 @@
 export const quotaCacheKey = "irisrail.quotas.cache.v1";
 
-export const hasQuota = account => Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
+export const hasQuota = account => Number.isFinite(account?.creditsBalance) || Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
+export const isAntigravity = driver => driver === "antigravity" || driver === "antigravity-acp";
+export function quotaFreshUntil(account) {
+  const checked = Date.parse(account.checkedAt);
+  let expires = checked + 300000;
+  if (isAntigravity(account.driver)) {
+    for (const pool of Object.values(account.pools ?? {})) for (const window of pool.windows) {
+      const reset = Date.parse(window.resetsAt);
+      if (reset > checked) expires = Math.min(expires, reset);
+    }
+  }
+  return expires;
+}
+const missingScope = account => !account?.quotaScope && (isAntigravity(account?.driver) || account?.pools?.gemini || account?.pools?.["claude-gpt"]);
+const verifiedReading = account => hasQuota(account) && !missingScope(account);
+const unconfirmed = (id, account) => ({ instanceId: id, driver: account.driver ?? "antigravity", label: account.label, status: "pendingVerification" });
 
 export function staleQuotas(quotas, refreshFailed = false) {
-  return Object.fromEntries(Object.entries(quotas ?? {}).filter(([, account]) => hasQuota(account)).map(([id, account]) =>
-    [id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]));
+  const result = [];
+  for (const [id, account] of Object.entries(quotas ?? {})) {
+    if (verifiedReading(account)) result.push([id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]);
+    else if (hasQuota(account) || account?.status === "pendingVerification") result.push([id, unconfirmed(id, account)]);
+  }
+  return Object.fromEntries(result);
 }
 
 export function retainQuotas(previous, next) {
   let result = next;
   for (const [id, account] of Object.entries(next)) {
     const old = previous?.[id];
-    if (!hasQuota(old) || !["idle", "loading", "unavailable", "failed"].includes(account.status)) continue;
+    let value;
+    if (hasQuota(account) && missingScope(account)) value = unconfirmed(id, account);
+    else if (verifiedReading(old) && !missingScope(account) && old.quotaScope === account.quotaScope &&
+        ["idle", "loading", "unavailable", "failed"].includes(account.status)) {
+      value = { ...account, ...old, status: "ready", stale: true, refreshFailed: ["unavailable", "failed"].includes(account.status) };
+    } else continue;
     if (result === next) result = { ...next };
-    result[id] = { ...account, ...old, status: "ready", stale: true,
-      refreshFailed: ["unavailable", "failed"].includes(account.status) };
+    result[id] = value;
   }
   return result;
 }
@@ -27,9 +50,10 @@ export function quotaCache(storage) {
   return {
     read(environmentId) { return staleQuotas(environments[environmentId], true); },
     save(environmentId, quotas) {
-      const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => hasQuota(account)).map(([id, account]) => [
-        id, { plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits,
-          pools: Object.fromEntries(Object.entries(account.pools).map(([key, pool]) => [key, {
+      const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => verifiedReading(account)).map(([id, account]) => [
+        id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver }),
+          plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits,
+          pools: Object.fromEntries(Object.entries(account.pools ?? {}).map(([key, pool]) => [key, {
             label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
               windowDurationMins, modelIds }) => ({ id, kind, label: safe(label), usedPercent, remainingPercent, checkedAt, resetsAt,
               windowDurationMins, modelIds }))

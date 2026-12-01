@@ -171,9 +171,9 @@ test("rotation does not extend the original expiry of admitted requests", () => 
 test("desktop monitor uses initial status and immediately retries rotated reads without announcing offline", async t => {
   const calls = [], updates = [];
   const page = { location: { protocol: "t3code:" }, setTimeout, clearTimeout,
-    fetch(url, { method, headers }) {
+    fetch(url, { method, headers, body }) {
       const response = Promise.withResolvers();
-      calls.push({ path: new URL(url).pathname, method, key: headers[windowHeader], ...response });
+      calls.push({ path: new URL(url).pathname, method, key: headers[windowHeader], body, ...response });
       return response.promise;
     } };
   const client = desktopClient(page, () => updates.push(client.status()));
@@ -184,26 +184,31 @@ test("desktop monitor uses initial status and immediately retries rotated reads 
   assert.deepEqual(client.status(), status);
   assert.equal(calls[0].path, "/v1/changes");
   const view = client.connection("a").view({ environmentId: "a" });
+  const account = { environmentId: "a", instanceId: "demo_secondary" };
+  const quota = client.request("refresh-quota", account).catch(error => ({ error: error.status }));
   const command = client.request("command", { environmentId: "a" });
   const rejected = assert.rejects(command, { status: 401 });
   receive(endpoint, "second", { ...status, revision: 6 });
   for (const request of calls.slice()) request.resolve(new Response(null, { status: 401 }));
   await next();
-  assert.deepEqual(calls.slice(3).map(({ path, method, key }) => [path, method, key]),
-    [["/v1/changes", "GET", "second"], ["/v1/view", "POST", "second"]]);
-  calls[3].resolve(Response.json(status));
-  calls[4].resolve(Response.json({ shell: {} }));
+  assert.deepEqual(calls.slice(4).map(({ path, method, key }) => [path, method, key]),
+    [["/v1/changes", "GET", "second"], ["/v1/view", "POST", "second"], ["/v1/refresh-quota", "POST", "second"]]);
+  assert.deepEqual(JSON.parse(calls[6].body), account);
+  calls[4].resolve(Response.json(status));
+  calls[5].resolve(Response.json({ shell: {} }));
+  calls[6].resolve(Response.json({ ...account, status: "ready" }));
   await rejected;
   assert.deepEqual(await view, { shell: {} });
+  assert.deepEqual(await quota, { ...account, status: "ready" });
   await next();
   assert.equal(client.status().revision, 6);
-  calls[5].resolve(new Response(null, { status: 401 }));
+  calls[7].resolve(new Response(null, { status: 401 }));
   await next();
   assert.equal(client.status().connection, "connected");
   receive(endpoint, "third", { ...status, revision: 7 });
   await next();
-  assert.equal(calls[6].key, "third");
-  calls[6].resolve(Response.json({ ...status, connectionGeneration: "new-daemon", revision: 0 }));
+  assert.equal(calls[8].key, "third");
+  calls[8].resolve(Response.json({ ...status, connectionGeneration: "new-daemon", revision: 0 }));
   await next();
   assert.equal(client.status().connectionGeneration, "new-daemon");
   assert.ok(updates.every(state => state.daemon === "ready" && state.connection === "connected"));

@@ -1,6 +1,10 @@
 export const rowMenuEvents = {
   prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
 };
+export const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
+  settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
+  "project-settings": ["project-settings"] };
+const hostApiAsset = /\/assets\/toast-[\w-]+\.js$/;
 
 export function findHostAsset(page, pattern, candidates = [
   ...page.performance.getEntriesByType("resource").map(entry => entry.name),
@@ -16,13 +20,23 @@ export function findHostAsset(page, pattern, candidates = [
   return null;
 }
 
+export async function hostConfirmsSideChatDelete(page) {
+  const asset = findHostAsset(page, hostApiAsset);
+  if (!asset) return false;
+  try {
+    const settings = await (await import(asset)).S().persistence.getClientSettings();
+    return settings?.confirmThreadDelete !== false;
+  } catch { return false; }
+}
+
 export function bindHostRowMenu(page, signal) {
-  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square" };
-  const assetPattern = /\/assets\/toast-[\w-]+\.js$/;
+  const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
+    tasks: "list", chats: "message-square", origin: "git-branch", context: "info", mute: "bell",
+    archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, pending, expiry, resources;
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
-    const asset = findHostAsset(page, assetPattern, candidates);
+    const asset = findHostAsset(page, hostApiAsset, candidates);
     if (!asset) return;
     preparing = true;
     try {
@@ -34,15 +48,46 @@ export function bindHostRowMenu(page, signal) {
         pending = null;
         if (!request) return original.call(this, items, ...args);
         const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
+        const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          detail: JSON.stringify({ requestId: request.requestId, ...data })
+        }));
+        if (request.personal && Array.isArray(request.choices)) {
+          if (!single) { report({}); return null; }
+          const menuItems = [];
+          for (const [id, label, disabled] of request.choices) {
+            const native = items.find(item => (Object.hasOwn(shortcutIds, id) && shortcutIds[id].includes(item.id)) ||
+              (id === "archive" && item.id === "archive") || (id === "unread" && item.id === "mark-unread"));
+            if (Object.hasOwn(shortcutIds, id)) {
+              if (native) menuItems.push({ ...native, separatorBefore: false, disabled: !!(native.disabled || disabled) });
+            } else if (Object.hasOwn(icons, id)) {
+              menuItems.push({ id: `irisrail-${id}`, label, icon: native?.icon ?? icons[id],
+                disabled: !!(disabled || native?.disabled || (id === "branch" && items.some(item => item.id === "delete" && item.disabled))),
+                separatorBefore: id === "customize" && menuItems.length > 0 });
+            }
+          }
+          try {
+            const result = await original.call(this, menuItems, ...args);
+            const selected = menuItems.find(item => item.id === result && !item.disabled);
+            const action = selected?.id.startsWith("irisrail-") ? selected.id.slice("irisrail-".length) : null;
+            if (!signal.aborted) report({ action });
+            return action || signal.aborted ? null : result;
+          } catch (error) { report({}); throw error; }
+        }
+        if (Object.hasOwn(shortcutIds, request.shortcut)) {
+          const item = single && items.find(item => shortcutIds[request.shortcut].includes(item.id) && !item.disabled);
+          report({ available: !!item });
+          if (!item) return null;
+          if (!item.children) return item.id;
+          return original.call(this, item.children, ...args);
+        }
         const readOnly = items.some(item => item.id === "delete" && item.disabled);
         const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
           (name !== "unread" || !items.some(item => item.id === "mark-unread")))
           .map(([name, label]) => ({ id: `irisrail-${name}`, label, icon: icons[name], ...(name === "branch" && readOnly && { disabled: true }) }));
-        const result = await original.call(this, additions.length ? [...additions, ...items] : items, ...args);
+        if (additions.length) additions[0].separatorBefore = true;
+        const result = await original.call(this, additions.length ? [...items, ...additions] : items, ...args);
         const selected = additions.find(item => item.id === result && !item.disabled);
-        if (!signal.aborted) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
-          detail: JSON.stringify({ requestId: request.requestId, action: selected?.id.slice("irisrail-".length) })
-        }));
+        if (!signal.aborted) report({ action: selected?.id.slice("irisrail-".length) });
         return selected ? null : result;
       }
       menu.show = show;
@@ -54,11 +99,16 @@ export function bindHostRowMenu(page, signal) {
     if (!restore || event.defaultPrevented) return;
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
-    if (!Array.isArray(request?.choices)) return;
+    if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
     event.preventDefault();
     pending = request;
     page.clearTimeout(expiry);
-    expiry = page.setTimeout(() => { pending = null; }, 0);
+    expiry = page.setTimeout(() => {
+      if (pending?.personal) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+        detail: JSON.stringify({ requestId: pending.requestId })
+      }));
+      pending = null;
+    }, 0);
   }, { signal });
   if (page.PerformanceObserver) {
     resources = new page.PerformanceObserver(list => { void connect(list.getEntries().map(entry => entry.name)); });

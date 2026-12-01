@@ -81,7 +81,7 @@ test("native Codex windows render immediately, identity conflicts erase all loca
 });
 
 test("Antigravity buckets and unauthenticated profiles remain scoped to each environment and instance", async t => {
-  const ids = ["antigravity", "demo_secondary", "fixture_pro_1m", "logged-out"];
+  const ids = ["antigravity", "demo_secondary", "demo_wide", "logged-out"];
   const services = ["a", "b"].map(environmentId => {
     const service = createProviderQuotas({ environmentId, antigravityProbe: async ({ environmentId, instanceId }) => instanceId === "logged-out" ?
       { unauthenticated: true } : agy(instanceId, (environmentId === "a" ? 0.20 : 0.60) + ids.indexOf(instanceId) / 10) });
@@ -108,11 +108,15 @@ test("the actual stdio probes run only fixture binaries, select isolated homes a
   const dir = await temporary(t), toolsDir = join(dir, "tools"), stateDir = join(dir, "userdata"), home = join(dir, "home");
   const paths = join(toolsDir, "antigravity-acp", `${process.platform}-${process.arch}`), release = join(paths, "versions", "fixture");
   await mkdir(release, { recursive: true }); await mkdir(join(home, ".gemini"), { recursive: true });
-  await writeFile(join(home, ".gemini", "fixture-global-quota.json"), '{"remaining":99}');
+  await writeFile(join(home, ".gemini", "fixture-global-quota.json"), JSON.stringify(agy("global", 0.99)));
   await writeFile(join(paths, "active.json"), '{"releaseId":"fixture"}');
   const profile = id => join(stateDir, "providers", "antigravity", createHash("sha256").update(id).digest("hex"), "antigravity-acp");
-  await mkdir(profile("file-auth"), { recursive: true });
-  await writeFile(join(profile("file-auth"), "antigravity-oauth-token"), "fixture-token", { mode: 0o600 });
+  for (const [id, remaining] of [["file-auth", 0.77], ["other-file", 0.26], ["first", 0.43]]) {
+    const location = id === "first" ? join(profile(id), "antigravity-cli") : profile(id);
+    await mkdir(location, { recursive: true });
+    await writeFile(join(location, "antigravity-oauth-token"), "fixture-token", { mode: 0o600 });
+    await writeFile(join(location, "fixture-usage.json"), JSON.stringify(agy(id, remaining)));
+  }
   const originalHome = process.env.HOME;
   process.env.HOME = home;
   t.after(() => { if (originalHome == null) delete process.env.HOME; else process.env.HOME = originalHome; });
@@ -130,30 +134,25 @@ for (const name of ["open", "xdg-open", "osascript", "gio", "sensible-browser", 
   const result = child.spawnSync(name, ["https://fixture.invalid/?token=do-not-echo"], {encoding:"utf8"});
   assert.equal(result.status, 1); assert.equal(result.stdout, ""); assert.equal(result.stderr.trim(), "IRISRAIL_BROWSER_BLOCKED");
 }
-if (process.argv[2] === ${JSON.stringify(`--gemini_dir=${profile("browser")}`)}) {
-  process.stdout.write("IRISRAIL_BROWSER_"); setTimeout(() => process.stdout.write("BLOCKED"), 10);
-  setTimeout(() => {}, 60000); return;
-}
 assert.deepEqual(process.argv.slice(3), ["-p","/usage","--output-format","json"]);
 process.stdin.resume().on("end", () => {
-  if (!process.argv.some(arg => arg.startsWith("--gemini_dir="))) {
-    console.log(require("node:fs").readFileSync(require("node:path").join(process.env.HOME, ".gemini", "fixture-global-quota.json"), "utf8")); return;
+  if (process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "1" || !process.argv[2].startsWith("--gemini_dir=")) {
+    console.log(fs.readFileSync(path.join(process.env.HOME, ".gemini", "fixture-global-quota.json"), "utf8")); return;
   }
   const passedDir = process.argv[2].slice("--gemini_dir=".length);
-  if (process.env.AGY_ACP_FORCE_FILE_STORAGE === "1") {
-    assert.equal(process.env.SSH_CONNECTION, "127.0.0.1 0 127.0.0.1 0");
-    assert.equal(fs.realpathSync(path.join(passedDir, "antigravity-cli")), fs.realpathSync(${JSON.stringify(profile("file-auth"))}));
-    console.log(${JSON.stringify(JSON.stringify(agy("file-auth", 0.77)))});
-    return;
+  if (passedDir === ${JSON.stringify(profile("browser"))}) {
+    process.stdout.write("IRISRAIL_BROWSER_"); setTimeout(() => process.stdout.write("BLOCKED"), 10);
+    setTimeout(() => {}, 60000); return;
   }
-  for (const name of ["SSH_CONNECTION","AGY_ACP_FORCE_FILE_STORAGE","AGY_CLI_FORCE_FILE_TOKEN_STORAGE"]) assert.equal(process.env[name], undefined);
-  if (process.argv[2] === ${JSON.stringify(`--gemini_dir=${profile("empty")}`)}) { process.stderr.write("Authentication required"); process.exitCode = 1; return; }
-  assert.equal(process.argv[2], ${JSON.stringify(`--gemini_dir=${profile("first")}`)});
-  console.log(${JSON.stringify(JSON.stringify(agy("first")))});
+  const location = path.join(passedDir, "antigravity-cli");
+  if (!fs.existsSync(path.join(location, "antigravity-oauth-token"))) { process.stderr.write("Authentication required"); process.exitCode = 1; return; }
+  console.log(fs.readFileSync(path.join(location, "fixture-usage.json"), "utf8"));
 });
 `, { mode: 0o700 });
-  assert.equal(antigravityQuota(await antigravityProbe({ instanceId: "first", stateDir, toolsDir })).pools.gemini.windows[0].remainingPercent, 43);
-  assert.equal(antigravityQuota(await antigravityProbe({ instanceId: "file-auth", stateDir, toolsDir })).pools.gemini.windows[0].remainingPercent, 77);
+  for (const [instanceId, remaining] of [["first", 43], ["file-auth", 77], ["other-file", 26], ["file-auth", 77]]) {
+    const raw = await antigravityProbe({ instanceId, stateDir, toolsDir });
+    assert.equal(antigravityQuota(raw).pools.gemini.windows[0].remainingPercent, remaining);
+  }
   assert.deepEqual(await antigravityProbe({ instanceId: "empty", stateDir, toolsDir }), { unauthenticated: true });
   assert.deepEqual(await antigravityProbe({ instanceId: "browser", stateDir, toolsDir }), { interactionRequired: true });
   const binary = join(dir, "codex");
@@ -256,6 +255,32 @@ test("AGY sign-in results back off for failureTtl on active demand and recover a
   await next();
   assert.equal((await service.view()).agy.status, "ready");
   assert.equal(probe.mock.callCount(), 4);
+});
+
+test("an Antigravity reset expires the reading before the five-minute cache and keeps the other bucket independent", async t => {
+  let time = Date.parse("2026-12-01T10:00:00Z");
+  const reset = time + 30000, refreshed = Promise.withResolvers();
+  const packet = remaining => ({ buckets: [
+    { id: "gemini-5h", remaining_fraction: remaining, reset_time: new Date(reset).toISOString() },
+    { id: "gemini-weekly", remaining_fraction: 0.71 }
+  ] });
+  const probe = t.mock.fn(async () => time < reset ? packet(0.42) : refreshed.promise);
+  const service = createProviderQuotas({ environmentId: "test", now: () => time, antigravityProbe: probe, settingsReader: () => ({}) });
+  t.after(service.close);
+  service.update({ type: "snapshot", config: { providers: [{ instanceId: "left", driver: "antigravity" }] } });
+  await service.refresh("left");
+  time = reset - 1;
+  assert.equal((await service.view("left")).left.stale, undefined);
+  assert.equal(probe.mock.callCount(), 1);
+  time = reset;
+  const cached = (await service.view("left")).left;
+  assert.equal(cached.stale, true);
+  assert.equal(cached.pools.gemini.windows[0].remainingPercent, 42);
+  refreshed.resolve(packet(0.98));
+  await next();
+  const current = (await service.view("left")).left;
+  assert.deepEqual(current.pools.gemini.windows.map(item => item.remainingPercent), [98, 71]);
+  assert.equal(probe.mock.callCount(), 2);
 });
 
 test("only the effective Codex route can authorize an official endpoint or an exact loopback bridge", () => {
@@ -415,4 +440,53 @@ test("disk quota cache writes private sanitized data, restores immediately, and 
   await expired.refresh("codex");
   await expired.flushCache();
   assert.equal(Object.keys(JSON.parse(await readFile(quotaCacheFile, "utf8"))).length, 1);
+});
+
+test("upgrading rejects old Antigravity disk readings until each instance succeeds and keeps verified readings across restart", async t => {
+  const dir = await temporary(t), quotaCacheFile = join(dir, "quota-cache.json");
+  const providers = [codex, ...["left", "right"].map(instanceId => ({ instanceId, driver: "antigravity-acp" }))];
+  function open(probe) {
+    const service = createProviderQuotas({ environmentId: "local", quotaCacheFile, settingsReader: () => ({ codex: {} }),
+      codexProbe: () => reply, antigravityProbe: probe });
+    service.update({ type: "snapshot", config: { providers } });
+    t.after(service.close);
+    return service;
+  }
+  const old = open(() => agy("shared", 0.99));
+  await Promise.all(providers.map(provider => old.refresh(provider.instanceId)));
+  await old.flushCache();
+  old.close();
+  const legacy = JSON.parse(await readFile(quotaCacheFile, "utf8"));
+  for (const record of Object.values(legacy)) delete record.quotaScope;
+  await writeFile(quotaCacheFile, JSON.stringify(legacy));
+  const gate = Promise.withResolvers(), reader = open(({ instanceId }) => instanceId === "left" ? gate.promise : agy("right", 0.26));
+  t.after(() => gate.resolve(agy("left", 0.77)));
+  const loading = await reader.view("left");
+  assert.equal(loading.codex.pools.default.windows[1].remainingPercent, 89);
+  assert.equal(loading.left.status, "loading");
+  assert.equal(loading.left.pools, undefined);
+  assert.equal(loading.right.pools, undefined);
+  const refreshing = reader.refresh("left");
+  gate.resolve(agy("left", 0.77));
+  const left = await refreshing, right = await reader.refresh("right");
+  assert.notEqual(left.quotaScope, right.quotaScope);
+  await reader.flushCache();
+  reader.close();
+  const restarted = open(() => { throw Object.assign(new Error("offline"), { status: 403 }); });
+  const cached = await restarted.view();
+  assert.equal(cached.left.pools.gemini.windows[0].remainingPercent, 77);
+  assert.equal(cached.right.pools.gemini.windows[0].remainingPercent, 26);
+  assert.equal((await restarted.refresh("left")).refreshFailed, true);
+  restarted.update({ type: "providerStatusDeltas", payload: { providers: [{ ...providers[1], auth: { email: "new@fixture.invalid" } }] } });
+  const failed = await restarted.refresh("left");
+  assert.notEqual(failed.quotaScope, left.quotaScope);
+  assert.equal(failed.status, "unavailable");
+  assert.equal(failed.pools, undefined);
+  const signOut = open(() => ({ unauthenticated: true }));
+  assert.equal((await signOut.refresh("right")).status, "unauthenticated");
+  await signOut.flushCache();
+  signOut.close();
+  const afterSignOut = await open(() => assert.fail("unexpected probe")).view();
+  assert.equal(afterSignOut.right.pools, undefined);
+  assert.equal(afterSignOut.left.pools.gemini.windows[0].remainingPercent, 77);
 });

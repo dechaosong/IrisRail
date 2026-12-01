@@ -15,8 +15,34 @@ test("quota last-known-good storage keeps window data and evicts authoritative r
   assert.deepEqual(cache.read("remote"), {});
   assert.equal(retainQuotas({ provider: account }, { provider: { status: "unavailable" } }).provider.checkedAt, account.checkedAt);
   assert.deepEqual(retainQuotas({ provider: account }, { provider: { status: "unauthenticated" } }), { provider: { status: "unauthenticated" } });
+  cache.save("production", { provider: { checkedAt: account.checkedAt, creditsBalance: 0 } });
+  assert.equal(cache.read("production").provider.creditsBalance, 0);
+  assert.equal(cache.read("production").provider.checkedAt, account.checkedAt);
+  assert.equal(cache.read("production").provider.stale, true);
   cache.save("production", {});
   assert.deepEqual(cache.read("production"), {});
+});
+
+test("legacy browser caches and older daemons cannot attribute Antigravity readings to a current account", () => {
+  const reading = { checkedAt: "2026-12-01T05:00:00Z", pools: { gemini: { windows: [{ id: "week", remainingPercent: 99 }] } } };
+  const codex = { pools: { default: { windows: [{ id: "week", remainingPercent: 43 }] } } };
+  const values = new Map([[quotaCacheKey, JSON.stringify({ local: { left: reading, codex } })]]);
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const cache = quotaCache(storage), old = cache.read("local");
+  assert.equal(old.left.status, "pendingVerification");
+  assert.equal(old.left.pools, undefined);
+  assert.equal(old.codex.pools.default.windows[0].remainingPercent, 43);
+  const oldDaemon = { ...reading, driver: "antigravity-acp", status: "ready" };
+  assert.equal(retainQuotas(old, { left: oldDaemon }).left.pools, undefined);
+  const left = { ...oldDaemon, quotaScope: "scope-left", pools: { gemini: { windows: [{ id: "week", remainingPercent: 77 }] } } };
+  cache.save("local", { left, codex });
+  const restored = quotaCache(storage).read("local");
+  assert.equal(restored.left.pools.gemini.windows[0].remainingPercent, 77);
+  const offline = { driver: left.driver, status: "unavailable", quotaScope: left.quotaScope };
+  assert.equal(retainQuotas(restored, { left: offline }).left.pools.gemini.windows[0].remainingPercent, 77);
+  assert.equal(retainQuotas(restored, { left: { ...offline, quotaScope: "other-account" } }).left.pools, undefined);
+  assert.equal(retainQuotas(restored, { left: oldDaemon }).left.status, "pendingVerification");
+  assert.deepEqual(quotaCache(storage).read("other-environment"), {});
 });
 
 test("Antigravity waits 2500 ms for one retry, preserves auth results and cancels before relaunch", async () => {

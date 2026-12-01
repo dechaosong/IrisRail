@@ -1,0 +1,45 @@
+:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {
+  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);
+  color: var(--secondary-label, var(--ir-dim));
+}
+.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;
+  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }
+.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }
+.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; align-items: center; gap: 5px; min-height: 21px; }
+.ir-rel-links .ir-rel-link::before, .ir-preview-toggle::before {
+  content: ""; width: 5px; height: 5px; flex: none; border: solid currentColor; border-width: 0 1.3px 1.3px 0;
+  transform: rotate(-45deg); margin-inline: 2px;
+}
+.ir-rel-links [aria-expanded=true]::before, .ir-preview-toggle[aria-expanded=true]::before { transform: rotate(45deg); }
+.ir-rel-links small, .ir-preview-toggle small, .ir-rel-item small { font-size: 11px; white-space: nowrap; }
+.ir-rel-pending, .ir-rel-item[data-group=me] small { color: var(--color-violet-500, #9458c5); }
+.ir-rel-failed, .ir-rel-item[data-group=failure] small { color: var(--color-red-500, #cd4848); }
+.ir-rel-wait-label, .ir-rel-item[data-group=other] small { color: var(--color-cyan-600, #09849a); }
+.ir-rel-list { margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }
+.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }
+.ir-rel-entry { display: flex; align-items: center; min-width: 0; }
+.ir-rel-delete { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 5px; color: var(--ir-dim); }
+.ir-rel-delete:is(:hover,:focus-visible) { color: var(--destructive, #c74943); background: var(--ir-soft); }
+.ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;
+  min-height: 26px; padding: 3px 4px; border-radius: 4px; }
+.ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }
+.ir-rel-mark { display: inline-grid; place-items: center; position: relative; flex: 0 0 23px; width: 23px; height: 20px; font-size: 9px; font-weight: 650; }
+.ir-rel-mark[data-brand]::before { content: ""; width: 17px; height: 17px; justify-self: start; background: center / contain no-repeat; }
+.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url("./providers/codex.svg") center / contain no-repeat; }
+.ir-rel-mark[data-brand=antigravity]::before { background-image: url("./providers/antigravity.png"); }
+.ir-rel-mark[data-brand=claude]::before { background-image: url("./providers/claude.svg"); }
+.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: -1px; border-radius: 8px; padding: 0 2px;
+  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); font: 650 8px/10px system-ui, sans-serif; }
+.ir-rel-title { flex: 1 1 0%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }
+[data-history] .ir-rel-title { color: inherit; }
+.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }
+.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }
+.ir-rel-detail p { margin: 2px 0; }
+.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }
+.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }
+.ir-rel-source code { display: block; font-size: 11px; }
+:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }
+.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }
+.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }
+.ir-preview-list .ir-rel-item { min-height: 23px; padding: 3px 8px; }

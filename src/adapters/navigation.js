@@ -1,6 +1,7 @@
 import { slots, splitKey, realRows } from "./selectors.js";
 import { composerRoute } from "./selection.mjs";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "./right-panel.mjs";
+import { hostConfirmsSideChatDelete } from "./host-menu.mjs";
 
 export function routeRef(href) {
   const route = composerRoute(href);
@@ -60,7 +61,7 @@ let rightRequestId = 0;
 
 export function subagentNavigation(page, notify) {
   const document = page.document, access = rightPanelAccess(page);
-  let listeners, stopDirect, bridged, latest;
+  let listeners, stopDirect, bridged, pending;
   const requests = rightThreadRequests({
     discover: access.discover, current: () => routeRef(page.location.href),
     navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
@@ -78,14 +79,18 @@ export function subagentNavigation(page, notify) {
     }
     if (!bridged && !isolated && !stopDirect) stopDirect = access.observe();
   }
-  function complete(requestId, status) {
-    if (!listeners || requestId !== latest) return;
+  function complete(requestId, status, hostConfirms = false) {
+    if (requestId !== pending?.id) return;
+    page.clearTimeout(pending.timeout);
+    pending.resolve({ status, hostConfirms });
+    pending = null;
     if (status === "failed") notify("T3 未能打开子任务");
   }
   return {
     enable(enabled, render) {
       if (!!enabled === !!listeners) return;
       if (!enabled) {
+        if (pending) complete(pending.id, "superseded");
         listeners.abort(); listeners = null;
         requests.cancel();
         stopDirect?.(); stopDirect = null;
@@ -98,7 +103,7 @@ export function subagentNavigation(page, notify) {
       document.addEventListener(rightThreadEvents.change, render, { signal });
       document.addEventListener(rightThreadEvents.ready, connect, { signal });
       document.addEventListener(rightThreadEvents.result, event => {
-        try { const { requestId, status } = JSON.parse(event.detail); complete(requestId, status); } catch {}
+        try { const { requestId, status, hostConfirms } = JSON.parse(event.detail); complete(requestId, status, hostConfirms === true); } catch {}
       }, { signal });
       connect();
     },
@@ -113,14 +118,20 @@ export function subagentNavigation(page, notify) {
       } catch {}
       return null;
     },
-    open(environmentId, parentThreadId, childThreadId, fullWidth) {
-      if (!listeners) return;
-      latest = ++rightRequestId;
-      const request = { requestId: latest, environmentId, parentThreadId, childThreadId, fullWidth };
+    async open(environmentId, parentThreadId, childThreadId, fullWidth, panelOnly = false) {
+      if (!listeners) return { status: "superseded" };
+      if (pending) complete(pending.id, "superseded");
+      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth, panelOnly };
+      const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
+        timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
-      }))) return;
-      void requests.open(request).then(status => complete(request.requestId, status));
+      }))) return result;
+      void requests.open(request).then(async status => {
+        const hostConfirms = panelOnly && status === "opened" && await hostConfirmsSideChatDelete(page);
+        complete(request.requestId, status, hostConfirms);
+      });
+      return result;
     }
   };
 }

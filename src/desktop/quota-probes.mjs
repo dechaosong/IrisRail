@@ -3,7 +3,7 @@ import { version } from "../version.mjs";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
@@ -232,17 +232,16 @@ async function runAntigravityProbe({ instanceId, stateDir = t3StateDir, toolsDir
     env.BROWSER = blocker("open");
     env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     env.AGY_CLI_NONINTERACTIVE_HEADLESS = "true";
-    const fileToken = await lstat(join(profile, "antigravity-oauth-token")).then(stat => stat.isFile(), () => false);
+    env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+    const fileToken = await lstat(join(profile, "antigravity-oauth-token")).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
     let geminiDir = profile;
-    if (fileToken) {
-      const bridge = join(blockers, "gemini-home");
-      await mkdtemp(bridge + "-").then(async dir => {
-        if (!windows) await chmod(dir, 0o700);
-        await symlink(profile, join(dir, "antigravity-cli"), windows ? "junction" : "dir");
-        geminiDir = dir;
-      });
-      env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-      env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+    if (fileToken?.isFile()) {
+      geminiDir = join(blockers, "gemini-home");
+      await mkdir(geminiDir, { mode: 0o700 });
+      await symlink(profile, join(geminiDir, "antigravity-cli"), windows ? "junction" : "dir");
     }
     return await probeProcess(join(install, "versions", releaseId, executable("antigravity")),
       [`--gemini_dir=${geminiDir}`, "-p", "/usage", "--output-format", "json"], { env, signal, timeout: 45000,

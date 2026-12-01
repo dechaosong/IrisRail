@@ -1,6 +1,8 @@
 :is([data-irisrail-state="waiting-approval"],[data-status="waiting-approval"]) { --ir-state: var(--color-amber-500, #f59e0b); }
 :is([data-irisrail-state="waiting-input"],[data-status="waiting-input"]) { --ir-state: var(--color-violet-500, #a855f7); }
 :is([data-irisrail-state="running"],[data-status="running"]) { --ir-state: var(--color-blue-500, #3b82f6); }
+:is([data-irisrail-state="thread-wait"],[data-status="thread-wait"]) { --ir-state: var(--color-cyan-500, #06b6d4); }
+:is([data-irisrail-state="blocked"],[data-status="blocked"]) { --ir-state: var(--color-orange-500, #f97316); }
 :is([data-irisrail-state="failed"],[data-status="failed"]) { --ir-state: var(--color-red-500, #ef4444); }
 :is([data-irisrail-state="completed-unread"],[data-status="completed-unread"]) { --ir-state: var(--color-emerald-500, #10b981); }
 :is([data-irisrail-state="idle"],[data-status="idle"]) { --ir-state: var(--muted-foreground); }

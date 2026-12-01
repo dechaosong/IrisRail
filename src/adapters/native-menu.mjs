@@ -58,6 +58,55 @@ export async function nativeRowAction(page, button, matches, stillCurrent) {
   return true;
 }
 
+const nativeShortcutText = {
+  rename: /^(?:Rename(?: thread| conversation)?|重命名(?:会话)?)$/i,
+  pin: /^(?:(?:Un)?pin(?: thread| conversation)?|(?:取消)?置顶(?:会话)?)$/i,
+  copy: /^(?:Copy|复制)\s*[›▶]?$/i,
+  snooze: /^(?:Snooze|Wake thread|暂缓|唤醒(?:会话)?)\s*[›▶]?$/i,
+  settle: /^(?:(?:Un)?settle(?: thread)?|收尾(?:会话)?|取消收尾|重新打开(?:会话)?)$/i,
+  "regenerate-title": /^(?:Regenerate title|重新生成标题)$/i,
+  "filter-by-project": /^(?:Filter by project|按项目筛选)$/i,
+  "project-settings": /^(?:Project settings|项目设置)$/i
+};
+
+export function showRowShortcuts(page, target, anchor, choices, signal, finish) {
+  const document = page.document, requestId = page.crypto.randomUUID();
+  if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+    detail: JSON.stringify({ requestId, personal: true, choices }), cancelable: true
+  }))) return false;
+  document.addEventListener(rowMenuEvents.result, event => {
+    let result;
+    try { result = JSON.parse(event.detail); } catch { return; }
+    if (result?.requestId === requestId) finish(result.action);
+  }, { signal });
+  target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
+    clientX: Math.round(anchor.left), clientY: Math.round(anchor.bottom) }));
+  return true;
+}
+
+export async function nativeRowShortcut(page, target, id, anchor, stillCurrent) {
+  if (!target || !Object.hasOwn(nativeShortcutText, id) || !stillCurrent()) return false;
+  const document = page.document, requestId = page.crypto.randomUUID(), listeners = new AbortController();
+  const receipt = new Promise(resolve => {
+    document.addEventListener(rowMenuEvents.result, event => {
+      let result;
+      try { result = JSON.parse(event.detail); } catch { return; }
+      if (result?.requestId === requestId) resolve(result.available === true);
+    }, { signal: listeners.signal });
+  });
+  try {
+    if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+      detail: JSON.stringify({ requestId, shortcut: id }), cancelable: true
+    }))) return nativeRowAction(page, target, text => nativeShortcutText[id].test(text.trim()), stillCurrent);
+    const box = (anchor ?? target).getBoundingClientRect();
+    target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
+      clientX: Math.round(box.left), clientY: Math.round(box.bottom) }));
+    let timer;
+    try { return await Promise.race([receipt, new Promise(resolve => { timer = page.setTimeout(() => resolve(false), 700); })]); }
+    finally { page.clearTimeout(timer); }
+  } finally { listeners.abort(); }
+}
+
 export async function archiveInPalette(page, binding, stillCurrent) {
   if (!binding || !stillCurrent()) return "unavailable";
   const doc = page.document;
@@ -88,7 +137,7 @@ export async function archiveInPalette(page, binding, stillCurrent) {
   return "chosen";
 }
 
-export function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
+export function extendRowMenus(page, sidebar, realRow, options, act, translate, signal, onMenuOpen) {
   const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
   let pending, extension, hostRequest;
   function clear() { extension?.group.remove(); extension = null; }
@@ -129,6 +178,7 @@ export function extendRowMenus(page, sidebar, realRow, options, act, translate, 
     if (!row || !realRow(sidebar(), row)) return;
     const choices = options(row).map(([name, label]) => [name, translate(label)]);
     if (!choices.length) return;
+    onMenuOpen(row);
     const requestId = page.crypto.randomUUID();
     if (!document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
       detail: JSON.stringify({ requestId, choices }), cancelable: true

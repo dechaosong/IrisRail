@@ -5,9 +5,10 @@ li[data-irisrail-state]:not([data-irisrail-state="idle"], [inert], [inert] *) > 
 li[data-irisrail-state]:not([data-irisrail-state="idle"], [inert], [inert] *) [data-testid="sidebar-row-card"] {
   background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);
 }
-li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before {
-  content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 16% auto 16% 1px;
-  width: 3px; border-radius: 3px; background: var(--ir-state); opacity: .85;
+li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,
+li[data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {
+  content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;
+  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-state, var(--muted-foreground)); opacity: .85;
 }
 li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]) { --ir-row-tint: 16%; }
 li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]):not([inert], [inert] *) > [data-sidebar-row]::before {
@@ -36,22 +37,25 @@ li[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot
   content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;
   white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;
 }
-li[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before { visibility: hidden; }
+li[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {
+  position: absolute; inset-inline-end: 0; visibility: hidden;
+}
 li[data-irisrail-hide-timestamp="true"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }
 ul[data-irisrail-ordered] { display: flex; flex-direction: column; }
 .ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }
 [data-testid="sidebar-row-folder"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }
-li[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }
-
-:is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0:has(> button:not(:first-child)) { position: relative; }
-:is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0 > button:not(:first-child) {
-  position: absolute; inset-inline-end: 0; inset-block: 0; align-content: center;
+li[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] {
+  position: relative; --ir-stripe-height: min(calc(100% - 4px), clamp(20px, 62%, 46px));
 }
-:is([data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) [data-irisrail-host="row"] + span.ml-auto.shrink-0:has(> button[class~="group-any-hover/sidebar-row:static"]) {
-  padding-inline-end: 28px;
-}
+li[data-thread-item]:not([inert], [inert] *) [class~="group/sidebar-status-slot"] > .items-stretch:has(> button) { width: max-content; }
 
-li[data-irisrail-dragging=true] > [data-sidebar-row] { background-color: color-mix(in srgb, var(--primary) 12%, transparent); }
+.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);
+  width: 16px; height: min(100%, max(24px, var(--ir-stripe-height))); cursor: grab; touch-action: none; user-select: none; }
+[inert] .ir-row-grip { display: none; }
+li[data-irisrail-moving] { translate: var(--ir-drag-x, 0px) var(--ir-drag-y, 0px); }
+li[data-irisrail-dragging] { position: relative; z-index: 25; pointer-events: none; cursor: grabbing;
+  background: var(--sidebar, var(--background)); border-radius: 6px; box-shadow: 0 3px 10px #0003; }
+[data-irisrail-checkpoint="true"] { outline: 2px solid var(--primary); outline-offset: -2px; }
 [data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }
 [data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }
 [data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }

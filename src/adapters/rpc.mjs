@@ -66,6 +66,11 @@ export function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers
           for (const frame of Array.isArray(payload) ? payload : [payload]) {
             const request = pending.get(String(frame.requestId));
             if (!request) continue;
+            if (frame._tag === "Chunk" && request.first) {
+              if (frame.values.length) request.interrupt(null, frame.values[0]);
+              else peer.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+              continue;
+            }
             if (frame._tag === "Chunk" && request.chunk) {
               clearTimeout(request.timeout);
               for (const value of frame.values) request.chunk(value);
@@ -82,23 +87,29 @@ export function createRpc({ origin, fetcher = fetch, Socket = WebSocket, headers
     if (!opening && socket?.readyState !== 1) opening = open().finally(() => { opening = null; });
     return opening ?? socket;
   }
-  async function request(tag, payload, chunk) {
+  async function request(tag, payload, chunk, first = false, signal) {
+    signal?.throwIfAborted();
     const peer = await ready();
+    signal?.throwIfAborted();
     const id = String(++sequence);
     return new Promise((resolve, reject) => {
-      const item = { chunk, finish(error, value) {
+      const abort = () => item.interrupt(signal.reason);
+      const item = { chunk, first, finish(error, value) {
         pending.delete(id);
         clearTimeout(item.timeout);
+        signal?.removeEventListener("abort", abort);
         if (error) reject(error); else resolve(value);
-      } };
-      item.timeout = setTimeout(() => {
-        item.finish(new Error("等待 T3 响应超时"));
+      }, interrupt(error, value) {
+        item.finish(error, value);
         if (peer.readyState === 1) peer.send(JSON.stringify({ _tag: "Interrupt", requestId: id, interruptors: [] }));
-      }, 15000);
+      } };
+      item.timeout = setTimeout(() => item.interrupt(new Error("等待 T3 响应超时")), 15000);
+      signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, item);
       try { peer.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); }
       catch (error) { item.finish(error); }
     });
   }
-  return { ready, request, close() { closed = true; socket?.close(); } };
+  return { ready, request, first: (tag, payload, signal) => request(tag, payload, null, true, signal),
+    close() { closed = true; socket?.close(); } };
 }

@@ -1,4 +1,5 @@
 import { tokenBreakdown, windowKind } from "./usage.mjs";
+import { isAntigravity } from "./quota-cache.mjs";
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -242,8 +243,10 @@ export function subscriptionView(frame, selection, managed = false, selectedPool
   const label = account?.label ?? provider?.displayName ?? id;
   const proxy = provider?.proxy || provider?.driver === "magpie";
   const status = managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) : proxy ? "proxy" : account?.status;
-  if (!id || (managed && !account) || ["proxy", "unverified", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
-    return { account, label, status, windows: [] };
+  const needsReading = managed && isAntigravity(account?.driver ?? provider?.driver) &&
+    ["idle", "loading", "failed", "unavailable", "noSource", "reconnecting"].includes(status);
+  if (!id || (managed && !account) || ["proxy", "unverified", "pendingVerification", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
+    return { account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
   }
   const preferred = /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
   const pools = account?.pools;
@@ -260,6 +263,6 @@ export function subscriptionView(frame, selection, managed = false, selectedPool
     if (kind) kinds.add(kind);
     windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
   }
-  return { account, label, status, pool, poolKey, otherPool, windows,
+  return { account, label, status: needsReading && !windows.length ? "pendingVerification" : status, pool, poolKey, otherPool, windows,
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }

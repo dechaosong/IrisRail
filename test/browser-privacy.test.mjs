@@ -4,12 +4,48 @@ import { execFile } from "node:child_process";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { withChat } from "./browser-fixture.mjs";
+import { selectLanguage, withChat } from "./browser-fixture.mjs";
 import { temporary } from "./fixtures.mjs";
 import { createHostPrivacy } from "../src/desktop/host-privacy.mjs";
 import { setPageTelemetryBlocked } from "../src/adapters/telemetry.mjs";
 
 const run = promisify(execFile);
+test("language and connection details fit narrow and wide modal and inline settings in both languages", { timeout: 30000 }, t => withChat(t, async page => {
+  await page.click(".ir-hud", "hud");
+  await page.click('[aria-label="打开设置"]', "hud");
+  for (const host of ["modal", "settings"]) {
+    if (host === "settings") {
+      await page.resize(1000);
+      await page.press("Escape"); await page.press("Escape");
+      await page.click("#go-settings");
+      await page.waitFor("外观设置已挂载", () => !!ui("settings", ".ir-language select"));
+    }
+    await selectLanguage(page, host, "zh");
+    await page.click('[aria-label="隐私与宿主"]', host);
+    for (const width of [320, 540, 1000]) {
+      await page.resize(width);
+      for (const language of ["zh", "en"]) {
+        await selectLanguage(page, host, language);
+        await page.waitFor("语言即时切换", (host, name) => ui(host, ".ir-pairing h3").textContent === name,
+          host, language === "zh" ? "连接与配对" : "Connections and pairing");
+        const layout = await page.evaluate(host => {
+          const bounds = node => node.getBoundingClientRect();
+          const left = ui(host, ".ir-settings-head strong"), language = ui(host, ".ir-language select");
+          const close = host === "modal" ? ui(host, ".ir-modal > button") : null;
+          const panel = ui(host, ".ir-pairing"), outer = bounds(panel), list = panel.querySelector("dl");
+          return bounds(left).right < bounds(language).left && (!close || bounds(language).right < bounds(close).left) &&
+            outer.left >= 0 && outer.right <= innerWidth && bounds(list).left > outer.left && bounds(list).right < outer.right &&
+            [...list.querySelectorAll("dt, dd")].every(node => bounds(node).left >= bounds(list).left && bounds(node).right <= bounds(list).right &&
+              node.scrollWidth <= node.clientWidth + 1) &&
+            getComputedStyle(list.querySelector(".ir-audit-value")).textAlign ===
+              (panel.clientWidth - 32 <= 17 * parseFloat(getComputedStyle(document.documentElement).fontSize) ? "start" : "end");
+        }, host);
+        assert.ok(layout, `${host}, ${width}px, ${language}`);
+      }
+    }
+  }
+}, { paired: true }));
+
 test("Edge host controls intercept telemetry and safely purge a temporary T3 database", { timeout: 30000 }, async t => {
   const dir = await temporary(t), stateDir = await temporary(t), db = join(stateDir, "statev2.sqlite");
   const sqlite = async sql => (await run("/usr/bin/sqlite3", ["-init", "/dev/null", db, sql])).stdout.trim();
@@ -60,7 +96,8 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
     await page.click(".ir-hud", "hud");
     await page.click('[aria-label="打开设置"]', "hud");
     await page.click('[aria-label="隐私与宿主"]', "modal");
-    await page.waitFor("临时宿主安全检查和软删统计", () => ui("modal", '[role=tabpanel]:not([hidden])').innerText.includes("仅本机回环 · 未开启外部中继 · 无活跃外部配对") &&
+    await page.waitFor("显示监听范围、中继开关和有效授权数", () => [...ui("modal", ".ir-pairing").querySelectorAll(".ir-audit-value")]
+      .map(node => node.textContent).join("|") === "仅本机回环|已关闭|0 条有效授权" &&
       ui("modal", ".ir-host-maintenance").innerText.includes("1 个待清理会话"));
     const block = '[aria-label="拦截 T3 遥测"]';
     const update = '[aria-label="关闭后台 CLI 更新检查"]';
@@ -82,7 +119,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
       return [button.disabled, button.getAttribute("aria-busy"), button.innerText, ui("modal", ".ir-host-callout").innerText];
     }, clean);
     assert.deepEqual(loading, [true, "true", "正在备份并清理…", "正在安全备份数据库并清理软删除残留，请稍候…"]);
-    await page.click('[aria-label="EN"]', "modal");
+    await selectLanguage(page, "modal", "en");
     await page.waitFor("英文清理状态与待清理计数", () => {
       const panel = ui("modal", '[role=tabpanel]:not([hidden])');
       return panel.innerText.includes("Purge deleted data & compact storage") &&
@@ -105,7 +142,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
       return panel.scrollWidth <= panel.clientWidth && box.left >= frame.left + 12 && box.right <= frame.right - 12 &&
         callout.parentElement.classList.contains("ir-setting-row");
     }));
-    await page.click('[aria-label="中文"]', "modal");
+    await selectLanguage(page, "modal", "zh");
     await page.waitFor("恢复中文结果和常态按钮", clean => !ui("modal", clean)?.disabled &&
       ui("modal", ".ir-host-callout").innerText.includes("已清除 1 个已删会话的 1 条明细") &&
       ui("modal", ".ir-host-maintenance").innerText.includes("0 个待清理会话"), clean);

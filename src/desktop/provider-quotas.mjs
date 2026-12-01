@@ -4,8 +4,9 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { accountKey, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir } from "./quota-probes.mjs";
 import { windowKind } from "../adapters/usage.mjs";
+import { isAntigravity, quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
-const successTtl = 300000, failureTtl = 60000, probeTtl = 5000;
+const failureTtl = 60000, probeTtl = 5000;
 const clamp = value => Math.min(100, Math.max(0, value));
 const number = value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)) ? Number(value) : null;
 const safeLabel = value => typeof value === "string" && !value.includes("@") ? value.trim() : "";
@@ -103,16 +104,12 @@ function quotaDisk(file, now) {
   }
   let records = {};
   const ready = read().then(value => { records = value; });
-  return { ready, get(key) { return recent(records[key]) ? records[key] : undefined; }, save(key, result) {
-    const { pools, plan, creditsBalance, resetCredits, checkedAt } = result;
-    const safePools = Object.fromEntries(Object.entries(pools).map(([id, { label, windows }]) => [id, {
-      label, windows: windows.map(({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }) =>
-        ({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }))
-    }]));
-    const value = { pools: safePools, plan, creditsBalance, resetCredits, checkedAt };
-    records[key] = value;
+  function persist(key, value) {
+    const update = entries => { if (value) entries[key] = value; else delete entries[key]; };
+    update(records);
     const task = (diskWrites.get(file) ?? Promise.resolve()).then(async () => {
-      const next = { ...await read(), [key]: value }, temp = file + "." + randomUUID();
+      const next = await read(), temp = file + "." + randomUUID();
+      update(next);
       try {
         await writeFile(temp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
         await rename(temp, file);
@@ -122,6 +119,19 @@ function quotaDisk(file, now) {
       }
     }).catch(report).finally(() => { if (diskWrites.get(file) === task) diskWrites.delete(file); });
     diskWrites.set(file, task);
+  }
+  return { ready, get(key, scope) {
+    const cached = records[key];
+    return recent(cached) && cached.quotaScope === scope ? cached : undefined;
+  }, forget(key) {
+    if (records[key]) persist(key, null);
+  }, save(key, result) {
+    const { pools, plan, creditsBalance, resetCredits, checkedAt, quotaScope } = result;
+    const safePools = Object.fromEntries(Object.entries(pools).map(([id, { label, windows }]) => [id, {
+      label, windows: windows.map(({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }) =>
+        ({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }))
+    }]));
+    persist(key, { pools: safePools, plan, creditsBalance, resetCredits, checkedAt, quotaScope });
   }, flush: () => diskWrites.get(file) };
 }
 
@@ -198,8 +208,9 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
   }
   function prepare(provider, route, demand, force = false) {
     const { instanceId, driver, label } = provider;
-    const base = { instanceId, driver, label };
-    const agy = driver === "antigravity" || driver === "antigravity-acp";
+    const agy = isAntigravity(driver);
+    const diskKey = (disk || agy) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
+    const base = { instanceId, driver, label, ...(agy && { quotaScope: diskKey }) };
     const codex = driver === "codex" && provider.enabled && provider.auth === "authenticated" && provider.type === "chatgpt";
     let entry = entries.get(instanceId);
     const signature = JSON.stringify(route);
@@ -218,11 +229,10 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
           return codexQuota(providers.get(instanceId) ?? provider, response, route.loopbackBridge);
         } : null;
     const loggedOut = provider.auth === "unauthenticated";
-    const diskKey = disk && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
     const fallback = loggedOut ? { ...base, status: "unauthenticated" } :
       native ?? { ...base, status: load ? "idle" : "unavailable" };
     if (!entry) {
-      const cached = !loggedOut && load && disk?.get(diskKey);
+      const cached = !loggedOut && load && disk?.get(diskKey, base.quotaScope);
       entry = { signature, value: cached ? { ...base, ...cached, status: "ready", stale: true } : fallback, expires: 0 };
       entries.set(instanceId, entry);
     } else if (!entry.pending && (!entry.expires || !load) &&
@@ -249,8 +259,9 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       } else {
         entry.value = { ...base, ...result, checkedAt: new Date(now()).toISOString() };
       }
-      entry.expires = now() + (result.status === "ready" ? successTtl : failureTtl);
+      entry.expires = result.status === "ready" ? quotaFreshUntil(entry.value) : now() + failureTtl;
       if (result.status === "ready") disk?.save(diskKey, entry.value);
+      else if (agy && blocked(result.status)) disk?.forget(diskKey);
     }, () => {
       if (signal.aborted) return;
       if (entry.value.status === "ready") entry.value = { ...entry.value, stale: true, refreshFailed: true };

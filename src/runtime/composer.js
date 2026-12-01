@@ -4,6 +4,7 @@ import { modelDisplay } from "../adapters/selection.mjs";
 import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
 import { formatTps, subscriptionView } from "../adapters/metrics.mjs";
 import { quotaPace, windowKind } from "../adapters/usage.mjs";
+import { quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
@@ -12,10 +13,12 @@ const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
 const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
 const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
-const observed = (at, stale) => {
+const observed = (at, stale, withUpdated) => {
   const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
   if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
-  return `${stale ? "上次读数 · " : ""}${minutes ? `${minutes}分前` : "刚刚更新"}`;
+  const age = minutes ? `${minutes}分前` : "刚刚";
+  const stamp = withUpdated ? `${age}更新` : age;
+  return stale ? `上次读数 · ${stamp}` : stamp;
 };
 function resetTime(at, now) {
   const reset = new Date(at ?? NaN).getTime();
@@ -121,6 +124,9 @@ export function createComposer(document, actions) {
     return { node, title, name, badge };
   }
   const contextSection = section("上下文窗口");
+  contextSection.name.tabIndex = -1;
+  contextSection.name.setAttribute("role", "heading");
+  contextSection.name.setAttribute("aria-level", "2");
   const compactButton = control(document, "填入 /compact", "填入 /compact", () => {
     const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
     if (result) actions.notify(result); else open(false);
@@ -129,32 +135,29 @@ export function createComposer(document, actions) {
   const contextTotals = element(document, "div", "ir-context-totals");
   const contextPercent = element(document, "span", "ir-context-percent");
   const contextCounts = element(document, "span", "ir-metric-value");
-  contextTotals.append(contextPercent, contextCounts);
+  const thresholdLabel = element(document, "span", "ir-metric-value");
+  thresholdLabel.hidden = true;
+  contextTotals.append(contextPercent, contextCounts, thresholdLabel);
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
   contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
-  const contextHints = element(document, "div", "ir-context-hints");
-  let activeHint;
-  function describeContext(nodes, kind) {
-    const hint = element(document, "span");
-    hint.id = `ir-context-hint-${kind}`;
-    contextHints.append(hint);
+  let hoveredContext, focusedContext;
+  function bindContext(nodes, kind) {
     for (const node of nodes) {
-      node.setAttribute("aria-describedby", hint.id);
-      const show = () => focusContext(node.dataset.tone, hint);
-      const hide = () => { if (activeHint === hint) focusContext(); };
-      node.addEventListener("pointerenter", show);
-      node.addEventListener("pointerleave", hide);
-      node.addEventListener("focus", show);
-      node.addEventListener("blur", hide);
+      node.addEventListener("pointerenter", () => { hoveredContext = kind; focusContext(); });
+      node.addEventListener("pointerleave", () => { hoveredContext = undefined; focusContext(); });
+      node.addEventListener("focus", () => { hoveredContext = undefined; focusedContext = kind; focusContext(); });
+      node.addEventListener("blur", () => { focusedContext = undefined; focusContext(); });
     }
-    return hint;
   }
   const segments = new Map(Object.keys(segmentLabels).map(kind => {
     const fill = element(document, "i"), item = element(document, "span", "ir-legend-item");
-    const label = document.createTextNode("");
+    const number = element(document, "span", "ir-legend-number");
+    const quantity = element(document, "span"), share = element(document, "span", "ir-legend-share");
+    number.append(quantity, share);
     const dot = element(document, "i");
-    item.append(dot, label);
+    item.append(dot, document.createTextNode(segmentLabels[kind]), number);
+    item.setAttribute("role", "group");
     item.dataset.tone = kind;
     item.tabIndex = 0;
     fill.dataset.tone = kind;
@@ -162,32 +165,39 @@ export function createComposer(document, actions) {
     fill.style.width = "0%";
     contextBar.append(fill);
     legend.append(item);
-    return [kind, { fill, item, label, hint: describeContext([fill, item], kind) }];
+    bindContext([fill, item], kind);
+    return [kind, { fill, item, quantity, share }];
   }));
-  function focusContext(kind, hint) {
-    activeHint?.removeAttribute("data-active");
-    activeHint = hint;
-    if (hint) hint.dataset.active = "";
+  function focusContext() {
+    const kind = hoveredContext ?? focusedContext;
+    const tick = model.context && ticks.find(node => node.dataset.kind === kind && !node.hidden && !contextBar.hidden);
+    contextCounts.hidden = !!tick;
+    thresholdLabel.hidden = !tick;
+    if (tick) thresholdLabel.textContent = tickLabel(tick);
     const section = contextSection.node, previous = segments.get(section.dataset.focusTone);
     previous?.fill.removeAttribute("data-focused");
     previous?.item.removeAttribute("data-focused");
-    if (kind) {
+    if (segments.has(kind) && !segments.get(kind).item.hidden) {
       const { fill, item } = segments.get(kind);
       section.dataset.focusTone = kind;
       fill.dataset.focused = item.dataset.focused = "true";
     } else delete section.dataset.focusTone;
   }
   const thresholds = element(document, "div", "ir-thresholds");
+  function tickLabel(tick) {
+    return tick.dataset.kind === "guide" ? "压缩参考 65%" : `自动压缩阈值 ${pct(model.context.autoCompactThreshold ?? 80)}`;
+  }
   const ticks = ["guide", "auto"].map(kind => {
     const tick = element(document, "span", "ir-threshold");
     tick.dataset.kind = kind;
     tick.tabIndex = 0;
     thresholds.append(tick);
-    return { tick, hint: describeContext([tick], kind) };
+    bindContext([tick], kind);
+    return tick;
   });
   contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
-  contextSection.node.append(contextTotals, contextBar, legend, contextHints, tokenGrid);
+  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
   const overview = section("会话概览");
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
@@ -207,7 +217,8 @@ export function createComposer(document, actions) {
   const quotaBanner = element(document, "div", "ir-quota-banner");
   const quotaNotice = element(document, "span");
   const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
-  quotaBanner.append(quotaNotice, retry);
+  const viewConnection = control(document, "查看连接", "查看连接", event => actions.settings(event.currentTarget, "本机连接"));
+  quotaBanner.append(quotaNotice, retry, viewConnection);
   const quotaBody = element(document, "div", "ir-quota-body"), quotaStamp = element(document, "small", "ir-note");
   const quotaMeta = element(document, "div", "ir-quota-meta");
   quotaBody.id = "ir-quota-pools";
@@ -231,19 +242,26 @@ export function createComposer(document, actions) {
     const above = box.top - area.height - 6;
     panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
   }
-  function open(yes) {
+  function open(yes, focusTarget = gear) {
     if (yes && host.isConnected) {
       const opening = !panel.matches(":popover-open");
       if (opening) panel.showPopover();
-      detail(); positionPanel(); gear.focus({ preventScroll: true });
+      detail(); positionPanel(); focusTarget.focus({ preventScroll: true });
       if (opening) actions.onOpen?.();
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
     } else {
       if (panel.matches(":popover-open")) panel.hidePopover();
+      hoveredContext = focusedContext = undefined;
       focusContext();
       clearInterval(timer);
     }
     summary.setAttribute("aria-expanded", String(yes));
+  }
+  function show() {
+    if (!host.isConnected || summary.hidden || !(model.context || model.breakdown)) return false;
+    open(true, contextSection.name);
+    panel.scrollTop = 0;
+    return true;
   }
   document.addEventListener("pointerdown", event => {
     if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
@@ -275,7 +293,6 @@ export function createComposer(document, actions) {
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
     legend.hidden = !context?.segments?.length;
-    contextHints.hidden = contextBar.hidden && legend.hidden;
     if (context) {
       const text = format => `${format(context.usedTokens)}${context.maxTokens ? ` / ${format(context.maxTokens)}` : ""} tokens`;
       contextCounts.textContent = text(contextCount);
@@ -286,29 +303,28 @@ export function createComposer(document, actions) {
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
         const auto = context.autoCompactThreshold ?? 80;
         for (const [index, mark] of [65, auto].entries()) {
-          const { tick, hint } = ticks[index];
+          const tick = ticks[index];
           tick.style.left = `${mark}%`;
           tick.hidden = index === 0 && mark === auto;
-          const label = `${index === 0 ? "压缩参考" : "自动压缩阈值"} ${pct(mark)}`;
-          tick.setAttribute("aria-label", label);
-          if (hint.textContent !== label) hint.textContent = label;
+          tick.setAttribute("aria-label", tickLabel(tick));
         }
       }
       const segmentTokens = new Map(context.segments?.map(({ kind, tokens }) => [kind, tokens]));
-      for (const [kind, { fill, item, label, hint }] of segments) {
+      for (const [kind, { fill, item, quantity, share }] of segments) {
         const amount = segmentTokens.get(kind) ?? 0;
         const width = percent != null && context.usedTokens ? percent * amount / context.usedTokens : 0;
         fill.style.width = `${width}%`;
         fill.dataset.active = String(width > 0);
         item.hidden = !amount;
-        if (!amount && contextSection.node.dataset.focusTone === kind) focusContext();
-        const prefix = `${segmentLabels[kind]} ${context.estimated ? "≈" : ""}`;
-        const share = context.maxTokens ? ` (${pct(amount * 100 / context.maxTokens)})` : "";
-        const text = amount ? prefix + compact(amount) : "";
-        if (label.data !== text) label.data = text;
-        const description = amount ? `${prefix}${tokens(amount)} tokens${share}${context.estimated ? " · 按可见会话结构估算" : ""}` : "";
-        if (hint.textContent !== description) hint.textContent = description;
+        if (!amount) continue;
+        const estimate = context.estimated ? "≈" : "";
+        const percentOfWindow = context.maxTokens ? amount * 100 / context.maxTokens : null;
+        const portion = percentOfWindow == null ? "" : percentOfWindow < .1 ? "<0.1%" : pct(percentOfWindow);
+        quantity.textContent = estimate + compact(amount);
+        share.textContent = portion;
+        item.setAttribute("aria-label", `${segmentLabels[kind]} ${estimate}${tokens(amount)} tokens${portion ? ` · 占总窗口 ${portion}` : ""}${context.estimated ? " · 按可见会话结构估算" : ""}`);
       }
+      focusContext();
     }
     tokenGrid.replaceChildren();
     if (breakdown) {
@@ -339,21 +355,31 @@ export function createComposer(document, actions) {
     }
     quotaSection.name.textContent = [label ?? "套餐配额", pool?.label ?? account?.plan].filter(Boolean).join(" · ");
     quotaSection.name.title = quotaSection.name.textContent;
-    const [healthText, healthTone] = quotaHealth(windows);
+    const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
+    const hasCredits = account?.creditsBalance != null;
+    const hasReading = hasCredits || windows.length > 0;
+    const pending = refreshing || account?.refreshing;
+    const needsPairing = ["pairingRequired", "reconnect"].includes(frame?.quotaState);
+    const reconnecting = frame?.quotaState === "reconnecting";
+    const failed = !pending && !reconnecting && !needsPairing &&
+      (account?.refreshFailed || ["failed", "unavailable"].includes(account?.status));
+    const stale = account?.stale || failed || pending || reconnecting || needsPairing ||
+      (managed && account?.status === "ready" && quotaFreshUntil(account) <= Date.now());
+    const [healthText, healthTone] = quotaHealth(stale ? [] : windows);
     quotaSection.badge.textContent = healthText;
     quotaSection.badge.dataset.tone = healthTone;
-    const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
-    const pending = refreshing || account?.refreshing;
-    const failed = !pending && account?.refreshFailed;
-    quotaBanner.hidden = !windows.length || (!failed && !pending);
-    quotaBanner.dataset.failed = String(!!failed);
+    quotaBanner.hidden = status === "proxy" || !(needsPairing || reconnecting || failed || (pending && hasReading));
+    quotaBanner.dataset.failed = String(!!(failed || needsPairing));
     retry.hidden = !failed;
     retry.disabled = !frame?.canRetryQuota;
-    if (!quotaBanner.hidden) {
-      const age = observed(checkedAt).replace("刚刚更新", "刚刚") || "上次读数";
-      quotaNotice.textContent = failed ? `⚠ 本次刷新失败 · 沿用 ${age}缓存（已失效）` :
-        `正在同步最新额度 · 当前显示 ${age}读数`;
-    } else if (account?.stale || windows.length) quotaStamp.textContent = observed(checkedAt, account?.stale);
+    viewConnection.hidden = !needsPairing;
+    if (reconnecting || needsPairing) quotaNotice.textContent = quotaStatusText(frame.quotaState);
+    else if (failed) quotaNotice.textContent = "本次额度读取失败";
+    else if (pending) quotaNotice.textContent = "正在同步最新额度";
+    if (hasReading && (otherPool || !hasCredits)) {
+      quotaStamp.textContent = observed(checkedAt, stale, !otherPool);
+      quotaStamp.title = checkedAt ?? "";
+    }
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
     const ordered = [...windows].sort((a, b) => Number(windowKind(b) === "five") - Number(windowKind(a) === "five"));
     const now = Date.now(), cards = element(document, "div", "ir-quota-windows");
@@ -361,7 +387,7 @@ export function createComposer(document, actions) {
     if (ordered.length) quotaBody.append(cards);
     for (const item of ordered) {
       const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
-      const pace = quotaPace(item, now, flags.quotaMode, account?.stale || item.stale);
+      const pace = quotaPace(item, now, flags.quotaMode, stale || item.stale);
       const line = element(document, "div", "ir-quota-line");
       line.dataset.warning = warning(item.remainingPercent);
       const card = element(document, "div", "ir-quota-window");
@@ -391,10 +417,17 @@ export function createComposer(document, actions) {
       const note = [item.account, item.source].filter(Boolean).join(" · ");
       if (note) card.append(element(document, "small", "ir-note", note));
     }
-    if (account?.creditsBalance != null) {
-      const line = element(document, "div", "ir-quota-line");
-      const amount = element(document, "b", "", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
-      line.append(document.createTextNode("可用点数"), amount); quotaBody.append(line);
+    if (hasCredits) {
+      const line = element(document, "div", "ir-quota-line ir-credit-line");
+      const label = element(document, "div", "ir-credit-label", "可用点数");
+      const amount = element(document, "b", "ir-credit-value", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
+      const stamp = !otherPool && observed(checkedAt, stale, true);
+      if (stamp) {
+        const note = element(document, "small", "ir-note", stamp);
+        note.title = checkedAt ?? "";
+        label.append(note);
+      }
+      line.append(label, amount); quotaBody.append(line);
     }
     if (account?.resetCredits != null) quotaBody.append(element(document, "small", "ir-note", `可重置 ${account.resetCredits} 次`));
     if (status === "proxy") {
@@ -404,7 +437,7 @@ export function createComposer(document, actions) {
     } else if (account?.externalUsage) {
       const link = element(document, "a", "", account.externalUsage.label);
       link.href = account.externalUsage.url; link.target = "_blank"; link.rel = "noreferrer"; quotaBody.append(link);
-    } else if (!quotaBody.childElementCount) {
+    } else if (!quotaBody.childElementCount && (quotaBanner.hidden || status === "pendingVerification")) {
       quotaBody.append(element(document, "small", "ir-note", quotaStatusText(status)));
     }
     quotaSection.badge.hidden = !quotaSection.badge.textContent;
@@ -514,7 +547,7 @@ export function createComposer(document, actions) {
     const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : flags.quotaWindow === "urgent" ? [urgent] : [five, week])
       .filter(item => flags.quota && item);
     const quotaLabel = flags.quota && managed && !quotas.length &&
-      ["loading", "failed", "unavailable", "reconnect", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
+      ["loading", "pendingVerification", "failed", "unavailable", "reconnecting", "reconnect", "pairingRequired", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
     const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
     const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
@@ -550,5 +583,5 @@ export function createComposer(document, actions) {
     if (panel.matches(":popover-open")) detail();
     layout();
   }
-  return { mount, render, layout, isOpen: () => panel.matches(":popover-open"), dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
+  return { mount, render, layout, show, isOpen: () => panel.matches(":popover-open"), dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
 }

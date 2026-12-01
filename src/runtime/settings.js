@@ -1,32 +1,46 @@
-import { element, control, icon, iconButton, shadowHost, featureLabels, rowActionLabels, loadValue } from "./controls.js";
+import { element, control, icon, iconButton, shadowHost, featureLabels, loadValue } from "./controls.js";
+import { iconChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
 import { translateSurface } from "./i18n.js";
 import { version } from "../version.mjs";
 
 const storageKey = "irisrail.settings.v1";
-const rowActionDefaults = { order: true, rowArchive: true, rowUnread: true, exportMarkdown: false };
+const defaultIcons = ["archive", "unread"];
+const rowActionDefaults = { order: true, extendMenu: true };
 const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults, notify: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
   "完整增强": { ...basic, idleTime: "duration", powerSave: false },
-  "专注极简": { ...basic, actions: false, order: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
+  "专注极简": { ...basic, actions: false, order: false, extendMenu: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
   "静默省电": { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, false])),
-    ...rowActionDefaults, order: false, idleTime: "relative", powerSave: true }
+    ...rowActionDefaults, order: false, extendMenu: false, idleTime: "relative", powerSave: true }
 };
+function normalizeChoices(settings) {
+  settings.rowIcons = selectedCommands(Array.isArray(settings.rowIcons) ? settings.rowIcons : defaultIcons, iconChoices, 3);
+  settings.menuActions = selectedCommands(Array.isArray(settings.menuActions) ? settings.menuActions : menuDefaults, iconChoices);
+  settings.mutedSchedules = Array.isArray(settings.mutedSchedules) ? settings.mutedSchedules.filter(item =>
+    typeof item?.environmentId === "string" && typeof item.taskId === "string") : [];
+  return settings;
+}
 export function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto", subagentExpand: "running" };
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto",
+      rowIcons: defaultIcons, menuActions: menuDefaults, mutedSchedules: [] };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
+    if (!Object.hasOwn(saved, "composerSubtasks") && typeof saved.subagents === "boolean") result.composerSubtasks = saved.subagents;
+    if (!Array.isArray(saved.menuActions) && Array.isArray(saved.nativeShortcuts)) result.menuActions = [...extensionChoices, ...saved.nativeShortcuts];
     if (stored && !Object.hasOwn(saved, "idleTime")) {
       result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
     }
-    const legacyExport = stored && !Object.hasOwn(saved, "rowArchive") && saved.exportMarkdown === true;
-    if (legacyExport) result.exportMarkdown = false;
-    if (legacyExport || ["fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
+    if (stored && !Object.hasOwn(saved, "rowIcons")) {
+      result.rowIcons = [...defaultIcons, "branch"].filter(id => (id !== "archive" || saved.rowArchive !== false) && (id !== "unread" || saved.rowUnread !== false));
+      if (saved.actions === false && !Object.hasOwn(saved, "extendMenu")) { result.extendMenu = false; result.order = false; }
+    }
+    if (["relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
     }
-    return withIdleFlags(result);
+    return withIdleFlags(normalizeChoices(result));
   };
   let value = read();
   const listeners = new Set();
@@ -40,7 +54,7 @@ export function settingsStore(storage) {
       else if ((duration === false && next.idleTime === "duration") ||
           (hideNativeTimestamp === false && next.idleTime === "hidden")) next.idleTime = "relative";
     }
-    const { duration: derivedDuration, hideNativeTimestamp: derivedHidden, ...saved } = withIdleFlags(next);
+    const { duration: derivedDuration, hideNativeTimestamp: derivedHidden, ...saved } = withIdleFlags(normalizeChoices(next));
     storage.setItem(storageKey, JSON.stringify(saved));
     publish({ ...saved, duration: derivedDuration, hideNativeTimestamp: derivedHidden });
   }
@@ -76,17 +90,15 @@ export function choiceGroup(document, label, options, choose, role = "radiogroup
     });
   } };
 }
-const tabs = ["输入框底部", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
+const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
-  subagents: "在父会话旁收起显示正式委派的子任务，点击默认在右侧分栏查看。",
+  subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
+  composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用每行左侧的颜色区分运行、等待和完成。",
-  actions: "指向或聚焦会话时在右侧显示 ⋯ 按钮，展开可执行勾选的会话操作。",
-  order: "显示拖动手柄，支持在分区内手动排序。",
-  rowArchive: "在 ⋯ 菜单中显示归档按钮。",
-  rowUnread: "在 ⋯ 和原生右键菜单中显示标为未读操作。",
-  exportMarkdown: "在 ⋯ 和原生右键菜单中显示 Markdown 下载操作。",
+  extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
+  order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
   hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
@@ -94,21 +106,27 @@ const stateText = { ready: "已就绪", connected: "已连接", connecting: "连
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
   proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
-  idle: "等待读取", loading: "正在读取", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
+  idle: "等待读取", loading: "正在读取", pendingVerification: "额度待确认", reconnecting: "正在重连本机 T3",
+  pairingRequired: "此 T3 环境需要配对", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
 
 export const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
 export function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
 
 function settingsCard(document, store, actions, prefix) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
-  const head = control(document, "", "展开或折叠 IrisRail 设置", () => { body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden)); });
-  head.className = "ir-settings-head";
-  const summary = element(document, "span", "ir-preset-name");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`), summary, icon(document, "chevron"));
-  const language = choiceGroup(document, "语言", [["auto", "Auto"], ["zh", "中文"], ["en", "EN"]], lang => store.set({ lang }));
+  const head = element(document, "div", "ir-settings-head");
+  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`));
+  const language = element(document, "select");
+  language.setAttribute("aria-label", "语言");
+  for (const [value, name] of [["auto", "Auto"], ["zh", "中文"], ["en", "English"]]) {
+    const option = element(document, "option", "", name);
+    option.value = value; option.translate = false; language.append(option);
+  }
+  language.addEventListener("change", () => store.set({ lang: language.value }));
+  const languageControl = element(document, "label", "ir-language");
+  languageControl.append(icon(document, "globe"), language, icon(document, "chevron"));
   const top = element(document, "header", "ir-settings-top");
-  top.append(head, language.group);
-  head.setAttribute("aria-expanded", "true"); body.id = prefix + "-body"; head.setAttribute("aria-controls", body.id);
+  top.append(head, languageControl);
   const names = Object.keys(presets);
   const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
   preset.group.classList.add("ir-presets");
@@ -119,16 +137,13 @@ function settingsCard(document, store, actions, prefix) {
     return panel;
   });
   const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
-  const descriptions = ["选择要看的指标", "调整会话列表", "查看账号与限额", "连接桌面环境", "本机隐私与会话维护"];
   tabBar.buttons.forEach((button, index) => {
     button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id);
-    const copy = element(document, "span", "ir-setting-copy");
-    copy.append(element(document, "span", "ir-setting-label", tabs[index]), element(document, "small", "ir-setting-hint", descriptions[index]));
-    button.replaceChildren(copy);
   });
   function select(index) {
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
     if (index === 4) void inspectHost();
+    if (index === 1) actions.refreshSchedules();
   }
   select(0);
   const syncers = [];
@@ -140,7 +155,7 @@ function settingsCard(document, store, actions, prefix) {
     return line;
   }
   const row = (index, label, hint, widget) => settingRow(panels[index], label, hint, widget);
-  function feature(parent, key, label, nested = false) {
+  function feature(parent, key, label) {
     const toggle = control(document, "", label, () => {
       const value = !store.get()[key];
       use(key, value);
@@ -148,34 +163,100 @@ function settingsCard(document, store, actions, prefix) {
     });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
     toggle.append(element(document, "span")); settingRow(parent, label, hints[key], toggle);
-    syncers.push(flags => {
-      toggle.setAttribute("aria-checked", String(flags[key]));
-      if (nested) toggle.disabled = !flags.actions;
-    });
+    syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
   }
   for (const [key, label] of Object.entries(featureLabels)) {
-    const parent = panels[["hud", "quota", "context", "tps", "cache"].includes(key) ? 0 : 1];
-    feature(parent, key, label);
-    if (key === "actions") {
+    const parent = panels[["hud", "quota", "context", "tps", "cache", "composerSubtasks"].includes(key) ? 0 : 1];
+    if (key !== "actions") feature(parent, key, label);
+    else {
+      const mode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
+      settingRow(parent, "行尾入口", "指向或聚焦会话时显示快捷操作。", mode.group);
       const sub = element(document, "div", "ir-sub-settings");
       parent.append(sub);
-      for (const [name, text] of Object.entries(rowActionLabels)) feature(sub, name, text, true);
-      syncers.push(flags => { sub.dataset.enabled = String(!!flags.actions); });
+      let scope = "rowIcons";
+      const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
+        value => { scope = value; updatePicks(store.get()); });
+      const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
+      bar.append(picker.group, counter);
+      const choices = element(document, "div", "ir-quick-picks");
+      choices.setAttribute("role", "group");
+      const buttons = iconChoices.map(id => {
+        const button = control(document, "", commandNames[id], () => {
+          const selected = store.get()[scope];
+          if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
+          else if (scope === "menuActions" || selected.length < 3) use(scope, [...selected, id]);
+        });
+        button.append(icon(document, id), element(document, "span", "", commandNames[id]));
+        button.dataset.pick = id; choices.append(button);
+        return button;
+      });
+      function updatePicks(flags) {
+        mode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
+        const direct = scope === "rowIcons", selected = flags[scope];
+        choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
+        counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
+        for (const button of buttons) {
+          const id = button.dataset.pick, chosen = selected.includes(id);
+          button.hidden = !direct && flags.rowIcons.includes(id);
+          button.setAttribute("aria-pressed", String(chosen));
+          button.disabled = direct && !chosen && selected.length >= 3;
+        }
+      }
+      sub.append(bar, choices);
+      syncers.push(updatePicks);
+      feature(parent, "extendMenu", "追加 IrisRail 操作");
+      feature(parent, "order", "拖动调整顺序");
     }
   }
   const idleTime = choiceGroup(document, "静息会话时间", [
     ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
   ], value => use("idleTime", value));
-  row(1, "静息会话时间", "运行中计时与未读徽章始终由 T3 显示；子任务抽屉内始终显示各子任务耗时。", idleTime.group);
+  row(1, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
-  const expand = choiceGroup(document, "子任务展开方式", [["running", "运行中自动预览"], ["manual", "始终手动展开"]], value => use("subagentExpand", value));
-  row(1, "子任务展开方式", "有活跃子任务时预览最新一条。", expand.group);
+  const taskControls = element(document, "div", "ir-schedule-controls");
+  const taskList = element(document, "select"), muteLabel = element(document, "label"), mute = element(document, "input");
+  taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
+  muteLabel.append(mute, document.createTextNode("静音这项任务的成功完成提醒"));
+  taskControls.append(taskList, muteLabel);
+  row(1, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
+  let taskFilter, scheduleSignature, availableTasks = [];
+  const taskKey = task => JSON.stringify([task.environmentId, task.taskId]);
+  const selectedTask = () => availableTasks.find(task => taskKey(task) === taskList.value);
+  function syncMute() {
+    const selected = selectedTask();
+    muteLabel.hidden = !selected;
+    mute.checked = !!selected && actions.taskMuted(selected);
+  }
+  taskList.addEventListener("change", syncMute);
+  mute.addEventListener("change", () => { const task = selectedTask(); if (task) actions.setTaskMuted(task, mute.checked); });
+  function syncSchedules() {
+    const entries = actions.schedules();
+    availableTasks = entries.flatMap(entry => entry.list).filter(task => !taskFilter || taskFilter.has(taskKey(task)));
+    const placeholder = entries.some(entry => entry.pending) ? "正在读取…" :
+      entries.some(entry => entry.failed) ? "暂时无法读取自动任务" : "暂无自动任务";
+    const signature = JSON.stringify([availableTasks, availableTasks.length ? null : placeholder]);
+    if (signature !== scheduleSignature) {
+      scheduleSignature = signature;
+      const previous = taskList.value;
+      taskList.replaceChildren();
+      taskList.disabled = !availableTasks.length;
+      if (!availableTasks.length) taskList.append(element(document, "option", "", placeholder));
+      const multiEnvironment = new Set(availableTasks.map(task => task.environmentId)).size > 1;
+      for (const task of availableTasks) {
+        const option = element(document, "option", "", multiEnvironment ? `${task.label} · ${task.environmentId}` : task.label);
+        option.value = taskKey(task); option.translate = false; taskList.append(option);
+      }
+      if (availableTasks.some(task => taskKey(task) === previous)) taskList.value = previous;
+    }
+    syncMute();
+  }
+  syncers.push(syncSchedules);
   const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
   row(2, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
-  syncers.push(flags => { windows.sync(flags.quotaWindow); expand.sync(flags.subagentExpand); language.sync(flags.lang); });
+  syncers.push(flags => { windows.sync(flags.quotaWindow); language.value = flags.lang; });
   const accounts = element(document, "div", "ir-accounts");
   row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
   let accountSignature;
@@ -224,7 +305,6 @@ function settingsCard(document, store, actions, prefix) {
     finally { pairing = false; sync(); }
   });
   pair.prepend(icon(document, "bolt")); pair.classList.add("ir-connect"); panels[3].append(pair, message);
-  const hostStatus = element(document, "span", "ir-service-state");
   const diskStatus = element(document, "small", "ir-note");
   const hostMessage = element(document, "output", "ir-host-callout");
   hostMessage.setAttribute("aria-live", "polite");
@@ -278,7 +358,22 @@ function settingsCard(document, store, actions, prefix) {
   }
   hostSwitch("blockTelemetry", "拦截 T3 遥测", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。");
   hostSwitch("disableProviderUpdateChecks", "关闭后台 CLI 更新检查", "更新 T3 设置中的 CLI 自动检查开关。");
-  row(4, "连接安全", "检查监听地址、外部中继开关和活跃的非本机配对。", hostStatus);
+  const connections = element(document, "section", "ir-pairing");
+  connections.append(element(document, "h3", "", "连接与配对"));
+  const fields = element(document, "dl");
+  connections.append(fields);
+  const audit = [
+    ["监听范围", "其他设备能否直连，还取决于网络和防火墙。"],
+    ["外部中继", "T3 可通过中继连接关联环境，也可直接连接。"],
+    ["外部配对授权", "统计来自非本机回环地址、仍在有效期内的授权。设备在线状态未知。"]
+  ].map(([label, hint]) => {
+    const field = element(document, "div", "ir-audit-field");
+    const value = element(document, "dd", "ir-audit-value");
+    field.append(element(document, "dt", "", label), value, element(document, "dd", "ir-setting-hint", hint));
+    fields.append(field);
+    return value;
+  });
+  panels[4].append(connections);
   const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
   const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }));
   const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");
@@ -295,11 +390,11 @@ function settingsCard(document, store, actions, prefix) {
       host = null;
       if (connected && !panels[4].hidden && card.isConnected) document.defaultView.queueMicrotask(() => inspectHost());
     }
-    const status = !connected ? "需要连接 IrisRail 本机守护" : !host ? "等待数据" :
-      [host.loopbackOnly === true ? "仅本机回环" : host.loopbackOnly === false ? "存在非回环监听" : "监听地址待核实",
-        host.linkedEnvironmentsEnabled ? "外部中继已开启" : "未开启外部中继",
-        host.externalPairs == null ? "配对状态待核实" : host.externalPairs ? `${host.externalPairs} 个活跃外部配对` : "无活跃外部配对"].join(" · ");
-    hostStatus.textContent = status;
+    const unknown = connected ? "等待数据" : "需要连接 IrisRail 本机守护";
+    const values = [host?.loopbackOnly === true ? "仅本机回环" : host?.loopbackOnly === false ? "含网络接口" : unknown,
+      host?.linkedEnvironmentsEnabled === true ? "已开启" : host?.linkedEnvironmentsEnabled === false ? "已关闭" : unknown,
+      host?.externalPairs == null ? unknown : `${host.externalPairs} 条有效授权`];
+    audit.forEach((node, index) => { if (node.textContent !== values[index]) node.textContent = values[index]; });
     clean.disabled = hostBusy || !connected || host?.deletedThreads == null;
     clean.setAttribute("aria-busy", String(cleaning));
     clean.setAttribute("aria-label", cleaning ? busyLabel : cleanLabel);
@@ -311,7 +406,7 @@ function settingsCard(document, store, actions, prefix) {
   body.append(preset.group, tabBar.group, ...panels); card.append(top, body);
   function sync() {
     const flags = store.get(), status = actions.status();
-    summary.textContent = store.label(); preset.sync(store.label());
+    preset.sync(store.label());
     for (const callback of syncers) callback(flags);
     const states = [status.daemon, status.desktop, status.connection, status.source?.state ?? "disabled"];
     states.forEach((value, index) => { statusNodes[index].textContent = stateText[value] ?? "等待数据"; statusNodes[index].dataset.state = value; });
@@ -320,7 +415,8 @@ function settingsCard(document, store, actions, prefix) {
     save.disabled = status.daemon !== "ready";
   }
   sync();
-  return { card, sync, inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
+  return { card, sync, select, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
+    focusTask: () => taskList.focus(), inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
 }
 
 export function createSettings(document, store, actions) {
@@ -351,6 +447,13 @@ export function createSettings(document, store, actions) {
       translateSurface(document, embed.shadow);
     }
     else if (!column && embed.host.isConnected) embed.host.remove();
-  }, open(button) { trigger = button; sync(); if (!dialog.open) { dialog.showModal(); modal.inspect(); } close.focus(); },
+  }, open(button, tab, tasks) {
+    trigger = button;
+    modal.filterTasks(tasks);
+    if (tab) modal.select(tabs.indexOf(tab));
+    sync();
+    if (!dialog.open) { dialog.showModal(); modal.inspect(); }
+    if (tasks) modal.focusTask(); else close.focus();
+  },
   dispose() { if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
 }

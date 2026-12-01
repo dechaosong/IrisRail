@@ -369,16 +369,19 @@ test("formal child groups use the same-environment fork family root and reject f
   ]);
 });
 
-test("child badges use scoped catalogue names, stable account aliases and safe fallbacks", () => {
-  const providers = [{ instanceId: "sample-proxy", displayName: "Maple Canvas" },
+test("child badges use the scoped driver and initials of the configured instance name", () => {
+  const providers = [{ instanceId: "demo-one", driver: "codex", displayName: "Desk · Codex" },
     { instanceId: "custom", displayName: "Local Gateway" }, { instanceId: "local", displayName: "private@example.test" }];
-  assert.deepEqual(subagentBadge("sample-proxy", providers), { text: "MC", name: "Maple Canvas" });
+  assert.deepEqual(subagentBadge("demo-one", providers), { text: "DC", name: "Desk · Codex", mark: "codex" });
   assert.deepEqual(subagentBadge("custom", providers), { text: "LG", name: "Local Gateway" });
-  assert.deepEqual(subagentBadge("local", providers), { text: "LOC", name: "local" });
+  assert.deepEqual(subagentBadge("local", providers), { text: "LO", name: "local" });
   assert.equal(subagentBadge("private@example.test", providers), null);
-  for (const [id, expected] of [["codex", "CD"], ["demo_secondary", "AP"], ["fixture_pro_1m", "AP"], ["antigravity", "AU"], ["fixture_ultra", "AU"]]) {
-    assert.equal(subagentBadge(id, providers).text, expected);
-  }
+  assert.deepEqual(subagentBadge("personal", [{ instanceId: "personal", driver: "antigravity-acp", displayName: "Antigravity Pro" }]),
+    { text: "AP", name: "Antigravity Pro", mark: "antigravity" });
+  assert.equal(subagentBadge("codex", [{ instanceId: "codex", driver: "custom-driver" }]).mark, undefined);
+  assert.deepEqual(subagentBadge("codex", providers), { text: "CO", name: "codex", mark: "codex" });
+  assert.deepEqual(subagentBadge("second", [{ instanceId: "second", driver: "antigravity", displayName: "fixture_ultra" }]),
+    { text: "AU", name: "fixture_ultra", mark: "antigravity" });
 });
 
 test("child visibility defaults and persistence match all three presets", () => {
@@ -389,30 +392,48 @@ test("child visibility defaults and persistence match all three presets", () => 
   for (const [preset, expected] of [["专注极简", true], ["静默省电", false], ["完整增强", true]]) {
     store.preset(preset);
     assert.equal(settingsStore(storage).get().subagents, expected);
+    assert.equal(settingsStore(storage).get().composerSubtasks, expected);
   }
   store.set({ subagents: false });
   assert.equal(settingsStore(storage).get().subagents, false);
+  assert.equal(settingsStore(storage).get().composerSubtasks, true);
+  storage.setItem("irisrail.settings.v1", JSON.stringify({ subagents: false }));
+  assert.equal(settingsStore(storage).get().composerSubtasks, false);
 });
 
-test("row action presets keep Markdown opt-in and retain individual choices when the parent is toggled", () => {
+test("sidebar preferences migrate disabled features, cap personal icons and keep native extensions and dragging independent", () => {
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
   const store = settingsStore(storage), state = settings => {
-    const { actions, order, rowArchive, rowUnread, exportMarkdown } = settings.get();
-    return [actions, order, rowArchive, rowUnread, exportMarkdown];
+    const { actions, order, extendMenu } = settings.get();
+    return [actions, order, extendMenu];
   };
-  assert.deepEqual(state(store), [true, true, true, true, false]);
+  assert.deepEqual(state(store), [true, true, true]);
+  assert.deepEqual(store.get().rowIcons, ["archive", "unread"]);
+  assert.ok(!Object.hasOwn(store.get(), "relationPlacement") && !Object.hasOwn(store.get(), "exportMarkdown"));
   for (const [preset, enabled] of [["完整增强", true], ["专注极简", false], ["静默省电", false]]) {
     store.preset(preset);
-    assert.deepEqual(state(settingsStore(storage)), [enabled, enabled, true, true, false]);
+    assert.deepEqual(state(settingsStore(storage)), [enabled, enabled, enabled]);
   }
-  store.set({ actions: true, rowArchive: false, rowUnread: false, exportMarkdown: true, order: true });
+  store.set({ actions: true, rowIcons: ["rename", "rename", "bogus", "branch", "pin", "archive"], order: true });
   store.set({ actions: false });
-  assert.deepEqual(state(settingsStore(storage)), [false, true, false, false, true]);
-  store.set({ actions: true });
-  assert.deepEqual(state(settingsStore(storage)), [true, true, false, false, true]);
-  storage.setItem("irisrail.settings.v1", JSON.stringify({ actions: false, exportMarkdown: true }));
-  assert.deepEqual(state(settingsStore(storage)), [false, true, true, true, false]);
+  assert.deepEqual(state(settingsStore(storage)), [false, true, false]);
+  assert.deepEqual(settingsStore(storage).get().rowIcons, ["rename", "branch", "pin"]);
+  store.set({ actions: true, rowIcons: [], extendMenu: true });
+  assert.deepEqual(settingsStore(storage).get().rowIcons, []);
+  storage.setItem("irisrail.settings.v1", JSON.stringify({ actions: false, rowArchive: false, rowUnread: true, subagentExpand: "manual", exportMarkdown: true }));
+  const upgraded = settingsStore(storage);
+  assert.deepEqual(state(upgraded), [false, false, false]);
+  assert.deepEqual(upgraded.get().rowIcons, ["unread", "branch"]);
+  assert.ok(!Object.hasOwn(upgraded.get(), "exportMarkdown"));
+  assert.deepEqual(upgraded.get(), settingsStore(storage).get());
+  storage.setItem("irisrail.settings.v1", JSON.stringify({ relationPlacement: "right", nativeShortcuts: ["copy", "settle"] }));
+  const prior = settingsStore(storage);
+  assert.ok(!Object.hasOwn(prior.get(), "relationPlacement"));
+  assert.ok(prior.get().menuActions.includes("copy") && !prior.get().menuActions.includes("rename"));
+  prior.set({ menuActions: [], rowIcons: ["settle", "copy", "tasks"] });
+  assert.deepEqual(settingsStore(storage).get().menuActions, []);
+  assert.ok(!Object.hasOwn(JSON.parse(storage.getItem("irisrail.settings.v1")), "relationPlacement"));
 });
 
 test("right panel discovers feature-compatible exports once across concurrent same-origin callers", async () => {

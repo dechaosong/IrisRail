@@ -21,11 +21,22 @@ function rowData(thread) {
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
     providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
+    ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
+      { executorInstanceId: thread.providerInstanceId }),
     creationSource: thread.creationSource,
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
     relationshipToParent: lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
       lineage?.relationshipToParent ?? thread.relationshipToParent,
+    ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
+      forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
+    }),
+    ...(thread.blockedOnThreadWait === true && {
+      blockedOnThreadWait: true,
+      waitingChildIds: [...new Set((thread.pendingBackgroundTasks ?? []).filter(task =>
+        task.kind === "subagent" && task.childThreadId && (!task.runId || task.runId === thread.activeRunId)
+      ).map(task => task.childThreadId))]
+    }),
     delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
     pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
   };
@@ -63,12 +74,25 @@ export function applyShellEvent(shell, event, after = shell?.sequence) {
   return shell;
 }
 
+function scheduledRuns({ thread, runs = [], messages = [] }) {
+  const starters = new Map();
+  for (const message of messages) {
+    if (message.threadId === thread.id && message.role === "user" && message.scheduledTaskId) starters.set(message.id, message);
+  }
+  if (!starters.size) return [];
+  return runs.flatMap(run => {
+    const starter = starters.get(run.userMessageId);
+    return run.threadId === thread.id && starter && (starter.runId == null || starter.runId === run.id)
+      ? [{ runId: run.id, scheduledTaskId: starter.scheduledTaskId }] : [];
+  });
+}
+
 export function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
   const thread = snapshot.projection.thread;
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    ...modelData(thread), ...projectionMetrics(snapshot.projection)
+    ...modelData(thread), ...projectionMetrics(snapshot.projection), scheduledRuns: scheduledRuns(snapshot.projection)
   };
 }
 

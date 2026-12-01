@@ -6,7 +6,7 @@ import { servePage, withEdge } from "./edge.mjs";
 import { shellData, threadData } from "../src/adapters/snapshots.mjs";
 import { antigravityQuota } from "../src/desktop/provider-quotas.mjs";
 
-async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension) {
+async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideIds) {
   window.ui = (host, selector) => document.querySelector(`[data-irisrail-host="${host}"]`)?.shadowRoot.querySelector(selector);
   const main = document.querySelector("main");
   const panel = rightPanel ? (await import("/assets/rightPanelStore-fixture.js")).P : null;
@@ -19,9 +19,33 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
     const active = state?.isOpen && state.surfaces.find(surface => surface.id === state.activeSurfaceId);
     if (active?.kind === "thread") {
       pane.hidden = false;
+      const switched = pane.dataset.childThread !== active.threadId;
       pane.dataset.childThread = active.threadId;
       pane.dataset.sideChatPane = active.threadId;
-      if (!pane.firstElementChild) pane.append(document.getElementById("side-composer").content.cloneNode(true));
+      if (switched) {
+        pane.replaceChildren(document.getElementById("side-composer").content.cloneNode(true));
+        if (sideIds.includes(active.threadId)) {
+          const header = document.getElementById("side-header").content.cloneNode(true);
+          const remove = header.querySelector("button"), childId = active.threadId;
+          remove.disabled = window.fixtureDeleteDisabled === true;
+          remove.onclick = async () => {
+            const setting = JSON.parse(localStorage.getItem("t3code:client-settings:v1"));
+            if (setting?.confirmThreadDelete !== false) {
+              const dialog = main.appendChild(document.createElement("dialog"));
+              dialog.innerHTML = '<form method="dialog"><p>Delete this side chat?</p><button value="cancel">Cancel</button><button value="delete">Delete</button></form>';
+              dialog.showModal();
+              await new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
+              dialog.remove();
+              if (dialog.returnValue !== "delete") return;
+            }
+            await request("side-delete", { threadId: childId });
+            panel.close(key);
+            window.fixtureShellRevision++;
+            document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+          };
+          pane.prepend(header);
+        }
+      }
     } else {
       pane.hidden = true;
       delete pane.dataset.childThread;
@@ -85,7 +109,8 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
       desktop: "connected", environmentId: fixtureReconnect ? null : fixtureStatusEnvironment, connectionGeneration: fixtureGeneration, shellRevision: fixtureShellRevision }),
     connection: id => fixtureConnected && !fixtureOffline && !fixtureConnecting && !fixtureReconnect && ["a", "b"].includes(id) ?
       { environmentId: id, generation: fixtureGeneration, view: (ref, signal) => request("view", ref, signal),
-        history: (threadId, signal) => request("history", { threadId }, signal), dispatch: command => request("command", command) } : null,
+        listScheduledTasks: signal => request("schedules", { environmentId: id }, signal),
+        history: (threadId, signal) => request("history", { environmentId: id, threadId }, signal), dispatch: command => request("command", command) } : null,
     wake() { fixtureWakeCalls++; return window.fixtureWake?.() ?? Promise.resolve(this.status()); },
     request, close() {}
   };
@@ -126,7 +151,7 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   });
 }
 
-function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension) {
+function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideIds) {
   const row = `<div role="button" tabindex="0" data-sidebar-row="a:thread:1" data-testid="sidebar-row-card" aria-current="page">
     <span>合成会话</span><span class="group/sidebar-status-slot">●</span>
     <div class="mt-0.5"><svg class="text-icon-muted" width="12" height="12"></svg><span class="flex-1 truncate">MacBook Pro</span><span class="ml-auto">MC</span><span>+2 −1</span></div></div>`;
@@ -145,7 +170,7 @@ function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightP
     [data-sidebar-row]>:first-child {margin-right:auto} [inert] {pointer-events:none}
     [data-sidebar-row] {position:relative} [data-sidebar-row] > .mt-0\\.5 {display:flex;align-items:center;position:absolute;bottom:0;left:8px;right:8px;font-size:9px;gap:4px}
     .flex-1 {flex:1}.ml-auto {margin-left:auto}
-    main {display:grid;align-items:end;padding:16px;min-width:0} [data-slot=composer-host] {min-width:0}
+    main {display:grid;align-items:end;padding:16px;min-width:0} [data-slot=composer-shell], [data-slot=composer-host] {min-width:0}
     textarea {width:100%;height:72px} [data-chat-composer-footer], [data-chat-composer-actions], [data-chat-composer-footer-controls] {display:flex;align-items:center;gap:6px}
     [data-chat-composer-actions] {flex:1;min-width:0;justify-content:flex-end}
     [data-chat-composer-footer-controls], [data-chat-composer-actions] button {flex:none}
@@ -160,14 +185,15 @@ function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightP
     ${paired || hostMode ? `<li id="remote" data-thread-item="remote:thread:1">${row.replace("MacBook Pro", "Remote Linux")}</li>` : ""}${hostRows}</ul>
     </div></div></div></aside><main></main></div>
     <template id="chat">${rightPanel ? '<div data-side-chat-pane hidden></div><section id="timeline-sentinel" data-timeline-root><p data-message-id="main-message" data-message-role="assistant">原生主会话消息</p></section>' : ''}
-    <div data-slot="composer-host"><div data-chat-composer-main-surface="true"><textarea aria-label="草稿"></textarea>
+    <div data-slot="composer-shell"><div data-slot="composer-host"><div data-chat-composer-main-surface="true"><textarea aria-label="草稿"></textarea>
     <div data-chat-composer-footer="true"><div data-chat-composer-actions="right"><div data-chat-composer-footer-controls="true">
-    <button id="model">模型</button></div><button id="voice">麦</button><button id="send">发</button></div></div></div></div></template>
-    ${rightPanel ? `<template id="side-composer"><textarea aria-label="右栏草稿"></textarea><div data-chat-composer-footer="true"><div data-chat-composer-actions="right">
+    <button id="model">模型</button></div><button id="voice">麦</button><button id="send">发</button></div></div></div></div></div></template>
+    ${rightPanel ? `<template id="side-header"><div><h2>Side chat</h2><button aria-label="Delete side chat">Delete</button></div></template>
+    <template id="side-composer"><textarea aria-label="右栏草稿"></textarea><div data-chat-composer-footer="true"><div data-chat-composer-actions="right">
     <div data-chat-composer-footer-controls="true"><button>模型</button></div><button>发</button></div></div></template>` : ""}
     <template id="appearance"><div data-settings-page-scroll><div><section id="appearance-interface">外观</section>
     <section id="native-appearance-end">原生外观选项</section></div></div></template>
-    <script>window.fixtureReady = (${bootFixture})(${Boolean(paired)},${Boolean(liveStore)},${JSON.stringify(hostMode)},${JSON.stringify(cachedDetail ?? null)},${JSON.stringify(cachedShell ?? null)},${Boolean(rightPanel)},${Boolean(extension)});</script></body></html>`;
+    <script>window.fixtureReady = (${bootFixture})(${Boolean(paired)},${Boolean(liveStore)},${JSON.stringify(hostMode)},${JSON.stringify(cachedDetail ?? null)},${JSON.stringify(cachedShell ?? null)},${Boolean(rightPanel)},${Boolean(extension)},${JSON.stringify(sideIds)});</script></body></html>`;
 }
 
 function rightPanelFixture() {
@@ -196,7 +222,40 @@ function rightPanelFixture() {
   };
 }
 
-export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads } = {}) {
+export async function installHostMenu(page, desktop) {
+  await page.evaluate(async desktop => {
+    const menu = (await import("/assets/toast-fixture.js")).S().contextMenu;
+    const original = menu.show;
+    window.menuBound = () => menu.show !== original;
+    window.hostItems = [
+      { id: "rename", label: "Rename" }, { id: "mark-unread", label: "Mark unread" },
+      { id: "copy", label: "Copy", children: [{ id: "copy-thread-id", label: "Copy thread ID" }] },
+      { id: "archive", label: "Archive" }, { id: "settle", label: "Settle" }, { id: "regenerate-title", label: "Regenerate title", disabled: true },
+      { id: "filter-by-project", label: "Filter by project" }, { id: "project-settings", label: "Project settings" }, { id: "delete", label: "Delete" }
+    ];
+    const show = (items, position, source) => {
+      window.lastMenu = { items, position, source };
+      return new Promise(resolve => { window.chooseItem = resolve; });
+    };
+    if (desktop) window.desktopBridge = Object.freeze({ showContextMenu: show });
+    else window.fixtureWebMenu = show;
+    document.querySelector("[data-slot=sidebar-inner]").addEventListener("contextmenu", event => {
+      event.preventDefault();
+      void menu.show(hostItems, { x: event.clientX, y: event.clientY }, "mouse").then(id => { window.hostResult = id; });
+    });
+  }, desktop);
+  await page.waitFor("T3 菜单已接入", () => menuBound());
+}
+
+export function selectLanguage(page, host, value) {
+  return page.evaluate((host, value) => {
+    const control = ui(host, ".ir-language select");
+    control.value = value;
+    control.dispatchEvent(new Event("change", { bubbles: true }));
+  }, host, value);
+}
+
+export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads, initialRowState = "completed-unread" } = {}) {
   let runtime = await readFile(new URL("../dist/ui-runtime.js", import.meta.url), "utf8");
   if (paired) runtime = runtime.replace('modules["src/runtime/index.js"].boot();', 'if (!document.querySelector("#irisrail-root")) modules["src/runtime/index.js"].install(window, window.fixtureDesktop);');
   const bridge = await readFile(new URL("../dist/edge-mv3/navigation-bridge.js", import.meta.url));
@@ -210,16 +269,16 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
     "sample-proxy": { status: "ready", instanceId: "sample-proxy", label: "sample-proxy", plan: "Pro 套餐",
       pools: { default: { windows: [{ ...week, usedPercent: 21, remainingPercent: 79 }] } } } };
   for (const [id, remaining] of [["antigravity", 0.75], ["demo_secondary", 0.43]]) {
-    quotas[id] = { instanceId: id, label: id, ...antigravityQuota({ quota: { groups: [{ buckets: [
+    quotas[id] = { instanceId: id, driver: "antigravity", quotaScope: `fixture-${id}`, label: id, ...antigravityQuota({ quota: { groups: [{ buckets: [
       { id: "gemini-weekly", remaining_fraction: remaining }, { id: "gemini-5h", remaining_fraction: 0.63 },
       { id: "3p-weekly", remaining_fraction: 0.05 }, { id: "3p-5h", remaining_fraction: 0.20 }
     ] }] } }) };
   }
-  quotas.cold = { ...quotas.antigravity, instanceId: "cold", label: "Cold" };
+  quotas.cold = { ...quotas.antigravity, instanceId: "cold", quotaScope: "fixture-cold", label: "Cold" };
   let coldRead = false;
   const config = { providers: [{ instanceId: "demo-primary", models: [{ slug: "m1", name: "GPT-6.2 Sol" }] },
     { instanceId: "sample-proxy", displayName: "sample-proxy", proxy: true },
-    { instanceId: "demo_secondary", models: [{ slug: "Claude-opus", name: "Claude Opus" }, { slug: "gemini-fast", name: "Gemini", contextWindowTokens: 1048576 }] },
+    { instanceId: "demo_secondary", driver: "antigravity", models: [{ slug: "Claude-opus", name: "Claude Opus" }, { slug: "gemini-fast", name: "Gemini", contextWindowTokens: 1048576 }] },
     { instanceId: "remote-gateway", driver: "magpie" },
     { instanceId: "cold", models: [{ slug: "gemini-carbon", name: "Gemini 4 Carbon" }] }] };
   detail.projection.thread.modelSelection.options = { reasoningEffort: "xhigh" };
@@ -238,11 +297,13 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
   detail.projection.providerTurns = [{ id: "turn", providerThreadId: "provider-thread", status: "completed", startedAt: 1000, completedAt: 2000,
     turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens: 58, cachedInputTokens: large ? 29700000 : 844,
       uncachedInputTokens: large ? 139000 : 56, cacheCreationTokens: large ? 7200 : 100 } }];
-  const control = { view: initialView };
+  const control = { view: initialView }, removedSideChats = [], historyReads = [];
   const origin = await servePage(t, async (request, response) => {
     const path = request.url;
     if (path === "/assets/toast-fixture.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
-      "const api = { contextMenu: { show: (...args) => window.desktopBridge ? window.desktopBridge.showContextMenu(...args) : window.fixtureWebMenu(...args) } }; export const S = () => api;");
+      `const api = { persistence: { getClientSettings: async () => JSON.parse(localStorage.getItem("t3code:client-settings:v1")) },
+        contextMenu: { show: (...args) => window.desktopBridge ? window.desktopBridge.showContextMenu(...args) : window.fixtureWebMenu(...args) } };
+        export const S = () => api;`);
     if (path === "/assets/utils-BRWZdN09.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
       "let state = { draftsByThreadKey: {} }; const listeners = new Set(); export const F = {getState:()=>state, subscribe:callback=>{listeners.add(callback);return()=>listeners.delete(callback)}, get count(){return listeners.size}, set(next){state=next; for(const listener of listeners) listener()}};");
     if (path === "/assets/uiStateStore-fixture.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
@@ -251,11 +312,14 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       `export const P = (${rightPanelFixture})();`);
     if (path === "/bridge.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(bridge);
     if (path === "/runtime.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(runtime);
-    if (path === "/a/thread%3A1") return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(pageHtml(paired, liveStore, hostMode, cacheDetail ? detail : null, cachedShell, rightPanel, extension));
+    if (path === "/a/thread%3A1") return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(pageHtml(paired, liveStore, hostMode, cacheDetail ? detail : null, cachedShell, rightPanel, extension,
+      data.threads.filter(thread => thread.relationshipToParent === "side_chat").map(thread => thread.id)));
     response.setHeader("content-type", "application/json");
     if (path.startsWith("/fixture/")) {
       let text = ""; for await (const chunk of request) text += chunk;
       const body = JSON.parse(text);
+      if (path === "/fixture/schedules") return response.end(JSON.stringify(
+        (control.schedules ?? []).filter(task => task.environmentId === body.environmentId)));
       if (path === "/fixture/command") {
         commands.push(body);
         const accepted = control.command ? await control.command(body) : true;
@@ -274,9 +338,21 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         if (result?.error) response.statusCode = 409;
         return response.end(JSON.stringify(result ?? {}));
       }
-      if (path === "/fixture/history") return response.end(JSON.stringify(control.history ?? {}));
+      if (path === "/fixture/side-delete") {
+        const index = data.threads.findIndex(thread => thread.id === body.threadId && thread.relationshipToParent === "side_chat");
+        assert.notEqual(index, -1);
+        removedSideChats.push(body.threadId);
+        data.threads.splice(index, 1);
+        data.snapshotSequence++;
+        return response.end("{}");
+      }
+      if (path === "/fixture/history") {
+        historyReads.push(body);
+        return response.end(JSON.stringify(control.history ?? {}));
+      }
       views.push(body);
       const status = await control.view?.(body, response);
+      if (status && typeof status === "object") return response.end(JSON.stringify(status));
       if (status) return response.writeHead(status).end("{}");
       if (body.detailOnly) return response.end(JSON.stringify({ detail: threadData(details.get(body.threadId) ?? detail, body.threadId) }));
       if (body.shellOnly) return response.end(JSON.stringify({ shell: shellData(data) }));
@@ -300,10 +376,10 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       await page.waitFor("MV3 运行时挂载", () => document.getElementById("irisrail-root")?.dataset.version === "0.8.0");
       await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
     }
-    if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large) => ui("hud", ".ir-hud")?.textContent.includes(week) &&
-      ui("hud", '.ir-hud [data-part="context"]')?.textContent === (large ? "46.5%" : "35%") && document.querySelector("#live").dataset.irisrailState === "completed-unread",
-    paired ? "89%" : "59%", large);
-    await run(page, { data, detail, details, quotas, commands, refreshes, views, requests, control });
+    if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large, state) => ui("hud", ".ir-hud")?.textContent.includes(week) &&
+      ui("hud", '.ir-hud [data-part="context"]')?.textContent === (large ? "46.5%" : "35%") && document.querySelector("#live").dataset.irisrailState === state,
+    paired ? "89%" : "59%", large, initialRowState);
+    await run(page, { data, detail, details, config, quotas, commands, refreshes, views, requests, control, removedSideChats, historyReads });
   }, { extension });
   if (paired) assert.ok(views.length > 0);
   else assert.ok(requests.length >= 2 && requests.every(value => value === "2"));

@@ -7,7 +7,13 @@ const dist = join(root, "dist"), edge = join(dist, "edge-mv3");
 const source = name => readFile(join(root, name), "utf8");
 const { version } = JSON.parse(await source("package.json"));
 const states = await source("src/runtime/states.css");
-const css = (await source("src/runtime/runtime.css")) + states;
+let relationsCss = await source("src/runtime/relations.css");
+for (const name of ["codex.svg", "claude.svg", "antigravity.png"]) {
+  const data = await readFile(join(root, "src/runtime/providers", name));
+  const type = name.endsWith(".svg") ? "image/svg+xml" : "image/png";
+  relationsCss = relationsCss.replace(`./providers/${name}`, `data:${type};base64,${data.toString("base64")}`);
+}
+const css = (await source("src/runtime/runtime.css")) + relationsCss + states;
 const rows = (await source("src/runtime/rows.css")) + states.replaceAll(/,\[data-status="[^"]+"\]/g, "");
 const modules = new Map();
 const imports = /^import \{ ([\w, ]+) \} from "(\.[^"]+)";$/gm;

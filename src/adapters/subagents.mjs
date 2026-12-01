@@ -60,10 +60,62 @@ export function groupExecutionChildren(threads) {
   return groupChildren(threads, ({ relationshipToParent }) => relationshipToParent === "subagent" || relationshipToParent === "workflow_step");
 }
 
-const abbreviations = {
-  "sample-proxy": "MC", demo_secondary: "AP", fixture_pro_1m: "AP",
-  antigravity: "AU", fixture_ultra: "AU", codex: "CD"
-};
+export function isDelegatedJob(thread) {
+  return thread?.creationSource === "mcp" && (thread.relationshipToParent === "subagent" ||
+    (!thread.relationshipToParent && !!thread.delegatedFrom?.threadId));
+}
+
+export function relationSource(key, threads) {
+  const thread = threads.get(key), ref = splitKey(key);
+  if (!thread || !ref) return null;
+  const delegated = thread.delegatedFrom;
+  if (isDelegatedJob(thread) && delegated?.threadId) {
+    const sourceKey = `${delegated.environmentId}:${delegated.threadId}`, source = threads.get(sourceKey);
+    if (!delegated.environmentId || !source || source.deletedAt || sourceKey === key ||
+        thread.id !== ref.threadId || source.id !== delegated.threadId) return null;
+    return { key: sourceKey, thread: source, ref: splitKey(sourceKey), runId: null };
+  }
+  if (foreign(thread, ref.environmentId)) return null;
+  const fork = thread.forkedFrom;
+  const sourceId = thread.parentThreadId ?? (fork?.type === "run" ? fork.threadId : null) ?? thread.delegatedFrom?.threadId;
+  if (!sourceId || sourceId === ref.threadId) return null;
+  const sourceKey = `${ref.environmentId}:${sourceId}`, source = threads.get(sourceKey);
+  if (!source || source.deletedAt) return null;
+  return { key: sourceKey, thread: source, ref: splitKey(sourceKey),
+    runId: fork?.type === "run" && fork.threadId === sourceId ? fork.runId ?? null : null };
+}
+
+export function groupRelations(threads) {
+  const groups = new Map();
+  for (const [key, thread] of threads) {
+    const kind = thread.relationshipToParent;
+    const job = isDelegatedJob(thread);
+    if ((!job && kind !== "side_chat" && kind !== "fork") || thread.archivedAt || thread.deletedAt) continue;
+    const { environmentId } = splitKey(key);
+    const seen = new Set([key]);
+    let ancestor = relationSource(key, threads);
+    while (ancestor && !seen.has(ancestor.key) && (childKinds.has(ancestor.thread.relationshipToParent) || isDelegatedJob(ancestor.thread)) &&
+        !ancestor.thread.archivedAt) {
+      seen.add(ancestor.key);
+      ancestor = relationSource(ancestor.key, threads);
+    }
+    const parent = ancestor?.key ?? (!thread.delegatedFrom && !thread.parentThreadId && thread.rootThreadId ? `${environmentId}:${thread.rootThreadId}` : null);
+    if (!parent || seen.has(parent) || !host(threads.get(parent), splitKey(parent).environmentId) || isDelegatedJob(threads.get(parent))) continue;
+    if (!groups.has(parent)) groups.set(parent, { jobs: [], chats: [] });
+    groups.get(parent)[job ? "jobs" : "chats"].push({ key, thread });
+  }
+  for (const { jobs, chats } of groups.values()) {
+    for (const entries of [jobs, chats]) entries.sort((left, right) =>
+      sortTime(right.thread) - sortTime(left.thread) || left.key.localeCompare(right.key));
+  }
+  return groups;
+}
+
+const providerMarks = new Map([
+  ["codex", "codex"], ["openai", "codex"],
+  ["claude", "claude"], ["claude-code", "claude"], ["claudeAgent", "claude"],
+  ["antigravity", "antigravity"], ["antigravity-acp", "antigravity"]
+]);
 
 export function subagentBadge(instanceId, providers = []) {
   if (!instanceId) return null;
@@ -72,9 +124,10 @@ export function subagentBadge(instanceId, providers = []) {
   const name = label && /^[\p{L}\p{N} _().,:/·+-]{1,80}$/u.test(label) ? label :
     /^[\w.-]{1,80}$/.test(instanceId) ? instanceId : null;
   if (!name) return null;
-  const words = name.match(/[\p{L}\p{N}]+/gu) ?? [];
-  const id = instanceId.toLowerCase();
-  const text = Object.hasOwn(abbreviations, id) ? abbreviations[id] : (words.length > 1 ?
-    words.slice(0, 3).map(word => [...word][0]).join("") : [...(words[0] ?? "")].slice(0, 3).join("")).toUpperCase();
-  return text ? { text, name } : null;
+  let words = name.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (words.length === 1) words = words[0].replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2").split(" ");
+  const text = (words.length > 1 ? words.slice(0, 2).map(word => [...word][0]).join("") :
+    [...(words[0] ?? "")].slice(0, 2).join("")).toUpperCase();
+  const mark = providerMarks.get(provider?.driver || instanceId);
+  return text ? { text, name, ...(mark && { mark }) } : null;
 }

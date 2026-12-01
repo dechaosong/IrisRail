@@ -1,6 +1,6 @@
 import { composerKey, composerRoute, composerSelection, composerState } from "../../src/adapters/selection.mjs";
 import { bindNotifications } from "../../src/adapters/notifications.mjs";
-import { bindHostRowMenu, findHostAsset } from "../../src/adapters/host-menu.mjs";
+import { bindHostRowMenu, findHostAsset, hostConfirmsSideChatDelete } from "../../src/adapters/host-menu.mjs";
 import { navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
 
@@ -37,9 +37,10 @@ export function startBridge() {
     if (!Number.isSafeInteger(requestId) || typeof fullWidth !== "boolean" || parentThreadId === childThreadId ||
         ![environmentId, parentThreadId, childThreadId].every(id => typeof id === "string" && id.length)) return;
     event.preventDefault();
-    void rightRequests.open(request).then(status => {
+    void rightRequests.open(request).then(async status => {
+      const hostConfirms = request.panelOnly === true && status === "opened" && await hostConfirmsSideChatDelete(self);
       if (!signal.aborted) document.dispatchEvent(new CustomEvent(rightThreadEvents.result, {
-        detail: JSON.stringify({ requestId, status })
+        detail: JSON.stringify({ requestId, status, hostConfirms })
       }));
     });
   });

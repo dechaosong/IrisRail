@@ -5,7 +5,7 @@ export function desktopClient(page, changed) {
   const abort = new AbortController();
   async function request(path, body, signal) {
     if (!key) throw new Error("请先启用 IrisRail 本机守护");
-    const usedKey = key, address = endpoint;
+    const usedKey = key, address = endpoint, generation = state.connectionGeneration;
     const method = body === undefined ? "GET" : "POST";
     const lifetime = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
     async function send(credential) {
@@ -22,8 +22,9 @@ export function desktopClient(page, changed) {
     }
     try { return await send(usedKey); }
     catch (error) {
+      const quotaRead = path === "refresh-quota" && generation === state.connectionGeneration && body?.environmentId === state.environmentId;
       if (!lifetime.aborted && endpoint === address && key && key !== usedKey &&
-          (method === "GET" || (path === "view" && error.status === 401))) return send(key);
+          (method === "GET" || ((path === "view" || quotaRead) && error.status === 401))) return send(key);
       throw error;
     }
   }
@@ -88,6 +89,7 @@ export function desktopClient(page, changed) {
     connection(environmentId) {
       if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
+        listScheduledTasks: signal => request(`scheduled-tasks?environmentId=${encodeURIComponent(environmentId)}`, undefined, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },

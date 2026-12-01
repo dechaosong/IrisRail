@@ -1,16 +1,20 @@
 import { slots, realRows, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
 import { sameRef, navigateChecked, navigateThread, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
+import { rightThreadEvents } from "../adapters/right-panel.mjs";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
-import { groupExecutionChildren, groupSubagents } from "../adapters/subagents.mjs";
+import { groupExecutionChildren, groupRelations, relationSource } from "../adapters/subagents.mjs";
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
+import { scheduledTasksForThread } from "../adapters/scheduled-tasks.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
-import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, unreadLabel } from "../adapters/native-menu.mjs";
-import { bindHostRowMenu } from "../adapters/host-menu.mjs";
+import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
+import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } from "../adapters/metrics.mjs";
-import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering, subagentDrawers } from "./rows.js";
+import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } from "./rows.js";
+import { commandNames, extensionChoices } from "./row-commands.js";
+import { createRelations } from "./relations.js";
 import { element, control, icon, loadValue, shadowHost, boxOf } from "./controls.js";
 import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
@@ -21,7 +25,7 @@ import { desktopClient } from "./desktop-client.js";
 
 import { version } from "../version.mjs";
 
-import { quotaCache, staleQuotas } from "../adapters/quota-cache.mjs";
+import { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } from "../adapters/quota-cache.mjs";
 import { downloadMarkdown, historyMessages, visibleMessages } from "../adapters/markdown.mjs";
 
 const rowCss = "__IRISRAIL_ROWS_CSS__";
@@ -55,7 +59,7 @@ export function install(page = window, desktop) {
   const settings = settingsStore(storage), recentQuotas = quotaCache(storage);
   let flags = settings.get();
   localizeShadow(document, flags.lang);
-  let threads = new Map(), subagents = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
+  let threads = new Map(), related = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
@@ -167,35 +171,68 @@ export function install(page = window, desktop) {
       if (permission === "unavailable") notify("此窗口暂时无法发送系统通知");
     }, subscriptions.signal);
   }
-  const refreshing = new Set(), refreshFailures = new Set();
+  const refreshing = new Set(), refreshFailures = new Map();
+  const scheduleCatalogs = new Map();
   const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  const mutedTasks = id => flags.mutedSchedules.filter(item => item.environmentId === id).map(item => item.taskId);
+  const taskMuted = task => mutedTasks(task.environmentId).includes(task.taskId);
+  function setTaskMuted(task, mute) {
+    const tasks = flags.mutedSchedules.filter(item => item.environmentId !== task.environmentId || item.taskId !== task.taskId);
+    if (mute) tasks.push({ environmentId: task.environmentId, taskId: task.taskId });
+    settings.set({ mutedSchedules: tasks });
+  }
+  function schedulesFor(ref) {
+    if (!ref) return [];
+    const catalog = scheduleCatalogs.get(ref.environmentId);
+    return catalog?.generation === connectionGeneration(ref.environmentId) ?
+      scheduledTasksForThread(catalog.list, ref, frames.get(ref.environmentId)) : [];
+  }
+  function refreshRowSchedules(row) {
+    void fetchSchedules(splitKey(row.dataset.threadItem)?.environmentId, true);
+  }
+  async function fetchSchedules(id, force = false) {
+    if (!id || disposed) return;
+    const generation = connectionGeneration(id), previous = scheduleCatalogs.get(id);
+    if (previous?.generation === generation && !force) return;
+    previous?.controller.abort();
+    const controller = new AbortController(), entry = { generation, controller, pending: true, list: previous?.generation === generation ? previous.list : [] };
+    scheduleCatalogs.set(id, entry);
+    const signal = AbortSignal.any([subscriptions.signal, controller.signal, AbortSignal.timeout(8000)]);
+    try {
+      const link = connection(id) ?? await sameOrigin(id, signal);
+      if (link?.environmentId === id && link.listScheduledTasks) entry.list = await link.listScheduledTasks(signal);
+      else entry.failed = true;
+    } catch { entry.failed = true; }
+    finally {
+      entry.pending = false;
+      if (!disposed && scheduleCatalogs.get(id) === entry && generation === connectionGeneration(id)) render();
+    }
+  }
   function quotaState(id, selected = selectedModel(current())) {
     if (!desktop) return;
     const status = desktop.status(), frame = frames.get(id), generation = connectionGeneration(id);
     const provider = frame?.config?.providers?.find(item => item.instanceId === selected?.instanceId);
     if (provider?.proxy || provider?.driver === "magpie" || frame?.quotas?.[selected?.instanceId]?.status === "proxy") return "proxy";
     if (status.connection === "reconnect") return "reconnect";
-    if (status.daemon === "waiting" || (status.connection === "connecting" && status.environmentId === id)) return "loading";
+    if (status.daemon === "offline" || (id && status.environmentId === id && ["connecting", "disconnected"].includes(status.connection))) return "reconnecting";
+    if (status.daemon === "waiting") return "loading";
+    if (status.daemon === "ready" && status.connection === "disconnected" && !status.environmentId) return "pairingRequired";
     if (generation) {
       if (frame?.connectionGeneration !== generation) return "loading";
       if (!Object.hasOwn(frame, "quotas")) return frame.viewStatus === "failed" ? "failed" : "loading";
-    } else if (status.daemon === "offline" && status.environmentId === id && id) return "failed";
+    }
     return "noSource";
   }
   async function refreshQuota(instanceId) {
     const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
     if (!instanceId || !desktop || refreshing.has(key)) return;
+    const previous = frames.get(environmentId)?.quotas?.[instanceId];
     refreshing.add(key); refreshFailures.delete(key); render();
     try {
-      if (!connection(environmentId)) {
-        await desktop.wake?.();
-        if (!connection(environmentId)) {
-          refreshFailures.add(key); notifyDesktopUnavailable(); return;
-        }
-      }
+      if (!await waitConnection(environmentId)) return;
       await desktop.request("refresh-quota", { environmentId, instanceId });
       refresh(true);
-    } catch (error) { refreshFailures.add(key); notify(error.message); }
+    } catch { refreshFailures.set(key, { checkedAt: previous?.checkedAt, quotaScope: previous?.quotaScope }); }
     finally { refreshing.delete(key); render(); }
   }
   const center = createSettings(document, settings, {
@@ -209,36 +246,123 @@ export function install(page = window, desktop) {
         label: provider.displayName ?? provider.instanceId, refreshable: false,
         status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
     },
-    refreshQuota, enableNotifications, notify,
+    schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
+    refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
+    taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),
     pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
     source: url => desktop.request("source", { url })
   });
   const hud = createComposer(document, { refreshQuota, notify,
-    onOpen: () => render(), settings: button => center.open(button) });
+    onOpen() {
+      render();
+      const ref = current(), generation = connectionGeneration(ref?.environmentId);
+      if (!flags.quota || !generation) return;
+      const frame = frames.get(ref.environmentId);
+      const account = frame?.quotas?.[selectedModel(ref, frame)?.instanceId];
+      if (frame?.connectionGeneration === generation && account?.status === "ready" &&
+          !account.refreshing && quotaFreshUntil(account) <= Date.now()) refresh(true);
+    }, settings: (button, tab) => center.open(button, tab) });
   const ordering = sidebarOrdering(), optimistic = new Map();
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
-  const drawers = subagentDrawers(document, right.open, render);
-  const tools = rowTools(document, act, drag.start, drawers.toggle);
+  let pendingSideDelete;
+  const relations = createRelations(document, { rightOpen: right.open, deleteSideChat, readHistory, openSource, openRun, generationFor: connectionGeneration,
+    canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
+  function syncClock() {
+    clock(!disposed && !flags.powerSave && !document.hidden && flags.hud && [...threads.values()].some(isRunning));
+  }
+  const tools = rowTools(document, act, drag.start, refreshRowSchedules);
   const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
-    if (!flags.actions) return [];
-    const key = row.dataset.threadItem, thread = threads.get(key), ref = splitKey(key);
-    const canUnread = flags.rowUnread && !isRunning(thread) &&
-      (connection(ref?.environmentId) ? canMarkUnread(thread, row.dataset.irisrailState) : !desktopWindow);
-    return [...(ref ? [["branch", "创建聊天分支"]] : []), ...(canUnread ? [["unread", "标为未读"]] : []),
-      ...(flags.exportMarkdown ? [["export", "导出 Markdown"]] : [])];
-  }, act, value => t(document, value), subscriptions.signal);
+    if (!flags.extendMenu) return [];
+    const model = rowModel(row);
+    const ids = [...model.extras];
+    if (model.allowUnread) ids.push("unread");
+    return ids.map(id => [id, model.labels[id] ?? commandNames[id]]);
+  }, act, value => t(document, value), subscriptions.signal, refreshRowSchedules);
 
+  function rowModel(row) {
+    const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
+    const state = row.dataset.irisrailState, running = isRunning(thread) || state === "running" || state === "thread-wait";
+    const paired = !!connection(ref?.environmentId);
+    const unread = !running && (paired ? canMarkUnread(thread, state) : !desktopWindow);
+    const extras = ref ? ["branch"] : [], labels = {}, tips = {};
+    if (thread?.pinnedAt) labels.pin = "取消置顶";
+    if (thread?.settledAt) labels.settle = "取消会话收尾";
+    if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
+    if (running) tips.unread = "会话运行中，完成后可标为未读";
+    else if (paired && !unread) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
+    if (flags.subagents) {
+      const group = related.get(key);
+      if (group?.jobs.length) extras.push("tasks");
+      if (group?.chats.length) extras.push("chats");
+      if (relationSource(key, threads)) extras.push("origin");
+    }
+    if (flags.context && flags.hud && sameRef(ref, current()) && visibleFrame(ref)?.detail?.context) extras.push("context");
+    const schedules = schedulesFor(ref);
+    if (schedules.length) {
+      extras.push("mute");
+      labels.mute = schedules.length > 1 ? "自动任务的完成提醒…" : taskMuted(schedules[0]) ? "恢复完成提醒" : "静音完成提醒";
+    }
+    extras.push("export");
+    const busyRow = busy.has(key), canConnect = desktopWindow && !paired;
+    const group = sortableGroup(row), index = group?.rows.indexOf(row);
+    function applicable(id) {
+      if (extensionChoices.includes(id)) return extras.includes(id);
+      if (id === "up") return !!group && index > 0;
+      if (id === "down") return !!group && index < group.rows.length - 1;
+      if (id === "filter-by-project" || id === "project-settings") return !!thread?.projectId;
+      return true;
+    }
+    return { extras, labels, tips, applicable, allowUnread: unread, shortcuts: flags.menuActions, sortable: !!group,
+      disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || (paired && !unread),
+        branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
+  }
+  async function readHistory(ref, lifetime) {
+    const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(15000)].filter(Boolean));
+    const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+    if (!link?.history || link.environmentId !== ref.environmentId) throw new Error("无法读取此会话的消息");
+    return link.history(ref.threadId, signal);
+  }
+  async function openSource(ref) {
+    try { await navigateChecked(`${ref.environmentId}:${ref.threadId}`, page, subscriptions.signal); return true; }
+    catch { if (!disposed) notify("T3 未能打开来源会话"); return false; }
+  }
+  function checkpointNode(ref, runId, messageId) {
+    if (!sameRef(ref, current())) return;
+    const selector = messageId ? `[data-message-id="${page.CSS.escape(messageId)}"]` : `[data-run-id="${page.CSS.escape(runId)}"]`;
+    return mainTimelines().flatMap(node => [...node.querySelectorAll(selector)]).find(node => !node.closest(excludedChat));
+  }
+  async function openRun(ref, runId, messageId) {
+    if (!await openSource(ref) || !sameRef(ref, current())) return;
+    const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(1800)]);
+    function locate() {
+      if (disposed || !sameRef(ref, current())) return true;
+      const node = checkpointNode(ref, runId, messageId);
+      if (!node) return false;
+      node.scrollIntoView({ block: "center", behavior: "instant" });
+      node.dataset.irisrailCheckpoint = "true";
+      page.setTimeout(() => node.removeAttribute("data-irisrail-checkpoint"), 2200);
+      return true;
+    }
+    if (locate()) return;
+    const observer = new page.MutationObserver(() => { if (locate()) { observer.disconnect(); signal.removeEventListener("abort", stop); } });
+    function stop() {
+      observer.disconnect();
+      if (!disposed && sameRef(ref, current()) && !locate()) notify("已打开来源会话，该回合尚未载入时间线");
+    }
+    signal.addEventListener("abort", stop, { once: true });
+    observer.observe(document.body, { subtree: true, childList: true });
+  }
   function layout() {
     const prefs = preferences(), side = sidebar();
     return { boring: prefs.boring || !!side?.querySelector(slots.folder), working: prefs.working || !!side?.querySelector(slots.working) };
   }
   function sortableGroup(row) {
     const group = groups.get(row);
-    if (!flags.actions || !flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
+    if (!flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
     if (group.name.startsWith("folder:")) return group;
     return !optimistic.has(group.name) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
   }
@@ -385,13 +509,32 @@ export function install(page = window, desktop) {
     else await link.fork(buildCommand("thread.fork", ref.threadId, options));
     return true;
   }
-  async function act(action, row, key = row?.dataset.threadItem) {
-    if (!flags.actions || (action !== "branch" && (!row?.isConnected || row.closest("[inert]"))) ||
-      (action === "archive" && !flags.rowArchive) || (action === "unread" && !flags.rowUnread)) return;
+  async function act(action, row, key = row?.dataset.threadItem, anchor) {
+    const move = action === "up" || action === "down";
+    if ((move ? !flags.order : !flags.actions && !flags.extendMenu) ||
+        (action !== "branch" && (!row?.isConnected || row.dataset.threadItem !== key || row.closest("[inert]")))) return;
     const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
+    if (action === "customize") { center.open(anchor, "会话侧栏"); return; }
+    if (action === "mute") {
+      const tasks = schedulesFor(ref);
+      if (tasks.length === 1) setTaskMuted(tasks[0], !taskMuted(tasks[0]));
+      else if (tasks.length) center.open(anchor, "会话侧栏", tasks);
+      return;
+    }
+    if (flags.subagents && ["tasks", "chats"].includes(action)) { relations.openList(key, action === "tasks" ? "jobs" : "chats", anchor); return; }
+    if (flags.subagents && action === "origin") { relations.openOrigin(key, anchor); return; }
+    if (action === "context") { if (flags.hud && flags.context && sameRef(ref, current())) hud.show(); return; }
     if (action === "export") { await exportThread(ref); return; }
-    if (action === "up" || action === "down") {
+    if (Object.hasOwn(shortcutIds, action)) {
+      const revision = routeRevision;
+      const valid = () => !disposed && revision === routeRevision && row.isConnected && row.dataset.threadItem === key && !row.closest("[inert]");
+      if (!await nativeRowShortcut(page, row.querySelector(slots.button), action, anchor, valid) && valid()) {
+        notify(`T3 会话菜单中暂时没有「${commandNames[action]}」`);
+      }
+      return;
+    }
+    if (move) {
       const index = groups.get(row)?.rows.indexOf(row);
       if (index !== undefined) await reorder(row, index + (action === "up" ? -1 : 1));
       return;
@@ -402,7 +545,7 @@ export function install(page = window, desktop) {
       if (action === "branch") {
         const revision = routeRevision, target = page.crypto.randomUUID();
         if (desktopWindow && !await waitConnection(ref.environmentId)) { notifyDesktopUnavailable(); return; }
-        if (!await forkChat(ref, { targetThreadId: target }, () => flags.actions && !disposed)) return;
+        if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
         clearNotice();
         if (!disposed && revision === routeRevision) {
           try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
@@ -468,9 +611,7 @@ export function install(page = window, desktop) {
     const watch = watches.get(ref.environmentId);
     if (!watch) { refresh(true); return; }
     if (!id) return;
-    if (watch.threadId === ref.threadId && watch.instanceId === id && watch.model === selected.model) return;
-    const account = visibleFrame(ref)?.quotas?.[id];
-    if (watch.pending || !account || ["idle", "unavailable", "unauthenticated", "interactionRequired"].includes(account.status) || account.stale) refresh(true);
+    if (watch.threadId !== ref.threadId || watch.draftId !== ref.draftId || watch.instanceId !== id || watch.model !== selected.model) refresh(true);
   }
   const followup = shadowHost(document, "followup");
   const followupLabel = "在侧边聊天中提问";
@@ -486,7 +627,7 @@ export function install(page = window, desktop) {
     return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
   }
   async function exportThread(ref) {
-    if (!flags.exportMarkdown || !ref?.threadId || !ref.environmentId) return;
+    if (!ref?.threadId || !ref.environmentId) return;
     const title = threads.get(ref.environmentId + ":" + ref.threadId)?.title;
     let history, unavailable;
     try {
@@ -582,6 +723,44 @@ export function install(page = window, desktop) {
     return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
       node.dataset.sideChatPane === target && !node.closest("[inert]") && boxOf(node));
   }
+  async function deleteSideChat(parentKey, key) {
+    const parent = splitKey(parentKey), child = splitKey(key);
+    const eligible = () => !disposed && flags.subagents && parent.environmentId === child.environmentId &&
+      related.get(parentKey)?.chats.some(item => item.key === key && item.thread.relationshipToParent === "side_chat");
+    if (pendingSideDelete || !eligible()) return;
+    const request = new AbortController();
+    pendingSideDelete = request;
+    const atTarget = () => sameRef(parent, current()) && right.active(parent) === key;
+    let arrived = atTarget();
+    document.addEventListener(rightThreadEvents.change, () => {
+      if (atTarget()) arrived = true;
+      else if (arrived) {
+        request.abort();
+        pendingSideDelete = null;
+      }
+    }, { signal: request.signal });
+    try {
+      const { status, hostConfirms } = await right.open(parent.environmentId, parent.threadId, child.threadId, false, true);
+      if (status !== "opened") return;
+      const currentTarget = () => !request.signal.aborted && eligible() && atTarget();
+      const deadline = Date.now() + 2500;
+      while (currentTarget() && Date.now() < deadline) {
+        const pane = sidePane(child.threadId);
+        const header = pane?.querySelector(":scope > div > h2")?.parentElement;
+        const button = header?.querySelector(':scope > button:is([aria-label="Delete side chat"],[aria-label="删除侧聊"],:has(svg.lucide-trash-2),:has(svg.lucide-trash))');
+        if (button && !button.disabled && boxOf(button)) {
+          if (!hostConfirms && !page.confirm(`${t(document, "删除侧聊")}「${threads.get(key).title}」？\n${t(document, "这会永久清除它的对话记录。")}`)) return;
+          if (currentTarget() && button.isConnected && !button.disabled && sidePane(child.threadId) === pane) button.click();
+          return;
+        }
+        await new Promise(resolve => page.setTimeout(resolve, 50));
+      }
+      if (currentTarget()) notify("此侧聊的原生删除按钮暂不可用");
+    } finally {
+      request.abort();
+      if (pendingSideDelete === request) pendingSideDelete = null;
+    }
+  }
   async function fillFollowup(ref, target, text) {
     const deadline = Date.now() + 2500;
     while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
@@ -619,7 +798,7 @@ export function install(page = window, desktop) {
     page.getSelection().removeAllRanges();
     followupBusy = true;
     try {
-      const children = subagents.get(ref.environmentId + ":" + ref.threadId);
+      const children = related.get(ref.environmentId + ":" + ref.threadId)?.chats;
       const existing = children?.find(child => child.thread.relationshipToParent === "side_chat" && sidePane(child.thread.id));
       const resumed = existing?.thread.id ?? (requestedSide && sameRef(requestedSide.ref, ref) &&
         sidePane(requestedSide.target) ? requestedSide.target : undefined);
@@ -730,19 +909,21 @@ export function install(page = window, desktop) {
     const visible = visibleFrame(ref), selected = selectedModel(ref, visible);
     const now = Date.now(), side = sidebar();
     measureText(ref, key, thread, now);
-    const local = localEnvironment(), waiting = attentionRows(threads, now);
+    const local = localEnvironment(), waiting = attentionRows(threads, now, relations.seenResult);
     decorateRows(side, threads, flags, promptDurations, local, !!connection(local), rowFeedback, (key, thread, entry) => {
       const frame = frames.get(splitKey(key)?.environmentId);
       return frame?.shellSource === "live" ? JSON.stringify([frame.connectionGeneration, rowStatus(thread), thread?.status,
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.actions && flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
+    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders,
       (list, name) => optimistic.get(name)?.list === list ? optimistic.get(name) : null);
     drag.validate();
     const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
     const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
     const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
+    const failure = refreshFailures.get(refreshKey);
+    if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
     const hudFrame = desktop ? { ...visible, quotas: account && refreshFailures.has(refreshKey) ?
       { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
       quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
@@ -751,19 +932,11 @@ export function install(page = window, desktop) {
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
     center.sync();
     syncMenu();
-    const rows = realRows(side), activeChild = childKeys.has(key) ? key : right.active(ref);
-    const childRunning = drawers.render(rows, flags.subagents ? subagents : new Map(), activeChild,
-      id => frames.get(id)?.config?.providers, now, flags.subagentExpand);
-    tools.render(rows, threads, flags, row => {
-      const id = row.dataset.threadItem, paired = connection(splitKey(id)?.environmentId);
-      const group = groups.get(row), sortable = sortableGroup(row), index = group?.rows.indexOf(row);
-      return { busy: busy.has(id), paired: !!paired, connectFirst: desktopWindow && !paired,
-        order: group?.rows.length > 1 && (group.name.startsWith("folder:") ||
-          group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId))),
-        canMove: direction => !!sortable && !busy.has(id) && (direction === "up" ? index > 0 : index < group.rows.length - 1) };
-    }, drawers.pill);
-    clock(!flags.powerSave && !document.hidden && (childRunning ||
-      (flags.hud && [...threads.values()].some(isRunning))));
+    const rows = realRows(side);
+    relations.render(rows, { threads, groups: related, routeKey: key, flags,
+      activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers });
+    tools.render(rows, flags, rowModel);
+    syncClock();
   }
   function collectThreads() {
     const complete = new Map();
@@ -775,8 +948,9 @@ export function install(page = window, desktop) {
         if (!item.shellOmitsIdleSubagents) complete.set(key, thread);
       }
     }
-    subagents = groupSubagents(complete);
-    childKeys = new Set([...subagents.values()].flatMap(children => children.map(child => child.key)));
+    related = groupRelations(complete);
+    childKeys = new Set([...related.values()].flatMap(({ jobs, chats }) =>
+      [...jobs, ...chats.filter(child => child.thread.relationshipToParent === "side_chat")].map(child => child.key)));
     executionChildren = groupExecutionChildren(complete);
     for (const child of childDetails.keys()) if (!threads.has(child)) childDetails.delete(child);
     promptDurations = new Map();
@@ -796,7 +970,17 @@ export function install(page = window, desktop) {
       recentQuotas.save(environmentId, frame.quotas);
     }
     collectThreads();
-    notifications.accept(frame, { enabled: flags.notify, background: document.hidden || !document.hasFocus(), nativeMode: preferences().notificationMode });
+    if (frame.shellSource === "live") void fetchSchedules(environmentId);
+    const background = () => document.hidden || !document.hasFocus();
+    notifications.accept(frame, { enabled: flags.notify, background: background(), nativeMode: preferences().notificationMode,
+      get mutedScheduledTaskIds() { return mutedTasks(environmentId); },
+      canDeliver: () => !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
+        !["notifications", "notifications-and-sound"].includes(preferences().notificationMode),
+      readDetail: async ref => {
+        const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(8000)]);
+        const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, ref, signal);
+      } });
     reconcileOrder(frame);
     const ref = current();
     if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
@@ -817,7 +1001,7 @@ export function install(page = window, desktop) {
     if (disposed || (!force && document.hidden && (!flags.notify || desktop))) return;
     const changed = page.location.href !== lastHref;
     if (changed) {
-      routeRevision++; lastHref = page.location.href; drag.cancel();
+      routeRevision++; lastHref = page.location.href; drag.cancel(); tools.closeMenu();
       document.dispatchEvent(new page.Event("irisrail:read-selection:v1")); render();
     }
     if (!changed && !force && Date.now() - lastRefresh < 5000) return;
@@ -833,6 +1017,7 @@ export function install(page = window, desktop) {
     for (const [id, watch] of watches) {
       if (!environments.has(id)) {
         watch.tracker.stop(); watches.delete(id); notifications.forget(id);
+        scheduleCatalogs.get(id)?.controller.abort(); scheduleCatalogs.delete(id);
         removed = frames.delete(id) || removed;
       }
     }
@@ -844,8 +1029,10 @@ export function install(page = window, desktop) {
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
       const active = ref?.environmentId === id ? selected : null;
+      const draftId = active?.isDraft ? ref.draftId : undefined;
       const instanceId = active?.instanceId, model = active?.model, generation = connectionGeneration(id);
-      const same = threadId === watch.threadId && instanceId === watch.instanceId && model === watch.model && generation === watch.generation;
+      const sameConversation = threadId === watch.threadId && draftId === watch.draftId && generation === watch.generation;
+      const same = sameConversation && instanceId === watch.instanceId && model === watch.model;
       const shellRevision = desktop?.status().environmentId === id ? desktop.status().shellRevision : null;
       const readShell = generation && shellRevision && (generation !== watch.generation || shellRevision !== watch.shellRevision);
       watch.shellRevision = shellRevision;
@@ -853,8 +1040,17 @@ export function install(page = window, desktop) {
         watch.dirty ||= force;
         if (generation && (force || readShell)) void watch.tracker.refreshShell(id, generation);
       } else {
-        Object.assign(watch, { threadId, instanceId, model, generation });
+        const previousInstance = watch.instanceId;
+        Object.assign(watch, { threadId, draftId, instanceId, model, generation });
         readWatch(watch, { environmentId: id, threadId, instanceId, model }, generation);
+        if (sameConversation && generation && flags.hud && flags.quota && instanceId !== previousInstance) {
+          const accounts = frames.get(id)?.quotas, destination = accounts?.[instanceId];
+          if (isAntigravity(accounts?.[previousInstance]?.driver) && isAntigravity(destination?.driver) && !destination.refreshing) {
+            const fresh = destination.status === "ready" && !destination.stale && quotaFreshUntil(destination) > Date.now();
+            const failed = destination.refreshFailed || ["unavailable", "failed"].includes(destination.status);
+            if (fresh || failed) void refreshQuota(instanceId);
+          }
+        }
       }
     }
   }
@@ -890,9 +1086,6 @@ export function install(page = window, desktop) {
     attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
-  const alt = event => setAlt(event.altKey);
-  function setAlt(active) { document.documentElement.toggleAttribute("data-irisrail-alt", active); }
-  on(page, "keydown", alt, true); on(page, "keyup", alt, true); on(page, "blur", () => setAlt(false));
   on(document, "scroll", hud.layout, true);
   on(document, "wheel", () => { wheelAt = Date.now(); }, true);
   on(page, "pointerdown", event => {
@@ -937,7 +1130,7 @@ export function install(page = window, desktop) {
     flags = next;
     localizeShadow(document, flags.lang);
     if (quote) page.queueMicrotask(positionQuote);
-    right.enable(flags.subagents, render);
+    right.enable(flags.subagents || flags.composerSubtasks, render);
     center.sync();
     render();
     if (!flags.powerSave) refresh(false);
@@ -964,14 +1157,14 @@ export function install(page = window, desktop) {
     desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    hideFollowup(); setAlt(false); drag.cancel(); ordering.dispose(); tools.dispose(); drawers.dispose(); hud.dispose(); center.dispose(); root.remove();
+    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:state", () => { render(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  right.enable(flags.subagents, render);
+  right.enable(flags.subagents || flags.composerSubtasks, render);
   mount(); render(); refresh(true);
   return true;
 }
