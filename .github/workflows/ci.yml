@@ -32,6 +32,8 @@ jobs:
           npm run build
           git add -A -- dist
           git diff --cached --exit-code --stat -- dist
+      - name: Verify release tracking and both README version labels
+        run: node --test .github/compat/compatibility.test.mjs
 
   test:
     name: macOS and Edge tests

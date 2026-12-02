@@ -4,7 +4,7 @@
 
 IrisRail 是 **T3 Code** 的非官方插件。你可以在输入框旁查看上下文和剩余额度，在父会话下跟进子任务、打开侧聊或创建聊天分支。macOS 上的可选本机守护还支持多账号额度和宿主隐私设置。
 
-> `v0.8.0` · [MIT](LICENSE) · 零第三方 npm 依赖 · 宿主基线：T3 Code Beta `0.1.13`（编排协议 `v2`） · macOS（Node.js `22.13+`） / Edge MV3 / Userscript
+> `v0.8.0` · [MIT](LICENSE) · 零第三方 npm 依赖 · 最近验证通过的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable -->（编排协议 `v2`） · macOS（Node.js `22.13+`） / Edge MV3 / Userscript
 
 ## 安装前后
 
@@ -168,6 +168,14 @@ node bin/irisrail.mjs status
 | 本机多账号额度探测（Codex / Antigravity 双池）与自定义 HTTP 源 | 支持 | 仅展示 T3 同源已提供额度 |
 | 宿主隐私控制（遥测拦截、CLI 检查开关、配对审计、SQLite 清理） | 支持 | 不可用（需本机守护） |
 
+### T3 升级后的兼容性
+
+IrisRail 跟踪 T3 Code 的正式发布渠道。首页版本号表示已通过回归并由维护者合入的最高版本。Nightly 和其他预发布版本不保证兼容。[已验证版本](docs/t3-compatibility.json) · [检查记录](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml)
+
+GitHub 每日检查上游新正式版。每个版本都校验官方安装包摘要、运行完整测试，并对照上一个已验证版本列出可能受影响的功能。在临时环境中，测试使用正式版服务读取会话和 SQLite 状态，用原版前端打开仪表栏、切换两个示例账号、从父会话打开子任务右栏，并核对下载的 Markdown 全文。
+
+真实订阅额度、macOS 钥匙串、桌面守护注入和系统保存窗口仍需在桌面端复核。回归失败会更新该版本的同一条 Issue。修复后可在 **T3 stable compatibility → Run workflow** 输入正式 tag 重跑。通过后，工作流为新版本提交文档 PR，由维护者确认并合入。若 GitHub 提示 **Approve workflows to run**，点击即可启动该 PR 的检查。
+
 ---
 
 ## 代表性配置
@@ -202,7 +210,7 @@ node bin/irisrail.mjs status
 
 ## 隐私、数据与范围
 
-- **责任与兼容边界**：会话执行、模型调用、登录鉴权与宿主自身遥测均由官方 **T3 Code** 负责；IrisRail 为非官方插件，**自身不含遥测或第三方 npm 依赖**。当前基线为 T3 Code Beta `0.1.13`（编排协议 `v2`），宿主升级后可能需要跟进适配。
+- 会话执行、模型调用、登录鉴权与宿主自身遥测由官方 **T3 Code** 负责。IrisRail 是独立维护的非官方插件，自身不含遥测或第三方 npm 依赖。
 - **非全离线工具**：以下场景会产生本机或网络通信，请按实际边界评估：
 
 | 路径 | 通信对象 | 触发条件与边界 |

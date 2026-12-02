@@ -1,0 +1,53 @@
+name: T3 stable compatibility
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published stable tag, e.g. v0.1.13 (blank checks the latest stable release)'
+        type: string
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/compat/**'
+      - '.github/workflows/t3-*.yml'
+      - 'docs/t3-compatibility.json'
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      releases: ${{ steps.find.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          T3_TAG: ${{ inputs.tag }}
+        run: node .github/compat/releases.mjs discover
+
+  check:
+    needs: discover
+    if: needs.discover.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.discover.outputs.releases) }}
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/t3-release.yml
+    with:
+      tag: ${{ matrix.release.tag }}
+      base: ${{ matrix.release.base }}
+      digest: ${{ matrix.release.digest }}

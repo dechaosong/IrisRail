@@ -1,0 +1,80 @@
+name: Check one T3 release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      base:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+
+concurrency:
+  group: t3-release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  regression:
+    name: Release regression (${{ inputs.tag }})
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      T3_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Map upstream changes to IrisRail features
+        env:
+          GH_TOKEN: ${{ github.token }}
+          T3_BASE: ${{ inputs.base }}
+        run: node .github/compat/releases.mjs impact
+      - name: Verify the official macOS arm64 release
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 && "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Missing arm64 runner or official release checksum"; exit 1; }
+          cd "$RUNNER_TEMP"
+          archive="t3-${T3_TAG#v}-darwin-arm64.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 -o "$archive" "https://github.com/pingdotgg/t3code/releases/download/$T3_TAG/$archive"
+          printf '%s  %s\n' "${DIGEST#sha256:}" "$archive" | shasum -a 256 --check
+          tar -xzf "$archive"
+      - name: Build IrisRail and run the full suite
+        run: npm run check
+      - name: Exercise the released T3 server and UI in isolated Edge
+        run: node .github/compat/host-smoke.mjs "$RUNNER_TEMP/t3-${T3_TAG#v}-darwin-arm64" "$T3_TAG"
+
+  report:
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      (needs.regression.result == 'success' || needs.regression.result == 'failure')
+    needs: regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Reconcile the tracking issue and compatibility PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          T3_TAG: ${{ inputs.tag }}
+          T3_DIGEST: ${{ inputs.digest }}
+          REGRESSION: ${{ needs.regression.result }}
+        run: node .github/compat/report.mjs

@@ -4,7 +4,7 @@
 
 IrisRail is an unofficial add-on for **T3 Code**. Check context usage and remaining quota beside the composer, follow subtasks from their parent thread, or branch a conversation to explore a different question. An optional macOS daemon adds multi-account quota readings and host privacy controls.
 
-> `v0.8.0` · [MIT](LICENSE) · Zero third-party npm dependencies · Host baseline: T3 Code Beta `0.1.13` (orchestration protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
+> `v0.8.0` · [MIT](LICENSE) · Zero third-party npm dependencies · Latest verified stable T3 Code release <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> (orchestration protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
 
 ## Before and after
 
@@ -168,6 +168,14 @@ Open settings from the gear icon inside **Usage details**, the embedded card at 
 | Local multi-account quota probes (Codex / Antigravity dual pools) & custom HTTP source | Yes | Same-origin T3 quotas only |
 | Host privacy controls (telemetry block, CLI check toggle, pairing audit, SQLite cleanup) | Yes | Not available (requires local daemon) |
 
+### Compatibility after a T3 update
+
+IrisRail tracks stable T3 Code releases. The version at the top is the highest release that passed regression testing and was accepted by a maintainer. Nightly and other prereleases have no compatibility guarantee. [Verified versions](docs/t3-compatibility.json) · [Check history](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml)
+
+GitHub checks for new stable releases daily. For each one, it verifies the official package checksum, runs the full test suite and lists features touched by changes since the previous verified release. In a disposable environment, the checks read threads and SQLite state from the released server. They open the composer HUD, switch between two sample accounts, open a child in the native right panel and verify the downloaded Markdown on disk.
+
+Live subscription readings, macOS Keychain, desktop daemon injection and the system save dialog still need a desktop check. Failed runs share one issue per version. After a fix, maintainers can rerun a tag under **T3 stable compatibility → Run workflow**. A passing new release opens a documentation PR for review and merge. If GitHub shows **Approve workflows to run**, select it to start the PR checks.
+
 ---
 
 ## Key Configuration
@@ -202,7 +210,7 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
 
 ## Privacy, Data & Scope
 
-- **Boundaries & compatibility**: Conversation execution, model calls, sign-in, and host telemetry belong to **T3 Code**. IrisRail is an unofficial add-on with **zero third-party npm dependencies and no telemetry or analytics of its own**. Verified against T3 Code Beta `0.1.13` (orchestration protocol `v2`); host updates may require updates here.
+- **T3 Code** handles conversation execution, model calls, sign-in and host telemetry. IrisRail is an independently maintained, unofficial add-on with no telemetry or third-party npm dependencies of its own.
 - **Not a blanket offline tool**: Actual local and outbound traffic depends on enabled features:
 
 | Path | Destination | Trigger & Scope |

@@ -169,6 +169,25 @@ test("HTTP readers send protocol 2, escape IDs and do not use another environmen
   await assert.rejects(httpReader("https://t3.example", async () => new Response("", { status: 403 })).detail("a"), /403/);
 });
 
+test("full history reads the release route and falls back only when the route is missing", async () => {
+  const path = "/api/orchestration/threads/sample%3A1", legacy = "/api/orchestration/v2/threads/sample%3A1";
+  async function read(reply, expectedPaths, error) {
+    const paths = [];
+    const reader = httpReader("https://t3.example", async url => {
+      paths.push(url.pathname);
+      return paths.length === 1 ? reply : Response.json({ sample: true });
+    });
+    if (error) await assert.rejects(reader.history("sample:1"), error);
+    else assert.deepEqual(await reader.history("sample:1"), { sample: true });
+    assert.deepEqual(paths, expectedPaths);
+  }
+  await read(Response.json({ sample: true }), [path]);
+  await read(new Response(null, { status: 404 }), [path, legacy]);
+  await read(new Response("<!doctype html>", { headers: { "Content-Type": "text/html; charset=utf-8" } }), [path, legacy]);
+  await read(new Response(null, { status: 403 }), [path], /403/);
+  await read(new Response("{", { headers: { "Content-Type": "application/json" } }), [path], SyntaxError);
+});
+
 test("a resumable-only HTTP response cannot replace a full snapshot without a replay stream", async () => {
   let count = 0;
   const frames = [];

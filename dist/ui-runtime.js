@@ -1588,24 +1588,28 @@ async function readCache(ref, factory = globalThis.indexedDB) {
 }
 
 function httpReader(origin, fetcher, authorize = {}) {
-  async function get(path, signal) {
+  async function request(path, signal) {
     const response = await fetcher(new URL(path, origin), {
       headers: { ...protocolHeader, ...authorize.headers }, credentials: authorize.credentials ?? "same-origin",
       redirect: "error", cache: "no-store", signal
     });
     if (!response.ok) throw Object.assign(new Error(`T3 HTTP ${response.status}`), { status: response.status });
-    return response.json();
+    return response;
   }
+  const get = async (path, signal) => (await request(path, signal)).json();
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
     async history(id, signal) {
       const suffix = `/threads/${encodeURIComponent(id)}`;
-      try { return await get("/api/orchestration/v2" + suffix, signal); }
-      catch (error) {
+      try {
+        const response = await request("/api/orchestration" + suffix, signal);
+        if (!/^text\/html\b/i.test(response.headers.get("content-type"))) return response.json();
+        await response.body?.cancel();
+      } catch (error) {
         if (error.status !== 404) throw error;
-        return get("/api/orchestration" + suffix, signal);
       }
+      return get("/api/orchestration/v2" + suffix, signal);
     },
     detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
