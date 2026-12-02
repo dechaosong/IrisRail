@@ -30,8 +30,12 @@ IrisRail is an unofficial add-on for **T3 Code**. Check context usage and remain
 
 *Hand-drawn concept sketch (fictional example) showing parent threads, delegated subtasks, and side chats.*
 
+The sidebar and composer preview list only subtasks delegated through T3, whether they use the same harness or a different one. Temporary helpers that Codex starts with `spawn_agent` are excluded from both views.
+
 - **Follow progress from the parent thread.** **Subtasks N** shows counts for **to approve**, **running**, and **failed**. Each appears when its count is greater than zero. A successful run clears its running reminder. Opening a failed result clears its failure reminder. Expand the list to see successful results and read status. Side chats and branches appear under **Related chats**.
-- **Work through the subtask list.** Approval and plan review come first, followed by requests for a reply or authentication, running tasks, unread successes, unread failures, blocked or waiting tasks, tasks that have yet to start, read successes, and read failures. The newest item appears first within each state. Each row shows the provider icon, instance initials, and status text in muted thread colors. Click to open a local task in T3's right pane, or use `Cmd/Ctrl + click` or middle-click for a full-width view. A cross-environment task opens in its own environment.
+- **Work through the subtask list.** Approval and plan review come first, followed by running tasks, requests for a reply or authentication, unread successes, and unread failures. Blocked, waiting, and unstarted tasks appear above read history, where successes precede failures.
+- **Find the newest task in each state.** Approvals sort by request time, running tasks by start time, and results by finish time, newest first. Submission time breaks ties. Opening a result moves it to read history, where it keeps its place by finish time.
+- **Open a subtask.** Each row shows the provider icon, instance initials, and status. Click to open a local task in T3's right pane, or use `Cmd/Ctrl + click` or middle-click for a full-width view. A cross-environment task opens in its own environment.
 - **Optional composer preview**: **Off by default** (enable in **Settings → Composer**); previews up to 2 pending or running subtasks above the main composer while folding the rest.
 - **Chat branches & quote to side chat**: Fork an independent branch from `latest_stable` and jump back to the branch point via **View source conversation**. Selecting text in the main timeline offers **Ask in side chat** to quote into an open or new side chat, and listed side chats include confirmed deletion.
 

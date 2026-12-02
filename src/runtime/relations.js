@@ -5,7 +5,7 @@ import { resultToken, rowStatus, taskGroup } from "./attention.js";
 import { element, icon, shadowHost } from "./controls.js";
 
 const kinds = { jobs: "子任务", chats: "关联聊天" };
-const priority = ["review", "me", "running", "results", "failure", "blocked", "other", "inactive", "history", "read-failure"];
+const priority = ["review", "running", "me", "results", "failure", "blocked", "other", "inactive", "history", "read-failure"];
 const summaryStates = [
   ["review", "waiting-approval", "待审批"], ["running", "running", "运行中"], ["failure", "failed", "失败"]
 ];
@@ -62,8 +62,8 @@ export function taskLabel(thread, group) {
     if (thread.pendingRuntimeRequest?.kind === "user_input") return "待我答复";
     return thread.pendingRuntimeRequest ? "待审批" : "待我审查";
   }
-  if (group === "history") return thread.status === "failed" ? "失败" : "已完成";
-  return { failure: "失败", results: "已完成", other: "等待子任务", blocked: "受阻",
+  if (group === "history") return thread.status === "failed" ? "失败" : "完成";
+  return { failure: "失败", results: "完成", other: "等待子任务", blocked: "受阻",
     running: "进行中", inactive: "未运行" }[group];
 }
 
@@ -71,6 +71,23 @@ function taskRank(thread, group) {
   if (group === "history" && thread.status === "failed") return "read-failure";
   if (group === "me" && !["user_input", "auth_refresh"].includes(thread.pendingRuntimeRequest?.kind)) return "review";
   return group;
+}
+
+function firstTime(...values) {
+  for (const value of values) {
+    const stamp = timeMs(value);
+    if (Number.isFinite(stamp)) return stamp;
+  }
+  return 0;
+}
+
+function taskTimes(thread, group) {
+  const submittedAt = firstTime(thread.latestRunRequestedAt, thread.createdAt);
+  let eventTime;
+  if (group === "me") eventTime = thread.pendingRuntimeRequest ? thread.pendingRuntimeRequest.createdAt : thread.latestRunCompletedAt;
+  else if (["results", "failure", "history"].includes(group)) eventTime = thread.latestRunCompletedAt;
+  else if (["running", "blocked", "other"].includes(group)) eventTime = thread.activityRunStartedAt;
+  return { at: firstTime(eventTime, thread.latestRunStartedAt, submittedAt), submittedAt };
 }
 
 function summaryCounts(jobs) {
@@ -159,14 +176,12 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
       const label = group ? taskLabel(thread, group) : null;
       const rank = taskRank(thread, group);
       const tone = rank === "results" || rank === "history" ? "completed" : status;
-      const actionAt = group === "me" ? thread.pendingRuntimeRequest?.createdAt :
-        ["results", "failure", "history"].includes(group) ? thread.latestRunCompletedAt : thread.latestRunStartedAt;
-      const at = timeMs(actionAt) || timeMs(thread.updatedAt) || timeMs(thread.createdAt) || 0;
-      return { key, title: thread.title || thread.id, group, badge, rank, tone, at,
+      return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
     });
-    return kind === "jobs" && withBadges ? views.sort((left, right) => priority.indexOf(left.rank) - priority.indexOf(right.rank) || right.at - left.at) : views;
+    return kind === "jobs" && withBadges ? views.sort((left, right) => priority.indexOf(left.rank) - priority.indexOf(right.rank) ||
+      right.at - left.at || right.submittedAt - left.submittedAt || left.key.localeCompare(right.key)) : views;
   }
   function openOriginal(parentKey, childKey, event) {
     event.preventDefault();

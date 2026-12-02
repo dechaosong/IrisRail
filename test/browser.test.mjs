@@ -234,7 +234,7 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   for (const id of ["pin", "rename", "archive"]) assert.ok(!wide.includes(id), id);
   assert.ok(wide.includes("copy") && wide.includes("project-settings"));
   await page.press("Escape");
-  for (const [width, count] of [[260, 3], [208, 2], [185, 1], [160, 0]]) {
+  for (const [width, count] of [[260, 3], [208, 2], [185, 1], [160, 0], [120, 0]]) {
     await page.evaluate(width => { document.querySelector("#live").style.width = `${width}px`; }, width);
     await page.hover("#live [data-sidebar-row]");
     assert.deepEqual(await page.evaluate(visibleRowActions), [...toolbar.slice(0, count), "more"], `${width}px`);
@@ -468,6 +468,9 @@ test("dragging settings orders both surfaces and offers the host delete only in 
 }, { paired: true }));
 
 test("a read pinned card keeps clickable shortcuts through repeated native hover and keyboard transitions", { timeout }, t => withChat(t, async page => {
+  await sidebarSettings(page);
+  await page.click('[data-pick="branch"]', "modal");
+  await closeSettings(page);
   await page.evaluate(addSidebarRows, [["pinned-tools", "card", "pinned"]]);
   await page.evaluate(() => {
     document.querySelector("#root").style.gridTemplateColumns = "320px minmax(0, 1fr)";
@@ -485,7 +488,7 @@ test("a read pinned card keeps clickable shortcuts through repeated native hover
     document.head.append(css);
   });
   await page.waitFor("置顶已读行显示耗时", () => document.querySelector("#pinned-tools").dataset.irisrailDuration);
-  for (const [width, actions] of [[292, ["archive", "unread", "more"]], [270, ["archive", "more"]], [248, ["more"]]]) {
+  for (const [width, actions] of [[292, ["archive", "unread", "branch", "more"]], [248, ["archive", "unread", "more"]], [210, ["more"]]]) {
     await page.hover("textarea");
     await page.evaluate(width => { document.querySelector("#pinned-tools").style.width = `${width}px`; }, width);
     for (let cycle = 0; cycle < 2; cycle++) {
@@ -513,6 +516,51 @@ test("a read pinned card keeps clickable shortcuts through repeated native hover
   }
 }, { paired: true, threads: base => [{ ...base, id: "pinned-tools", pinnedAt: 2, lastVisitedAt: "2026-11-02T00:00:00Z",
   latestRunStartedAt: "2026-11-01T00:00:00Z", latestRunCompletedAt: "2026-11-01T02:00:00Z" }] }));
+
+test("folder and slim rows keep all three shortcuts beside native timers and move the branch into overflow once", { timeout }, t => withChat(t, async page => {
+  await sidebarSettings(page);
+  await page.click('[data-pick="branch"]', "modal");
+  await closeSettings(page);
+  const rows = [["timer", "folder", "folder:test", "contents"], ["short", "folder", "folder:test", "footer"], ["slim", "slim", "shelf:active"]];
+  await page.evaluate(addSidebarRows, rows);
+  await page.evaluate(() => {
+    document.querySelector("#root").style.gridTemplateColumns = "320px minmax(0, 1fr)";
+    for (const row of document.querySelectorAll("#test-thread-list > li")) {
+      const target = row.querySelector("[data-sidebar-row]"), slot = target.querySelector(".shrink-0");
+      target.style.cssText = "padding-inline:36px 10px;gap:10px";
+      if (slot.parentElement.matches(".flex")) slot.parentElement.style.gap = "10px";
+      if (row.id === "short") target.querySelector(".truncate").textContent = "短标题";
+      const timed = row.id !== "short";
+      slot.style.cssText = `position:relative;display:flex;align-items:center;flex:none;width:${timed ? 52 : 32}px;height:22px`;
+      slot.innerHTML = `<span class="tabular-nums" aria-hidden="true">${timed ? "12m 34s" : ""}</span><button aria-label="收尾" style="position:absolute;inset:0 0 0 auto;width:28px"><svg class="lucide-check" width="12" height="12"></svg></button>`;
+    }
+  });
+  for (const [id] of rows) {
+    for (const width of [292, 182, 292]) {
+      await page.evaluate((id, width) => { document.getElementById(id).style.width = `${width}px`; }, id, width);
+      await page.hover(`#${id} [data-sidebar-row]`);
+      const actions = await page.evaluate(visibleRowActions, id);
+      if (width === 292) {
+        assert.deepEqual(actions, ["archive", "unread", "branch", "more"], id);
+        assert.ok(await page.evaluate(id => {
+          const row = document.getElementById(id), host = row.querySelector("[data-irisrail-host=row]");
+          const buttons = [...host.shadowRoot.querySelectorAll("[data-action]"), host.nextElementSibling.querySelector("button")];
+          const title = row.querySelector(".truncate").getBoundingClientRect();
+          return title.width > 0 && title.right <= host.getBoundingClientRect().left + .5 && buttons.every(button => {
+            const box = button.getBoundingClientRect();
+            return button.contains(button.getRootNode().elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+          });
+        }, id), id);
+      } else {
+        assert.ok(actions.includes("more") && !actions.includes("branch"), id);
+      }
+      await clickRowControl(page, moreAction, id);
+      assert.equal(await page.evaluate(id => document.getElementById(id).querySelector("[data-irisrail-host=row]")
+        .shadowRoot.querySelectorAll('[role=menu] [data-command="branch"]').length, id), Number(width === 182));
+      await page.press("Escape");
+    }
+  }
+}, { paired: true, threads: base => ["timer", "short", "slim"].map(id => ({ ...base, id, status: id === "short" ? "completed" : "running" })) }));
 
 test("Edge hides the row toolbar independently of ordering and native context-menu extensions", { timeout }, t => withChat(t, async page => {
   await installHostMenu(page, true);
@@ -2101,6 +2149,25 @@ function formalChild(base, id, parentThreadId, extra = {}) {
     relationshipToParent: "subagent", ...extra };
 }
 
+async function checkSummaryBaselines(page, expectedCounts = [4, 4]) {
+  const baselines = await page.evaluate(() => {
+    const headers = [ui("relation-links", '[data-related="jobs"]'), ui("task-preview", ".ir-preview-toggle")];
+    return headers.map(header => [...header.children].map(label => {
+      const text = label.firstChild, span = document.createElement("span"), marker = document.createElement("i");
+      marker.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
+      text.replaceWith(span);
+      span.append(text, marker);
+      const baseline = marker.getBoundingClientRect().top;
+      span.replaceWith(text);
+      return baseline;
+    }));
+  });
+  for (const [index, positions] of baselines.entries()) {
+    assert.equal(positions.length, expectedCounts[index]);
+    assert.ok(Math.max(...positions) - Math.min(...positions) <= .5, `Text baselines: ${positions.join(", ")}`);
+  }
+}
+
 async function enableTaskPreview(page) {
   await page.click(hud, "hud"); await page.click(gear, "hud");
   const toggle = switchFor("在输入框上方显示子任务");
@@ -2195,9 +2262,11 @@ test("the parent composer previews two delegated tasks, shows hidden requests an
 test("sidebar summaries survive navigation and only opening the target marks its result read", { timeout }, t => withChat(t, async (page, fixture) => {
   await enableTaskPreview(page);
   await page.evaluate(relationQueries);
+  await page.evaluate(() => { document.querySelector("#root").style.gridTemplateColumns = "320px minmax(0, 1fr)"; });
   await page.evaluate(addSidebarRows, [["other-parent", "folder", "folder:test"]]);
   await page.waitFor("父行同时展示审批、运行、失败，提问不计入审批", () => linksFor()?.querySelector('[data-related="jobs"]')?.textContent === "子任务 6 待审批 1 运行中 1 失败 1" &&
     linksFor("other-parent")?.querySelector('[data-related="jobs"]')?.textContent === "子任务 6 待审批 1");
+  await checkSummaryBaselines(page);
   await page.evaluate(() => linksFor().querySelector('[data-related="jobs"]').focus());
   await page.press("Enter");
   const failed = '[data-focus="a:failure"]';
@@ -2205,8 +2274,8 @@ test("sidebar summaries survive navigation and only opening the target marks its
   assert.deepEqual(await page.evaluate(order), ["a:review", "a:running", "a:done", "a:failure", "a:read-done", "a:read-failure"]);
   assert.deepEqual(await page.evaluate(() => [...linksFor().querySelectorAll(".ir-rel-status")].map(node =>
     [node.textContent, node.firstElementChild.dataset.status])), [
-    ["待审批", "waiting-approval"], ["进行中", "running"], ["已完成 · 未读", "completed"], ["失败 · 未读", "failed"],
-    ["已完成 · 已读", "completed"], ["失败 · 已读", "failed"]
+    ["待审批", "waiting-approval"], ["进行中", "running"], ["完成 · 未读", "completed"], ["失败 · 未读", "failed"],
+    ["完成 · 已读", "completed"], ["失败 · 已读", "failed"]
   ]);
   assert.ok(await page.evaluate(() => {
     const root = linksFor(), badge = root.querySelector(".ir-rel-badge"), count = root.querySelector(".ir-rel-count");
@@ -2250,6 +2319,7 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await page.waitFor("英文显示三种计数且明细保留已读状态", () => linksFor().querySelector('[data-related="jobs"]').textContent ===
     "Subtasks 6 1 to approve 1 running 1 failed" && linksFor().querySelector('[data-focus="a:read-done"] small').textContent === "Completed · Read");
   await closeSettings(page);
+  await checkSummaryBaselines(page, [4, 2]);
   assert.ok(await page.evaluate(() => {
     const toggle = linksFor().querySelector('[data-related="jobs"]');
     toggle.style.width = "130px";
@@ -2274,6 +2344,47 @@ test("sidebar summaries survive navigation and only opening the target marks its
   formalChild(base, "other-idle", "other-parent", { status: "idle", latestRunId: null, latestRunCompletedAt: null }),
   formalChild(base, "other-review", "other-parent", { pendingRuntimeRequest: { kind: "command" } })
 ] }));
+
+test("subtasks order by the event for their state, with read history stable across later visits", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.click('[data-related="jobs"]', "relation-links");
+  const order = () => [...ui("relation-links", ".ir-rel-list").querySelectorAll(".ir-rel-item")].map(node => node.dataset.focus.slice(2));
+  const expected = ["review-new", "review-old", "run-new", "run-old", "reply", "done-new", "done-old", "fail-new", "fail-old",
+    "blocked", "read-new", "read-tie-a", "read-tie-b", "read-earlier-request", "read-no-end", "read-fail-new", "read-fail-old"];
+  await page.click('[data-focus="a:read-no-end"]', "relation-links");
+  await page.waitFor("缺少结束时间的旧任务读过后归入历史", () => fixturePanel.calls.at(-1)?.threadId === "read-no-end" &&
+    ui("relation-links", '[data-focus="a:read-no-end"]')?.dataset.group === "history");
+  assert.deepEqual(await page.evaluate(order), expected);
+  Object.assign(fixture.data.threads.find(item => item.id === "read-no-end"), { updatedAt: 1500, lastVisitedAt: 1500 });
+  fixture.data.threads.push(...fixture.data.threads.splice(1).reverse());
+  fixture.data.threads.find(item => item.id === "reply").title = "Updated fixture request";
+  fixture.data.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  await page.waitFor("收到重排后的同一份数据", () => ui("relation-links", '[data-focus="a:reply"] .ir-rel-title')?.textContent === "Updated fixture request");
+  assert.deepEqual(await page.evaluate(order), expected);
+  await page.click('[data-focus="a:done-old"]', "relation-links");
+  await page.waitFor("刚读过的旧结果排在更新的已读结果之后", () => ui("relation-links", '[data-focus="a:done-old"]')?.dataset.group === "history");
+  const afterRead = expected.filter(id => id !== "done-old");
+  afterRead.splice(afterRead.indexOf("read-new") + 1, 0, "done-old");
+  assert.deepEqual(await page.evaluate(order), afterRead);
+}, { paired: true, rightPanel: true, initialRowState: "waiting-approval", threads: base => {
+  const child = (id, fields) => formalChild(base, id, base.id, { createdAt: 1, latestRunId: id, latestRunStartedAt: null,
+    latestRunCompletedAt: null, ...fields });
+  const done = (id, end, fields) => child(id, { latestRunCompletedAt: end, ...fields });
+  const read = (id, end, fields) => done(id, end, { lastVisitedAt: 900, ...fields });
+  return [
+    child("review-old", { status: "running", pendingRuntimeRequest: { kind: "permission", createdAt: 60 }, updatedAt: 999 }),
+    child("review-new", { status: "running", pendingRuntimeRequest: { kind: "command", createdAt: 80 } }),
+    child("run-old", { status: "running", latestRunStartedAt: 70, updatedAt: 999 }),
+    child("run-new", { status: "running", activityRunStartedAt: 90, latestRunStartedAt: 10 }),
+    child("reply", { pendingRuntimeRequest: { kind: "user_input", createdAt: 95 } }),
+    done("done-old", 55, { latestRunRequestedAt: 50 }), done("done-new", 100, { latestRunRequestedAt: 1 }),
+    done("fail-old", 65, { status: "failed", latestRunRequestedAt: 60 }), done("fail-new", 110, { status: "failed" }),
+    child("blocked", { status: "waiting" }), read("read-new", 82), read("read-earlier-request", 50, { latestRunRequestedAt: 4 }),
+    read("read-tie-b", 50, { latestRunRequestedAt: 44 }), read("read-tie-a", 50, { latestRunRequestedAt: 44 }),
+    read("read-no-end", null, { latestRunRequestedAt: 25, updatedAt: 1400 }),
+    read("read-fail-old", 36, { status: "failed", lastVisitedAt: 1100 }), read("read-fail-new", 78, { status: "failed" })
+  ];
+} }));
 
 test("Edge distinguishes branch origins from side chats and jumps to the confirmed source message", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(relationQueries);

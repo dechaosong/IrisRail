@@ -375,15 +375,19 @@ export function rowTools(document, act, startDrag, onMenuOpen) {
       ...controls.filter(node => slot.contains(node)).map(node => bounds.left - node.getBoundingClientRect().left)) : 0;
     const peers = [...siblings.children].filter(node => node !== slot && node !== host && node.offsetWidth &&
       !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
-    const title = peers.find(node => node.matches(".truncate,.flex-1")) ?? peers.find(node => node.tagName === "SPAN" && !node.querySelector("svg"));
+    const flexibleTitle = peers.find(node => node.matches(".truncate,.flex-1"));
+    const title = flexibleTitle ?? peers.find(node => node.tagName === "SPAN" && !node.querySelector("svg"));
     const fixed = peers.filter(node => node !== title).reduce((width, node) => width + node.getBoundingClientRect().width, 0);
     const space = head.clientWidth - px(style.paddingInlineStart) - px(style.paddingInlineEnd) - (bounds?.width ?? 0) - overhang -
       fixed - px(style.columnGap) * (peers.length + Number(!!slot));
     const titleBelow = target.matches(cardKind) && siblings !== target && siblings.nextElementSibling?.querySelector(".truncate");
-    const iconWidth = 21, minimumTitle = 64, preferredTitle = titleBelow ? 80 : 104;
+    const iconWidth = 21, preferredRowContent = 128;
+    const fixedTitleWidth = !flexibleTitle && title ? title.getBoundingClientRect().width : 0;
+    const titleSpace = Math.max(fixedTitleWidth, px(style.fontSize) * (titleBelow ? 2 : 4));
+    const toolbarSpace = Math.min(entry.row.clientWidth - preferredRowContent, space - titleSpace);
     host.style.marginInlineEnd = overhang ? `${overhang}px` : "";
-    more.hidden = space < minimumTitle + iconWidth;
-    let remaining = Math.max(0, Math.floor((space - preferredTitle - iconWidth) / (iconWidth + 1)));
+    more.hidden = space < iconWidth + fixedTitleWidth;
+    let remaining = Math.max(0, Math.floor((toolbarSpace - iconWidth) / (iconWidth + 1)));
     entry.direct = native;
     for (const [id, button] of buttons) {
       button.hidden = !model.applicable(id) || native.has(id) || remaining === 0;

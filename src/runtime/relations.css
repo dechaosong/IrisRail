@@ -7,10 +7,10 @@
   padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }
 .ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }
 .ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }
-.ir-rel-count { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; margin-inline-end: 2px; }
+.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }
 .ir-rel-count::before {
-  content: ""; width: 5px; height: 5px; flex: none; border: solid currentColor; border-width: 0 1.3px 1.3px 0;
-  transform: rotate(-45deg); margin-inline: 2px;
+  content: ""; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;
+  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);
 }
 [aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }
 .ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }
