@@ -371,6 +371,21 @@ function sameRef(left, right) {
   return !!left && !!right && left.environmentId === right.environmentId && left.threadId === right.threadId;
 }
 
+function hostAccessRoute(environmentId) {
+  return { to: "/settings/access", hash: "authorized-clients", hashScrollIntoView: false,
+    state: { settingsTargetHighlight: true }, ...(environmentId && { search: { machine: environmentId } }) };
+}
+
+function openHostAccess(page, environmentId) {
+  const route = hostAccessRoute(environmentId);
+  if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate(route);
+  const request = new page.CustomEvent("irisrail:open-access:v1", { cancelable: true, detail: environmentId });
+  if (!page.document.dispatchEvent(request)) return;
+  const query = environmentId ? `?${new URLSearchParams({ machine: environmentId })}` : "";
+  const path = route.to + query + "#" + route.hash;
+  page.location.assign(page.location.hash.startsWith("#/") ? "#" + path : path);
+}
+
 async function navigateThread(key, page = window) {
   const ref = splitKey(key);
   if (!ref) throw new Error("无效的会话标识");
@@ -521,7 +536,7 @@ function openProjectDraft(ref, projectId, page = window, project, threads = []) 
   return true;
 }
 
-return { routeRef, sameRef, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
+return { routeRef, sameRef, hostAccessRoute, openHostAccess, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
 })();
 modules["src/adapters/usage.mjs"] = (() => {
 const count = value => Number.isSafeInteger(value) && value >= 0;
@@ -552,6 +567,23 @@ function windowKind(item) {
   if (["week", "weekly"].includes(item.kind) || item.windowDurationMins === 10080) return "week";
   if (item.kind === "five" || item.windowDurationMins === 300 || (item.kind === "session" && /5\s*(?:h|hour|小时)/i.test(`${item.id} ${item.label}`))) return "five";
   return null;
+}
+
+function observed(at, stale, withUpdated) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
+  if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
+  const age = minutes ? `${minutes}分前` : "刚刚";
+  const stamp = withUpdated ? `${age}更新` : age;
+  return stale ? `上次读数 · ${stamp}` : stamp;
+}
+
+function resetTime(at, now) {
+  const reset = new Date(at ?? NaN).getTime();
+  const minutes = Math.ceil((reset - now) / 60000);
+  if (!Number.isFinite(minutes) || reset <= 0) return "";
+  if (minutes <= 0) return "等待重置";
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
+  return `${days ? `${days}d` : ""}${hours ? `${hours}h` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}m`}`;
 }
 
 function localTime(at, now, date) {
@@ -590,7 +622,7 @@ function quotaPace(window, now, quotaMode = "remaining", stale = false) {
   return { ...result, text: `${reset} · ${prediction}` };
 }
 
-return { tokenBreakdown, windowKind, quotaPace };
+return { tokenBreakdown, windowKind, observed, resetTime, quotaPace };
 })();
 modules["src/adapters/quota-cache.mjs"] = (() => {
 const quotaCacheKey = "irisrail.quotas.cache.v1";
@@ -666,7 +698,7 @@ return { quotaCacheKey, hasQuota, isAntigravity, quotaFreshUntil, staleQuotas, r
 })();
 modules["src/adapters/metrics.mjs"] = (() => {
 const { tokenBreakdown, windowKind } = modules["src/adapters/usage.mjs"];
-const { isAntigravity } = modules["src/adapters/quota-cache.mjs"];
+const { isAntigravity, quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -885,22 +917,97 @@ function formatTps(sample) {
   return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
 }
 
-function quotaWindows(config, providerInstanceId, model, custom = [], hostWindows = true) {
+function instanceWindows(config, providerInstanceId, custom, hostWindows) {
   if (!providerInstanceId) return [];
   const provider = config?.providers?.find(item => item.instanceId === providerInstanceId);
   const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId, checkedAt: provider.usageLimits.checkedAt }));
-  const external = [...(config?.usageLimitSources ?? []), ...custom].flatMap(source => (source.quotaAccounts ?? [])
+  const from = (sources, supplemental) => sources.flatMap(source => (source.quotaAccounts ?? [])
     .filter(account => account.providerInstanceId === providerInstanceId)
     .flatMap(account => account.windows.map(item => ({ ...item, source: source.label ?? "外部额度", sourceId: source.id,
-      account: account.label, accountId: account.id, checkedAt: source.checkedAt }))));
+      account: account.label, accountId: account.id, checkedAt: source.checkedAt, supplemental }))));
   const seen = new Set();
-  return [...(hostWindows ? local : []), ...external].filter(item => {
-    if ((!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) ||
-        (item.modelIds?.length && !item.modelIds.includes(model))) return false;
-    const identity = JSON.stringify([item.sourceId, item.accountId, item.id ?? item.label]);
+  return [...(hostWindows ? local : []), ...from(config?.usageLimitSources ?? [], false), ...from(custom, true)].filter(item => {
+    if (!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) return false;
+    const identity = JSON.stringify([item.supplemental, item.sourceId, item.accountId, item.id ?? item.label, item.modelIds]);
     if (seen.has(identity)) return false;
     seen.add(identity);
     return true;
+  });
+}
+
+function quotaWindows(config, providerInstanceId, model, custom = [], hostWindows = true) {
+  return instanceWindows(config, providerInstanceId, custom, hostWindows).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
+}
+
+const agyPool = model => /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
+const restrictedQuota = ["proxy", "unverified", "externalUsage", "unauthenticated", "interactionRequired", "disabled"];
+const supportsQuotaProbe = driver => driver === "codex" || isAntigravity(driver);
+function quotaReadFailed(account, driver = account?.driver) {
+  return !!account?.refreshFailed || (supportsQuotaProbe(driver) && ["unavailable", "failed"].includes(account?.status));
+}
+function windowPools(item) {
+  const explicit = /^(gemini|3p)-(?:5h|weekly)$/.exec(item.id);
+  if (explicit) return [explicit[1] === "3p" ? "claude-gpt" : "gemini"];
+  return item.modelIds?.length ? [...new Set(item.modelIds.map(agyPool))] : [];
+}
+
+function overviewPools(account, windows, agy, now) {
+  const rows = new Map();
+  const row = id => {
+    if (!rows.has(id)) rows.set(id, { id });
+    return rows.get(id);
+  };
+  if (agy) { row("gemini"); row("claude-gpt"); }
+  else row("default");
+  function insert(pool, item, checkedAt, stale) {
+    const kind = windowKind(item);
+    if (!kind || row(pool)[kind]) return;
+    const remaining = item.remainingPercent ?? 100 - item.usedPercent;
+    const expires = Date.parse(item.resetsAt);
+    row(pool)[kind] = { remaining, resetsAt: item.resetsAt, checkedAt, stale: !!stale || expires <= now,
+      ...(item.supplemental && { supplemental: true }) };
+  }
+  function fill(item, id, checkedAt, stale) {
+    const kind = windowKind(item);
+    if (!kind) return;
+    const pools = agy && id === "default" ? windowPools(item) : [id];
+    if (pools.length) for (const pool of pools) insert(pool, item, checkedAt, stale);
+    else if (!row("gemini")[kind] || !row("claude-gpt")[kind]) insert("default", item, checkedAt, stale);
+  }
+  for (const [pool, data] of Object.entries(account?.pools ?? {})) {
+    for (const item of data.windows) fill(item, pool, account.checkedAt, account.stale || quotaFreshUntil(account) <= now);
+  }
+  for (const item of windows) {
+    fill(item, "default", item.checkedAt, Date.parse(item.checkedAt) + 300000 <= now);
+  }
+  return [...rows.values()];
+}
+
+function accountOverview(frame, managed, now = Date.now()) {
+  const providers = new Map((frame?.config?.providers ?? []).map(provider => [provider.instanceId, provider]));
+  const quotas = frame?.quotas ?? {};
+  const ids = managed ? Object.keys(quotas) : [...providers.keys()];
+  return ids.map(instanceId => {
+    const account = managed ? quotas[instanceId] : null, provider = providers.get(instanceId);
+    const driver = account?.driver ?? provider?.driver, agy = isAntigravity(driver);
+    const status = provider?.enabled === false ? "disabled" : account?.status ??
+      (provider?.proxy || driver === "magpie" ? "proxy" : provider?.authStatus);
+    const label = account?.label ?? provider?.displayName ?? instanceId;
+    const group = agy ? "Antigravity" : driver === "codex" ? "Codex" : driver ?? label;
+    const base = { instanceId, label, group, brand: agy ? "antigravity" : driver, status };
+    if (restrictedQuota.includes(status)) return { ...base, other: true };
+    const windows = instanceWindows(frame?.config, instanceId, frame?.custom ?? [], !managed);
+    const pools = overviewPools(account, windows, agy, now);
+    const readings = pools.flatMap(pool => [pool.five, pool.week]).filter(Boolean);
+    const refreshable = managed && supportsQuotaProbe(driver);
+    const checkedAt = (readings.length || Number.isFinite(account?.creditsBalance)) ?
+      account?.checkedAt ?? readings.find(item => item.checkedAt)?.checkedAt : undefined;
+    if (!readings.length && !refreshable && !Number.isFinite(account?.creditsBalance)) return { ...base, status: status ?? "noSource", other: true };
+    return { ...base, pools, checkedAt, plan: account?.plan, creditsBalance: account?.creditsBalance,
+      status: status ?? "ready", refreshable, quotaScope: account?.quotaScope,
+      stale: !!account?.stale || readings.some(item => item.stale), refreshFailed: quotaReadFailed(account, driver),
+      refreshing: !!account?.refreshing || status === "loading",
+      needsRefresh: refreshable && (status !== "ready" || account.stale || !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
   });
 }
 
@@ -909,20 +1016,29 @@ function subscriptionView(frame, selection, managed = false, selectedPool) {
   const provider = frame?.config?.providers?.find(item => item.instanceId === id);
   const label = account?.label ?? provider?.displayName ?? id;
   const proxy = provider?.proxy || provider?.driver === "magpie";
-  const status = managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) : proxy ? "proxy" : account?.status;
+  const status = provider?.enabled === false ? "disabled" : managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) :
+    proxy ? "proxy" : provider?.authStatus ?? account?.status;
   const needsReading = managed && isAntigravity(account?.driver ?? provider?.driver) &&
     ["idle", "loading", "failed", "unavailable", "noSource", "reconnecting"].includes(status);
-  if (!id || (managed && !account) || ["proxy", "unverified", "pendingVerification", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
-    return { account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
+  if (!id || (managed && !account) || restrictedQuota.includes(status) || status === "pendingVerification") {
+    return { account: status === "disabled" ? undefined : account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
   }
-  const preferred = /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
+  const preferred = agyPool(model);
   const pools = account?.pools;
+  const agy = isAntigravity(account?.driver ?? provider?.driver);
   const dual = pools?.gemini && pools?.["claude-gpt"];
   const poolKey = dual && selectedPool ? selectedPool : preferred;
-  const pool = pools?.[poolKey] ?? pools?.default ?? pools?.gemini ?? pools?.["claude-gpt"];
+  const pool = pools?.[poolKey] ?? pools?.default ?? (!agy ? pools?.gemini ?? pools?.["claude-gpt"] : undefined);
   const otherPool = dual ? pools[poolKey === "gemini" ? "claude-gpt" : "gemini"] : undefined;
   const own = (pool?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
-  const external = selectedPool && selectedPool !== preferred ? [] : quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
+  const external = instanceWindows(frame?.config, id, frame?.custom ?? [], !managed && !account).filter(item => {
+    if (agy) {
+      const bound = windowPools(item);
+      if (bound.length) return bound.includes(poolKey);
+      if (item.supplemental) return false;
+    }
+    return (!selectedPool || selectedPool === preferred) && (!item.modelIds?.length || item.modelIds.includes(model));
+  });
   const windows = [], kinds = new Set();
   for (const item of [...own, ...external]) {
     const kind = windowKind(item);
@@ -934,7 +1050,7 @@ function subscriptionView(frame, selection, managed = false, selectedPool) {
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }
 
-return { timeMs, projectionMetrics, createTpsMeter, textTokenEstimate, createTextTpsMeter, formatTps, quotaWindows, subscriptionView };
+return { timeMs, projectionMetrics, createTpsMeter, textTokenEstimate, createTextTpsMeter, formatTps, quotaWindows, quotaReadFailed, accountOverview, subscriptionView };
 })();
 modules["src/adapters/subagents.mjs"] = (() => {
 const { timeMs } = modules["src/adapters/metrics.mjs"];
@@ -1414,6 +1530,8 @@ function configData(config) {
       return {
         instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
         ...(displayName && { displayName }),
+        ...(provider.enabled === false && { enabled: false }),
+        ...(["unauthenticated", "interactionRequired"].includes(provider.auth?.status) && { authStatus: provider.auth.status }),
         ...(Array.isArray(provider.models) && { models: provider.models.flatMap(model => {
           const slug = modelSlug(model?.slug), name = labelOf(model?.name);
           const limits = Object.fromEntries(["contextWindowTokens", "maxContextTokens"].flatMap(key =>
@@ -1501,7 +1619,10 @@ function applyOverview(state, frame) {
     state.shellOmitsIdleSubagents = false;
   } else if (frame.shellError && state.shell) state.shellSource = "cached";
   if (frame.config) state.config = frame.config;
-  if (Object.hasOwn(frame, "quotas")) state.quotas = retainQuotas(state.quotas, frame.quotas);
+  if (Object.hasOwn(frame, "quotas")) {
+    state.quotas = retainQuotas(state.quotas, frame.quotas);
+    state.quotaConfirmed = true;
+  }
   if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;
   state.viewStatus = "ready";
 }
@@ -1556,7 +1677,9 @@ function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor,
       state.config = previous.config;
     }
     if (!same) {
-      if (sameConnection && Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
+      if (sameConnection && Object.hasOwn(previous, "quotas")) {
+        state.quotas = previous.quotas; state.quotaConfirmed = previous.quotaConfirmed;
+      }
       else {
         const quotas = sameEnvironment && Object.hasOwn(previous, "quotas") ?
           staleQuotas(previous.quotas, !connectionGeneration) : cachedQuotas?.(ref.environmentId);
@@ -1882,20 +2005,25 @@ function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
       if (next !== live) { live = next; changed(); }
     }).catch(() => {}).finally(() => { stream = null; });
   }
-  const resolve = async (environmentId, signal) => {
+  async function siteEnvironment(signal) {
     if (!["https:", "http:"].includes(page.location.protocol)) return null;
-    const reader = httpReader(page.location.origin, fetcher);
     if (identity === undefined) {
-      const descriptor = await reader.descriptor(signal);
+      const descriptor = await httpReader(page.location.origin, fetcher).descriptor(signal);
       if (signal.aborted) return null;
       identity = descriptor.orchestrationProtocolVersion === 2 ? descriptor.environmentId : null;
     }
+    return identity;
+  }
+  const resolve = async (environmentId, signal) => {
+    await siteEnvironment(signal);
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...reader, environmentId, listScheduledTasks: signal => readScheduledTasks(transport(), environmentId, signal),
+    return { ...httpReader(page.location.origin, fetcher), environmentId, listScheduledTasks: signal => readScheduledTasks(transport(), environmentId, signal),
       fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.verified = environmentId => identity === environmentId && !closed;
+  resolve.siteEnvironment = siteEnvironment;
+  resolve.environmentId = () => identity;
   resolve.close = () => { closed = true; rpc?.close(); };
   resolve.localEnvironment = () => ["localhost", "127.0.0.1", "[::1]"].includes(page.location.hostname) ? identity : null;
   return resolve;
@@ -2205,6 +2333,56 @@ const english = {
   "子任务展开方式": "Subtask expansion", "运行中自动预览": "Preview when running", "始终手动展开": "Always manual",
   "有活跃子任务时预览最新一条。": "Preview the newest active subtask.",
   "百分比显示方式": "Percentage display", "剩余百分比": "Percent remaining", "已用百分比": "Percent used", "同时应用到底栏和明细。": "Applies to the HUD and usage details.",
+  "账号额度": "Account quotas", "显示偏好": "Display preferences", "用于账号总览、输入框底栏和用量明细。": "Applies to account quotas, the composer and usage details.",
+  "使用当前 T3 环境已有的订阅登录，可跨会话查看。": "Uses subscription accounts already signed in to this T3 environment.",
+  "额度来自当前 T3 站点。": "Quota is provided by this T3 site.", "按提供方筛选": "Filter by provider", "全部": "All",
+  "刷新全部": "Refresh all", "刷新本组": "Refresh group", "刷新中…": "Refreshing…", "重置时间": "Reset times",
+  "模型池": "Model pool", "5 小时": "5h", "5 小时剩余": "5h left", "5 小时已用": "5h used", "周额度剩余": "Weekly remaining", "周额度已用": "Weekly used",
+  "账号级": "Account-wide", "订阅": "Subscription", "当前会话": "Current chat", "其他提供方": "Other providers",
+  "待首次读取": "Awaiting first reading", "刷新失败": "Refresh failed", "此来源未提供这个窗口的额度": "No reading for this window",
+  "补充来源": "Custom source", "按最近有效读数统计剩余额度不超过 20% 的窗口。": "Counts fresh windows with 20% or less remaining.",
+  "已停用": "Disabled", "连接后即可读取账号额度": "Connect to read account quotas",
+  "当前选择的是远端环境": "A remote environment is selected",
+  "请在对应机器的 IrisRail 查看远端额度。切回本机环境即可查看本机账号。": "Open IrisRail on the remote machine to see its quotas. Switch to the local environment to see accounts on this machine.",
+  "请在所选环境的 T3 站点查看账号额度。": "Open the selected environment’s T3 site to see its quotas.",
+  "在本机连接中查看服务和配对状态。": "Open Local connection to check service and pairing status.",
+  "请在 T3 提供方设置中完成登录，然后重新检查。": "Sign in under T3 provider settings, then check again.", "重新检查": "Check again",
+  "自定义 HTTP 配额源": "Custom HTTP quota source", "可选": "Optional",
+  "已有自己的额度统计服务时，可在这里补充账号缺少的读数。": "Use your own quota service to fill in missing readings.",
+  "接口格式与账号匹配": "Format and account matching",
+  "服务需返回 IrisRail v1 配额 JSON，按 providerInstanceId 匹配实例。内置来源优先，仅补充缺少的窗口。": "Return IrisRail v1 quota JSON with a matching providerInstanceId. Built-in readings take priority.",
+  "保存并验证": "Save and verify", "替换并验证": "Replace and verify", "重新读取": "Read again", "移除来源": "Remove source",
+  "已移除来源": "Source removed", "读取完成": "Read complete", "请输入 HTTP 或 HTTPS 地址。": "Enter an HTTP or HTTPS URL.",
+  "读取失败，已保留地址。": "Read failed. The address is saved.", "操作未完成，请检查地址或本机连接。": "Check the address and local connection, then try again.",
+  "地址已保留，可以重新读取或替换。": "The address is saved. Retry or replace it.", "等待可用账号": "Waiting for accounts",
+  "服务可读取，待当前环境的账号就绪后匹配。": "The source is readable. Matching starts when accounts are available.",
+  "尚未匹配实例": "No matching instance", "请核对服务返回的 providerInstanceId 与 T3 实例标识。": "Check the providerInstanceId against the T3 instance ID.",
+  "已匹配": "Matched", "正在匹配…": "Matching…", "启动本机服务后可设置此来源。": "Start the local service to configure a source.",
+  "连接诊断": "Connection diagnostics", "IrisRail 本机服务": "IrisRail local service", "T3 桌面窗口": "T3 desktop window",
+  "IrisRail 的本机配对": "IrisRail local pairing", "T3 网络直连范围": "T3 network listener", "待检测": "Not yet checked",
+  "已接入": "Attached", "已配对": "Paired", "待配对": "Pairing needed", "仅本机地址": "Local addresses only", "包含网络地址": "Includes network addresses",
+  "等待读取本机 T3 的监听信息。": "Waiting for T3 listener information.", "T3 仅在本机地址监听。": "T3 listens on local addresses only.",
+  "同一网络上的设备可以尝试连接。能否连通取决于网络和防火墙，读取会话仍需相应权限。": "Devices on the network can try to connect. Reachability depends on the network and firewall. Reading chats requires permission.",
+  "正在使用浏览器版": "Using the browser version", "已连接本机 T3": "Connected to local T3", "正在连接本机 T3…": "Connecting to local T3…",
+  "本机 T3 环境待配对": "Local T3 needs pairing", "本机服务未启动": "Local service offline", "连接本机 T3": "Connect local T3",
+  "额度由当前 T3 站点提供。读取这台 Mac 的订阅需在桌面版启用 IrisRail。": "This T3 site supplies quota readings. Enable IrisRail on the desktop to read subscriptions on this Mac.",
+  "可读取本机账号额度，并向 T3 同步归档、标为未读等会话操作。": "Read local account quotas and sync actions such as archiving or marking chats unread.",
+  "桌面版正在尝试连接本机环境。": "The desktop app is connecting to the local environment.",
+  "本机服务已就绪，配对后即可读取这个环境的账号额度。": "The local service is ready. Pair to read this environment’s accounts.",
+  "启动 IrisRail 本机服务后即可连接桌面 T3。": "Start the IrisRail local service to connect to T3 desktop.", "查看启用步骤": "Show setup steps",
+  "在这台 Mac 的 IrisRail 项目目录运行以下命令。若 T3 提示重新打开，请先保存工作。": "Run this command in the IrisRail project directory on this Mac. Save your work if T3 asks to reopen.",
+  "隐私与维护": "Privacy & maintenance", "本机存储": "Local storage", "外部访问授权": "External access grants", "未发现有效记录": "No active records",
+  "暂时无法读取": "Reading unavailable", "可在 T3 查看客户端及其权限。": "See clients and their permissions in T3.",
+  "这些客户端仍可按已授予的权限连接，例如查看对话。可在 T3 核对或撤销。": "These clients can reconnect with their granted permissions, such as reading chats. Review or revoke access in T3.",
+  "仅统计 T3 记为网络地址的有效授权。完整列表可在 T3 查看。": "Counts active grants recorded with a network address. See the complete list in T3.",
+  "按有效授权记录计数。同一设备可有多条记录，也可能离线。": "Counts active grants. One device can have multiple records and may be offline.",
+  "在 T3 查看授权": "View grants in T3", "未能打开 T3 的授权列表": "Could not open T3 access settings",
+  "拦截 T3 遥测上报": "Block T3 telemetry", "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。": "Block T3 telemetry in attached windows and opt out for future launches. Model requests still reach your provider.",
+  "后台检查模型工具更新": "Check for model tool updates", "允许 T3 检查 Codex 等命令行工具是否有新版本。": "Allow T3 to check for new versions of command-line tools such as Codex.",
+  "清理已删会话残留": "Clean up deleted conversations", "先备份，再清理已删除且已停止运行的会话明细，最后压缩数据库。": "Back up the database, clear records of deleted conversations that have stopped running, then compact it.",
+  "本机维护由桌面版提供": "Local maintenance is available on desktop", "正在连接本机服务…": "Connecting to the local service…",
+  "请在 macOS 桌面版查看访问授权、遥测和本机存储。": "Open the macOS desktop app to review access, telemetry and storage.",
+  "启动本机服务后可查看访问授权并维护本机存储。": "Start the local service to review grants and maintain storage.", "查看本机连接": "View local connection",
   "底栏限额周期": "HUD Quota Period", "5h + 周": "5h + Weekly", "仅周限额": "Weekly Only", "自动预警": "Auto Alert",
   "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。": "Weekly Only falls back to 5h. Auto Alert shows the period with the least remaining quota.",
   "当前环境账号状态": "Current environment accounts", "按账号查看订阅状态与最近一次额度。": "See subscription status and the latest reading per account.",
@@ -2282,6 +2460,7 @@ const english = {
   "清理未完成，请重试。": "Cleanup did not complete. Try again.",
   "宿主设置刚刚发生变化，请重试": "Host settings changed. Try again.",
   "宿主状态暂不可用": "Host status is temporarily unavailable.",
+  "重新读取本机设置": "Reload local settings",
   "导出 Markdown": "Export Markdown", "正在读取会话…": "Reading conversation…", "选择保存位置…": "Choose save location…",
   "下载 Markdown": "Download Markdown", "仅导出当前可见消息": "Only currently visible messages will be exported",
   "此会话没有可导出的消息": "This conversation has no messages to export", "Markdown 已保存": "Markdown saved",
@@ -2290,6 +2469,9 @@ const english = {
 };
 
 const patterns = [
+  [/(\d+) 个账号实例/g, (_, n) => `${n} account instance${n === "1" ? "" : "s"}`],
+  [/(\d+) 个低余量窗口/g, (_, n) => `${n} low window${n === "1" ? "" : "s"}`],
+  [/数据库占用 ([\d.]+ MB)/g, "Database size $1"],
   [/待审批 (\d+)/g, "$1 to approve"], [/运行中 (\d+)/g, "$1 running"], [/失败 (\d+)/g, "$1 failed"],
   [/共 (\d+) 条消息/g, (_, count) => `${count} message${count === "1" ? "" : "s"}`],
   [/其余 (\d+) 项/g, "$1 more"], [/(\d+) 项未读失败/g, "$1 unread failures"],
@@ -2315,9 +2497,10 @@ const patterns = [
   [/立即刷新 /g, "Refresh "], [/上下文已用 /g, "Context used "],
   [/归档「(.+?)」？/g, "Archive “$1”?"],
   [/(\d+) 个待清理会话/g, (_, count) => `${count} conversation${count === "1" ? "" : "s"} pending cleanup`],
-  [/清理完成：已清除 (\d+) 个已删会话的 (\d+) 条明细，释放 ([\d.]+ MB)/g,
+  [/清理完成：已清除 (\d+) 个已删会话的 (\d+) 条明细，释放 ([\d.]+ (?:MB|KB|B))/g,
     (_, threads, records, space) => `Removed ${records} record${records === "1" ? "" : "s"} from ${threads} deleted conversation${threads === "1" ? "" : "s"} and reclaimed ${space}`],
   [/压缩完成：已回收 ([\d.]+ MB) 空闲空间/g, "Compaction reclaimed $1"],
+  [/已回收 ([\d.]+ (?:MB|KB|B))/g, "Reclaimed $1"],
   [/已清除 (\d+) 条已删会话残留记录。/g, (_, count) => `Removed ${count} record${count === "1" ? "" : "s"} from deleted conversations. `]
 ];
 
@@ -2442,7 +2625,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-credit-line { align-items: baseline; }\n.ir-credit-label { display: grid; justify-items: start; gap: 1px; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }\n.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;\n  background: var(--ir-soft); border-radius: 8px; }\n.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }\n.ir-advanced summary { cursor: pointer; }\n.ir-advanced .ir-source-form { margin-top: 8px; }\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }\n.ir-source-form input { width: 0; flex: 1; }\n.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }\n.ir-pairing { margin: 0; padding: 13px 16px; border-block: 1px solid var(--ir-line); min-width: 0; container: ir-pairing / inline-size; }\n.ir-pairing h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }\n.ir-pairing dl { margin: 0; padding: 0 10px; border: 1px solid var(--ir-line); border-radius: 8px; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n@container ir-pairing (max-width: 17rem) {\n  .ir-audit-field { grid-template-columns: minmax(0, 1fr); }\n  .ir-audit-value { text-align: start; }\n}\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }\n.ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }\n.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-pick-cell { position: relative; min-width: 0; }\n.ir-pick-cell:has(> [data-dragging])::before { content: \"\"; position: absolute; inset: 0; border-radius: 6px;\n  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }\n.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }\n.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }\n.ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);\n  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }\n.ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }\n.ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);\n  border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }\n.ir-schedule-controls label { display: inline-flex; align-items: center; gap: 4px; }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n.ir-export { width: min(360px, calc(100vw - 24px)); margin: auto; padding: 16px; border: 1px solid var(--ir-line);\n  border-radius: 12px; background: var(--popover); color: var(--foreground); box-shadow: var(--ir-surface-shadow); }\n.ir-export::backdrop { background: #0005; }\n.ir-export h2 { margin: 0 0 12px; font: 600 15px/1.4 var(--font-sans, system-ui, sans-serif); }\n.ir-export-file { overflow-wrap: anywhere; }\n.ir-export p { margin: 5px 0 16px; color: var(--ir-dim); font-size: 12px; }\n.ir-export-actions { display: flex; justify-content: flex-end; gap: 6px; }\n.ir-export-actions button { padding: 5px 10px; border: 1px solid var(--ir-line); }\n.ir-export-actions button:last-child { background: var(--primary); color: var(--primary-foreground, var(--background)); }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; min-width: 0; flex-wrap: wrap; row-gap: 2px; }\n.ir-language { flex: none; flex-wrap: nowrap; border-radius: 7px; gap: 1px; padding: 2px; }\n.ir-language button { border-radius: 5px; padding: 3px 6px; font-size: 11px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n@container ir-settings (max-width: 22rem) {\n  .ir-settings-top .ir-settings-head { padding-inline-start: 10px; column-gap: 4px; }\n  .ir-settings-head > svg:first-child { width: 20px; height: 20px; }\n  .ir-settings-head .ir-version { padding-inline: 4px; }\n}\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n  --ir-rel-ink: light-dark(color-mix(in srgb, var(--foreground) 55%, var(--ir-dim)), var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }\n.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }\n.ir-rel-count::before {\n  content: \"\"; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;\n  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);\n}\n[aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }\n.ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }\n.ir-rel-badge { color: color-mix(in srgb, var(--ir-state) 60%, var(--foreground)); font-weight: 500; font-variant-numeric: tabular-nums; }\n.ir-rel-status { color: var(--ir-dim); }\n.ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 45%, var(--ir-rel-ink)); }\n[data-group=history] .ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 30%, var(--ir-rel-ink)); }\n.ir-rel-list { margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-delete { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 5px; color: var(--ir-dim); }\n.ir-rel-delete:is(:hover,:focus-visible) { color: var(--destructive, #c74943); background: var(--ir-soft); }\n.ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 3px 4px; border-radius: 4px; }\n.ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-rel-mark { display: inline-grid; place-items: center start; position: relative; flex: 0 0 1.55em; height: 1.25em; }\n.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }\n.ir-rel-mark[data-brand]::before { content: \"\"; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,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\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }\n.ir-rel-title { flex: 1 1 0%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding: 3px 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"],[data-status=\"completed\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-credit-line { align-items: baseline; }\n.ir-credit-label { display: grid; justify-items: start; gap: 1px; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-presets { background: transparent; padding: 0; gap: 6px; }\n.ir-presets button { padding: 4px 11px; border: 1px solid var(--border); }\n.ir-presets [aria-checked=true] { border-color: color-mix(in srgb, var(--primary) 52%, var(--border)); box-shadow: inset 0 0 0 2px var(--ir-soft); }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-settings-page { border: 0; border-radius: 0; overflow: visible; min-width: 0; }\n.ir-settings-page h3 { font-size: 13px; line-height: 1.4; font-weight: 600; margin: 0; }\n.ir-settings-page .ir-section-title { margin: 14px 0 6px; }\n.ir-settings-page > .ir-section-title:first-child { margin-top: 0; }\n.ir-setting-section, .ir-settings-drawer, .ir-accounts:not(:empty), .ir-accounts + .ir-figures {\n  border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }\n.ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button, .ir-quota-tools > button,\n.ir-source-form button, .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }\n.ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }\n.ir-page-head, .ir-quota-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 9px; }\n.ir-quota-tools { margin-top: 10px; }\n.ir-quota-tools .ir-pills { max-width: 100%; border-radius: 8px; }\n.ir-quota-tools [aria-pressed=true] { background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); color: var(--foreground); }\n.ir-quota-tools > button { margin-inline-start: auto; }\n.ir-accounts:not(:empty) { border-radius: 9px 9px 0 0; }\n.ir-account { display: grid; align-items: center; grid-template-columns: minmax(0,.72fr) minmax(0,1fr); gap: 8px 15px; padding: 10px 12px; font-size: 12px; }\n.ir-account + .ir-account { border-top: 1px solid var(--ir-line); }\n.ir-account-identity { min-width: 0; }\n.ir-account-name { flex-wrap: wrap; gap: 2px 6px; }\n.ir-account .ir-icon { width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; }\n.ir-account :is(.ir-account-stamp,.ir-account-status,td small) { color: var(--ir-dim); font-size: 10px; }\n.ir-account-status[data-warning=true] { color: var(--destructive, #ba5147); }\n.ir-account table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; font-size: 12px; }\n.ir-account :is(td,th) { text-align: start; overflow-wrap: anywhere; padding: 3px; font-weight: 450; }\n.ir-account thead th { font-size: 10px; color: var(--ir-dim); }\n.ir-account-meter { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }\n.ir-account-track { flex: 1 1 25px; max-width: 35px; height: 3px; border-radius: 2px; background: var(--ir-soft); overflow: hidden; }\n.ir-account-track i { display: block; height: 100%; background: var(--ir-dim); }\n.ir-account-meter[data-tone=low] i { background: #d39b36; }\n.ir-account-meter[data-tone=critical] i { background: #d36a62; }\n.ir-account-meter[data-tone=stale] { color: var(--ir-dim); }\n.ir-account td small { display: block; }\n.ir-accounts + .ir-figures { color: var(--ir-dim); padding: 7px 12px; font-size: 11px; border-top: 0; border-radius: 0 0 9px 9px; }\n.ir-settings-drawer { margin-top: 10px; }\n.ir-settings-drawer summary { padding: 9px 12px; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }\n.ir-settings-drawer > summary small { margin-inline-start: 9px; }\n.ir-other-list { margin: 0; padding: 0 12px 8px; list-style: none; }\n.ir-other-list li { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere; }\n.ir-source-body { display: grid; gap: 8px; padding: 0 12px 12px; font-size: 12px; }\n.ir-source-actions { display: flex; flex-wrap: wrap; gap: 6px; }\n.ir-format-help summary { padding: 0; color: var(--ir-dim); }\n.ir-format-help p { margin: 5px 0 0; }\n.ir-grant-count { display: inline-block; margin-inline-start: 7px; color: var(--ir-dim); font-size: 11px; }\n.ir-enable-steps { padding: 0 16px 12px; }\n@container ir-settings (max-width: 27rem) {\n  .ir-account { grid-template-columns: minmax(0,1fr); }\n  .ir-account-track { max-width: 45px; }\n  .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }\n}\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.ir-source-form input { flex: 1 1 12rem; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { font-size: 13px; overflow-wrap: anywhere; }\n.ir-pairing { margin: 0; min-width: 0; container: ir-pairing / inline-size; }\n.ir-pairing dl { margin: 0; padding: 0 10px; border: 1px solid var(--ir-line); border-radius: 8px; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n@container ir-pairing (max-width: 17rem) {\n  .ir-audit-field { grid-template-columns: minmax(0, 1fr); }\n  .ir-audit-value { text-align: start; }\n}\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }\n.ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }\n.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-pick-cell { position: relative; min-width: 0; }\n.ir-pick-cell:has(> [data-dragging])::before { content: \"\"; position: absolute; inset: 0; border-radius: 6px;\n  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }\n.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }\n.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }\n.ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);\n  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }\n.ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }\n.ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);\n  border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }\n.ir-schedule-controls label { display: inline-flex; align-items: center; gap: 4px; }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n.ir-export { width: min(360px, calc(100vw - 24px)); margin: auto; padding: 16px; border: 1px solid var(--ir-line);\n  border-radius: 12px; background: var(--popover); color: var(--foreground); box-shadow: var(--ir-surface-shadow); }\n.ir-export::backdrop { background: #0005; }\n.ir-export h2 { margin: 0 0 12px; font: 600 15px/1.4 var(--font-sans, system-ui, sans-serif); }\n.ir-export-file { overflow-wrap: anywhere; }\n.ir-export p { margin: 5px 0 16px; color: var(--ir-dim); font-size: 12px; }\n.ir-export-actions { display: flex; justify-content: flex-end; gap: 6px; }\n.ir-export-actions button { padding: 5px 10px; border: 1px solid var(--ir-line); }\n.ir-export-actions button:last-child { background: var(--primary); color: var(--primary-foreground, var(--background)); }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; padding: 5px 9px; border: 1px solid var(--ir-line);\n  border-radius: 8px; background: var(--popover); box-shadow: var(--ir-surface-shadow); white-space: nowrap; }\n.ir-followup:hover { background: color-mix(in srgb, var(--primary) 12%, var(--popover)); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; min-width: 0; flex-wrap: wrap; row-gap: 2px; }\n.ir-language { flex: none; flex-wrap: nowrap; border-radius: 7px; gap: 1px; padding: 2px; }\n.ir-language button { border-radius: 5px; padding: 3px 6px; font-size: 11px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n@container ir-settings (max-width: 22rem) {\n  .ir-settings-top .ir-settings-head { padding-inline-start: 10px; column-gap: 4px; }\n  .ir-settings-head > svg:first-child { width: 20px; height: 20px; }\n  .ir-settings-head .ir-version { padding-inline: 4px; }\n}\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;\n  flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout > button { padding: 3px 8px; background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n.ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n  --ir-rel-ink: light-dark(color-mix(in srgb, var(--foreground) 55%, var(--ir-dim)), var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }\n.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }\n.ir-rel-count::before {\n  content: \"\"; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;\n  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);\n}\n[aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }\n.ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }\n.ir-rel-badge { color: color-mix(in srgb, var(--ir-state) 60%, var(--foreground)); font-weight: 500; font-variant-numeric: tabular-nums; }\n.ir-rel-status { color: var(--ir-dim); }\n.ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 45%, var(--ir-rel-ink)); }\n[data-group=history] .ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 30%, var(--ir-rel-ink)); }\n.ir-rel-list { margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-delete { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 5px; color: var(--ir-dim); }\n.ir-rel-delete:is(:hover,:focus-visible) { color: var(--destructive, #c74943); background: var(--ir-soft); }\n.ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 3px 4px; border-radius: 4px; }\n.ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-rel-mark { display: inline-grid; place-items: center start; position: relative; flex: 0 0 1.55em; height: 1.25em; }\n.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }\n.ir-rel-mark[data-brand]::before { content: \"\"; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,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\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }\n.ir-rel-title { flex: 1 1 0%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding: 3px 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"],[data-status=\"completed\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -3831,6 +4014,246 @@ function notificationTracker(deliver) {
 
 return { notificationTracker };
 })();
+modules["src/runtime/quota-settings.js"] = (() => {
+const { control, element, icon, iconButton } = modules["src/runtime/controls.js"];
+const { observed, resetTime } = modules["src/adapters/usage.mjs"];
+
+function quotaSettings(document, panel, actions, preferences, statusText, openConnection) {
+  const el = (tag, cls, text) => element(document, tag, cls, text);
+  const button = (text, run) => control(document, text, text, run);
+  const plain = (tag, text) => { const node = el(tag, "", text); node.translate = false; return node; };
+  const head = el("div", "ir-page-head"), copy = el("div", "ir-setting-copy");
+  const intro = el("span", "ir-setting-hint");
+  copy.append(el("h3", "", "账号额度"), intro);
+  const refresh = button("刷新全部", () => refreshAccounts(visibleList));
+  const refreshLabel = el("span");
+  refresh.replaceChildren(icon(document, "refresh"), refreshLabel); head.append(copy, refresh);
+  const toolbar = el("div", "ir-quota-tools"), filters = el("div", "ir-pills");
+  filters.setAttribute("role", "group"); filters.setAttribute("aria-label", "按提供方筛选");
+  const resets = button("重置时间", () => { showResets = !showResets; update(); });
+  toolbar.append(filters, resets);
+  const list = el("div", "ir-accounts"), empty = el("div", "ir-setting-section ir-setting-row ir-quota-empty");
+  const emptyCopy = el("div", "ir-setting-copy"), emptyTitle = el("span", "ir-setting-label"), emptyHint = el("span", "ir-setting-hint");
+  const emptyAction = button("查看本机连接", () => {
+    if (emptyAction.dataset.action === "connection") openConnection();
+    else void check();
+  });
+  emptyCopy.append(emptyTitle, emptyHint); empty.append(emptyCopy, emptyAction);
+  const figures = el("div", "ir-figures"), others = el("details", "ir-settings-drawer"), otherTitle = el("summary"), otherList = el("ul", "ir-other-list");
+  const otherCount = el("small", "ir-note");
+  otherTitle.append(el("strong", "", "其他提供方"), otherCount); others.append(otherTitle, otherList);
+  panel.append(head, toolbar, empty, list, figures, others, el("h3", "ir-section-title", "显示偏好"), preferences);
+
+  const source = el("details", "ir-settings-drawer"), summary = el("summary"), sourceState = el("small", "ir-note");
+  summary.append(el("strong", "", "自定义 HTTP 配额源"), sourceState);
+  const content = el("div", "ir-source-body"), reason = el("span", "ir-setting-hint");
+  const form = el("form", "ir-source-form"), url = el("input");
+  url.type = "url"; url.required = true; url.placeholder = "https://quota.example/v1"; url.autocomplete = "off"; url.spellcheck = false;
+  url.setAttribute("aria-label", "自定义 HTTP 配额源 URL");
+  const save = el("button", "ir-button", "保存并验证"); save.type = "submit"; form.append(url, save);
+  const sourceActions = el("div", "ir-source-actions");
+  const retry = button("重新读取", () => writeSource({ retry: true }));
+  const remove = button("移除来源", () => writeSource({ url: "" }));
+  sourceActions.append(retry, remove);
+  const sourceFeedback = el("output", "ir-note"); sourceFeedback.setAttribute("aria-live", "polite");
+  const help = el("details", "ir-format-help");
+  help.append(el("summary", "", "接口格式与账号匹配"), el("p", "ir-setting-hint",
+    "服务需返回 IrisRail v1 配额 JSON，按 providerInstanceId 匹配实例。内置来源优先，仅补充缺少的窗口。"));
+  content.append(el("span", "", "已有自己的额度统计服务时，可在这里补充账号缺少的读数。"), reason, form, sourceActions, sourceFeedback, help);
+  source.append(summary, content); panel.append(source);
+  let sourceBusy = false, checking, checkFailed = false;
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!/^https?:\/\//i.test(url.value.trim())) { sourceFeedback.textContent = "请输入 HTTP 或 HTTPS 地址。"; return; }
+    void writeSource({ url: url.value.trim() });
+  });
+  async function writeSource(body) {
+    if (sourceBusy) return;
+    sourceBusy = true; sourceFeedback.textContent = ""; update();
+    try {
+      await actions.source(body);
+      if (body.url !== undefined) url.value = "";
+      sourceFeedback.textContent = body.url === "" ? "已移除来源" : "读取完成";
+    } catch (error) {
+      if (error.code === "source_read_failed") url.value = "";
+      sourceFeedback.textContent = error.code === "source_read_failed" ? "读取失败，已保留地址。" : "操作未完成，请检查地址或本机连接。";
+    } finally { sourceBusy = false; update(); }
+  }
+  function updateSource(status, data, accounts) {
+    source.hidden = !status.desktopWindow || data.differentEnvironment;
+    if (source.hidden) return;
+    const available = status.daemon === "ready", upstream = status.source, present = !!upstream?.origin;
+    const matched = accounts.filter(account => data.matched.includes(account.instanceId));
+    let label = "可选", hint = "";
+    if (present) {
+      if (upstream.state === "failed") { label = "读取失败"; hint = "地址已保留，可以重新读取或替换。"; }
+      else if (upstream.state !== "ready") label = "等待读取";
+      else if (!data.generation || !accounts.length) { label = "等待可用账号"; hint = "服务可读取，待当前环境的账号就绪后匹配。"; }
+      else if (!data.sourceRead) label = "正在匹配…";
+      else if (!matched.length) { label = "尚未匹配实例"; hint = "请核对服务返回的 providerInstanceId 与 T3 实例标识。"; }
+      else { label = "已匹配"; hint = matched.map(account => account.label).join(" · "); }
+    }
+    sourceState.replaceChildren(document.createTextNode(label), ...(present ? [plain("span", ` · ${new URL(upstream.origin).host}`)] : []));
+    reason.translate = !(matched.length && label === "已匹配" && available);
+    reason.textContent = available ? hint : "启动本机服务后可设置此来源。"; reason.hidden = !reason.textContent;
+    save.textContent = present ? "替换并验证" : "保存并验证";
+    url.disabled = save.disabled = retry.disabled = remove.disabled = sourceBusy || !available;
+    sourceActions.hidden = !present || !available;
+  }
+
+  let active = false, filter = "", showResets = false, scope, visibleList = [], last, settings;
+  const attempts = new Map(), articles = new Map(), filterButtons = new Map();
+  async function check() {
+    const target = scope;
+    if (checking === target) return;
+    checking = target; checkFailed = false; update();
+    try { await actions.checkAccounts(); }
+    catch { if (scope === target) checkFailed = true; }
+    finally { if (checking === target) { checking = null; update(); } }
+  }
+  function refreshAccounts(accounts, automatic = false) {
+    for (const account of accounts) {
+      if (!account.refreshable || account.refreshing) continue;
+      if (automatic) {
+        if (!account.needsRefresh || !active) continue;
+        const key = JSON.stringify([account.instanceId, account.quotaScope]);
+        if (Date.now() < (attempts.get(key) ?? 0)) continue;
+        attempts.set(key, Date.now() + 60000);
+      }
+      void actions.refreshQuota(account.instanceId, automatic, scope.id);
+    }
+  }
+  function cell(reading, mode, origin) {
+    const cell = el("td");
+    if (!reading) { cell.textContent = "—"; cell.title = "此来源未提供这个窗口的额度"; return cell; }
+    const value = mode === "used" ? 100 - reading.remaining : reading.remaining;
+    const meter = el("div", "ir-account-meter"), track = el("span", "ir-account-track"), fill = el("i");
+    meter.dataset.tone = reading.stale ? "stale" : reading.remaining <= 5 ? "critical" : reading.remaining <= 20 ? "low" : "normal";
+    fill.style.width = `${value}%`; track.append(fill); track.setAttribute("aria-hidden", "true");
+    meter.append(track, el("span", "", `${Number(value.toFixed(1))}%`)); cell.append(meter);
+    if (showResets && reading.resetsAt) {
+      const reset = el("small", "", resetTime(reading.resetsAt, Date.now()));
+      reset.title = new Date(reading.resetsAt).toLocaleString(); cell.append(reset);
+    }
+    if (reading.supplemental) { const tag = el("small", "ir-supplement", "补充来源"); tag.title = origin ?? ""; cell.append(tag); }
+    return cell;
+  }
+  function syncArticle(account, index, mode, current, origin, canRefresh) {
+    const id = account.instanceId;
+    let view = articles.get(id);
+    if (!view) {
+      const article = el("article", "ir-account"), identity = el("div", "ir-account-identity");
+      article.dataset.account = id;
+      const mark = el("span", "ir-rel-mark"), name = plain("strong", account.label), currentTag = el("small", "ir-note", "当前会话");
+      const stamp = el("small", "ir-account-stamp"), state = el("small", "ir-account-status");
+      const read = iconButton(document, "refresh", `立即刷新 ${account.label}`, () => refreshAccounts(visibleList.filter(item => item.instanceId === id)));
+      const copy = el("div", "ir-setting-copy"), title = el("div", "ir-account-name");
+      title.append(name, currentTag); copy.append(title, state, stamp); identity.append(mark, copy, read);
+      const table = el("table"), body = el("tbody"), headers = el("tr");
+      for (const text of ["模型池", "5 小时", "周额度"]) {
+        const heading = el("th", "", text); heading.scope = "col"; headers.append(heading);
+      }
+      table.createTHead().append(headers); table.append(body);
+      article.append(identity, table); view = { article, mark, name, currentTag, stamp, state, read, body, table }; articles.set(id, view);
+    }
+    if (list.children[index] !== view.article) list.insertBefore(view.article, list.children[index] ?? null);
+    view.name.textContent = account.label; view.article.setAttribute("aria-label", account.label);
+    view.mark.hidden = !["codex", "antigravity", "claude"].includes(account.brand);
+    if (!view.mark.hidden) view.mark.dataset.brand = account.brand;
+    view.currentTag.hidden = current !== id;
+    view.read.hidden = !canRefresh || !account.refreshable; view.read.disabled = account.refreshing;
+    view.read.setAttribute("aria-busy", String(account.refreshing));
+    const status = account.refreshing ? "正在读取…" : account.refreshFailed ? "刷新失败" : account.stale ? "上次读数" :
+      account.status === "idle" ? "待首次读取" : "";
+    view.state.textContent = status; view.state.hidden = !status;
+    view.state.dataset.warning = String(account.refreshFailed && !account.refreshing);
+    const stamp = observed(account.checkedAt, account.stale && account.refreshFailed, true);
+    view.stamp.textContent = stamp; view.stamp.hidden = !stamp; view.stamp.title = account.checkedAt ?? "";
+    const suffix = mode === "used" ? "已用" : "剩余";
+    view.table.tHead.rows[0].cells[1].textContent = `5 小时${suffix}`;
+    view.table.tHead.rows[0].cells[2].textContent = `周额度${suffix}`;
+    view.body.replaceChildren(...account.pools.map(pool => {
+      const line = el("tr"), name = pool.id === "default" ? account.pools.length > 1 ? "账号级" : account.plan || "订阅" :
+        pool.id === "claude-gpt" ? "Claude / GPT" : "Gemini";
+      const th = el("th", "", name); th.scope = "row"; line.append(th, cell(pool.five, mode, origin), cell(pool.week, mode, origin));
+      return line;
+    }));
+    if (account.creditsBalance != null) {
+      const line = el("tr"), th = el("th", "", "可用点数"), td = el("td", "", String(account.creditsBalance));
+      th.scope = "row"; td.colSpan = 2; line.append(th, td); view.body.append(line);
+    }
+  }
+  function update() {
+    if (!active) return;
+    const data = actions.accounts(), status = actions.status();
+    if (!scope || scope.id !== data.id || scope.generation !== data.generation) {
+      scope = { id: data.id, generation: data.generation }; filter = ""; attempts.clear(); sourceFeedback.textContent = "";
+      checking = null; checkFailed = false;
+    }
+    const accounts = data.list.filter(item => !item.other), groups = [...new Set(accounts.map(item => item.group))];
+    if (!groups.includes(filter)) filter = "";
+    visibleList = accounts.filter(item => !filter || item.group === filter);
+    const signature = JSON.stringify([data, status.desktopWindow, status.daemon, status.connection, status.source, settings.quotaMode, filter,
+      showResets, sourceBusy, !!checking, checkFailed, Math.floor(Date.now() / 60000)]);
+    if (signature === last) return;
+    last = signature;
+    const desktop = status.desktopWindow, canRefresh = desktop && !!data.generation;
+    intro.hidden = data.differentEnvironment;
+    intro.textContent = desktop ? "使用当前 T3 环境已有的订阅登录，可跨会话查看。" : "额度来自当前 T3 站点。";
+    for (const [id, node] of filterButtons) if (id && !groups.includes(id)) { node.remove(); filterButtons.delete(id); }
+    for (const group of ["", ...groups]) {
+      if (!filterButtons.has(group)) {
+        const node = button(group || "全部", () => { filter = group; update(); });
+        if (group) node.translate = false;
+        filters.append(node); filterButtons.set(group, node);
+      }
+      filterButtons.get(group).setAttribute("aria-pressed", String(filter === group));
+    }
+    filters.hidden = groups.length < 2; toolbar.hidden = !accounts.length;
+    resets.setAttribute("aria-pressed", String(showResets));
+    const refreshable = visibleList.filter(account => account.refreshable);
+    refresh.hidden = !canRefresh || !refreshable.length; refresh.disabled = refreshable.every(account => account.refreshing);
+    const refreshText = refresh.disabled ? "刷新中…" : filter ? "刷新本组" : "刷新全部";
+    refreshLabel.textContent = refreshText; refresh.setAttribute("aria-label", refreshText); refresh.title = refreshText;
+    empty.hidden = !!accounts.length;
+    const needsConnection = desktop && !data.generation && !data.differentEnvironment;
+    const signIn = data.list.some(item => ["unauthenticated", "interactionRequired"].includes(item.status));
+    emptyTitle.textContent = data.differentEnvironment ? "当前选择的是远端环境" : checkFailed ? "读取失败" : needsConnection ? "连接后即可读取账号额度" : statusText(data.state);
+    emptyHint.textContent = data.differentEnvironment ? (desktop ? "请在对应机器的 IrisRail 查看远端额度。切回本机环境即可查看本机账号。" :
+      "请在所选环境的 T3 站点查看账号额度。") : needsConnection ? "在本机连接中查看服务和配对状态。" :
+      signIn ? "请在 T3 提供方设置中完成登录，然后重新检查。" : "";
+    emptyHint.hidden = !emptyHint.textContent;
+    const action = needsConnection ? "查看本机连接" : checking ? "正在读取…" : "重新检查";
+    emptyAction.textContent = action; emptyAction.setAttribute("aria-label", action); emptyAction.title = action;
+    emptyAction.dataset.action = needsConnection ? "connection" : "check"; emptyAction.disabled = !needsConnection && !!checking;
+    emptyAction.hidden = data.differentEnvironment;
+    for (const [id, view] of articles) if (!visibleList.some(account => account.instanceId === id)) { view.article.remove(); articles.delete(id); }
+    visibleList.forEach((account, index) => syncArticle(account, index, settings.quotaMode, data.current, status.source?.origin, canRefresh));
+    const low = visibleList.flatMap(account => account.pools.flatMap(pool => [pool.five, pool.week]))
+      .filter(window => window && !window.stale && window.remaining <= 20).length;
+    figures.hidden = !visibleList.length;
+    figures.textContent = `${visibleList.length} 个账号实例 · ${low} 个低余量窗口`;
+    figures.title = "按最近有效读数统计剩余额度不超过 20% 的窗口。";
+    const other = data.list.filter(account => account.other); others.hidden = !other.length;
+    otherCount.textContent = String(other.length);
+    otherList.replaceChildren(...other.map(account => {
+      const line = el("li"); line.append(plain("span", account.label), el("span", "ir-note",
+        account.status === "disabled" ? "已停用" : statusText(account.status))); return line;
+    }));
+    updateSource(status, data, accounts);
+    if (canRefresh) document.defaultView.queueMicrotask(() => { if (active && last === signature) refreshAccounts(visibleList, true); });
+  }
+  return (flags, visible) => {
+    const opened = !active && visible;
+    active = visible; settings = flags;
+    if (!active) { attempts.clear(); last = undefined; return; }
+    update();
+    if (opened) void check();
+  };
+}
+
+return { quotaSettings };
+})();
 modules["src/version.mjs"] = (() => {
 const version = "0.8.0";
 return { version };
@@ -3840,6 +4263,7 @@ const { element, control, icon, iconButton, shadowHost, featureLabels, loadValue
 const { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } = modules["src/runtime/row-commands.js"];
 const { reorderItems } = modules["src/adapters/order.mjs"];
 const { translateSurface } = modules["src/runtime/i18n.js"];
+const { quotaSettings } = modules["src/runtime/quota-settings.js"];
 const { version } = modules["src/version.mjs"];
 
 const storageKey = "irisrail.settings.v1";
@@ -3935,7 +4359,7 @@ function choiceGroup(document, label, options, choose, role = "radiogroup") {
     });
   } };
 }
-const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
+const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与维护"];
 
 function bindPickOrdering(grid, move) {
   let press, landing, suppressClick = false;
@@ -4043,7 +4467,7 @@ const hints = {
   hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
-  disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
+  disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "已停用",
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
   proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
   idle: "等待读取", loading: "正在读取", pendingVerification: "额度待确认", reconnecting: "正在重连本机 T3",
@@ -4052,7 +4476,7 @@ const stateText = { ready: "已就绪", connected: "已连接", connecting: "连
 const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
 function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
 
-function settingsCard(document, store, actions, prefix) {
+function settingsCard(document, store, actions, prefix, foreground) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = element(document, "div", "ir-settings-head");
   head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`));
@@ -4075,6 +4499,7 @@ function settingsCard(document, store, actions, prefix) {
   const use = (key, value) => store.set({ [key]: value, preset: "自定义" });
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
+    if (index >= 2) panel.classList.add("ir-settings-page");
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
@@ -4086,10 +4511,9 @@ function settingsCard(document, store, actions, prefix) {
   function select(index) {
     if (index !== 1) cancelPick?.();
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
-    if (index === 4) void inspectHost();
     if (index === 1) actions.refreshSchedules();
+    sync();
   }
-  select(0);
   const syncers = [];
   function settingRow(parent, label, hint, widget) {
     const line = element(document, "div", "ir-setting-row");
@@ -4182,7 +4606,9 @@ function settingsCard(document, store, actions, prefix) {
   row(1, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
-  row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
+  const display = element(document, "div", "ir-setting-section");
+  settingRow(display, "百分比显示方式", "用于账号总览、输入框底栏和用量明细。", mode.group);
+  syncers.push(flags => mode.sync(flags.quotaMode));
   const taskControls = element(document, "div", "ir-schedule-controls");
   const taskList = element(document, "select"), muteLabel = element(document, "label"), mute = element(document, "input");
   taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
@@ -4223,177 +4649,202 @@ function settingsCard(document, store, actions, prefix) {
   syncers.push(syncSchedules);
   const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
-  row(2, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
+  settingRow(display, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
   syncers.push(flags => { windows.sync(flags.quotaWindow); language.sync(flags.lang); });
-  const accounts = element(document, "div", "ir-accounts");
-  row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
-  let accountSignature;
-  syncers.push(() => {
-    const { state, list } = actions.accounts();
-    const signature = JSON.stringify([state, list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing, item.refreshable])]);
-    if (signature === accountSignature) return;
-    accountSignature = signature; accounts.replaceChildren();
-    if (!list.length) accounts.textContent = quotaStatusText(state);
-    for (const account of list) {
-      const line = element(document, "div", "ir-account");
-      const copy = element(document, "span", "ir-setting-copy");
-      copy.append(element(document, "span", "", account.label));
-      if (account.status === "proxy") copy.append(element(document, "small", "ir-note", proxyQuotaNote));
-      line.append(copy, element(document, "span", "ir-source", account.stale ? "上次读数" : quotaStatusText(account.status)));
-      if (account.status !== "proxy" && account.refreshable !== false) {
-        const button = control(document, "立即刷新", `立即刷新 ${account.label}`, () => actions.refreshQuota(account.instanceId));
-        button.disabled = account.refreshing; line.append(button);
-      }
-      accounts.append(line);
-    }
-  });
-  const url = element(document, "input");
-  url.type = "url"; url.placeholder = "https://…"; url.setAttribute("aria-label", "自定义 HTTP 配额源 URL");
-  const form = element(document, "form", "ir-source-form");
-  const save = element(document, "button", "ir-button", "保存"); save.type = "submit";
-  form.append(url, save);
-  const advanced = element(document, "details", "ir-advanced");
-  advanced.append(element(document, "summary", "", "自定义 HTTP 配额源（高级）"), form); panels[2].append(advanced);
-  const result = element(document, "output", "ir-feedback"); result.setAttribute("aria-live", "polite");
-  panels[2].append(result);
-  form.addEventListener("submit", async event => {
-    event.preventDefault(); save.disabled = true;
-    try { await actions.source(url.value.trim()); url.value = ""; result.textContent = "已保存"; }
-    catch (error) { result.textContent = error.message; } finally { save.disabled = false; }
-  });
-  const statusNodes = [["后台守护", "负责本机配对和订阅额度读取。"], ["T3 主窗口", "显示桌面主窗口接入情况。"],
-    ["当前环境连接", "连接后可读取账号额度、归档会话和标为未读。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
-    const text = element(document, "span", "ir-service-state"); row(3, label, hint, text); return text;
-  });
+  const quota = quotaSettings(document, panels[2], actions, display, quotaStatusText, () => select(3));
+  const el = (tag, cls, text) => element(document, tag, cls, text);
+  const connectionTitle = el("strong", "ir-service-state"), connectionHint = el("span", "ir-setting-hint");
+  const connectionCopy = el("div", "ir-setting-copy"), connectionRow = el("div", "ir-setting-row");
+  const install = el("div", "ir-enable-steps");
+  install.append(el("p", "ir-setting-hint", "在这台 Mac 的 IrisRail 项目目录运行以下命令。若 T3 提示重新打开，请先保存工作。"),
+    el("code", "", "node bin/irisrail.mjs enable"));
+  install.hidden = true;
   const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");
   let pairing = false;
-  const pair = control(document, "一键连接本机 T3 环境", "一键连接本机 T3 环境", async () => {
+  const pair = control(document, "连接本机 T3", "连接本机 T3", async () => {
+    if (!actions.hostConnected()) { install.hidden = !install.hidden; return; }
     pairing = pair.disabled = true;
+    sync();
     try { await actions.pair(); message.textContent = "已完成本机配对"; } catch (error) { message.textContent = error.message; }
     finally { pairing = false; sync(); }
   });
-  pair.prepend(icon(document, "bolt")); pair.classList.add("ir-connect"); panels[3].append(pair, message);
+  connectionCopy.append(connectionTitle, connectionHint); connectionRow.append(connectionCopy, pair);
+  const connectionBox = el("div", "ir-setting-section"); connectionBox.append(connectionRow, install, message);
+  const diagnostics = el("section", "ir-pairing"), fields = el("dl");
+  diagnostics.append(el("h3", "ir-section-title", "连接诊断"), fields);
+  const diagnosticValues = ["IrisRail 本机服务", "T3 桌面窗口", "IrisRail 的本机配对", "T3 网络直连范围"].map(label => {
+    const field = el("div", "ir-audit-field"), value = el("dd", "ir-audit-value");
+    field.append(el("dt", "", label), value); fields.append(field); return value;
+  });
+  const networkHint = el("dd", "ir-setting-hint"); fields.lastChild.append(networkHint);
+  panels[3].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
+  const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
+  const privacyReason = el("span", "ir-setting-label"), privacyHint = el("span", "ir-setting-hint"), privacyCopy = el("div", "ir-setting-copy");
+  const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(3));
+  privacyCopy.append(privacyReason, privacyHint);
+  const privacyRow = el("div", "ir-setting-row"); privacyRow.append(privacyCopy, privacyAction); privacyState.append(privacyRow);
+  const storageHeading = el("h3", "ir-section-title", "本机存储"), storagePanel = el("div", "ir-setting-section");
+  panels[4].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
+  const grants = el("span", "ir-grant-count");
+  const access = control(document, "在 T3 查看授权", "在 T3 查看授权", async () => {
+    const dialog = card.closest("dialog[open]");
+    try { await actions.openAccess(); dialog?.close(); }
+    catch { actions.notify("未能打开 T3 的授权列表", null, dialog); }
+  });
+  const grantRow = settingRow(privacyControls, "外部访问授权", "", access);
+  grantRow.querySelector(".ir-setting-label").append(grants);
+  const grantHint = grantRow.querySelector(".ir-setting-hint");
   const diskStatus = element(document, "small", "ir-note");
-  const hostMessage = element(document, "output", "ir-host-callout");
-  hostMessage.setAttribute("aria-live", "polite");
+  const hostMessage = el("div", "ir-host-callout"), hostText = el("output");
+  hostText.setAttribute("aria-live", "polite");
+  const retryHost = control(document, "重新读取", "重新读取本机设置", () => inspectHost());
+  hostMessage.append(hostText, retryHost);
   hostMessage.hidden = true;
-  let host, hostBusy = false, cleaning = false, connected;
+  let host, hostBusy = false, cleaning = false, connected, inspected, networkOnly, epoch = 0, networkRequest;
   const mb = size => (size / 1048576).toFixed(1) + " MB";
-  function showHostMessage(message, tone) {
+  function showHostMessage(row, message, tone, retry = false) {
+    row.append(hostMessage);
     hostMessage.hidden = false;
     hostMessage.dataset.tone = tone;
-    hostMessage.textContent = message;
+    hostText.textContent = message;
+    retryHost.hidden = !retry;
   }
   function cleanupMessage({ removed, removedThreads, releasedBytes, deferredCompaction, compactionFailed }) {
-    if (deferredCompaction) return [removed
-      ? `✓ 已清除 ${removed} 条已删会话残留记录。数据库正忙，请在空闲时再次压缩回收空间。`
-      : "数据库正忙，请在空闲时再次压缩回收空间。", "warning"];
-    if (compactionFailed) return [removed ? `✓ 已清除 ${removed} 条已删会话残留记录。数据库压缩失败，请重试。`
-      : "数据库压缩失败，请重试。", "warning"];
-    if (removed) return [`✓ 清理完成：已清除 ${removedThreads} 个已删会话的 ${removed} 条明细，释放 ${mb(releasedBytes)}`, "success"];
-    if (releasedBytes) return [`✓ 压缩完成：已回收 ${mb(releasedBytes)} 空闲空间`, "success"];
-    if (host.deletedThreads) return ["仍有已删会话正在运行，待会话结束后可清理其残留。", "warning"];
-    return ["✓ 当前无已删会话残留，数据库已是紧凑状态", "success"];
+    const space = releasedBytes < 1024 ? `${releasedBytes} B` : releasedBytes < 1048576 ? `${(releasedBytes / 1024).toFixed(1)} KB` : mb(releasedBytes);
+    const reclaimed = `已回收 ${space}`;
+    if (deferredCompaction || compactionFailed) {
+      const warning = deferredCompaction ? "数据库正忙，请在空闲时再次压缩回收空间。" : "数据库压缩失败，请重试。";
+      const cleared = removed ? `已清除 ${removed} 条已删会话残留记录。` : "";
+      return [`${cleared}${warning} ${reclaimed}`, "warning"];
+    }
+    if (removed) return [`✓ 清理完成：已清除 ${removedThreads} 个已删会话的 ${removed} 条明细，释放 ${space}`, "success"];
+    if (host.deletedThreads) return [`仍有已删会话正在运行，待会话结束后可清理其残留。 ${reclaimed}`, "warning"];
+    return [`✓ ${reclaimed}`, "success"];
   }
-  async function inspectHost(body) {
+  async function inspectHost(body, feedbackRow = grantRow) {
     if (hostBusy || !actions.hostConnected()) return;
     hostBusy = true;
+    const revision = epoch;
     cleaning = body?.clean === true;
-    if (cleaning) showHostMessage("正在安全备份数据库并清理软删除残留，请稍候…", "busy");
+    if (cleaning) showHostMessage(feedbackRow, "正在安全备份数据库并清理软删除残留，请稍候…", "busy");
+    else hostMessage.hidden = true;
     sync();
     try {
-      host = await actions.hostPrivacy(body);
+      const result = await actions.hostPrivacy(body);
+      if (revision !== epoch) return;
+      host = result;
       if (cleaning) {
         const [message, tone] = cleanupMessage(host.cleanup);
-        showHostMessage(message, tone);
+        showHostMessage(feedbackRow, message, tone);
         actions.notify(message, null, card.closest("dialog[open]"));
       }
     } catch (error) {
+      if (revision !== epoch) return;
+      if (!body) host = null;
       const message = cleaning ? "清理未完成，请重试。" : error.code === "host_settings_changed"
         ? "宿主设置刚刚发生变化，请重试" : "宿主状态暂不可用";
-      showHostMessage(message, "warning");
+      showHostMessage(feedbackRow, message, "warning", !cleaning);
       if (cleaning) actions.notify(message, null, card.closest("dialog[open]"));
-    } finally { hostBusy = cleaning = false; sync(); }
+    } finally { if (revision === epoch) { hostBusy = cleaning = false; sync(); } }
   }
-  function hostSwitch(key, label, hint) {
-    const toggle = control(document, "", label, () => inspectHost({ [key]: !host?.[key] }));
+  function hostSwitch(key, label, hint, invert = false) {
+    const toggle = control(document, "", label, () => inspectHost({ [key]: !host[key] }, row));
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
-    toggle.append(element(document, "span")); row(4, label, hint, toggle);
+    toggle.append(element(document, "span"));
+    const row = settingRow(privacyControls, label, hint, toggle);
     syncers.push(() => {
       toggle.disabled = hostBusy || !actions.hostConnected() || !host;
-      toggle.setAttribute("aria-checked", String(host?.[key] === true));
+      toggle.setAttribute("aria-checked", String(!!host && (invert ? !host[key] : host[key] === true)));
     });
   }
-  hostSwitch("blockTelemetry", "拦截 T3 遥测", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。");
-  hostSwitch("disableProviderUpdateChecks", "关闭后台 CLI 更新检查", "更新 T3 设置中的 CLI 自动检查开关。");
-  const connections = element(document, "section", "ir-pairing");
-  connections.append(element(document, "h3", "", "连接与配对"));
-  const fields = element(document, "dl");
-  connections.append(fields);
-  const audit = [
-    ["监听范围", "其他设备能否直连，还取决于网络和防火墙。"],
-    ["外部中继", "T3 可通过中继连接关联环境，也可直接连接。"],
-    ["外部配对授权", "统计来自非本机回环地址、仍在有效期内的授权。设备在线状态未知。"]
-  ].map(([label, hint]) => {
-    const field = element(document, "div", "ir-audit-field");
-    const value = element(document, "dd", "ir-audit-value");
-    field.append(element(document, "dt", "", label), value, element(document, "dd", "ir-setting-hint", hint));
-    fields.append(field);
-    return value;
-  });
-  panels[4].append(connections);
+  hostSwitch("blockTelemetry", "拦截 T3 遥测上报", "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。");
+  hostSwitch("disableProviderUpdateChecks", "后台检查模型工具更新", "允许 T3 检查 Codex 等命令行工具是否有新版本。", true);
   const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
-  const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }));
+  const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }, cleanRow));
   const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");
   spinner.setAttribute("hidden", "");
   clean.removeAttribute("title");
   clean.append(spinner, cleanText);
   const maintenance = element(document, "div", "ir-host-maintenance");
   maintenance.append(clean, diskStatus);
-  row(4, "历史残留清理与空间压缩", "自动备份后清除已删除会话的本地缓存明细，并压缩回收磁盘空间。", maintenance).append(hostMessage);
-  syncers.push(() => {
+  const cleanRow = settingRow(storagePanel, "清理已删会话残留", "先备份，再清理已删除且已停止运行的会话明细，最后压缩数据库。", maintenance);
+  function syncHostControls() {
     const next = actions.hostConnected();
     if (connected !== next) {
-      connected = next;
-      host = null;
-      if (connected && !panels[4].hidden && card.isConnected) document.defaultView.queueMicrotask(() => inspectHost());
+      connected = next; epoch++; host = networkOnly = networkRequest = inspected = null;
+      hostBusy = cleaning = false; hostMessage.hidden = true; message.textContent = "";
     }
-    const unknown = connected ? "等待数据" : "需要连接 IrisRail 本机守护";
-    const values = [host?.loopbackOnly === true ? "仅本机回环" : host?.loopbackOnly === false ? "含网络接口" : unknown,
-      host?.linkedEnvironmentsEnabled === true ? "已开启" : host?.linkedEnvironmentsEnabled === false ? "已关闭" : unknown,
-      host?.externalPairs == null ? unknown : `${host.externalPairs} 条有效授权`];
-    audit.forEach((node, index) => { if (node.textContent !== values[index]) node.textContent = values[index]; });
+    const count = host?.externalPairs;
+    grants.textContent = count == null ? hostBusy ? "正在读取…" : "暂时无法读取" : count ? `${count} 条有效授权` : "未发现有效记录";
+    grantHint.textContent = count == null ? "可在 T3 查看客户端及其权限。" : count ?
+      "这些客户端仍可按已授予的权限连接，例如查看对话。可在 T3 核对或撤销。" : "仅统计 T3 记为网络地址的有效授权。完整列表可在 T3 查看。";
+    grants.title = "按有效授权记录计数。同一设备可有多条记录，也可能离线。";
     clean.disabled = hostBusy || !connected || host?.deletedThreads == null;
     clean.setAttribute("aria-busy", String(cleaning));
     clean.setAttribute("aria-label", cleaning ? busyLabel : cleanLabel);
     cleanText.textContent = cleaning ? busyLabel : cleanLabel;
     spinner.toggleAttribute("hidden", !cleaning);
-    diskStatus.textContent = host?.databaseBytes != null && host.deletedThreads != null
-      ? `${mb(host.databaseBytes)} · ${host.deletedThreads} 个待清理会话` : "";
-  });
+    diskStatus.textContent = [host?.databaseBytes == null ? "" : `数据库占用 ${mb(host.databaseBytes)}`,
+      host?.deletedThreads == null ? "" : `${host.deletedThreads} 个待清理会话`].filter(Boolean).join(" · ");
+  }
   body.append(preset.group, tabBar.group, ...panels); card.append(top, body);
   function sync() {
     const flags = store.get(), status = actions.status();
+    const visible = !document.hidden && card.isConnected && foreground();
     preset.sync(store.label());
     for (const callback of syncers) callback(flags);
-    const states = [status.daemon, status.desktop, status.connection, status.source?.state ?? "disabled"];
-    states.forEach((value, index) => { statusNodes[index].textContent = stateText[value] ?? "等待数据"; statusNodes[index].dataset.state = value; });
-    if (status.source?.origin) statusNodes[3].textContent += ` · ${status.source.origin}`;
-    pair.disabled = pairing || status.daemon !== "ready";
-    save.disabled = status.daemon !== "ready";
+    quota(flags, visible && !panels[2].hidden);
+    if (!visible || (panels[3].hidden && panels[4].hidden)) { inspected = null; return; }
+    syncHostControls();
+    const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
+    const connecting = pairing || status.daemon === "waiting" || (online && status.connection === "connecting");
+    const title = web ? "正在使用浏览器版" : paired ? "已连接本机 T3" : connecting ? "正在连接本机 T3…" :
+      online ? "本机 T3 环境待配对" : "本机服务未启动";
+    connectionTitle.textContent = title; connectionTitle.dataset.state = paired || web ? "connected" : connecting ? "connecting" : "disconnected";
+    connectionHint.textContent = web ? "额度由当前 T3 站点提供。读取这台 Mac 的订阅需在桌面版启用 IrisRail。" :
+      paired ? "可读取本机账号额度，并向 T3 同步归档、标为未读等会话操作。" :
+      connecting ? "桌面版正在尝试连接本机环境。" : online ? "本机服务已就绪，配对后即可读取这个环境的账号额度。" : "启动 IrisRail 本机服务后即可连接桌面 T3。";
+    pair.hidden = web || connecting || paired;
+    const label = online ? "连接本机 T3" : "查看启用步骤";
+    pair.textContent = label; pair.title = label; pair.setAttribute("aria-label", label);
+    pair.disabled = pairing; if (online || web) install.hidden = true;
+    diagnostics.hidden = web;
+    const network = paired ? networkOnly : null;
+    const values = [online ? "运行中" : connecting ? "待检测" : "未启动", online ? status.desktop === "connected" ? "已接入" : stateText[status.desktop] ?? "待检测" : "待检测",
+      paired ? "已配对" : connecting ? "连接中" : online ? "待配对" : "待检测", network == null ? "待检测" : network ? "仅本机地址" : "包含网络地址"];
+    diagnosticValues.forEach((node, index) => { node.textContent = values[index]; });
+    networkHint.textContent = network == null ? "等待读取本机 T3 的监听信息。" : network ? "T3 仅在本机地址监听。" :
+      "同一网络上的设备可以尝试连接。能否连通取决于网络和防火墙，读取会话仍需相应权限。";
+    privacyState.hidden = online; privacyControls.hidden = storagePanel.hidden = storageHeading.hidden = !online;
+    privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
+    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权、遥测和本机存储。" : "启动本机服务后可查看访问授权并维护本机存储。";
+    privacyAction.hidden = web;
+    const inspect = visible && online && (!panels[4].hidden ? "privacy" : !panels[3].hidden && paired ?
+      `network:${status.environmentId}:${status.connectionGeneration}` : null);
+    if (inspect !== inspected) {
+      inspected = inspect;
+      if (inspect === "privacy") void inspectHost();
+      else if (inspect) {
+        networkOnly = null;
+        const work = actions.hostNetwork(); networkRequest = work;
+        void work.then(value => { if (networkRequest === work) networkOnly = value.loopbackOnly; }, () => {}).finally(() => {
+          if (networkRequest === work) { networkRequest = null; sync(); }
+        });
+      }
+    }
   }
-  sync();
+  select(0);
   return { card, sync, select, cancelPick, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
-    focusTask: () => taskList.focus(), inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
+    focusTask: () => taskList.focus() };
 }
 
 function createSettings(document, store, actions) {
   const embed = shadowHost(document, "settings"), overlay = shadowHost(document, "modal");
-  const inline = settingsCard(document, store, actions, "ir-inline");
-  embed.shadow.append(inline.card);
   const dialog = element(document, "dialog", "ir-modal");
+  const inline = settingsCard(document, store, actions, "ir-inline", () => !dialog.open);
+  embed.shadow.append(inline.card);
   dialog.setAttribute("aria-label", "IrisRail 设置");
-  const modal = settingsCard(document, store, actions, "ir-modal");
+  const modal = settingsCard(document, store, actions, "ir-modal", () => dialog.open);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);
   let trigger;
@@ -4405,7 +4856,7 @@ function createSettings(document, store, actions) {
   dialog.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dialog.close(); }
   });
-  dialog.addEventListener("close", () => { modal.cancelPick(); if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
+  dialog.addEventListener("close", () => { modal.cancelPick(); sync(); if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
     const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
@@ -4413,17 +4864,18 @@ function createSettings(document, store, actions) {
     if (column && column.lastElementChild !== embed.host) {
       column.append(embed.host);
       translateSurface(document, embed.shadow);
+      inline.sync();
     }
-    else if (!column) { inline.cancelPick(); if (embed.host.isConnected) embed.host.remove(); }
+    else if (!column && embed.host.isConnected) { inline.cancelPick(); embed.host.remove(); inline.sync(); }
   }, open(button, tab, tasks) {
     trigger = button;
     modal.filterTasks(tasks);
     if (tab) modal.select(tabs.indexOf(tab));
+    if (!dialog.open) dialog.showModal();
     sync();
-    if (!dialog.open) { dialog.showModal(); modal.inspect(); }
     if (tasks) modal.focusTask(); else close.focus();
   },
-  dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
+  dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }
 
 return { settingsStore, choiceGroup, proxyQuotaNote, quotaStatusText, createSettings };
@@ -4433,8 +4885,8 @@ const { translateSurface } = modules["src/runtime/i18n.js"];
 const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { modelDisplay } = modules["src/adapters/selection.mjs"];
 const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
-const { formatTps, subscriptionView } = modules["src/adapters/metrics.mjs"];
-const { quotaPace, windowKind } = modules["src/adapters/usage.mjs"];
+const { formatTps, quotaReadFailed, subscriptionView } = modules["src/adapters/metrics.mjs"];
+const { observed, quotaPace, resetTime, windowKind } = modules["src/adapters/usage.mjs"];
 const { quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
 const pct = value => `${Number(value.toFixed(1))}%`;
@@ -4444,21 +4896,6 @@ const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
 const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
 const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
-const observed = (at, stale, withUpdated) => {
-  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
-  if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
-  const age = minutes ? `${minutes}分前` : "刚刚";
-  const stamp = withUpdated ? `${age}更新` : age;
-  return stale ? `上次读数 · ${stamp}` : stamp;
-};
-function resetTime(at, now) {
-  const reset = new Date(at ?? NaN).getTime();
-  const minutes = Math.ceil((reset - now) / 60000);
-  if (!Number.isFinite(minutes) || reset <= 0) return "";
-  if (minutes <= 0) return "等待重置";
-  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
-  return `${days ? `${days}d` : ""}${hours ? `${hours}h` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}m`}`;
-}
 
 const segmentLabels = { system: "系统与规则", dialogue: "对话", tools: "工具输出", reasoning: "推理",
   cached: "缓存读取", input: "其余输入", output: "输出", compacted: "压缩后上下文", context: "当前上下文" };
@@ -4792,8 +5229,7 @@ function createComposer(document, actions) {
     const pending = refreshing || account?.refreshing;
     const needsPairing = ["pairingRequired", "reconnect"].includes(frame?.quotaState);
     const reconnecting = frame?.quotaState === "reconnecting";
-    const failed = !pending && !reconnecting && !needsPairing &&
-      (account?.refreshFailed || ["failed", "unavailable"].includes(account?.status));
+    const failed = !pending && !reconnecting && !needsPairing && quotaReadFailed(account);
     const stale = account?.stale || failed || pending || reconnecting || needsPairing ||
       (managed && account?.status === "ready" && quotaFreshUntil(account) <= Date.now());
     const [healthText, healthTone] = quotaHealth(stale ? [] : windows);
@@ -5036,7 +5472,7 @@ function desktopClient(page, changed) {
         headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       if (!reply.ok) {
-        const code = (path === "host-privacy" || path === "command") && (await reply.json().catch(() => null))?.error;
+        const code = ["host-privacy", "command", "source"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }
@@ -5271,7 +5707,7 @@ return { markdownExport };
 })();
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
-const { sameRef, navigateChecked, navigateThread, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
+const { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
 const { rightThreadEvents } = modules["src/adapters/right-panel.mjs"];
 const { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
 const { groupExecutionChildren, groupRelations, relationSource } = modules["src/adapters/subagents.mjs"];
@@ -5283,7 +5719,7 @@ const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/ad
 const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } = modules["src/adapters/native-menu.mjs"];
 const { bindHostRowMenu, shortcutIds } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
-const { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
+const { accountOverview, createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
 const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } = modules["src/runtime/rows.js"];
 const { commandNames, extensionChoices } = modules["src/runtime/row-commands.js"];
 const { createRelations } = modules["src/runtime/relations.js"];
@@ -5446,7 +5882,11 @@ function install(page = window, desktop) {
   }
   const refreshing = new Set(), refreshFailures = new Map();
   const scheduleCatalogs = new Map();
-  const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  function accountEnvironment() {
+    const route = page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
+    const machine = route.pathname.startsWith("/settings/") && new URLSearchParams(route.search).get("machine");
+    return current()?.environmentId ?? (machine || (desktop ? localEnvironment() : sameOrigin.environmentId()));
+  }
   const mutedTasks = id => flags.mutedSchedules.filter(item => item.environmentId === id).map(item => item.taskId);
   const taskMuted = task => mutedTasks(task.environmentId).includes(task.taskId);
   function setTaskMuted(task, mute) {
@@ -5496,36 +5936,59 @@ function install(page = window, desktop) {
     }
     return "noSource";
   }
-  async function refreshQuota(instanceId) {
-    const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
+  async function refreshQuota(instanceId, ifStale = false, environmentId = accountEnvironment()) {
+    const key = JSON.stringify([environmentId, instanceId]);
     if (!instanceId || !desktop || refreshing.has(key)) return;
     const previous = frames.get(environmentId)?.quotas?.[instanceId];
     refreshing.add(key); refreshFailures.delete(key); render();
     try {
       if (!await waitConnection(environmentId)) return;
-      await desktop.request("refresh-quota", { environmentId, instanceId });
+      await desktop.request("refresh-quota", { environmentId, instanceId, ...(ifStale && { ifStale: true }) });
       refresh(true);
     } catch { refreshFailures.set(key, { checkedAt: previous?.checkedAt, quotaScope: previous?.quotaScope }); }
     finally { refreshing.delete(key); render(); }
   }
+  function currentSources(frame) {
+    const source = desktop?.status().source;
+    return source ? (frame?.custom ?? []).filter(item => source.state === "ready" && item.revision === source.revision) : frame?.custom;
+  }
   const center = createSettings(document, settings, {
-    status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
+    status: () => ({ desktopWindow, ...desktop?.status() }),
     accounts: () => {
-      const id = accountEnvironment();
-      const frame = frames.get(id);
-      if (desktop) return { state: quotaState(id), list: Object.values(connection(id) && frame?.connectionGeneration === connectionGeneration(id) ?
-        frame.quotas ?? {} : {}).map(account => ({ ...account, refreshing: refreshing.has(JSON.stringify([id, account.instanceId])) })) };
-      return { state: "noSource", list: (frame?.config?.providers ?? []).map(provider => ({ instanceId: provider.instanceId,
-        label: provider.displayName ?? provider.instanceId, refreshable: false,
-        status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
+      const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
+      const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
+      const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
+      const verified = desktop ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed : sameOrigin.verified(id);
+      const frame = verified ? candidate : null;
+      const custom = currentSources(frame) ?? [];
+      const list = accountOverview(frame && { ...frame, custom }, !!desktop).map(account => {
+        const key = JSON.stringify([id, account.instanceId]), failure = refreshFailures.get(key);
+        return { ...account, refreshing: account.refreshing || refreshing.has(key),
+          refreshFailed: account.refreshFailed || !!(failure && failure.quotaScope === account.quotaScope && failure.checkedAt === account.checkedAt) };
+      });
+      const state = desktop && generation && !verified ? candidate?.viewStatus === "failed" ? "failed" : "loading" : quotaState(id, null) ?? "noSource";
+      return { id, generation, differentEnvironment, current: selectedModel(current())?.instanceId, state,
+        list, sourceRead: custom.length > 0, matched: [...new Set(custom.flatMap(item => item.quotaAccounts.map(account => account.providerInstanceId)))] };
+    },
+    async checkAccounts() {
+      if (!desktop && !current()?.environmentId && !sameOrigin.environmentId()) {
+        await sameOrigin.siteEnvironment(subscriptions.signal);
+      }
+      refresh(true);
+      await watches.get(accountEnvironment())?.pending;
     },
     schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
     refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
     taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),
+    hostNetwork: () => desktop.request("host-privacy?scope=network"),
+    openAccess: () => openHostAccess(page, localEnvironment()),
     pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
-    source: url => desktop.request("source", { url })
+    async source(body) {
+      try { return await desktop.request("source", body); }
+      finally { await desktop.wake?.(); refresh(true); }
+    }
   });
   const hud = createComposer(document, { refreshQuota, notify,
     onOpen() {
@@ -6207,7 +6670,7 @@ function install(page = window, desktop) {
     const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
     const failure = refreshFailures.get(refreshKey);
     if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
-    const hudFrame = desktop ? { ...visible, quotas: account && refreshFailures.has(refreshKey) ?
+    const hudFrame = desktop ? { ...visible, custom: currentSources(visible), quotas: account && refreshFailures.has(refreshKey) ?
       { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
       quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
     hud.render(hudFrame,
@@ -6292,6 +6755,7 @@ function install(page = window, desktop) {
     const ref = current(), selected = selectedModel(ref), environments = new Set();
     if (ref) environments.add(ref.environmentId);
     if (desktop?.status().environmentId) environments.add(desktop.status().environmentId);
+    if (!desktop && !ref && sameOrigin.environmentId()) environments.add(sameOrigin.environmentId());
     for (const row of realRows(sidebar())) {
       const id = splitKey(row.dataset.threadItem)?.environmentId;
       if (id) environments.add(id);
@@ -6429,6 +6893,7 @@ function install(page = window, desktop) {
   on(document, "irisrail:selection:v1", () => { render(); page.queueMicrotask(refreshSelection); });
   on(document, "irisrail:host-environment:v1", () => { render(); refreshSelection(); });
   on(document, "irisrail:notification-error:v1", () => notify("系统提醒暂时无法投递或打开会话"));
+  on(document, "irisrail:access-failed:v1", () => notify("未能打开 T3 的授权列表"));
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });

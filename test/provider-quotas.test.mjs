@@ -385,6 +385,39 @@ test("a forced refresh keeps complete native readings stale until the shared pro
   assert.equal(service.snapshot("codex").codex.creditsBalance, undefined);
 });
 
+test("expired complete Codex readings refresh once and stay current until T3 supplies newer readings", async t => {
+  let time = Date.parse("2026-12-01T12:00:00Z");
+  const probe = t.mock.fn(async () => reply);
+  const service = createProviderQuotas({ environmentId: "local", now: () => time, settingsReader: () => ({ codex: {} }), codexProbe: probe });
+  t.after(service.close);
+  function publish(used, balance) {
+    service.update({ type: "snapshot", config: { providers: [{ ...codex, usageLimits: {
+      checkedAt: new Date(time).toISOString(), windows: [{ id: "week", kind: "weekly", usedPercent: used }],
+      credits: { hasCredits: true, balance } } }] } });
+  }
+  publish(40, 0);
+  const initial = await service.refresh("codex", true);
+  assert.equal(initial.creditsBalance, 0);
+  assert.equal(probe.mock.callCount(), 0);
+  time += 300001;
+  const [updated, concurrent] = await Promise.all([service.refresh("codex", true), service.refresh("codex", true)]);
+  assert.equal(probe.mock.callCount(), 1);
+  assert.deepEqual(updated, concurrent);
+  assert.deepEqual(updated.pools.default.windows.map(window => window.remainingPercent), [63, 89]);
+  assert.equal(updated.creditsBalance, 19632.08);
+  assert.equal(updated.checkedAt, new Date(time).toISOString());
+  assert.deepEqual((await service.view()).codex, updated);
+  assert.deepEqual(await service.refresh("codex", true), updated);
+  time += 1000;
+  publish(12, 18);
+  const newer = await service.refresh("codex", true);
+  assert.equal(newer.pools.default.windows[0].remainingPercent, 88);
+  assert.equal(newer.creditsBalance, 18);
+  time += 299500;
+  assert.deepEqual(await service.refresh("codex", true), newer);
+  assert.equal(probe.mock.callCount(), 1);
+});
+
 test("Antigravity returns as soon as a split JSON object appears after a log line", { timeout: 5000 }, async t => {
   const dir = await temporary(t), toolsDir = join(dir, "tools");
   const install = join(toolsDir, "antigravity-acp", process.platform + "-" + process.arch);

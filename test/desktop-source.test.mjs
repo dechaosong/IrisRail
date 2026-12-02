@@ -27,8 +27,8 @@ test("quota source shares reads, redacts the configured URL and recovers after i
   const [first, second, custom] = await Promise.all(pending);
   assert.deepEqual(first, value); assert.deepEqual(second, value);
   assert.deepEqual(custom, []);
-  assert.deepEqual(source.forWindow(), [{ id: "irisrail-http", label: "自定义 HTTP", quotaAccounts: value.accounts }]);
-  assert.deepEqual(source.status(), { state: "ready", origin: "https://source.example" });
+  assert.deepEqual(source.forWindow(), [{ id: "irisrail-http", label: "自定义 HTTP", revision: 1, checkedAt: new Date(time).toISOString(), quotaAccounts: value.accounts }]);
+  assert.deepEqual(source.status(), { state: "ready", origin: "https://source.example", revision: 1 });
   assert.equal((await stat(join(dir, "quota-source.json"))).mode & 0o777, 0o600);
   time = 29999;
   assert.deepEqual(await source.read(), value);
@@ -39,7 +39,8 @@ test("quota source shares reads, redacts the configured URL and recovers after i
   assert.equal(source.status().state, "failed");
   assert.deepEqual(await source.forWindow(), []);
   assert.equal(fetcher.mock.callCount(), 2);
-  time += 30000; value = quota("recovered");
+  time += 1; value = quota("recovered");
+  assert.deepEqual(await source.retry(), value);
   assert.deepEqual(await source.read(), value);
   assert.equal(source.status().state, "ready");
   assert.equal(fetcher.mock.callCount(), 3);
@@ -63,7 +64,7 @@ test("quota source validates addresses and serializes a replacement or disable a
   await Promise.all([assert.rejects(source.set(bad), /暂时不可用/), source.set(good)]);
   assert.deepEqual(seen, [bad, good]);
   const restored = await open();
-  assert.deepEqual(restored.status(), { state: "configured", origin: "https://second.example" });
+  assert.deepEqual(restored.status(), { state: "configured", origin: "https://second.example", revision: 0 });
   assert.deepEqual(await restored.read(), quota());
   await restored.set("");
   const disabled = await open();

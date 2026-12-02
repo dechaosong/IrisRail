@@ -1,5 +1,5 @@
 import { slots, realRows, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
-import { sameRef, navigateChecked, navigateThread, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
+import { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
 import { rightThreadEvents } from "../adapters/right-panel.mjs";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
 import { groupExecutionChildren, groupRelations, relationSource } from "../adapters/subagents.mjs";
@@ -11,7 +11,7 @@ import { isRunning, actionClient, archiveThread, buildCommand } from "../adapter
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
-import { createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } from "../adapters/metrics.mjs";
+import { accountOverview, createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } from "../adapters/metrics.mjs";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } from "./rows.js";
 import { commandNames, extensionChoices } from "./row-commands.js";
 import { createRelations } from "./relations.js";
@@ -174,7 +174,11 @@ export function install(page = window, desktop) {
   }
   const refreshing = new Set(), refreshFailures = new Map();
   const scheduleCatalogs = new Map();
-  const accountEnvironment = () => current()?.environmentId ?? desktop?.status().environmentId;
+  function accountEnvironment() {
+    const route = page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
+    const machine = route.pathname.startsWith("/settings/") && new URLSearchParams(route.search).get("machine");
+    return current()?.environmentId ?? (machine || (desktop ? localEnvironment() : sameOrigin.environmentId()));
+  }
   const mutedTasks = id => flags.mutedSchedules.filter(item => item.environmentId === id).map(item => item.taskId);
   const taskMuted = task => mutedTasks(task.environmentId).includes(task.taskId);
   function setTaskMuted(task, mute) {
@@ -224,36 +228,59 @@ export function install(page = window, desktop) {
     }
     return "noSource";
   }
-  async function refreshQuota(instanceId) {
-    const environmentId = accountEnvironment(), key = JSON.stringify([environmentId, instanceId]);
+  async function refreshQuota(instanceId, ifStale = false, environmentId = accountEnvironment()) {
+    const key = JSON.stringify([environmentId, instanceId]);
     if (!instanceId || !desktop || refreshing.has(key)) return;
     const previous = frames.get(environmentId)?.quotas?.[instanceId];
     refreshing.add(key); refreshFailures.delete(key); render();
     try {
       if (!await waitConnection(environmentId)) return;
-      await desktop.request("refresh-quota", { environmentId, instanceId });
+      await desktop.request("refresh-quota", { environmentId, instanceId, ...(ifStale && { ifStale: true }) });
       refresh(true);
     } catch { refreshFailures.set(key, { checkedAt: previous?.checkedAt, quotaScope: previous?.quotaScope }); }
     finally { refreshing.delete(key); render(); }
   }
+  function currentSources(frame) {
+    const source = desktop?.status().source;
+    return source ? (frame?.custom ?? []).filter(item => source.state === "ready" && item.revision === source.revision) : frame?.custom;
+  }
   const center = createSettings(document, settings, {
-    status: () => desktop?.status() ?? { daemon: "offline", desktop: "waiting", connection: "disconnected" },
+    status: () => ({ desktopWindow, ...desktop?.status() }),
     accounts: () => {
-      const id = accountEnvironment();
-      const frame = frames.get(id);
-      if (desktop) return { state: quotaState(id), list: Object.values(connection(id) && frame?.connectionGeneration === connectionGeneration(id) ?
-        frame.quotas ?? {} : {}).map(account => ({ ...account, refreshing: refreshing.has(JSON.stringify([id, account.instanceId])) })) };
-      return { state: "noSource", list: (frame?.config?.providers ?? []).map(provider => ({ instanceId: provider.instanceId,
-        label: provider.displayName ?? provider.instanceId, refreshable: false,
-        status: provider.proxy || provider.driver === "magpie" ? "proxy" : provider.usageLimits?.windows?.length ? "ready" : "noSource" })) };
+      const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
+      const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
+      const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
+      const verified = desktop ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed : sameOrigin.verified(id);
+      const frame = verified ? candidate : null;
+      const custom = currentSources(frame) ?? [];
+      const list = accountOverview(frame && { ...frame, custom }, !!desktop).map(account => {
+        const key = JSON.stringify([id, account.instanceId]), failure = refreshFailures.get(key);
+        return { ...account, refreshing: account.refreshing || refreshing.has(key),
+          refreshFailed: account.refreshFailed || !!(failure && failure.quotaScope === account.quotaScope && failure.checkedAt === account.checkedAt) };
+      });
+      const state = desktop && generation && !verified ? candidate?.viewStatus === "failed" ? "failed" : "loading" : quotaState(id, null) ?? "noSource";
+      return { id, generation, differentEnvironment, current: selectedModel(current())?.instanceId, state,
+        list, sourceRead: custom.length > 0, matched: [...new Set(custom.flatMap(item => item.quotaAccounts.map(account => account.providerInstanceId)))] };
+    },
+    async checkAccounts() {
+      if (!desktop && !current()?.environmentId && !sameOrigin.environmentId()) {
+        await sameOrigin.siteEnvironment(subscriptions.signal);
+      }
+      refresh(true);
+      await watches.get(accountEnvironment())?.pending;
     },
     schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
     refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
     taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),
+    hostNetwork: () => desktop.request("host-privacy?scope=network"),
+    openAccess: () => openHostAccess(page, localEnvironment()),
     pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
-    source: url => desktop.request("source", { url })
+    async source(body) {
+      try { return await desktop.request("source", body); }
+      finally { await desktop.wake?.(); refresh(true); }
+    }
   });
   const hud = createComposer(document, { refreshQuota, notify,
     onOpen() {
@@ -935,7 +962,7 @@ export function install(page = window, desktop) {
     const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
     const failure = refreshFailures.get(refreshKey);
     if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
-    const hudFrame = desktop ? { ...visible, quotas: account && refreshFailures.has(refreshKey) ?
+    const hudFrame = desktop ? { ...visible, custom: currentSources(visible), quotas: account && refreshFailures.has(refreshKey) ?
       { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
       quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
     hud.render(hudFrame,
@@ -1020,6 +1047,7 @@ export function install(page = window, desktop) {
     const ref = current(), selected = selectedModel(ref), environments = new Set();
     if (ref) environments.add(ref.environmentId);
     if (desktop?.status().environmentId) environments.add(desktop.status().environmentId);
+    if (!desktop && !ref && sameOrigin.environmentId()) environments.add(sameOrigin.environmentId());
     for (const row of realRows(sidebar())) {
       const id = splitKey(row.dataset.threadItem)?.environmentId;
       if (id) environments.add(id);
@@ -1157,6 +1185,7 @@ export function install(page = window, desktop) {
   on(document, "irisrail:selection:v1", () => { render(); page.queueMicrotask(refreshSelection); });
   on(document, "irisrail:host-environment:v1", () => { render(); refreshSelection(); });
   on(document, "irisrail:notification-error:v1", () => notify("系统提醒暂时无法投递或打开会话"));
+  on(document, "irisrail:access-failed:v1", () => notify("未能打开 T3 的授权列表"));
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });

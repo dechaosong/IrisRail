@@ -126,7 +126,7 @@ node bin/irisrail.mjs status
 
 <img src="docs/images/settings-demo.png" alt="IrisRail 设置面板、语言切换与宿主隐私界面（虚构示例）" width="520" />
 
-*设置界面在隔离浏览器中渲染，连接状态与数据库大小为虚构示例。*
+*设置界面在隔离浏览器中渲染，授权记录数与数据库大小为虚构示例。*
 
 顶部提供 **Auto / 中文 / EN** 实时语言切换（默认 `Auto`，依次跟随 T3 页面语言、T3 客户端设置与浏览器语言）和三套场景预设（微调任意单项后自动切换为「自定义」）：
 
@@ -145,8 +145,10 @@ node bin/irisrail.mjs status
 | **会话侧栏** | 后台待处理与完成提醒（`notify`） | **关闭** | 仅在后台且 T3 自身未覆盖该提醒时发送；可按自动任务单独静音成功提醒。 |
 | **会话侧栏** | 隐藏本机设备名（`hideLocalMachine`） | **开启** | 仅隐藏本机会话的设备名，远端设备名照常显示。 |
 | **套餐配额** | 百分比方式 / 底栏限额周期 | `剩余百分比` / `仅周限额` | 可切换 `已用百分比`；周期可选 `5h + 周` / `仅周限额`（无周回退 5h）/ `自动预警`。 |
-| **套餐配额** | 自定义 HTTP 配额源（高级） | 未配置 | 桌面守护在保存地址时读取一次，之后按需读取。成功结果和失败状态均缓存 30 秒。请求省略凭据，5 秒超时，响应须小于 1 MiB，禁止重定向。 |
-| **隐私与宿主** | 拦截 T3 遥测 / 关闭后台 CLI 更新检查 / 立即清理并压缩 | 均为手动 opt-in | 仅 macOS 守护可用；未手动触发时不修改 T3 配置、环境变量或 SQLite。 |
+| **套餐配额** | 账号额度 | 当前环境 | 桌面版可跨会话查看本机已配对环境的账号，按提供方筛选并刷新。Antigravity 分列 Gemini 和 Claude / GPT 两个模型池。选中远端环境时会提示额度的查看位置。浏览器版读取当前 T3 站点的额度。 |
+| **套餐配额** | 自定义 HTTP 配额源 | 未配置 | 已有额度服务时可按 `providerInstanceId` 补充缺失窗口。保存时验证，之后成功和失败均缓存 30 秒，也可手动重新读取。设置显示域名，移除来源会撤下补充读数。 |
+| **本机连接** | 连接诊断 | 直接展开 | 分别查看本机服务、桌面窗口、环境配对和 T3 网络监听范围。 |
+| **隐私与维护** | 外部访问授权、遥测、模型工具更新、存储清理 | 沿用宿主设置 | 可跳转到 T3 的已授权客户端列表。清理前显示数据库总占用与待清理会话数，清理后报告实际回收空间。 |
 
 ---
 
@@ -186,7 +188,7 @@ node bin/irisrail.mjs status
   - macOS：`launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`，再运行 `node bin/irisrail.mjs status` 确认状态。
   - Edge / Userscript：重新加载扩展或重新导入 [dist/irisrail.user.js](dist/irisrail.user.js)，刷新 T3 页面。
 - **卸载**：
-  - macOS：若曾开启「拦截 T3 遥测」，先在 **设置 → 隐私与宿主** 关闭以还原 `launchctl` 环境变量；再运行 `node bin/irisrail.mjs disable`，并在 **T3 Settings → Access** 撤销 `IrisRail` 授权（如需彻底清理，可手动移除 `~/Library/Application Support/IrisRail` 与钥匙串条目）。
+  - macOS 用户若曾开启「拦截 T3 遥测上报」，先在 **设置 → 隐私与维护** 关闭以还原 `launchctl` 环境变量。再运行 `node bin/irisrail.mjs disable`，并在 **T3 设置 → 共享与访问 → 已授权的客户端** 撤销 `IrisRail` 授权。如需彻底清理，可手动移除 `~/Library/Application Support/IrisRail` 与钥匙串条目。
   - Edge / Userscript：移除扩展或用户脚本并刷新页面。
 - **开发与验证**（Node.js `22.13+`；浏览器集成测试需本机 Microsoft Edge，可用 `IRISRAIL_TEST_EDGE` 指定路径）：
   ```sh

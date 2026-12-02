@@ -14,7 +14,7 @@ export function desktopClient(page, changed) {
         headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       if (!reply.ok) {
-        const code = (path === "host-privacy" || path === "command") && (await reply.json().catch(() => null))?.error;
+        const code = ["host-privacy", "command", "source"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }

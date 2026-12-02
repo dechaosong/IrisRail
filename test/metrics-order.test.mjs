@@ -1,8 +1,39 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { projectionMetrics, createTpsMeter, createTextTpsMeter, textTokenEstimate, formatTps, quotaWindows, subscriptionView } from "../src/adapters/metrics.mjs";
+import { accountOverview, projectionMetrics, createTpsMeter, createTextTpsMeter, textTokenEstimate, formatTps, quotaWindows, subscriptionView } from "../src/adapters/metrics.mjs";
 import { orderKeyBetween, activeOrderKey, planMove, planReorder, folderVisualOrder, saveFolderOrder, validOrderKey, manualSection } from "../src/adapters/order.mjs";
 import { sample, bounded } from "./fixtures.mjs";
+
+test("overview keeps Antigravity pool boundaries when incomplete sources overlap", () => {
+  const stamp = "2026-01-01T00:00:00Z", now = Date.parse(stamp);
+  const used = (id, percent) => ({ id, kind: id.endsWith("5h") ? "session" : "weekly", usedPercent: percent });
+  const frame = { config: { providers: [{ instanceId: "daily", driver: "antigravity" }] },
+    quotas: { daily: { instanceId: "daily", driver: "antigravity", status: "ready", quotaScope: "fixture", checkedAt: stamp,
+      pools: { gemini: { windows: [used("gemini-5h", 7)] } } } },
+    custom: [{ id: "irisrail-http", checkedAt: stamp, quotaAccounts: [{ providerInstanceId: "daily",
+      windows: [used("gemini-5h", 80), used("3p-5h", 17), used("weekly", 41)] }] }] };
+  const [account] = accountOverview(frame, true, now);
+  assert.deepEqual(account.pools.map(pool => [pool.id, pool.five?.remaining, pool.week?.remaining]),
+    [["gemini", 93, undefined], ["claude-gpt", 83, undefined], ["default", undefined, 59]]);
+  assert.ok(!account.pools[0].five.supplemental && account.pools[1].five.supplemental);
+  for (const model of ["gemini-test", "claude-test"]) assert.equal(subscriptionView(frame, { instanceId: "daily", model }, true).week, undefined);
+  assert.equal(subscriptionView(frame, { instanceId: "daily", model: "claude-test" }, true).five.remainingPercent, 83);
+  frame.config.providers[0].enabled = false;
+  assert.deepEqual(accountOverview(frame, true, now).map(item => [item.other, item.status, item.pools]), [[true, "disabled", undefined]]);
+});
+
+test("custom-only account quotas use the source observation time and have no failed local refresh", () => {
+  const checkedAt = "2026-12-01T12:00:00Z";
+  const frame = { quotas: { tools: { instanceId: "tools", driver: "claude", status: "unavailable" } },
+    custom: [{ id: "irisrail-http", checkedAt, quotaAccounts: [{ providerInstanceId: "tools",
+      windows: [{ id: "week", kind: "weekly", usedPercent: 47 }] }] }] };
+  const [account] = accountOverview(frame, true, Date.parse(checkedAt));
+  assert.equal(account.pools[0].week.remaining, 53);
+  assert.equal(account.refreshable, false);
+  assert.equal(account.refreshFailed, false);
+  assert.equal(account.checkedAt, checkedAt);
+  assert.equal(account.stale, false);
+});
 
 test("context uses active provider, newest usage, and strictly newer completed compaction", () => {
   const { projection } = bounded();

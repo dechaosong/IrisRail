@@ -126,7 +126,7 @@ Open settings from the gear icon inside **Usage details**, the embedded card at 
 
 <img src="docs/images/settings-demo.png" alt="IrisRail settings panel with language switch and host privacy controls (fictional example)" width="520" />
 
-*Rendered in an isolated browser. Connection status and database size are fictional examples.*
+*Rendered in an isolated browser with a fictional grant count and database size.*
 
 The header offers live **Auto / 中文 / EN** language switching (default `Auto`, checking T3 page language, T3 client settings, then browser locale) and three presets (editing any individual option switches to **Custom**):
 
@@ -145,8 +145,10 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
 | **Sidebar** | Background alerts (`notify`) | **Off** | Fires only when backgrounded and not covered by T3's native notifications; mute successful completions per scheduled task. |
 | **Sidebar** | Hide the local device name (`hideLocalMachine`) | **On** | Hides the device label on local rows while keeping remote device names visible. |
 | **Subscription quota** | Percentage display / HUD period | `Percent remaining` / `Weekly Only` | Switch to `Percent used`; periods: `5h + Weekly`, `Weekly Only` (falls back to 5h), or `Auto Alert`. |
-| **Subscription quota** | Custom HTTP quota source (advanced) | Disabled | The desktop daemon fetches the source on save and then on demand. It caches both success and failure for 30 seconds. Requests omit credentials, time out after 5 seconds, reject redirects, and accept responses under 1 MiB. |
-| **Privacy & Host** | Block T3 telemetry / Disable background CLI update checks / Clean & compact | All **manual opt-in** | macOS daemon only; IrisRail does not edit T3 settings, env vars, or SQLite unless you trigger them. |
+| **Subscription quota** | Account quotas | Current environment | On desktop, view accounts in the paired local environment from any local chat. Filter or refresh by provider. Antigravity lists Gemini and Claude / GPT separately. Selecting a remote environment shows where to view its quotas. Browser installs use readings from the current T3 site. |
+| **Subscription quota** | Custom HTTP quota source | Unconfigured | Supply missing windows by `providerInstanceId`. Saving verifies the source. Successful and failed reads are cached for 30 seconds and can be retried immediately. Settings show the domain. Removing a source clears its supplemental readings. |
+| **Local connection** | Connection diagnostics | Expanded | See the status of the local service, desktop window, environment pairing and T3 network listener. |
+| **Privacy & maintenance** | Access grants, telemetry, model tool updates and storage | Inherits host settings | Open T3’s authorized client list. Storage shows database size and the number of deleted conversations with remaining records before cleanup, then reports the space reclaimed. |
 
 ---
 
@@ -186,7 +188,7 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
   - macOS: `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`, then verify with `node bin/irisrail.mjs status`.
   - Edge / Userscript: reload the unpacked extension or re-import [dist/irisrail.user.js](dist/irisrail.user.js), then refresh T3.
 - **Uninstall**:
-  - macOS: if **Block T3 telemetry** was enabled, toggle it off first in **Settings → Privacy & Host** to restore `launchctl` env vars. Then run `node bin/irisrail.mjs disable` and revoke `IrisRail` in **T3 Settings → Access** (optionally delete `~/Library/Application Support/IrisRail` and the Keychain item).
+  - On macOS, turn off **Block T3 telemetry** in **Settings → Privacy & maintenance** if you enabled it. This restores the `launchctl` environment variables. Run `node bin/irisrail.mjs disable`, then revoke `IrisRail` in **T3 Settings → Sharing & access → Authorized clients**. You can also remove `~/Library/Application Support/IrisRail` and the Keychain item.
   - Edge / Userscript: remove the extension or userscript and refresh T3.
 - **Development & verification** (Node.js `22.13+`; browser tests require Microsoft Edge, configurable via `IRISRAIL_TEST_EDGE`):
   ```sh

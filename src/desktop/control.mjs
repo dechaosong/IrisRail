@@ -164,7 +164,10 @@ export function controlApi({ keys, revision, status, session, sources, privacy }
         break;
       case "/v1/host-privacy":
         if (!privacy) return send(503, '{"error":"host_unavailable"}');
-        try { result = request.method === "GET" ? await privacy.status() : await privacy.update(body, valid); }
+        try {
+          if (request.method === "POST") result = await privacy.update(body, valid);
+          else result = url.searchParams.get("scope") === "network" ? await privacy.network() : await privacy.status();
+        }
         catch (error) {
           if (error.message === "window") return unauthorized();
           if (error.message === "invalid_privacy_action") return send(400, JSON.stringify({ error: error.message }));
@@ -173,7 +176,16 @@ export function controlApi({ keys, revision, status, session, sources, privacy }
         }
         break;
       case "/v1/source":
-        await sources.set(body.url);
+        try {
+          if (body.retry === true) await sources.retry();
+          else if (typeof body.url === "string") await sources.set(body.url);
+          else return send(400, '{"error":"invalid_source"}');
+        } catch (error) {
+          if (!valid()) return unauthorized();
+          if (error.code === "invalid_source") return send(400, '{"error":"invalid_source"}');
+          if (error.code === "source_read_failed") return send(502, '{"error":"source_read_failed"}');
+          throw error;
+        }
         result = status();
         break;
     }

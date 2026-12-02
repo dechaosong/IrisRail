@@ -144,24 +144,66 @@ svg { display: block; flex: none; }
 .ir-setting-label { font-size: 13px; font-weight: 500; }
 .ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }
 .ir-setting-hint { color: var(--ir-dim); font-size: 11px; }
-.ir-accounts { display: grid; flex: 1 1 100%; gap: 5px; font-size: 12px; }
-.ir-account { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px;
-  background: var(--ir-soft); border-radius: 8px; }
-.ir-advanced { border-top: 1px solid var(--ir-line); padding: 10px 16px; }
-.ir-advanced summary { cursor: pointer; }
-.ir-advanced .ir-source-form { margin-top: 8px; }
+.ir-settings-page { border: 0; border-radius: 0; overflow: visible; min-width: 0; }
+.ir-settings-page h3 { font-size: 13px; line-height: 1.4; font-weight: 600; margin: 0; }
+.ir-settings-page .ir-section-title { margin: 14px 0 6px; }
+.ir-settings-page > .ir-section-title:first-child { margin-top: 0; }
+.ir-setting-section, .ir-settings-drawer, .ir-accounts:not(:empty), .ir-accounts + .ir-figures {
+  border: 1px solid var(--ir-line); border-radius: 9px; }
+.ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }
+.ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button, .ir-quota-tools > button,
+.ir-source-form button, .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }
+.ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }
+.ir-page-head, .ir-quota-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 9px; }
+.ir-quota-tools { margin-top: 10px; }
+.ir-quota-tools .ir-pills { max-width: 100%; border-radius: 8px; }
+.ir-quota-tools [aria-pressed=true] { background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); color: var(--foreground); }
+.ir-quota-tools > button { margin-inline-start: auto; }
+.ir-accounts:not(:empty) { border-radius: 9px 9px 0 0; }
+.ir-account { display: grid; align-items: center; grid-template-columns: minmax(0,.72fr) minmax(0,1fr); gap: 8px 15px; padding: 10px 12px; font-size: 12px; }
+.ir-account + .ir-account { border-top: 1px solid var(--ir-line); }
+.ir-account-identity { min-width: 0; }
+.ir-account-name { flex-wrap: wrap; gap: 2px 6px; }
+.ir-account .ir-icon { width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; }
+.ir-account :is(.ir-account-stamp,.ir-account-status,td small) { color: var(--ir-dim); font-size: 10px; }
+.ir-account-status[data-warning=true] { color: var(--destructive, #ba5147); }
+.ir-account table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; font-size: 12px; }
+.ir-account :is(td,th) { text-align: start; overflow-wrap: anywhere; padding: 3px; font-weight: 450; }
+.ir-account thead th { font-size: 10px; color: var(--ir-dim); }
+.ir-account-meter { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ir-account-track { flex: 1 1 25px; max-width: 35px; height: 3px; border-radius: 2px; background: var(--ir-soft); overflow: hidden; }
+.ir-account-track i { display: block; height: 100%; background: var(--ir-dim); }
+.ir-account-meter[data-tone=low] i { background: #d39b36; }
+.ir-account-meter[data-tone=critical] i { background: #d36a62; }
+.ir-account-meter[data-tone=stale] { color: var(--ir-dim); }
+.ir-account td small { display: block; }
+.ir-accounts + .ir-figures { color: var(--ir-dim); padding: 7px 12px; font-size: 11px; border-top: 0; border-radius: 0 0 9px 9px; }
+.ir-settings-drawer { margin-top: 10px; }
+.ir-settings-drawer summary { padding: 9px 12px; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }
+.ir-settings-drawer > summary small { margin-inline-start: 9px; }
+.ir-other-list { margin: 0; padding: 0 12px 8px; list-style: none; }
+.ir-other-list li { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.ir-source-body { display: grid; gap: 8px; padding: 0 12px 12px; font-size: 12px; }
+.ir-source-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ir-format-help summary { padding: 0; color: var(--ir-dim); }
+.ir-format-help p { margin: 5px 0 0; }
+.ir-grant-count { display: inline-block; margin-inline-start: 7px; color: var(--ir-dim); font-size: 11px; }
+.ir-enable-steps { padding: 0 16px 12px; }
+@container ir-settings (max-width: 27rem) {
+  .ir-account { grid-template-columns: minmax(0,1fr); }
+  .ir-account-track { max-width: 45px; }
+  .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
 .ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }
 .ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }
 .ir-switch[aria-checked=true] { background: var(--primary); }
 .ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }
 .ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }
-.ir-source-form { display: flex; align-items: center; gap: 6px; flex: 1 1 170px; }
-.ir-source-form input { width: 0; flex: 1; }
-.ir-source-form button, .ir-connect { background: var(--ir-soft); padding: 5px 8px; }
+.ir-source-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ir-source-form input { flex: 1 1 12rem; }
 .ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }
-.ir-service-state { color: var(--ir-dim); font-size: 12px; overflow-wrap: anywhere; }
-.ir-pairing { margin: 0; padding: 13px 16px; border-block: 1px solid var(--ir-line); min-width: 0; container: ir-pairing / inline-size; }
-.ir-pairing h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.ir-service-state { font-size: 13px; overflow-wrap: anywhere; }
+.ir-pairing { margin: 0; min-width: 0; container: ir-pairing / inline-size; }
 .ir-pairing dl { margin: 0; padding: 0 10px; border: 1px solid var(--ir-line); border-radius: 8px; }
 .ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }
 .ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }
@@ -177,7 +219,6 @@ svg { display: block; flex: none; }
 .ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }
 .ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }
 .ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }
-.ir-connect { display: inline-flex; align-items: center; gap: 5px; margin: 0 16px 12px; }
 .ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }
 .ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }
 .ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }
@@ -283,8 +324,10 @@ svg { display: block; flex: none; }
 .ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }
 .ir-host-maintenance button[aria-busy=true] { opacity: .82; }
 .ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }
-.ir-host-callout { flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;
+.ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
+  flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;
   overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }
+.ir-host-callout > button { padding: 3px 8px; background: var(--ir-soft); }
 .ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }
 .ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }
 .ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }

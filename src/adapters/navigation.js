@@ -12,6 +12,21 @@ export function sameRef(left, right) {
   return !!left && !!right && left.environmentId === right.environmentId && left.threadId === right.threadId;
 }
 
+export function hostAccessRoute(environmentId) {
+  return { to: "/settings/access", hash: "authorized-clients", hashScrollIntoView: false,
+    state: { settingsTargetHighlight: true }, ...(environmentId && { search: { machine: environmentId } }) };
+}
+
+export function openHostAccess(page, environmentId) {
+  const route = hostAccessRoute(environmentId);
+  if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate(route);
+  const request = new page.CustomEvent("irisrail:open-access:v1", { cancelable: true, detail: environmentId });
+  if (!page.document.dispatchEvent(request)) return;
+  const query = environmentId ? `?${new URLSearchParams({ machine: environmentId })}` : "";
+  const path = route.to + query + "#" + route.hash;
+  page.location.assign(page.location.hash.startsWith("#/") ? "#" + path : path);
+}
+
 export async function navigateThread(key, page = window) {
   const ref = splitKey(key);
   if (!ref) throw new Error("无效的会话标识");

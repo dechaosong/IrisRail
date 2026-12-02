@@ -1,0 +1,227 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { withChat, selectLanguage } from "./browser-fixture.mjs";
+import { temporary, quota } from "./fixtures.mjs";
+import { quotaSource } from "../src/desktop/source.mjs";
+
+const quotaTab = '[role=tab][aria-label="套餐配额"]';
+async function openQuota(page) {
+  await page.click(".ir-hud", "hud");
+  await page.click('[aria-label="打开设置"]', "hud");
+  await page.click(quotaTab, "modal");
+}
+
+async function openAppearanceQuota(page) {
+  await page.click("#go-settings");
+  await page.waitFor("外观页的配额标签已挂载", selector => ui("settings", selector)?.checkVisibility(), quotaTab);
+  await page.click(quotaTab, "settings");
+}
+
+test("the quota tab reads inactive instances on demand, filters pools and keeps refreshes in their environment", t => withChat(t, async (page, fixture) => {
+  const { quotas, config, control, refreshes } = fixture;
+  const primary = quotas["demo-primary"], pro = quotas.demo_secondary;
+  delete quotas.cold;
+  primary.driver = "codex"; primary.checkedAt = quotas.antigravity.checkedAt = new Date().toISOString();
+  pro.checkedAt = new Date(Date.now() - 600000).toISOString();
+  pro.refreshFailed = true;
+  config.providers.push({ instanceId: "paused", driver: "codex", enabled: false });
+  quotas.paused = { instanceId: "paused", label: "Paused", status: "unauthenticated", driver: "codex" };
+  const gate = Promise.withResolvers();
+  t.after(gate.resolve);
+  control.refreshQuota = async ({ instanceId }) => {
+    if (instanceId === pro.instanceId) {
+      await gate.promise;
+      pro.checkedAt = new Date().toISOString();
+      delete pro.refreshFailed;
+      pro.pools.gemini.windows.find(item => item.id === "week").remainingPercent = 82;
+    }
+  };
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await openQuota(page);
+  const proRow = '[data-account="demo_secondary"]';
+  await page.waitFor("只开 Codex 时自动读取过期的 agy", row => ui("modal", row)?.innerText.includes("正在读取") &&
+    ui("modal", row).innerText.includes("10分前更新") && ui("modal", row).innerText.includes("Claude / GPT"), proRow);
+  assert.equal(await page.evaluate(row => ui("modal", `${row} .ir-account-status`).dataset.warning, proRow), "false");
+  assert.deepEqual(refreshes, [{ instanceId: pro.instanceId, environmentId: "a", ifStale: true }]);
+  await page.click('[aria-label="Antigravity"]', "modal");
+  await page.waitFor("筛选保留两套独立账号", () => ui("modal", ".ir-accounts").children.length === 2);
+  assert.match(await page.evaluate(() => ui("modal", ".ir-figures").textContent), /2 个账号实例 · 2 个低余量窗口/);
+  gate.resolve();
+  await page.waitFor("新读数仅进入对应实例", row => ui("modal", row).innerText.includes("82%") &&
+    !ui("modal", row).innerText.includes("正在读取"), proRow);
+  await page.click('[aria-label="刷新本组"]', "modal");
+  await page.waitFor("本组刷新已结束", () => !ui("modal", '[data-account="demo_secondary"] button').disabled);
+  assert.deepEqual(refreshes.filter(item => !item.ifStale).map(item => item.instanceId).sort(), ["antigravity", "demo_secondary"]);
+  assert.match(await page.evaluate(() => ui("modal", ".ir-other-list").textContent), /Paused已停用/);
+  await page.click('[aria-label="已用百分比"]', "modal");
+  assert.match(await page.evaluate(row => ui("modal", row).innerText, proRow), /18%/);
+  for (const language of ["zh", "en"]) {
+    await selectLanguage(page, "modal", language); await page.resize(320);
+    assert.ok(await page.evaluate(() => {
+      const panel = ui("modal", "[role=tabpanel]:not([hidden])");
+      return panel.scrollWidth <= panel.clientWidth && [...panel.querySelectorAll(".ir-account th,.ir-account td")]
+        .every(cell => cell.scrollWidth <= cell.clientWidth + 1);
+    }));
+  }
+  await page.evaluate(() => {
+    fixtureStatusEnvironment = "b"; fixtureGeneration = "next";
+    history.pushState(null, "", "/b/fixture"); document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  control.view = body => body.environmentId === "b" && !body.detailOnly && !body.shellOnly ?
+    { quotas: { other: { instanceId: "other", driver: "codex", label: "Second environment", status: "ready", checkedAt: new Date().toISOString(),
+      pools: { default: { windows: [{ id: "week", kind: "weekly", usedPercent: 64 }] } } } } } : undefined;
+  await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await page.waitFor("切换环境后清空之前的筛选与读数", () => ui("modal", '[data-account="other"]') &&
+    !ui("modal", '[data-account="demo_secondary"]'));
+}, { paired: true }));
+
+test("custom source is verified, masked, retried, matched and removed without overriding built-in readings", t => withChat(t, async (page, fixture) => {
+  const dir = await temporary(t);
+  const data = quota();
+  data.accounts[0].windows.push({ id: "week", label: "Week", kind: "weekly", usedPercent: 71 });
+  data.accounts.push({ ...data.accounts[0], id: "second", providerInstanceId: "demo_secondary" });
+  const seen = [], source = await quotaSource(dir, 47331, () => {}, async url => {
+    seen.push(url);
+    return seen.length === 1 ? new Response(null, { status: 503 }) : Response.json(data);
+  });
+  fixture.control.source = async body => {
+    let error;
+    try { if (body.retry) await source.retry(); else await source.set(body.url); } catch (exception) { error = exception.code; }
+    fixture.control.custom = source.forWindow();
+    return { source: source.status(), error };
+  };
+  await openQuota(page);
+  await page.click(".ir-settings-drawer:has(form) > summary", "modal");
+  const submit = async url => page.evaluate(url => {
+    const form = ui("modal", ".ir-source-form"); form.querySelector("input").value = url; form.requestSubmit();
+  }, url);
+  const address = "https://meter.example/private-path?sample=demo";
+  await submit(address);
+  await page.waitFor("读取失败后保留来源且提供重试", () => ui("modal", '[aria-label="重新读取"]').checkVisibility() &&
+    ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("读取失败 · meter.example") && !ui("modal", ".ir-source-form input").value);
+  await page.click('[aria-label="重新读取"]', "modal");
+  await page.waitFor("只补充缺少的五小时窗口", () => {
+    const row = ui("modal", '[data-account="demo-primary"]');
+    return row?.innerText.includes("87.5%") && row.innerText.includes("89%") && row.querySelectorAll(".ir-supplement").length === 1 &&
+      ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("已匹配 · meter.example");
+  });
+  await page.click('[aria-label="重置时间"]', "modal");
+  assert.ok(await page.evaluate(() => ui("modal", '[data-account="demo-primary"] td small[title]')?.checkVisibility()));
+  await selectLanguage(page, "modal", "en");
+  assert.equal(await page.evaluate(() => ui("modal", ".ir-source-body > .ir-setting-hint").textContent), "Codex · demo_secondary");
+  await page.resize(320);
+  assert.ok(await page.evaluate(() => {
+    const form = ui("modal", ".ir-source-form");
+    return form.querySelector("input").getBoundingClientRect().bottom <= form.querySelector("button").getBoundingClientRect().top &&
+      form.scrollWidth <= form.clientWidth;
+  }));
+  await page.resize(1000);
+  await selectLanguage(page, "modal", "zh");
+  data.accounts = [{ ...data.accounts[0], providerInstanceId: "not-present" }];
+  await submit("https://meter.example/replacement");
+  await page.waitFor("同域替换不保留原来源的读数", () => ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("尚未匹配实例") &&
+    !ui("modal", ".ir-accounts .ir-supplement"));
+  await page.click('[aria-label="移除来源"]', "modal");
+  await page.waitFor("移除来源后内置额度仍在", () => ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("可选") &&
+    ui("modal", '[data-account="demo-primary"]').innerText.includes("89%"));
+  assert.deepEqual(seen, [address, address, "https://meter.example/replacement"]);
+}, { paired: true }));
+
+test("checking empty site quotas shows progress until the site responds", { timeout: 30000 }, t => withChat(t, async (page, fixture) => {
+  await openAppearanceQuota(page);
+  await page.waitFor("站点账号可见", () => !!ui("settings", '[data-account="demo-primary"]'));
+  await page.evaluate(async () => {
+    const db = await new Promise(resolve => {
+      const open = indexedDB.open("t3code:connection-runtime", 5); open.onsuccess = () => resolve(open.result);
+    });
+    const tx = db.transaction("server-config", "readwrite");
+    tx.objectStore("server-config").put(JSON.stringify({ environmentId: "a", schemaVersion: 1, config: { providers: [] } }), "a");
+    await new Promise(resolve => { tx.oncomplete = resolve; });
+    db.close(); document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  await page.waitFor("空态提供重新检查", () => ui("settings", '.ir-quota-empty button[aria-label="重新检查"]:enabled')?.checkVisibility());
+  const gate = Promise.withResolvers(), issued = Promise.withResolvers();
+  t.after(gate.resolve);
+  fixture.control.shell = () => { issued.resolve(); return gate.promise; };
+  const feedback = await page.evaluate(() => {
+    const button = ui("settings", ".ir-quota-empty button"); button.click();
+    return [button.textContent, button.disabled];
+  });
+  assert.deepEqual(feedback, ["正在读取…", true]);
+  await issued.promise;
+  assert.ok(await page.evaluate(() => ui("settings", ".ir-quota-empty button").disabled));
+  gate.resolve();
+  await page.waitFor("请求结束后可重新检查", () => !!ui("settings", '.ir-quota-empty button[aria-label="重新检查"]:enabled'));
+}, { mv3: true }));
+
+test("disabled providers show their status in usage details in both languages", t => withChat(t, async (page, fixture) => {
+  fixture.config.providers.find(provider => provider.instanceId === "demo-primary").enabled = false;
+  await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await page.click(".ir-hud", "hud");
+  await page.waitFor("停用状态取代旧的点数", () => ui("hud", ".ir-quota-body")?.innerText.includes("已停用") &&
+    !ui("hud", ".ir-credit-value"));
+  await page.click('[aria-label="打开设置"]', "hud");
+  await selectLanguage(page, "modal", "en");
+  await page.press("Escape");
+  await page.waitFor("英文显示停用状态", () => ui("hud", ".ir-quota-body")?.textContent.includes("Disabled"));
+}, { paired: true }));
+
+test("web Appearance reads site quotas without a selected chat and explains desktop-only features", t => withChat(t, async page => {
+  await openAppearanceQuota(page);
+  await page.waitFor("外观页从当前站点读取账号额度", () => ui("settings", '[data-account="demo-primary"]')?.innerText.includes("59%"));
+  assert.ok(await page.evaluate(() => !ui("settings", ".ir-source-form").checkVisibility() &&
+    !ui("settings", '[data-account="demo-primary"] button').checkVisibility() &&
+    ui("settings", ".ir-page-head").innerText.includes("额度来自当前 T3 站点")));
+  await page.click('[aria-label="隐私与维护"]', "settings");
+  assert.ok(await page.evaluate(() => ui("settings", "[role=tabpanel]:not([hidden])").innerText.includes("本机维护由桌面版提供")));
+}, { mv3: true }));
+
+test("a new pairing waits for its own account list before showing cached instances", t => withChat(t, async (page, fixture) => {
+  await openQuota(page);
+  await page.waitFor("当前配对的实例可见", () => !!ui("modal", '[data-account="demo_secondary"]'));
+  const gate = Promise.withResolvers();
+  t.after(gate.resolve);
+  fixture.control.view = async body => {
+    if (body.shellOnly || body.detailOnly) return;
+    await gate.promise;
+    return { quotas: {}, config: { providers: [] } };
+  };
+  await page.evaluate(() => { fixtureGeneration = "new-pairing"; document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")); });
+  await page.waitFor("验证新配对期间不显示或探测旧实例", () => !ui("modal", ".ir-accounts").children.length &&
+    ui("modal", ".ir-quota-empty .ir-setting-label").textContent === "正在读取");
+  const issued = fixture.refreshes.length;
+  gate.resolve();
+  await page.waitFor("新配对的空列表替换旧数据", () => !ui("modal", ".ir-accounts").children.length &&
+    ui("modal", ".ir-quota-empty .ir-setting-label").textContent === "当前来源未提供额度");
+  assert.equal(fixture.refreshes.length, issued);
+}, { paired: true }));
+
+test("a linked conversation or Appearance machine explains quota scope without directing users to pair again", t => withChat(t, async (page, fixture) => {
+  await openQuota(page);
+  await page.waitFor("本机配对的账号已载入", () => ui("modal", ".ir-accounts").childElementCount > 0);
+  for (const host of ["modal", "settings"]) {
+    if (host === "settings") {
+      await page.press("Escape"); await page.press("Escape");
+      await page.click("#go-settings");
+    }
+    await page.evaluate(host => {
+      history.pushState(null, "", host === "modal" ? "/remote/fixture" : "/settings/appearance?machine=remote");
+      document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+    }, host);
+    if (host === "settings") await page.click(quotaTab, host);
+    await page.waitFor("远端环境有明确说明，没有指向本机配对的按钮或来源", host => {
+      const empty = ui(host, ".ir-quota-empty");
+      return empty?.checkVisibility() && empty.innerText.includes("远端环境") && !empty.querySelector("button").checkVisibility() &&
+        !ui(host, ".ir-page-head .ir-setting-hint").checkVisibility() && !ui(host, ".ir-accounts").childElementCount &&
+        !ui(host, ".ir-settings-drawer:has(form)").checkVisibility();
+    }, host);
+    assert.ok(await page.evaluate(host => parseFloat(getComputedStyle(ui(host, ".ir-quota-empty")).borderTopWidth) > 0, host));
+  }
+  assert.ok(fixture.refreshes.every(call => call.environmentId !== "remote"));
+  await page.evaluate(() => {
+    history.pushState(null, "", "/settings/appearance?machine=a");
+    document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  await page.waitFor("切回本机恢复账号和来源", () => ui("settings", ".ir-accounts").childElementCount > 0 &&
+    ui("settings", ".ir-settings-drawer:has(form)").checkVisibility());
+}, { paired: true }));

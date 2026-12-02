@@ -1,5 +1,5 @@
 import { tokenBreakdown, windowKind } from "./usage.mjs";
-import { isAntigravity } from "./quota-cache.mjs";
+import { isAntigravity, quotaFreshUntil } from "./quota-cache.mjs";
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -218,22 +218,97 @@ export function formatTps(sample) {
   return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
 }
 
-export function quotaWindows(config, providerInstanceId, model, custom = [], hostWindows = true) {
+function instanceWindows(config, providerInstanceId, custom, hostWindows) {
   if (!providerInstanceId) return [];
   const provider = config?.providers?.find(item => item.instanceId === providerInstanceId);
   const local = (provider?.usageLimits?.windows ?? []).map(item => ({ ...item, source: "官方额度", sourceId: providerInstanceId, checkedAt: provider.usageLimits.checkedAt }));
-  const external = [...(config?.usageLimitSources ?? []), ...custom].flatMap(source => (source.quotaAccounts ?? [])
+  const from = (sources, supplemental) => sources.flatMap(source => (source.quotaAccounts ?? [])
     .filter(account => account.providerInstanceId === providerInstanceId)
     .flatMap(account => account.windows.map(item => ({ ...item, source: source.label ?? "外部额度", sourceId: source.id,
-      account: account.label, accountId: account.id, checkedAt: source.checkedAt }))));
+      account: account.label, accountId: account.id, checkedAt: source.checkedAt, supplemental }))));
   const seen = new Set();
-  return [...(hostWindows ? local : []), ...external].filter(item => {
-    if ((!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) ||
-        (item.modelIds?.length && !item.modelIds.includes(model))) return false;
-    const identity = JSON.stringify([item.sourceId, item.accountId, item.id ?? item.label]);
+  return [...(hostWindows ? local : []), ...from(config?.usageLimitSources ?? [], false), ...from(custom, true)].filter(item => {
+    if (!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) return false;
+    const identity = JSON.stringify([item.supplemental, item.sourceId, item.accountId, item.id ?? item.label, item.modelIds]);
     if (seen.has(identity)) return false;
     seen.add(identity);
     return true;
+  });
+}
+
+export function quotaWindows(config, providerInstanceId, model, custom = [], hostWindows = true) {
+  return instanceWindows(config, providerInstanceId, custom, hostWindows).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
+}
+
+const agyPool = model => /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
+const restrictedQuota = ["proxy", "unverified", "externalUsage", "unauthenticated", "interactionRequired", "disabled"];
+const supportsQuotaProbe = driver => driver === "codex" || isAntigravity(driver);
+export function quotaReadFailed(account, driver = account?.driver) {
+  return !!account?.refreshFailed || (supportsQuotaProbe(driver) && ["unavailable", "failed"].includes(account?.status));
+}
+function windowPools(item) {
+  const explicit = /^(gemini|3p)-(?:5h|weekly)$/.exec(item.id);
+  if (explicit) return [explicit[1] === "3p" ? "claude-gpt" : "gemini"];
+  return item.modelIds?.length ? [...new Set(item.modelIds.map(agyPool))] : [];
+}
+
+function overviewPools(account, windows, agy, now) {
+  const rows = new Map();
+  const row = id => {
+    if (!rows.has(id)) rows.set(id, { id });
+    return rows.get(id);
+  };
+  if (agy) { row("gemini"); row("claude-gpt"); }
+  else row("default");
+  function insert(pool, item, checkedAt, stale) {
+    const kind = windowKind(item);
+    if (!kind || row(pool)[kind]) return;
+    const remaining = item.remainingPercent ?? 100 - item.usedPercent;
+    const expires = Date.parse(item.resetsAt);
+    row(pool)[kind] = { remaining, resetsAt: item.resetsAt, checkedAt, stale: !!stale || expires <= now,
+      ...(item.supplemental && { supplemental: true }) };
+  }
+  function fill(item, id, checkedAt, stale) {
+    const kind = windowKind(item);
+    if (!kind) return;
+    const pools = agy && id === "default" ? windowPools(item) : [id];
+    if (pools.length) for (const pool of pools) insert(pool, item, checkedAt, stale);
+    else if (!row("gemini")[kind] || !row("claude-gpt")[kind]) insert("default", item, checkedAt, stale);
+  }
+  for (const [pool, data] of Object.entries(account?.pools ?? {})) {
+    for (const item of data.windows) fill(item, pool, account.checkedAt, account.stale || quotaFreshUntil(account) <= now);
+  }
+  for (const item of windows) {
+    fill(item, "default", item.checkedAt, Date.parse(item.checkedAt) + 300000 <= now);
+  }
+  return [...rows.values()];
+}
+
+export function accountOverview(frame, managed, now = Date.now()) {
+  const providers = new Map((frame?.config?.providers ?? []).map(provider => [provider.instanceId, provider]));
+  const quotas = frame?.quotas ?? {};
+  const ids = managed ? Object.keys(quotas) : [...providers.keys()];
+  return ids.map(instanceId => {
+    const account = managed ? quotas[instanceId] : null, provider = providers.get(instanceId);
+    const driver = account?.driver ?? provider?.driver, agy = isAntigravity(driver);
+    const status = provider?.enabled === false ? "disabled" : account?.status ??
+      (provider?.proxy || driver === "magpie" ? "proxy" : provider?.authStatus);
+    const label = account?.label ?? provider?.displayName ?? instanceId;
+    const group = agy ? "Antigravity" : driver === "codex" ? "Codex" : driver ?? label;
+    const base = { instanceId, label, group, brand: agy ? "antigravity" : driver, status };
+    if (restrictedQuota.includes(status)) return { ...base, other: true };
+    const windows = instanceWindows(frame?.config, instanceId, frame?.custom ?? [], !managed);
+    const pools = overviewPools(account, windows, agy, now);
+    const readings = pools.flatMap(pool => [pool.five, pool.week]).filter(Boolean);
+    const refreshable = managed && supportsQuotaProbe(driver);
+    const checkedAt = (readings.length || Number.isFinite(account?.creditsBalance)) ?
+      account?.checkedAt ?? readings.find(item => item.checkedAt)?.checkedAt : undefined;
+    if (!readings.length && !refreshable && !Number.isFinite(account?.creditsBalance)) return { ...base, status: status ?? "noSource", other: true };
+    return { ...base, pools, checkedAt, plan: account?.plan, creditsBalance: account?.creditsBalance,
+      status: status ?? "ready", refreshable, quotaScope: account?.quotaScope,
+      stale: !!account?.stale || readings.some(item => item.stale), refreshFailed: quotaReadFailed(account, driver),
+      refreshing: !!account?.refreshing || status === "loading",
+      needsRefresh: refreshable && (status !== "ready" || account.stale || !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
   });
 }
 
@@ -242,20 +317,29 @@ export function subscriptionView(frame, selection, managed = false, selectedPool
   const provider = frame?.config?.providers?.find(item => item.instanceId === id);
   const label = account?.label ?? provider?.displayName ?? id;
   const proxy = provider?.proxy || provider?.driver === "magpie";
-  const status = managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) : proxy ? "proxy" : account?.status;
+  const status = provider?.enabled === false ? "disabled" : managed ? account?.status ?? (proxy ? "proxy" : frame?.quotaState) :
+    proxy ? "proxy" : provider?.authStatus ?? account?.status;
   const needsReading = managed && isAntigravity(account?.driver ?? provider?.driver) &&
     ["idle", "loading", "failed", "unavailable", "noSource", "reconnecting"].includes(status);
-  if (!id || (managed && !account) || ["proxy", "unverified", "pendingVerification", "externalUsage", "unauthenticated", "interactionRequired"].includes(status)) {
-    return { account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
+  if (!id || (managed && !account) || restrictedQuota.includes(status) || status === "pendingVerification") {
+    return { account: status === "disabled" ? undefined : account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
   }
-  const preferred = /^(?:claude|gpt)/i.test(model ?? "") ? "claude-gpt" : "gemini";
+  const preferred = agyPool(model);
   const pools = account?.pools;
+  const agy = isAntigravity(account?.driver ?? provider?.driver);
   const dual = pools?.gemini && pools?.["claude-gpt"];
   const poolKey = dual && selectedPool ? selectedPool : preferred;
-  const pool = pools?.[poolKey] ?? pools?.default ?? pools?.gemini ?? pools?.["claude-gpt"];
+  const pool = pools?.[poolKey] ?? pools?.default ?? (!agy ? pools?.gemini ?? pools?.["claude-gpt"] : undefined);
   const otherPool = dual ? pools[poolKey === "gemini" ? "claude-gpt" : "gemini"] : undefined;
   const own = (pool?.windows ?? []).filter(item => !item.modelIds?.length || item.modelIds.includes(model));
-  const external = selectedPool && selectedPool !== preferred ? [] : quotaWindows(frame?.config, id, model, frame?.custom, !managed && !account);
+  const external = instanceWindows(frame?.config, id, frame?.custom ?? [], !managed && !account).filter(item => {
+    if (agy) {
+      const bound = windowPools(item);
+      if (bound.length) return bound.includes(poolKey);
+      if (item.supplemental) return false;
+    }
+    return (!selectedPool || selectedPool === preferred) && (!item.modelIds?.length || item.modelIds.includes(model));
+  });
   const windows = [], kinds = new Set();
   for (const item of [...own, ...external]) {
     const kind = windowKind(item);

@@ -8,6 +8,7 @@ import { selectLanguage, withChat } from "./browser-fixture.mjs";
 import { temporary } from "./fixtures.mjs";
 import { createHostPrivacy } from "../src/desktop/host-privacy.mjs";
 import { setPageTelemetryBlocked } from "../src/adapters/telemetry.mjs";
+import { hostAccessRoute, openHostAccess } from "../src/adapters/navigation.js";
 
 const run = promisify(execFile);
 test("language and connection details fit narrow and wide modal and inline settings in both languages", { timeout: 30000 }, t => withChat(t, async page => {
@@ -21,24 +22,25 @@ test("language and connection details fit narrow and wide modal and inline setti
       await page.waitFor("外观设置已挂载", () => !!ui("settings", ".ir-language [role=radio]"));
     }
     await selectLanguage(page, host, "zh");
-    await page.click('[aria-label="隐私与宿主"]', host);
+    await page.click('[aria-label="本机连接"]', host);
     for (const width of [320, 540, 1000]) {
       await page.resize(width);
       for (const language of ["zh", "en"]) {
         await selectLanguage(page, host, language);
         await page.waitFor("语言即时切换", (host, name) => ui(host, ".ir-pairing h3").textContent === name,
-          host, language === "zh" ? "连接与配对" : "Connections and pairing");
+          host, language === "zh" ? "连接诊断" : "Connection diagnostics");
         const layout = await page.evaluate(host => {
           const bounds = node => node.getBoundingClientRect();
           const left = ui(host, ".ir-settings-head strong"), language = ui(host, ".ir-language");
           const close = host === "modal" ? ui(host, ".ir-modal > button") : null;
           const panel = ui(host, ".ir-pairing"), outer = bounds(panel), list = panel.querySelector("dl");
           return bounds(left).right < bounds(language).left && (!close || bounds(language).right < bounds(close).left) &&
-            outer.left >= 0 && outer.right <= innerWidth && bounds(list).left > outer.left && bounds(list).right < outer.right &&
+            outer.left >= 0 && outer.right <= innerWidth && bounds(list).left >= outer.left && bounds(list).right <= outer.right &&
+            !panel.closest("details") && !panel.querySelector("summary") && list.children.length === 4 &&
             [...list.querySelectorAll("dt, dd")].every(node => bounds(node).left >= bounds(list).left && bounds(node).right <= bounds(list).right &&
-              node.scrollWidth <= node.clientWidth + 1) &&
+              bounds(node).height > 0 && node.scrollWidth <= node.clientWidth + 1) &&
             getComputedStyle(list.querySelector(".ir-audit-value")).textAlign ===
-              (panel.clientWidth - 32 <= 17 * parseFloat(getComputedStyle(document.documentElement).fontSize) ? "start" : "end");
+              (panel.clientWidth <= 17 * parseFloat(getComputedStyle(document.documentElement).fontSize) ? "start" : "end");
         }, host);
         assert.ok(layout, `${host}, ${width}px, ${language}`);
       }
@@ -49,6 +51,57 @@ test("language and connection details fit narrow and wide modal and inline setti
     await page.press("ArrowRight");
     assert.ok(await page.evaluate(host => ui(host, '[data-lang=zh]').matches(':focus[aria-checked=true]'), host));
   }
+}, { paired: true }));
+
+test("privacy failures stay beside the affected controls and can be retried in place", t => withChat(t, async (page, fixture) => {
+  let failing = true, writes = 0;
+  const state = { blockTelemetry: false, disableProviderUpdateChecks: false, externalPairs: 0, databaseBytes: 1024, deletedThreads: 0 };
+  fixture.control.hostPrivacy = body => {
+    if (body) writes++;
+    if (failing) return { error: body ? "host_settings_changed" : "host_unavailable" };
+    return Object.assign(state, body);
+  };
+  await page.click(".ir-hud", "hud"); await page.click('[aria-label="打开设置"]', "hud");
+  await page.click('[aria-label="隐私与维护"]', "modal");
+  const reload = '[aria-label="重新读取本机设置"]', toggle = '[aria-label="拦截 T3 遥测上报"]';
+  await page.waitFor("读取失败时在授权行就能重试", () => ui("modal", ".ir-setting-row:has(.ir-grant-count) .ir-host-callout")?.checkVisibility());
+  failing = false;
+  await page.click(reload, "modal");
+  await page.waitFor("重试成功后开关恢复，警告清除", selector => !ui("modal", selector).disabled &&
+    !ui("modal", ".ir-host-callout").checkVisibility(), toggle);
+  assert.equal(writes, 0);
+  failing = true;
+  await page.click(toggle, "modal");
+  await page.waitFor("冲突只提示在操作的开关旁", selector => ui("modal", selector).closest(".ir-setting-row").innerText.includes("宿主设置刚刚发生变化") &&
+    !ui("modal", ".ir-host-maintenance").closest(".ir-setting-row").querySelector(".ir-host-callout"), toggle);
+  failing = false;
+  await page.click(toggle, "modal");
+  await page.waitFor("成功时移除之前的冲突提示", selector => ui("modal", selector).getAttribute("aria-checked") === "true" &&
+    !ui("modal", ".ir-host-callout").checkVisibility(), toggle);
+  assert.equal(writes, 2);
+}, { paired: true }));
+
+test("the access link crosses a real isolated world and reports router failures", t => withChat(t, async page => {
+  const { frameTree } = await page.send("Page.getFrameTree");
+  const { executionContextId } = await page.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id, worldName: "IrisRail settings test" });
+  async function open() {
+    const result = await page.send("Runtime.evaluate", { contextId: executionContextId, awaitPromise: true, returnByValue: true,
+      expression: `(() => { if (window.__TSR_ROUTER__) throw Error("Expected isolated world");
+        const hostAccessRoute = ${hostAccessRoute};
+        return (${openHostAccess})(window, "a"); })()` });
+    assert.equal(result.exceptionDetails, undefined);
+  }
+  await page.evaluate(() => {
+    window.fixtureAccess = __TSR_ROUTER__.navigate;
+    __TSR_ROUTER__.navigate = () => Promise.reject(new Error("synthetic router failure"));
+  });
+  await open();
+  await page.waitFor("跳转失败有明确提示", () => ui("notices", ".ir-notice")?.innerText.includes("未能打开 T3 的授权列表"));
+  await page.evaluate(() => { __TSR_ROUTER__.navigate = params => { window.accessTarget = params; return fixtureAccess(params); }; });
+  await open();
+  await page.waitFor("跳转到指定机器并高亮授权列表", () => window.accessTarget?.state?.settingsTargetHighlight &&
+    location.pathname === "/settings/access" && new URLSearchParams(location.search).get("machine") === "a" &&
+    location.hash === "#authorized-clients" && document.getElementById("authorized-clients")?.checkVisibility());
 }, { paired: true }));
 
 test("Edge host controls intercept telemetry and safely purge a temporary T3 database", { timeout: 30000 }, async t => {
@@ -91,6 +144,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
     });
     const cleanup = Promise.withResolvers();
     t.after(cleanup.resolve);
+    fixture.control.network = host.network;
     fixture.control.hostPrivacy = async body => {
       try {
         if (body?.clean) await cleanup.promise;
@@ -100,12 +154,15 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
     };
     await page.click(".ir-hud", "hud");
     await page.click('[aria-label="打开设置"]', "hud");
-    await page.click('[aria-label="隐私与宿主"]', "modal");
-    await page.waitFor("显示监听范围、中继开关和有效授权数", () => [...ui("modal", ".ir-pairing").querySelectorAll(".ir-audit-value")]
-      .map(node => node.textContent).join("|") === "仅本机回环|已关闭|0 条有效授权" &&
+    await page.click('[aria-label="本机连接"]', "modal");
+    await page.waitFor("四条诊断直接展示", () => [...ui("modal", ".ir-pairing").querySelectorAll(".ir-audit-value")]
+      .map(node => node.textContent).join("|") === "运行中|已接入|已配对|仅本机地址");
+    await page.evaluate(() => { fixtureConnected = false; document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")); });
+    await page.click('[aria-label="隐私与维护"]', "modal");
+    await page.waitFor("未配对时仍显示真实授权与清理信息", () => ui("modal", ".ir-grant-count").textContent === "未发现有效记录" &&
       ui("modal", ".ir-host-maintenance").innerText.includes("1 个待清理会话"));
-    const block = '[aria-label="拦截 T3 遥测"]';
-    const update = '[aria-label="关闭后台 CLI 更新检查"]';
+    const block = '[aria-label="拦截 T3 遥测上报"]';
+    const update = '[aria-label="后台检查模型工具更新"]';
     const clean = '[aria-label="立即清理并压缩"]';
     assert.equal(await page.evaluate(block => ui("modal", block).getAttribute("aria-checked"), block), "false");
     await page.click(block, "modal");
@@ -116,7 +173,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
       return [fetchBlocked, beacon, telemetryAttempts.length];
     }), [true, false, 0]);
     await page.click(update, "modal");
-    await page.waitFor("真实更新开关已关闭", update => ui("modal", update).getAttribute("aria-checked") === "true", update);
+    await page.waitFor("真实更新开关已关闭", update => ui("modal", update).getAttribute("aria-checked") === "false", update);
     assert.deepEqual(JSON.parse(await readFile(join(stateDir, "settings.json"), "utf8")), { enableProviderUpdateChecks: false, fixture: 1 });
     const loading = await page.evaluate(clean => {
       const button = ui("modal", clean);
@@ -127,7 +184,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
     await selectLanguage(page, "modal", "en");
     await page.waitFor("英文清理状态与待清理计数", () => {
       const panel = ui("modal", '[role=tabpanel]:not([hidden])');
-      return panel.innerText.includes("Purge deleted data & compact storage") &&
+      return panel.innerText.includes("Clean up deleted conversations") &&
         panel.innerText.includes("1 conversation pending cleanup") &&
         panel.innerText.includes("Backing up the database and clearing data from deleted conversations…") &&
         ui("modal", '[aria-label="Backing up and cleaning…"]')?.disabled &&
@@ -158,5 +215,9 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
     await page.waitFor("已恢复桌面遥测开关", block => ui("modal", block).getAttribute("aria-checked") === "false", block);
     assert.deepEqual(telemetry, [true, false]);
     assert.equal(environment.size, 0);
+    await page.click('[aria-label="在 T3 查看授权"]', "modal");
+    await page.waitFor("进入 T3 所选机器的授权列表", () => location.pathname === "/settings/access" &&
+      new URLSearchParams(location.search).get("machine") === "a" && location.hash === "#authorized-clients" &&
+      document.getElementById("authorized-clients")?.checkVisibility() && !ui("modal", "dialog").open);
   }, { paired: true });
 });

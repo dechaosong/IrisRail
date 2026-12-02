@@ -2,8 +2,8 @@ import { translateSurface } from "./i18n.js";
 import { element, control, icon, iconButton, svgNode, shadowHost, boxOf } from "./controls.js";
 import { modelDisplay } from "../adapters/selection.mjs";
 import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
-import { formatTps, subscriptionView } from "../adapters/metrics.mjs";
-import { quotaPace, windowKind } from "../adapters/usage.mjs";
+import { formatTps, quotaReadFailed, subscriptionView } from "../adapters/metrics.mjs";
+import { observed, quotaPace, resetTime, windowKind } from "../adapters/usage.mjs";
 import { quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
 const pct = value => `${Number(value.toFixed(1))}%`;
@@ -13,21 +13,6 @@ const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
 const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
 const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
-const observed = (at, stale, withUpdated) => {
-  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
-  if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
-  const age = minutes ? `${minutes}分前` : "刚刚";
-  const stamp = withUpdated ? `${age}更新` : age;
-  return stale ? `上次读数 · ${stamp}` : stamp;
-};
-function resetTime(at, now) {
-  const reset = new Date(at ?? NaN).getTime();
-  const minutes = Math.ceil((reset - now) / 60000);
-  if (!Number.isFinite(minutes) || reset <= 0) return "";
-  if (minutes <= 0) return "等待重置";
-  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
-  return `${days ? `${days}d` : ""}${hours ? `${hours}h` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}m`}`;
-}
 
 const segmentLabels = { system: "系统与规则", dialogue: "对话", tools: "工具输出", reasoning: "推理",
   cached: "缓存读取", input: "其余输入", output: "输出", compacted: "压缩后上下文", context: "当前上下文" };
@@ -361,8 +346,7 @@ export function createComposer(document, actions) {
     const pending = refreshing || account?.refreshing;
     const needsPairing = ["pairingRequired", "reconnect"].includes(frame?.quotaState);
     const reconnecting = frame?.quotaState === "reconnecting";
-    const failed = !pending && !reconnecting && !needsPairing &&
-      (account?.refreshFailed || ["failed", "unavailable"].includes(account?.status));
+    const failed = !pending && !reconnecting && !needsPairing && quotaReadFailed(account);
     const stale = account?.stale || failed || pending || reconnecting || needsPairing ||
       (managed && account?.status === "ready" && quotaFreshUntil(account) <= Date.now());
     const [healthText, healthTone] = quotaHealth(stale ? [] : windows);

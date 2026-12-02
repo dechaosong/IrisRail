@@ -69,7 +69,8 @@ test("all five desktop POST routes reject invalid Host, Origin and window creden
     assert.equal((await request("/v1/pair", "OPTIONS", { ...preflight, ...patch })).status, 403);
   }
   assert.deepEqual(calls, []);
-  for (const route of routes) assert.equal((await request(`/v1/${route}`, "POST", valid, "{}")).status, 200, route);
+  assert.equal((await request("/v1/source", "POST", valid, "{}")).status, 400);
+  for (const route of routes) assert.equal((await request(`/v1/${route}`, "POST", valid, route === "source" ? '{"url":""}' : "{}")).status, 200, route);
   assert.deepEqual(calls, routes);
 });
 

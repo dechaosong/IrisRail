@@ -371,6 +371,21 @@ function sameRef(left, right) {
   return !!left && !!right && left.environmentId === right.environmentId && left.threadId === right.threadId;
 }
 
+function hostAccessRoute(environmentId) {
+  return { to: "/settings/access", hash: "authorized-clients", hashScrollIntoView: false,
+    state: { settingsTargetHighlight: true }, ...(environmentId && { search: { machine: environmentId } }) };
+}
+
+function openHostAccess(page, environmentId) {
+  const route = hostAccessRoute(environmentId);
+  if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate(route);
+  const request = new page.CustomEvent("irisrail:open-access:v1", { cancelable: true, detail: environmentId });
+  if (!page.document.dispatchEvent(request)) return;
+  const query = environmentId ? `?${new URLSearchParams({ machine: environmentId })}` : "";
+  const path = route.to + query + "#" + route.hash;
+  page.location.assign(page.location.hash.startsWith("#/") ? "#" + path : path);
+}
+
 async function navigateThread(key, page = window) {
   const ref = splitKey(key);
   if (!ref) throw new Error("无效的会话标识");
@@ -521,7 +536,7 @@ function openProjectDraft(ref, projectId, page = window, project, threads = []) 
   return true;
 }
 
-return { routeRef, sameRef, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
+return { routeRef, sameRef, hostAccessRoute, openHostAccess, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
 })();
 modules["src/adapters/notifications.mjs"] = (() => {
 const { navigateChecked } = modules["src/adapters/navigation.js"];
@@ -590,7 +605,7 @@ modules["packaging/edge/navigation-bridge.js"] = (() => {
 const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
 const { bindNotifications } = modules["src/adapters/notifications.mjs"];
 const { bindHostRowMenu, findHostAsset, hostConfirmsSideChatDelete } = modules["src/adapters/host-menu.mjs"];
-const { navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
+const { hostAccessRoute, navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
 
 function startBridge() {
@@ -608,6 +623,14 @@ function startBridge() {
   });
   let stopRightPanel;
   const irisrailMounted = () => document.querySelector("body > #irisrail-root");
+  on(document, "irisrail:open-access:v1", event => {
+    if (event.defaultPrevented || !irisrailMounted() || !self.__TSR_ROUTER__?.navigate) return;
+    event.preventDefault();
+    const machine = typeof event.detail === "string" ? event.detail : undefined;
+    void Promise.resolve().then(() => self.__TSR_ROUTER__.navigate(hostAccessRoute(machine))).catch(() => {
+      if (!signal.aborted) document.dispatchEvent(new Event("irisrail:access-failed:v1"));
+    });
+  });
   on(document, rightThreadEvents.observe, event => {
     if (event.defaultPrevented || !irisrailMounted()) return;
     if (event.detail === "start") stopRightPanel ??= rightPanel.observe();

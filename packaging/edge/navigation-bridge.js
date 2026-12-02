@@ -1,7 +1,7 @@
 import { composerKey, composerRoute, composerSelection, composerState } from "../../src/adapters/selection.mjs";
 import { bindNotifications } from "../../src/adapters/notifications.mjs";
 import { bindHostRowMenu, findHostAsset, hostConfirmsSideChatDelete } from "../../src/adapters/host-menu.mjs";
-import { navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
+import { hostAccessRoute, navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
 
 export function startBridge() {
@@ -19,6 +19,14 @@ export function startBridge() {
   });
   let stopRightPanel;
   const irisrailMounted = () => document.querySelector("body > #irisrail-root");
+  on(document, "irisrail:open-access:v1", event => {
+    if (event.defaultPrevented || !irisrailMounted() || !self.__TSR_ROUTER__?.navigate) return;
+    event.preventDefault();
+    const machine = typeof event.detail === "string" ? event.detail : undefined;
+    void Promise.resolve().then(() => self.__TSR_ROUTER__.navigate(hostAccessRoute(machine))).catch(() => {
+      if (!signal.aborted) document.dispatchEvent(new Event("irisrail:access-failed:v1"));
+    });
+  });
   on(document, rightThreadEvents.observe, event => {
     if (event.defaultPrevented || !irisrailMounted()) return;
     if (event.detail === "start") stopRightPanel ??= rightPanel.observe();

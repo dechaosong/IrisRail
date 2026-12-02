@@ -2,6 +2,7 @@ import { element, control, icon, iconButton, shadowHost, featureLabels, loadValu
 import { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
 import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
+import { quotaSettings } from "./quota-settings.js";
 import { version } from "../version.mjs";
 
 const storageKey = "irisrail.settings.v1";
@@ -97,7 +98,7 @@ export function choiceGroup(document, label, options, choose, role = "radiogroup
     });
   } };
 }
-const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与宿主"];
+const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与维护"];
 
 function bindPickOrdering(grid, move) {
   let press, landing, suppressClick = false;
@@ -205,7 +206,7 @@ const hints = {
   hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
-  disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "未配置",
+  disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "已停用",
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
   proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
   idle: "等待读取", loading: "正在读取", pendingVerification: "额度待确认", reconnecting: "正在重连本机 T3",
@@ -214,7 +215,7 @@ const stateText = { ready: "已就绪", connected: "已连接", connecting: "连
 export const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
 export function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
 
-function settingsCard(document, store, actions, prefix) {
+function settingsCard(document, store, actions, prefix, foreground) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = element(document, "div", "ir-settings-head");
   head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`));
@@ -237,6 +238,7 @@ function settingsCard(document, store, actions, prefix) {
   const use = (key, value) => store.set({ [key]: value, preset: "自定义" });
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
+    if (index >= 2) panel.classList.add("ir-settings-page");
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
@@ -248,10 +250,9 @@ function settingsCard(document, store, actions, prefix) {
   function select(index) {
     if (index !== 1) cancelPick?.();
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
-    if (index === 4) void inspectHost();
     if (index === 1) actions.refreshSchedules();
+    sync();
   }
-  select(0);
   const syncers = [];
   function settingRow(parent, label, hint, widget) {
     const line = element(document, "div", "ir-setting-row");
@@ -344,7 +345,9 @@ function settingsCard(document, store, actions, prefix) {
   row(1, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
-  row(2, "百分比显示方式", "同时应用到底栏和明细。", mode.group); syncers.push(flags => mode.sync(flags.quotaMode));
+  const display = element(document, "div", "ir-setting-section");
+  settingRow(display, "百分比显示方式", "用于账号总览、输入框底栏和用量明细。", mode.group);
+  syncers.push(flags => mode.sync(flags.quotaMode));
   const taskControls = element(document, "div", "ir-schedule-controls");
   const taskList = element(document, "select"), muteLabel = element(document, "label"), mute = element(document, "input");
   taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
@@ -385,177 +388,202 @@ function settingsCard(document, store, actions, prefix) {
   syncers.push(syncSchedules);
   const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
-  row(2, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
+  settingRow(display, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
   syncers.push(flags => { windows.sync(flags.quotaWindow); language.sync(flags.lang); });
-  const accounts = element(document, "div", "ir-accounts");
-  row(2, "当前环境账号状态", "按账号查看订阅状态与最近一次额度。", accounts);
-  let accountSignature;
-  syncers.push(() => {
-    const { state, list } = actions.accounts();
-    const signature = JSON.stringify([state, list.map(item => [item.instanceId, item.label, item.status, item.stale, item.refreshing, item.refreshable])]);
-    if (signature === accountSignature) return;
-    accountSignature = signature; accounts.replaceChildren();
-    if (!list.length) accounts.textContent = quotaStatusText(state);
-    for (const account of list) {
-      const line = element(document, "div", "ir-account");
-      const copy = element(document, "span", "ir-setting-copy");
-      copy.append(element(document, "span", "", account.label));
-      if (account.status === "proxy") copy.append(element(document, "small", "ir-note", proxyQuotaNote));
-      line.append(copy, element(document, "span", "ir-source", account.stale ? "上次读数" : quotaStatusText(account.status)));
-      if (account.status !== "proxy" && account.refreshable !== false) {
-        const button = control(document, "立即刷新", `立即刷新 ${account.label}`, () => actions.refreshQuota(account.instanceId));
-        button.disabled = account.refreshing; line.append(button);
-      }
-      accounts.append(line);
-    }
-  });
-  const url = element(document, "input");
-  url.type = "url"; url.placeholder = "https://…"; url.setAttribute("aria-label", "自定义 HTTP 配额源 URL");
-  const form = element(document, "form", "ir-source-form");
-  const save = element(document, "button", "ir-button", "保存"); save.type = "submit";
-  form.append(url, save);
-  const advanced = element(document, "details", "ir-advanced");
-  advanced.append(element(document, "summary", "", "自定义 HTTP 配额源（高级）"), form); panels[2].append(advanced);
-  const result = element(document, "output", "ir-feedback"); result.setAttribute("aria-live", "polite");
-  panels[2].append(result);
-  form.addEventListener("submit", async event => {
-    event.preventDefault(); save.disabled = true;
-    try { await actions.source(url.value.trim()); url.value = ""; result.textContent = "已保存"; }
-    catch (error) { result.textContent = error.message; } finally { save.disabled = false; }
-  });
-  const statusNodes = [["后台守护", "负责本机配对和订阅额度读取。"], ["T3 主窗口", "显示桌面主窗口接入情况。"],
-    ["当前环境连接", "连接后可读取账号额度、归档会话和标为未读。"], ["自定义配额源", "显示已配置 HTTP 源的读取状态。"]].map(([label, hint]) => {
-    const text = element(document, "span", "ir-service-state"); row(3, label, hint, text); return text;
-  });
+  const quota = quotaSettings(document, panels[2], actions, display, quotaStatusText, () => select(3));
+  const el = (tag, cls, text) => element(document, tag, cls, text);
+  const connectionTitle = el("strong", "ir-service-state"), connectionHint = el("span", "ir-setting-hint");
+  const connectionCopy = el("div", "ir-setting-copy"), connectionRow = el("div", "ir-setting-row");
+  const install = el("div", "ir-enable-steps");
+  install.append(el("p", "ir-setting-hint", "在这台 Mac 的 IrisRail 项目目录运行以下命令。若 T3 提示重新打开，请先保存工作。"),
+    el("code", "", "node bin/irisrail.mjs enable"));
+  install.hidden = true;
   const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");
   let pairing = false;
-  const pair = control(document, "一键连接本机 T3 环境", "一键连接本机 T3 环境", async () => {
+  const pair = control(document, "连接本机 T3", "连接本机 T3", async () => {
+    if (!actions.hostConnected()) { install.hidden = !install.hidden; return; }
     pairing = pair.disabled = true;
+    sync();
     try { await actions.pair(); message.textContent = "已完成本机配对"; } catch (error) { message.textContent = error.message; }
     finally { pairing = false; sync(); }
   });
-  pair.prepend(icon(document, "bolt")); pair.classList.add("ir-connect"); panels[3].append(pair, message);
+  connectionCopy.append(connectionTitle, connectionHint); connectionRow.append(connectionCopy, pair);
+  const connectionBox = el("div", "ir-setting-section"); connectionBox.append(connectionRow, install, message);
+  const diagnostics = el("section", "ir-pairing"), fields = el("dl");
+  diagnostics.append(el("h3", "ir-section-title", "连接诊断"), fields);
+  const diagnosticValues = ["IrisRail 本机服务", "T3 桌面窗口", "IrisRail 的本机配对", "T3 网络直连范围"].map(label => {
+    const field = el("div", "ir-audit-field"), value = el("dd", "ir-audit-value");
+    field.append(el("dt", "", label), value); fields.append(field); return value;
+  });
+  const networkHint = el("dd", "ir-setting-hint"); fields.lastChild.append(networkHint);
+  panels[3].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
+  const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
+  const privacyReason = el("span", "ir-setting-label"), privacyHint = el("span", "ir-setting-hint"), privacyCopy = el("div", "ir-setting-copy");
+  const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(3));
+  privacyCopy.append(privacyReason, privacyHint);
+  const privacyRow = el("div", "ir-setting-row"); privacyRow.append(privacyCopy, privacyAction); privacyState.append(privacyRow);
+  const storageHeading = el("h3", "ir-section-title", "本机存储"), storagePanel = el("div", "ir-setting-section");
+  panels[4].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
+  const grants = el("span", "ir-grant-count");
+  const access = control(document, "在 T3 查看授权", "在 T3 查看授权", async () => {
+    const dialog = card.closest("dialog[open]");
+    try { await actions.openAccess(); dialog?.close(); }
+    catch { actions.notify("未能打开 T3 的授权列表", null, dialog); }
+  });
+  const grantRow = settingRow(privacyControls, "外部访问授权", "", access);
+  grantRow.querySelector(".ir-setting-label").append(grants);
+  const grantHint = grantRow.querySelector(".ir-setting-hint");
   const diskStatus = element(document, "small", "ir-note");
-  const hostMessage = element(document, "output", "ir-host-callout");
-  hostMessage.setAttribute("aria-live", "polite");
+  const hostMessage = el("div", "ir-host-callout"), hostText = el("output");
+  hostText.setAttribute("aria-live", "polite");
+  const retryHost = control(document, "重新读取", "重新读取本机设置", () => inspectHost());
+  hostMessage.append(hostText, retryHost);
   hostMessage.hidden = true;
-  let host, hostBusy = false, cleaning = false, connected;
+  let host, hostBusy = false, cleaning = false, connected, inspected, networkOnly, epoch = 0, networkRequest;
   const mb = size => (size / 1048576).toFixed(1) + " MB";
-  function showHostMessage(message, tone) {
+  function showHostMessage(row, message, tone, retry = false) {
+    row.append(hostMessage);
     hostMessage.hidden = false;
     hostMessage.dataset.tone = tone;
-    hostMessage.textContent = message;
+    hostText.textContent = message;
+    retryHost.hidden = !retry;
   }
   function cleanupMessage({ removed, removedThreads, releasedBytes, deferredCompaction, compactionFailed }) {
-    if (deferredCompaction) return [removed
-      ? `✓ 已清除 ${removed} 条已删会话残留记录。数据库正忙，请在空闲时再次压缩回收空间。`
-      : "数据库正忙，请在空闲时再次压缩回收空间。", "warning"];
-    if (compactionFailed) return [removed ? `✓ 已清除 ${removed} 条已删会话残留记录。数据库压缩失败，请重试。`
-      : "数据库压缩失败，请重试。", "warning"];
-    if (removed) return [`✓ 清理完成：已清除 ${removedThreads} 个已删会话的 ${removed} 条明细，释放 ${mb(releasedBytes)}`, "success"];
-    if (releasedBytes) return [`✓ 压缩完成：已回收 ${mb(releasedBytes)} 空闲空间`, "success"];
-    if (host.deletedThreads) return ["仍有已删会话正在运行，待会话结束后可清理其残留。", "warning"];
-    return ["✓ 当前无已删会话残留，数据库已是紧凑状态", "success"];
+    const space = releasedBytes < 1024 ? `${releasedBytes} B` : releasedBytes < 1048576 ? `${(releasedBytes / 1024).toFixed(1)} KB` : mb(releasedBytes);
+    const reclaimed = `已回收 ${space}`;
+    if (deferredCompaction || compactionFailed) {
+      const warning = deferredCompaction ? "数据库正忙，请在空闲时再次压缩回收空间。" : "数据库压缩失败，请重试。";
+      const cleared = removed ? `已清除 ${removed} 条已删会话残留记录。` : "";
+      return [`${cleared}${warning} ${reclaimed}`, "warning"];
+    }
+    if (removed) return [`✓ 清理完成：已清除 ${removedThreads} 个已删会话的 ${removed} 条明细，释放 ${space}`, "success"];
+    if (host.deletedThreads) return [`仍有已删会话正在运行，待会话结束后可清理其残留。 ${reclaimed}`, "warning"];
+    return [`✓ ${reclaimed}`, "success"];
   }
-  async function inspectHost(body) {
+  async function inspectHost(body, feedbackRow = grantRow) {
     if (hostBusy || !actions.hostConnected()) return;
     hostBusy = true;
+    const revision = epoch;
     cleaning = body?.clean === true;
-    if (cleaning) showHostMessage("正在安全备份数据库并清理软删除残留，请稍候…", "busy");
+    if (cleaning) showHostMessage(feedbackRow, "正在安全备份数据库并清理软删除残留，请稍候…", "busy");
+    else hostMessage.hidden = true;
     sync();
     try {
-      host = await actions.hostPrivacy(body);
+      const result = await actions.hostPrivacy(body);
+      if (revision !== epoch) return;
+      host = result;
       if (cleaning) {
         const [message, tone] = cleanupMessage(host.cleanup);
-        showHostMessage(message, tone);
+        showHostMessage(feedbackRow, message, tone);
         actions.notify(message, null, card.closest("dialog[open]"));
       }
     } catch (error) {
+      if (revision !== epoch) return;
+      if (!body) host = null;
       const message = cleaning ? "清理未完成，请重试。" : error.code === "host_settings_changed"
         ? "宿主设置刚刚发生变化，请重试" : "宿主状态暂不可用";
-      showHostMessage(message, "warning");
+      showHostMessage(feedbackRow, message, "warning", !cleaning);
       if (cleaning) actions.notify(message, null, card.closest("dialog[open]"));
-    } finally { hostBusy = cleaning = false; sync(); }
+    } finally { if (revision === epoch) { hostBusy = cleaning = false; sync(); } }
   }
-  function hostSwitch(key, label, hint) {
-    const toggle = control(document, "", label, () => inspectHost({ [key]: !host?.[key] }));
+  function hostSwitch(key, label, hint, invert = false) {
+    const toggle = control(document, "", label, () => inspectHost({ [key]: !host[key] }, row));
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
-    toggle.append(element(document, "span")); row(4, label, hint, toggle);
+    toggle.append(element(document, "span"));
+    const row = settingRow(privacyControls, label, hint, toggle);
     syncers.push(() => {
       toggle.disabled = hostBusy || !actions.hostConnected() || !host;
-      toggle.setAttribute("aria-checked", String(host?.[key] === true));
+      toggle.setAttribute("aria-checked", String(!!host && (invert ? !host[key] : host[key] === true)));
     });
   }
-  hostSwitch("blockTelemetry", "拦截 T3 遥测", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。");
-  hostSwitch("disableProviderUpdateChecks", "关闭后台 CLI 更新检查", "更新 T3 设置中的 CLI 自动检查开关。");
-  const connections = element(document, "section", "ir-pairing");
-  connections.append(element(document, "h3", "", "连接与配对"));
-  const fields = element(document, "dl");
-  connections.append(fields);
-  const audit = [
-    ["监听范围", "其他设备能否直连，还取决于网络和防火墙。"],
-    ["外部中继", "T3 可通过中继连接关联环境，也可直接连接。"],
-    ["外部配对授权", "统计来自非本机回环地址、仍在有效期内的授权。设备在线状态未知。"]
-  ].map(([label, hint]) => {
-    const field = element(document, "div", "ir-audit-field");
-    const value = element(document, "dd", "ir-audit-value");
-    field.append(element(document, "dt", "", label), value, element(document, "dd", "ir-setting-hint", hint));
-    fields.append(field);
-    return value;
-  });
-  panels[4].append(connections);
+  hostSwitch("blockTelemetry", "拦截 T3 遥测上报", "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。");
+  hostSwitch("disableProviderUpdateChecks", "后台检查模型工具更新", "允许 T3 检查 Codex 等命令行工具是否有新版本。", true);
   const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
-  const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }));
+  const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }, cleanRow));
   const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");
   spinner.setAttribute("hidden", "");
   clean.removeAttribute("title");
   clean.append(spinner, cleanText);
   const maintenance = element(document, "div", "ir-host-maintenance");
   maintenance.append(clean, diskStatus);
-  row(4, "历史残留清理与空间压缩", "自动备份后清除已删除会话的本地缓存明细，并压缩回收磁盘空间。", maintenance).append(hostMessage);
-  syncers.push(() => {
+  const cleanRow = settingRow(storagePanel, "清理已删会话残留", "先备份，再清理已删除且已停止运行的会话明细，最后压缩数据库。", maintenance);
+  function syncHostControls() {
     const next = actions.hostConnected();
     if (connected !== next) {
-      connected = next;
-      host = null;
-      if (connected && !panels[4].hidden && card.isConnected) document.defaultView.queueMicrotask(() => inspectHost());
+      connected = next; epoch++; host = networkOnly = networkRequest = inspected = null;
+      hostBusy = cleaning = false; hostMessage.hidden = true; message.textContent = "";
     }
-    const unknown = connected ? "等待数据" : "需要连接 IrisRail 本机守护";
-    const values = [host?.loopbackOnly === true ? "仅本机回环" : host?.loopbackOnly === false ? "含网络接口" : unknown,
-      host?.linkedEnvironmentsEnabled === true ? "已开启" : host?.linkedEnvironmentsEnabled === false ? "已关闭" : unknown,
-      host?.externalPairs == null ? unknown : `${host.externalPairs} 条有效授权`];
-    audit.forEach((node, index) => { if (node.textContent !== values[index]) node.textContent = values[index]; });
+    const count = host?.externalPairs;
+    grants.textContent = count == null ? hostBusy ? "正在读取…" : "暂时无法读取" : count ? `${count} 条有效授权` : "未发现有效记录";
+    grantHint.textContent = count == null ? "可在 T3 查看客户端及其权限。" : count ?
+      "这些客户端仍可按已授予的权限连接，例如查看对话。可在 T3 核对或撤销。" : "仅统计 T3 记为网络地址的有效授权。完整列表可在 T3 查看。";
+    grants.title = "按有效授权记录计数。同一设备可有多条记录，也可能离线。";
     clean.disabled = hostBusy || !connected || host?.deletedThreads == null;
     clean.setAttribute("aria-busy", String(cleaning));
     clean.setAttribute("aria-label", cleaning ? busyLabel : cleanLabel);
     cleanText.textContent = cleaning ? busyLabel : cleanLabel;
     spinner.toggleAttribute("hidden", !cleaning);
-    diskStatus.textContent = host?.databaseBytes != null && host.deletedThreads != null
-      ? `${mb(host.databaseBytes)} · ${host.deletedThreads} 个待清理会话` : "";
-  });
+    diskStatus.textContent = [host?.databaseBytes == null ? "" : `数据库占用 ${mb(host.databaseBytes)}`,
+      host?.deletedThreads == null ? "" : `${host.deletedThreads} 个待清理会话`].filter(Boolean).join(" · ");
+  }
   body.append(preset.group, tabBar.group, ...panels); card.append(top, body);
   function sync() {
     const flags = store.get(), status = actions.status();
+    const visible = !document.hidden && card.isConnected && foreground();
     preset.sync(store.label());
     for (const callback of syncers) callback(flags);
-    const states = [status.daemon, status.desktop, status.connection, status.source?.state ?? "disabled"];
-    states.forEach((value, index) => { statusNodes[index].textContent = stateText[value] ?? "等待数据"; statusNodes[index].dataset.state = value; });
-    if (status.source?.origin) statusNodes[3].textContent += ` · ${status.source.origin}`;
-    pair.disabled = pairing || status.daemon !== "ready";
-    save.disabled = status.daemon !== "ready";
+    quota(flags, visible && !panels[2].hidden);
+    if (!visible || (panels[3].hidden && panels[4].hidden)) { inspected = null; return; }
+    syncHostControls();
+    const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
+    const connecting = pairing || status.daemon === "waiting" || (online && status.connection === "connecting");
+    const title = web ? "正在使用浏览器版" : paired ? "已连接本机 T3" : connecting ? "正在连接本机 T3…" :
+      online ? "本机 T3 环境待配对" : "本机服务未启动";
+    connectionTitle.textContent = title; connectionTitle.dataset.state = paired || web ? "connected" : connecting ? "connecting" : "disconnected";
+    connectionHint.textContent = web ? "额度由当前 T3 站点提供。读取这台 Mac 的订阅需在桌面版启用 IrisRail。" :
+      paired ? "可读取本机账号额度，并向 T3 同步归档、标为未读等会话操作。" :
+      connecting ? "桌面版正在尝试连接本机环境。" : online ? "本机服务已就绪，配对后即可读取这个环境的账号额度。" : "启动 IrisRail 本机服务后即可连接桌面 T3。";
+    pair.hidden = web || connecting || paired;
+    const label = online ? "连接本机 T3" : "查看启用步骤";
+    pair.textContent = label; pair.title = label; pair.setAttribute("aria-label", label);
+    pair.disabled = pairing; if (online || web) install.hidden = true;
+    diagnostics.hidden = web;
+    const network = paired ? networkOnly : null;
+    const values = [online ? "运行中" : connecting ? "待检测" : "未启动", online ? status.desktop === "connected" ? "已接入" : stateText[status.desktop] ?? "待检测" : "待检测",
+      paired ? "已配对" : connecting ? "连接中" : online ? "待配对" : "待检测", network == null ? "待检测" : network ? "仅本机地址" : "包含网络地址"];
+    diagnosticValues.forEach((node, index) => { node.textContent = values[index]; });
+    networkHint.textContent = network == null ? "等待读取本机 T3 的监听信息。" : network ? "T3 仅在本机地址监听。" :
+      "同一网络上的设备可以尝试连接。能否连通取决于网络和防火墙，读取会话仍需相应权限。";
+    privacyState.hidden = online; privacyControls.hidden = storagePanel.hidden = storageHeading.hidden = !online;
+    privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
+    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权、遥测和本机存储。" : "启动本机服务后可查看访问授权并维护本机存储。";
+    privacyAction.hidden = web;
+    const inspect = visible && online && (!panels[4].hidden ? "privacy" : !panels[3].hidden && paired ?
+      `network:${status.environmentId}:${status.connectionGeneration}` : null);
+    if (inspect !== inspected) {
+      inspected = inspect;
+      if (inspect === "privacy") void inspectHost();
+      else if (inspect) {
+        networkOnly = null;
+        const work = actions.hostNetwork(); networkRequest = work;
+        void work.then(value => { if (networkRequest === work) networkOnly = value.loopbackOnly; }, () => {}).finally(() => {
+          if (networkRequest === work) { networkRequest = null; sync(); }
+        });
+      }
+    }
   }
-  sync();
+  select(0);
   return { card, sync, select, cancelPick, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
-    focusTask: () => taskList.focus(), inspect: () => { if (!panels[4].hidden) void inspectHost(); } };
+    focusTask: () => taskList.focus() };
 }
 
 export function createSettings(document, store, actions) {
   const embed = shadowHost(document, "settings"), overlay = shadowHost(document, "modal");
-  const inline = settingsCard(document, store, actions, "ir-inline");
-  embed.shadow.append(inline.card);
   const dialog = element(document, "dialog", "ir-modal");
+  const inline = settingsCard(document, store, actions, "ir-inline", () => !dialog.open);
+  embed.shadow.append(inline.card);
   dialog.setAttribute("aria-label", "IrisRail 设置");
-  const modal = settingsCard(document, store, actions, "ir-modal");
+  const modal = settingsCard(document, store, actions, "ir-modal", () => dialog.open);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);
   let trigger;
@@ -567,7 +595,7 @@ export function createSettings(document, store, actions) {
   dialog.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dialog.close(); }
   });
-  dialog.addEventListener("close", () => { modal.cancelPick(); if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
+  dialog.addEventListener("close", () => { modal.cancelPick(); sync(); if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
     const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
@@ -575,15 +603,16 @@ export function createSettings(document, store, actions) {
     if (column && column.lastElementChild !== embed.host) {
       column.append(embed.host);
       translateSurface(document, embed.shadow);
+      inline.sync();
     }
-    else if (!column) { inline.cancelPick(); if (embed.host.isConnected) embed.host.remove(); }
+    else if (!column && embed.host.isConnected) { inline.cancelPick(); embed.host.remove(); inline.sync(); }
   }, open(button, tab, tasks) {
     trigger = button;
     modal.filterTasks(tasks);
     if (tab) modal.select(tabs.indexOf(tab));
+    if (!dialog.open) dialog.showModal();
     sync();
-    if (!dialog.open) { dialog.showModal(); modal.inspect(); }
     if (tasks) modal.focusTask(); else close.focus();
   },
-  dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); } };
+  dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }

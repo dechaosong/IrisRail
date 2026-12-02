@@ -87,12 +87,14 @@ export async function createHostPrivacy({ dir, stateDir, origin, telemetry, chan
   }
   async function status() {
     const { value: settings } = await fileState(settingsPath);
-    const [database, loopbackOnly] = await Promise.all([db.inspect(), bind(origin(), exec)]);
+    const [database, loopbackOnly] = await Promise.all([db.inspect().catch(() => ({ databaseBytes: null, deletedThreads: null, externalPairs: null })),
+      bind(origin(), exec).catch(() => null)]);
     return { blockTelemetry: value.blockTelemetry === true, disableProviderUpdateChecks: settings.enableProviderUpdateChecks === false,
-      linkedEnvironmentsEnabled: settings.linkedEnvironmentsEnabled === true, loopbackOnly, ...database };
+      loopbackOnly, linkedEnvironmentsEnabled: settings.linkedEnvironmentsEnabled === true, ...database };
   }
   return {
     telemetry: () => desired,
+    network: async () => ({ loopbackOnly: await bind(origin(), exec) }),
     status,
     update(body, valid) {
       if (Object.keys(body).length !== 1 || !(typeof body.blockTelemetry === "boolean" ||

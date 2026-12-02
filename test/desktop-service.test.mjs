@@ -266,7 +266,7 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   assert.equal(env.runPair.mock.callCount(), 1);
   const saved = await post("source", right, { url: source });
   assert.equal(saved.status, 200);
-  assert.deepEqual((await saved.json()).source, { state: "ready", origin: "https://quota.example" });
+  assert.deepEqual((await saved.json()).source, { state: "ready", origin: "https://quota.example", revision: 1 });
   await assert.rejects(startDaemon(options), /已在运行/);
   await assert.rejects(localRequest(dir, "other"), /未知本机操作/);
   await daemon.close();
@@ -274,7 +274,7 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   await next();
   const status = await localRequest(dir, "status");
   assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.8.0", "connected", "connected", "a", 2]);
-  assert.deepEqual(status.source, { state: "configured", origin: "https://quota.example" });
+  assert.deepEqual(status.source, { state: "configured", origin: "https://quota.example", revision: 0 });
   assert.doesNotMatch(JSON.stringify(status), /fixture-access|fixture-bootstrap|account=fixture/);
   assert.equal((await post("pair", left, {})).status, 401);
   assert.equal((await post("source", right, { url: "" })).status, 401);

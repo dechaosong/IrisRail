@@ -28,6 +28,23 @@ export function windowKind(item) {
   return null;
 }
 
+export function observed(at, stale, withUpdated) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
+  if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
+  const age = minutes ? `${minutes}分前` : "刚刚";
+  const stamp = withUpdated ? `${age}更新` : age;
+  return stale ? `上次读数 · ${stamp}` : stamp;
+}
+
+export function resetTime(at, now) {
+  const reset = new Date(at ?? NaN).getTime();
+  const minutes = Math.ceil((reset - now) / 60000);
+  if (!Number.isFinite(minutes) || reset <= 0) return "";
+  if (minutes <= 0) return "等待重置";
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60);
+  return `${days ? `${days}d` : ""}${hours ? `${hours}h` : ""}${days || !(minutes % 60) ? "" : `${minutes % 60}m`}`;
+}
+
 function localTime(at, now, date) {
   const value = new Date(at), today = new Date(now);
   const clock = `${String(value.getHours()).padStart(2, "0")}:${String(value.getMinutes()).padStart(2, "0")}`;

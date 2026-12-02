@@ -107,6 +107,8 @@ export function configData(config) {
       return {
         instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
         ...(displayName && { displayName }),
+        ...(provider.enabled === false && { enabled: false }),
+        ...(["unauthenticated", "interactionRequired"].includes(provider.auth?.status) && { authStatus: provider.auth.status }),
         ...(Array.isArray(provider.models) && { models: provider.models.flatMap(model => {
           const slug = modelSlug(model?.slug), name = labelOf(model?.name);
           const limits = Object.fromEntries(["contextWindowTokens", "maxContextTokens"].flatMap(key =>
@@ -194,7 +196,10 @@ function applyOverview(state, frame) {
     state.shellOmitsIdleSubagents = false;
   } else if (frame.shellError && state.shell) state.shellSource = "cached";
   if (frame.config) state.config = frame.config;
-  if (Object.hasOwn(frame, "quotas")) state.quotas = retainQuotas(state.quotas, frame.quotas);
+  if (Object.hasOwn(frame, "quotas")) {
+    state.quotas = retainQuotas(state.quotas, frame.quotas);
+    state.quotaConfirmed = true;
+  }
   if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;
   state.viewStatus = "ready";
 }
@@ -249,7 +254,9 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
       state.config = previous.config;
     }
     if (!same) {
-      if (sameConnection && Object.hasOwn(previous, "quotas")) state.quotas = previous.quotas;
+      if (sameConnection && Object.hasOwn(previous, "quotas")) {
+        state.quotas = previous.quotas; state.quotaConfirmed = previous.quotaConfirmed;
+      }
       else {
         const quotas = sameEnvironment && Object.hasOwn(previous, "quotas") ?
           staleQuotas(previous.quotas, !connectionGeneration) : cachedQuotas?.(ref.environmentId);

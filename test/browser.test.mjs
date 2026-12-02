@@ -722,7 +722,7 @@ test("drafts and unsent model switches change instance quotas and warning colors
   await page.click('[aria-label="已用百分比"]', "modal"); await page.click('[aria-label="仅周限额"]', "modal");
   assert.deepEqual(await page.evaluate(() => {
     const summary = ui("hud", ".ir-hud"), week = summary.querySelector('[data-part="week"]');
-    return [week.textContent, getComputedStyle(week.querySelector("b")).color, !!summary.querySelector('[data-part="five"]'), ui("modal", ".ir-accounts").textContent.includes("自定义网关")];
+    return [week.textContent, getComputedStyle(week.querySelector("b")).color, !!summary.querySelector('[data-part="five"]'), ui("modal", ".ir-other-list").textContent.includes("自定义网关")];
   }), ["周95%", "rgb(239, 68, 68)", false, true]);
   await page.click('[aria-label="剩余百分比"]', "modal"); await page.click('[aria-label="5h + 周"]', "modal"); await page.press("Escape");
   assert.equal((await choose("sample-proxy", "gpt")).quotas[0][0], "周79%");
@@ -794,9 +794,11 @@ test("switching back to an Antigravity account retries its recent failed reading
   await page.evaluate(() => choose("antigravity", "Claude-opus", false));
   fixture.quotas[id] = { instanceId: id, driver: saved.driver, label: saved.label, quotaScope: saved.quotaScope, status: "unavailable" };
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[aria-label="套餐配额"]', "modal");
   await page.waitFor("Pro 的上次读取失败已到达", () => [...ui("modal", ".ir-accounts").querySelectorAll(".ir-account")]
-    .some(row => row.querySelector(".ir-setting-copy > span").textContent === "demo_secondary" &&
-      row.querySelector(".ir-source").textContent === "上次读数"));
+    .some(row => row.dataset.account === "demo_secondary" && row.querySelector(".ir-account-status").textContent === "刷新失败" &&
+      row.querySelector(".ir-account-stamp").textContent.includes("上次读数")));
+  await page.press("Escape"); await page.press("Escape");
   fixture.control.refreshQuota = ({ instanceId }) => {
     if (instanceId !== id) return;
     const week = saved.pools["claude-gpt"].windows.find(item => item.id === "week");
@@ -806,7 +808,7 @@ test("switching back to an Antigravity account retries its recent failed reading
   await page.evaluate(() => choose("demo_secondary", "Claude-opus", false));
   await page.waitFor("重新选中即恢复 Pro 的新读数", () => ui("hud", '.ir-hud [data-part="week"]')?.textContent === "周61%" &&
     !ui("hud", ".ir-stale-dot"));
-  assert.deepEqual(fixture.refreshes, [{ environmentId: "a", instanceId: id }]);
+  assert.deepEqual(fixture.refreshes.filter(call => !call.ifStale), [{ environmentId: "a", instanceId: id }]);
 }, { paired: true }));
 
 test("same-window persisted composer writes project only identifiers when the live store is unavailable", { timeout }, t => withChat(t, async page => {
@@ -1011,11 +1013,11 @@ test("Edge displays one quota state while the first desktop view loads, resolves
     const states = () => [
       ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent,
       ui("hud", ".ir-quota-card .ir-note")?.textContent,
-      ui("modal", ".ir-accounts")?.textContent
+      ui("modal", ".ir-quota-empty .ir-setting-label")?.textContent
     ];
     const expect = async label => {
       await page.waitFor(label, label => ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent === label &&
-        ui("hud", ".ir-quota-card .ir-note")?.textContent === label && ui("modal", ".ir-accounts")?.textContent === label, label);
+        ui("hud", ".ir-quota-card .ir-note")?.textContent === label && ui("modal", ".ir-quota-empty .ir-setting-label")?.textContent === label, label);
       assert.deepEqual(await page.evaluate(states), [label, label, label]);
     };
     await page.click(hud, "hud"); await page.click(gear, "hud");
@@ -1041,7 +1043,7 @@ test("Edge displays one quota state while the first desktop view loads, resolves
       document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
     });
     await page.waitFor("配对失效时提供连接设置", () => ui("hud", '.ir-hud [data-part="quota-status"]').textContent === "需重新连接" &&
-      ui("hud", ".ir-quota-banner").innerText.includes("查看连接") && ui("modal", ".ir-accounts").textContent === "需重新连接");
+      ui("hud", ".ir-quota-banner").innerText.includes("查看连接") && ui("modal", ".ir-quota-empty .ir-setting-label").textContent === "连接后即可读取账号额度");
     await page.press("Escape");
     await page.click('[aria-label="查看连接"]', "hud");
     assert.equal(await page.evaluate(() => ui("modal", '[role="tab"][aria-selected="true"]').getAttribute("aria-label")), "本机连接");
@@ -3381,7 +3383,7 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
   });
   await page.click(hud, "hud"); await page.click(gear, "hud");
   await selectLanguage(page, "modal", "en");
-  await page.waitFor("英文选项和 HUD 热更新", () => ui("modal", '[aria-label="Privacy & Host"]') &&
+  await page.waitFor("英文选项和 HUD 热更新", () => ui("modal", '[aria-label="Privacy & maintenance"]') &&
     ui("hud", '.ir-detail[aria-label="Usage details"]') && ui("hud", ".ir-hud").textContent.includes("Week"));
   assert.deepEqual(await page.evaluate(() => {
     const panel = ui("hud", ".ir-detail");
@@ -3392,8 +3394,8 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
   await page.click('[aria-label="Subscription quota"]', "modal");
   await page.click('[aria-label="Auto Alert"]', "modal");
   assert.ok(await page.evaluate(() => ui("hud", ".ir-hud [data-part=week]") && !ui("hud", ".ir-hud [data-part=five]")));
-  await page.click('[aria-label="Privacy & Host"]', "modal");
-  assert.match(await page.evaluate(() => ui("modal", '[role=tabpanel]:not([hidden])').innerText), /Connect the IrisRail local daemon/);
+  await page.click('[aria-label="Privacy & maintenance"]', "modal");
+  assert.match(await page.evaluate(() => ui("modal", '[role=tabpanel]:not([hidden])').innerText), /Local maintenance is available on desktop/);
   await page.click('[aria-label="Sidebar"]', "modal");
   for (const label of ["Append IrisRail actions", "Drag to reorder"]) {
     assert.ok(await page.evaluate(label => ui("modal", `[role="switch"][aria-label="${label}"]`), label));
@@ -3404,7 +3406,7 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
     .map(button => [button.getAttribute("aria-label"), button.getAttribute("aria-checked")])), [["Hide", "false"], ["Icons + ⋯", "true"]]);
   assert.ok(await page.evaluate(() => !ui("modal", '[role=switch][aria-label="Export Markdown"]') &&
     ui("modal", '[data-pick=export]').getAttribute("aria-label") === "Export Markdown"));
-  await page.click('[aria-label="Privacy & Host"]', "modal");
+  await page.click('[aria-label="Privacy & maintenance"]', "modal");
   await page.press("Escape"); await page.press("Escape");
   await page.contextmenu("#live [data-sidebar-row]");
   await page.waitFor("原生菜单末尾追加英文导出", () => [...document.querySelectorAll("[data-irisrail-menu] button")].some(button => button.textContent === "Export Markdown"));
@@ -3416,10 +3418,10 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
     ui("export", ".ir-export-file").textContent === "Fixture history.md" && ui("export", "[role=status]").textContent === "2 messages");
   await page.press("Escape");
   await page.click("#go-settings");
-  await page.waitFor("外观页显示英文设置", () => ui("settings", '[aria-label="Privacy & Host"]'));
+  await page.waitFor("外观页显示英文设置", () => ui("settings", '[aria-label="Privacy & maintenance"]'));
   await selectLanguage(page, "settings", "zh");
-  await page.waitFor("切回中文时即时更新两个设置入口", () => ui("settings", '[aria-label="隐私与宿主"]') &&
-    ui("modal", '[aria-label="隐私与宿主"][aria-selected=true]'));
+  await page.waitFor("切回中文时即时更新两个设置入口", () => ui("settings", '[aria-label="隐私与维护"]') &&
+    ui("modal", '[aria-label="隐私与维护"][aria-selected=true]'));
   await page.click("#go-chat");
   await page.waitFor("返回会话后 HUD 保持中文", () => ui("hud", '.ir-detail[aria-label="用量明细"]') && ui("hud", ".ir-hud").textContent.includes("周"));
 }, { mv3: true }));

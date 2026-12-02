@@ -335,9 +335,9 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
       return snapshot;
     },
-    async refreshQuota({ environmentId, instanceId }) {
+    async refreshQuota({ environmentId, instanceId, ifStale }) {
       ensure(environmentId);
-      return quotas.refresh(instanceId);
+      return quotas.refresh(instanceId, ifStale === true);
     },
     async command({ environmentId, command }) {
       ensure(environmentId);

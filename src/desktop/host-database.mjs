@@ -48,10 +48,13 @@ export function hostDatabase({ dir, stateDir, exec = execute }) {
     if (!await exists(file)) return { databaseBytes: null, deletedThreads: null, externalPairs: null };
     const tables = await schema(), scope = purgeScope(tables);
     let externalPairs = null;
-    if (tables.has("auth_sessions") && (await sqlite("SELECT name FROM pragma_table_info('auth_sessions');")).split("\n").includes("client_ip_address")) {
-      externalPairs = Number(await sqlite(`SELECT count(*) FROM auth_sessions WHERE revoked_at IS NULL
-        AND julianday(expires_at) > julianday('now') AND COALESCE(client_ip_address, '') != ''
-        AND lower(trim(client_ip_address, '[] ')) NOT IN ('127.0.0.1','::1','::ffff:127.0.0.1','localhost');`));
+    const columns = tables.has("auth_sessions") ? (await sqlite("SELECT name FROM pragma_table_info('auth_sessions');")).split("\n") : [];
+    if (["client_ip_address", "revoked_at", "expires_at"].every(name => columns.includes(name))) {
+      externalPairs = Number(await sqlite(`SELECT count(*) FROM (
+        SELECT lower(trim(client_ip_address, '[] ')) AS address FROM auth_sessions
+        WHERE revoked_at IS NULL AND julianday(expires_at) > julianday('now')
+      ) WHERE address NOT IN ('','::1','0:0:0:0:0:0:0:1','localhost')
+        AND address NOT GLOB '127.*' AND address NOT GLOB '::ffff:127.*' AND address NOT GLOB '::ffff:7f??:*';`));
     }
     return { databaseBytes: await size(),
       deletedThreads: scope ? Number(await sqlite(`SELECT count(*) FROM (${scope.pending});`)) : null, externalPairs };

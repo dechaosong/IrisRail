@@ -37,7 +37,7 @@ function creditsOf(limits) {
     ...(Number.isSafeInteger(resets) && resets >= 0 && { resetCredits: resets }) };
 }
 
-export function codexQuota(provider, response, loopbackBridge = false) {
+export function codexQuota(provider, response, loopbackBridge = false, now = Date.now()) {
   if (response?.unauthenticated) return { status: "unauthenticated" };
   if (response?.interactionRequired) return { status: "interactionRequired" };
   if (loopbackBridge && (!provider.account || !response?.account?.key)) return { status: "unverified" };
@@ -49,11 +49,12 @@ export function codexQuota(provider, response, loopbackBridge = false) {
     const key = item && windowKind(item);
     return key && number(item.usedPercent) != null ? [quotaWindow(key, Number(item.usedPercent), item.resetsAt)] : [];
   });
-  const windows = !loopbackBridge && provider.windows.length ? provider.windows : probed;
+  const nativeFresh = !loopbackBridge && quotaFreshUntil(provider) > now;
+  const windows = nativeFresh && provider.windows.length ? provider.windows : probed;
   const plan = planLabel(provider.plan === "ChatGPT" ? "" : provider.plan) || planLabel(limits?.planType ?? response?.account?.planType);
-  const credits = { ...creditsOf(limits), ...(!loopbackBridge && provider.credits) };
-  return windows.length || credits.creditsBalance != null ? { status: "ready", plan, pools: { default: { windows } }, ...credits } :
-    { status: "externalUsage", externalUsage };
+  const credits = { ...creditsOf(limits), ...(nativeFresh && provider.credits) };
+  if (windows.length || credits.creditsBalance != null) return { status: "ready", plan, pools: { default: { windows } }, ...credits };
+  return !loopbackBridge && provider.windows.length ? { status: "unavailable" } : { status: "externalUsage", externalUsage };
 }
 
 export function antigravityQuota(packet) {
@@ -222,11 +223,14 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
     const native = !route?.loopbackBridge && provider.windows.length ? { ...base, status: "ready", plan: planLabel(provider.plan),
       checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
+    const nativeUntil = codex && native?.creditsBalance != null ? quotaFreshUntil(native) : 0;
+    const nativeFresh = nativeUntil > now();
+    const currentNative = native && (!entry?.value.checkedAt || Date.parse(native.checkedAt) >= Date.parse(entry.value.checkedAt));
     const load = agy ? signal => antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal, validate: antigravityQuota }, probeAntigravity) :
-      codex && (route.loopbackBridge || !native || native.creditsBalance == null || entry?.pending || force) ?
+      codex && (!nativeFresh || entry?.pending || force) ?
         async signal => {
           const response = await sharedCodex(provider, route, signal);
-          return codexQuota(providers.get(instanceId) ?? provider, response, route.loopbackBridge);
+          return codexQuota(providers.get(instanceId) ?? provider, response, route.loopbackBridge, now());
         } : null;
     const loggedOut = provider.auth === "unauthenticated";
     const fallback = loggedOut ? { ...base, status: "unauthenticated" } :
@@ -236,14 +240,17 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       entry = { signature, value: cached ? { ...base, ...cached, status: "ready", stale: true } : fallback, expires: 0 };
       entries.set(instanceId, entry);
     } else if (!entry.pending && (!entry.expires || !load) &&
-        (entry.value.status === "idle" || (entry.value.status === "ready" && fallback.status === "ready"))) {
+        (entry.value.status === "idle" || (entry.value.status === "ready" && fallback.status === "ready" && (!codex || currentNative)))) {
       entry.value = fallback;
     } else if (native && ["idle", "loading"].includes(entry.value.status)) {
       entry.value = { ...native, ...(entry.pending && { stale: true }) };
-    } else if (codex && native && entry.value.status === "ready") {
+    } else if (codex && currentNative && entry.value.status === "ready") {
       entry.value = { ...entry.value, ...base, ...(native.checkedAt && { checkedAt: native.checkedAt }), pools: native.pools, ...provider.credits };
     } else if (entry.value.label !== label) {
       entry.value = { ...entry.value, label };
+    }
+    if (nativeFresh && entry.value.status === "ready" && entry.value.checkedAt === native.checkedAt && !entry.value.refreshFailed) {
+      entry.expires = nativeUntil;
     }
     const expired = entry.expires && entry.expires <= now();
     if (expired && entry.value.status === "ready" && !entry.value.stale) entry.value = { ...entry.value, stale: true };
@@ -271,12 +278,12 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     return entry;
   }
   const routeFor = provider => provider.driver === "codex" ? routes.get(provider.instanceId) : {};
-  async function refresh(id) {
+  async function refresh(id, ifStale) {
     const current = entries.get(id), running = current?.pending;
     await Promise.all([readRouting(), disk?.ready]);
     const provider = providers.get(id);
     if (closed || !provider) throw new Error("当前环境没有此账号");
-    const entry = prepare(provider, routeFor(provider), true, !running || entries.get(id) !== current);
+    const entry = prepare(provider, routeFor(provider), true, !ifStale && (!running || entries.get(id) !== current));
     await entry.pending;
     if (closed || (providers.get(id) !== provider && entries.get(id) !== entry) || entry.controller?.signal.aborted) throw new Error("账号配置已更换");
     return entry.value;
@@ -291,9 +298,9 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
   return { update, snapshot, readRouting, cacheReady: () => disk?.ready, flushCache: () => disk?.flush(), async view(activeInstanceId) {
     await Promise.all([readRouting(), disk?.ready]);
     return snapshot(activeInstanceId);
-  }, refresh(id) {
+  }, refresh(id, ifStale = false) {
     if (!refreshes.has(id)) {
-      const task = refresh(id).finally(() => { if (refreshes.get(id) === task) refreshes.delete(id); });
+      const task = refresh(id, ifStale).finally(() => { if (refreshes.get(id) === task) refreshes.delete(id); });
       refreshes.set(id, task);
     }
     return refreshes.get(id);

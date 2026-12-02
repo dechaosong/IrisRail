@@ -55,7 +55,7 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   }
   panel?.subscribe(renderPanel);
   function route() {
-    const id = location.pathname === "/settings/appearance" ? "appearance" : "chat";
+    const id = location.pathname === "/settings/access" ? "access-page" : location.pathname === "/settings/appearance" ? "appearance" : "chat";
     main.replaceChildren(document.getElementById(id).content.cloneNode(true));
     if (panel) renderPanel();
   }
@@ -73,7 +73,11 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
       return () => { pendingRoutes.delete(id); gate.resolve(); };
     }
   };
-  window.__TSR_ROUTER__ = { navigate({ params }) {
+  window.__TSR_ROUTER__ = { navigate({ to, hash, search, params }) {
+    if (to === "/settings/access") {
+      history.pushState(null, "", `${to}?${new URLSearchParams(search)}#${hash}`);
+      route(); return;
+    }
     const move = () => {
       history.pushState(null, "", params.draftId ? `/draft/${params.draftId}` : `/${params.environmentId}/${encodeURIComponent(params.threadId)}`);
       route();
@@ -93,8 +97,10 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   };
   const request = async (name, body, signal) => {
     const reply = await fetch(`/fixture/${name}`, { method: "POST", body: JSON.stringify(body ?? null), signal });
-    if (!reply.ok) throw Object.assign(new Error("fixture command rejected"), { status: reply.status, code: (await reply.json()).error });
-    return reply.json();
+    const value = await reply.json();
+    if (name === "source") window.fixtureSource = value.source;
+    if (!reply.ok) throw Object.assign(new Error("fixture command rejected"), { status: reply.status, code: value.error });
+    return value;
   };
   window.fixtureConnected = paired;
   window.fixtureConnecting = false;
@@ -106,7 +112,8 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   window.fixtureShellRevision = 0;
   window.fixtureDesktop = paired && {
     status: () => ({ daemon: fixtureOffline ? "offline" : "ready", connection: fixtureOffline ? "disconnected" : fixtureReconnect ? "reconnect" : fixtureConnecting ? "connecting" : fixtureConnected ? "connected" : "disconnected",
-      desktop: "connected", environmentId: fixtureReconnect ? null : fixtureStatusEnvironment, connectionGeneration: fixtureGeneration, shellRevision: fixtureShellRevision }),
+      desktop: "connected", environmentId: fixtureReconnect ? null : fixtureStatusEnvironment, connectionGeneration: fixtureGeneration,
+      source: window.fixtureSource, shellRevision: fixtureShellRevision }),
     connection: id => fixtureConnected && !fixtureOffline && !fixtureConnecting && !fixtureReconnect && ["a", "b"].includes(id) ?
       { environmentId: id, generation: fixtureGeneration, view: (ref, signal) => request("view", ref, signal),
         listScheduledTasks: signal => request("schedules", { environmentId: id }, signal),
@@ -193,6 +200,7 @@ function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightP
     <div data-chat-composer-footer-controls="true"><button>模型</button></div><button>发</button></div></div></template>` : ""}
     <template id="appearance"><div data-settings-page-scroll><div><section id="appearance-interface">外观</section>
     <section id="native-appearance-end">原生外观选项</section></div></div></template>
+    <template id="access-page"><div data-settings-page-scroll><section id="authorized-clients">Authorized clients</section></div></template>
     <script>window.fixtureReady = (${bootFixture})(${Boolean(paired)},${Boolean(liveStore)},${JSON.stringify(hostMode)},${JSON.stringify(cachedDetail ?? null)},${JSON.stringify(cachedShell ?? null)},${Boolean(rightPanel)},${Boolean(extension)},${JSON.stringify(sideIds)});</script></body></html>`;
 }
 
@@ -342,6 +350,12 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         await control.refreshQuota?.(body);
         return response.end(JSON.stringify(quotas[body.instanceId]));
       }
+      if (path === "/fixture/source") {
+        const result = await control.source?.(body);
+        if (result?.error) response.statusCode = 502;
+        return response.end(JSON.stringify(result ?? {}));
+      }
+      if (path === "/fixture/host-privacy?scope=network") return response.end(JSON.stringify(await control.network?.() ?? {}));
       if (path === "/fixture/host-privacy") {
         const result = await control.hostPrivacy?.(body);
         if (result?.error) response.statusCode = 409;
@@ -367,13 +381,14 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       if (body.shellOnly) return response.end(JSON.stringify({ shell: shellData(data) }));
       if (body.instanceId === "cold") coldRead = true;
       const accounts = coldRead || !quotas.cold ? quotas : { ...quotas, cold: { instanceId: "cold", label: "Cold", status: "idle" } };
-      return response.end(JSON.stringify({ shell: shellData(data), quotas: accounts, config }));
+      return response.end(JSON.stringify({ shell: shellData(data), quotas: accounts, config, custom: control.custom ?? [] }));
     }
     if (path.startsWith("/api/orchestration/v2/threads/") && control.history) return response.end(JSON.stringify(control.history));
     if (path === "/.well-known/t3/environment") return response.end(JSON.stringify({ environmentId: "a", orchestrationProtocolVersion: 2 }));
     const boundedId = rightPanel && path.match(/^\/api\/orchestration\/threads\/([^/]+)\/bounded\?deferWork=1$/)?.[1];
     if (path === "/api/orchestration/shell" || path === "/api/orchestration/threads/thread%3A1/bounded?deferWork=1" || boundedId) {
       requests.push(request.headers["x-t3-orchestration-protocol"]);
+      if (path === "/api/orchestration/shell" && control.shell) await control.shell();
       const snapshot = boundedId && boundedId !== "thread%3A1" ? details.get(decodeURIComponent(boundedId)) ?? bounded(decodeURIComponent(boundedId)) : detail;
       return response.end(JSON.stringify(path.includes("/bounded?") ? snapshot : data));
     }
