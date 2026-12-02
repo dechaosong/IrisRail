@@ -1446,6 +1446,7 @@ const rowBoxes = () => Object.fromEntries([...document.querySelector("#test-thre
 }));
 
 async function dropWithoutJump(page, point, modifiers = 0) {
+  await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
   const preview = await page.evaluate(rowBoxes);
   await page.evaluate(() => {
     const row = document.querySelector("[data-irisrail-dragging]"), head = row.querySelector("[data-sidebar-row]");
