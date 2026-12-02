@@ -195,6 +195,8 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
   npm run check   # Runs build followed by the full test suite
   ```
 
+Contributions from forks are welcome. Open a PR against `main` and include rebuilt `dist/` files when your change affects them. Merging requires approval from `@dechaosong`, a matching distribution build, and a passing macOS test suite, including Edge.
+
 <details>
 <summary>CLI commands & standalone HTTP quota server reference</summary>
 

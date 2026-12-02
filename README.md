@@ -195,6 +195,8 @@ node bin/irisrail.mjs status
   npm run check   # 依次执行构建与全量测试
   ```
 
+欢迎从自己的 Fork 向 `main` 提交 PR。若改动影响 `dist/`，请将重新构建的产物一起提交。合入前须由 `@dechaosong` 审批，并通过发布产物一致性检查和 macOS 上的全量测试（含 Edge）。
+
 <details>
 <summary>CLI 子命令与独立 HTTP 配额服务参考</summary>
 
