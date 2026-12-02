@@ -2317,6 +2317,8 @@ test("sidebar summaries survive navigation and only opening the target marks its
   child.latestRunId = "r2"; fixture.data.snapshotSequence++;
   await page.evaluate(triggerRevision);
   await page.waitFor("新失败回合再次未读", selector => linksFor().querySelector(selector)?.dataset.group === "failure", failed);
+  await page.waitFor("新父会话的用量按钮可见", selector => location.pathname === "/a/other-parent" &&
+    ui("hud", selector)?.checkVisibility(), hud);
   await page.click(hud, "hud"); await page.click(gear, "hud");
   await selectLanguage(page, "modal", "en");
   await page.waitFor("英文显示三种计数且明细保留已读状态", () => linksFor().querySelector('[data-related="jobs"]').textContent ===
