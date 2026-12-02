@@ -6,9 +6,57 @@ IrisRail 是 **T3 Code** 的非官方插件。你可以在输入框旁查看上�
 
 > `v0.8.0` · [MIT](LICENSE) · 零第三方 npm 依赖 · 宿主基线：T3 Code Beta `0.1.13`（编排协议 `v2`） · macOS（Node.js `22.13+`） / Edge MV3 / Userscript
 
-<img src="docs/images/sidebar-demo.png" alt="IrisRail 侧栏子任务与关联聊天演示界面（虚构示例）" width="420" />
+## 安装前后
 
-*图示在隔离浏览器中渲染，会话标题、账号缩写与任务状态均为虚构示例。*
+同一个虚构项目「潮汐图鉴」，分别在原生 T3 Code 和启用 IrisRail 后打开。点击截图可放大。
+
+### 哪个子任务在等我审批？
+
+T3 在父会话上标出「待批准」，右栏也能查看会话关系。启用 IrisRail 后，在左侧展开「子任务 3」，就能看到 Codex 正等审批、Antigravity 正在绘制步道，还有一份完成未读的潮时表。
+
+<p>
+  <a href="docs/images/comparison/sidebar-native.png"><img src="docs/images/comparison/sidebar-native.png" alt="原生 T3 Code 侧栏，父会话「编排周末观潮手册」上标有「待批准」" width="340"></a>
+  <a href="docs/images/comparison/sidebar-irisrail.png"><img src="docs/images/comparison/sidebar-irisrail.png" alt="启用 IrisRail 的同一侧栏。父会话下展开三项任务，分别为待审批、进行中和完成未读，并标出各自执行的提供方" width="340"></a>
+</p>
+
+<details>
+<summary><strong>写下一条消息时，能看到哪些用量？</strong></summary>
+
+同一条草稿，模型旁多了本周剩余额度、缓存命中率和输出速度。圆环上的 27.3% 是上下文已用比例，点开就能看用量明细。
+
+**原生 T3 Code**
+
+<a href="docs/images/comparison/composer-native.png"><img src="docs/images/comparison/composer-native.png" alt="原生 T3 的输入框，草稿下方有模型、审批模式、语音和发送按钮" width="694"></a>
+
+**启用 IrisRail**
+
+<a href="docs/images/comparison/composer-irisrail.png"><img src="docs/images/comparison/composer-irisrail.png" alt="同一草稿旁增加周额度剩余 64%、缓存命中 83.3%、输出速度 50 tok/s 和上下文占用 27.3%" width="694"></a>
+
+<details>
+<summary>展开用量明细截图</summary>
+
+<a href="docs/images/comparison/composer-detail.png"><img src="docs/images/comparison/composer-detail.png" alt="从仪表栏打开用量明细，查看上下文构成、关联子任务用量、输出速度和 Codex 额度" width="452"></a>
+
+</details>
+
+</details>
+
+<details>
+<summary><strong>开着 Codex 会话，怎么查 Antigravity 的额度？</strong></summary>
+
+原生「用量 → 限制」已能查看 T3 上报的额度。这个例子里，两边的 Codex 读数相同。macOS 本机守护配对后，「套餐配额」还列出 Antigravity 的两个模型池，Claude / GPT 的 5 小时余量只剩 18%。
+
+**原生 T3 Code**
+
+<a href="docs/images/comparison/quota-native.png"><img src="docs/images/comparison/quota-native.png" alt="T3 的用量限制页显示 Codex 的 5 小时余量 82% 和周余量 64%" width="696"></a>
+
+**启用 IrisRail**
+
+<a href="docs/images/comparison/quota-irisrail.png"><img src="docs/images/comparison/quota-irisrail.png" alt="IrisRail 套餐配额页保留同样的 Codex 读数，列出 Antigravity Pro 的 Gemini 与 Claude / GPT 模型池，后者的 5 小时余量是 18%" width="580"></a>
+
+</details>
+
+*截图使用 T3 Code Beta 0.1.13 的原版前端和 IrisRail 0.8.0，在隔离浏览器中拍摄。项目、会话、账号和额度读数均为虚构。*
 
 ---
 

@@ -6,9 +6,57 @@ IrisRail is an unofficial add-on for **T3 Code**. Check context usage and remain
 
 > `v0.8.0` · [MIT](LICENSE) · Zero third-party npm dependencies · Host baseline: T3 Code Beta `0.1.13` (orchestration protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
 
-<img src="docs/images/sidebar-demo.png" alt="IrisRail sidebar subtasks and related chats demo (fictional example)" width="420" />
+## Before and after
 
-*Rendered in an isolated browser. Thread titles, provider initials, and task states are fictional examples.*
+We opened the same fictional project, *Tide Atlas*, in T3 Code with and without IrisRail. Each pair shows native T3 first and IrisRail second. The screenshots use the Chinese interface. Click any image to see it at full size.
+
+### Which subtask needs my approval?
+
+T3 flags the parent thread when approval is needed and shows thread relationships in the right pane. With IrisRail, expand **Subtasks 3** in the sidebar to see which task needs attention. Codex is waiting for approval to check the map legend, Antigravity is drawing the coastal trail, and the finished tide table is still unread.
+
+<p>
+  <a href="docs/images/comparison/sidebar-native.png"><img src="docs/images/comparison/sidebar-native.png" alt="Native T3 sidebar with an approval badge on the parent thread for the weekend tide guide" width="340"></a>
+  <a href="docs/images/comparison/sidebar-irisrail.png"><img src="docs/images/comparison/sidebar-irisrail.png" alt="The same sidebar with a provider icon beside each subtask. One task needs approval, one is running, and one has finished with an unread result" width="340"></a>
+</p>
+
+<details>
+<summary><strong>What usage can I see while drafting a message?</strong></summary>
+
+Beside the model picker, the same draft now shows remaining weekly quota, cache hit rate, and output speed. The ring shows that 27.3% of the context window is in use. Click it to open the usage breakdown.
+
+**Native T3 Code**
+
+<a href="docs/images/comparison/composer-native.png"><img src="docs/images/comparison/composer-native.png" alt="Native T3 composer with the model picker, approval mode, microphone, and send button below the draft" width="694"></a>
+
+**With IrisRail**
+
+<a href="docs/images/comparison/composer-irisrail.png"><img src="docs/images/comparison/composer-irisrail.png" alt="The same draft with 64% of weekly quota remaining, an 83.3% cache hit rate, 50 tokens per second, and 27.3% of context used" width="694"></a>
+
+<details>
+<summary>See the usage breakdown</summary>
+
+<a href="docs/images/comparison/composer-detail.png"><img src="docs/images/comparison/composer-detail.png" alt="Usage details showing the context breakdown, tokens used by related subtasks, output speed, and remaining Codex quota" width="452"></a>
+
+</details>
+
+</details>
+
+<details>
+<summary><strong>How do I check Antigravity quota from a Codex thread?</strong></summary>
+
+T3 already shows reported quotas under **Usage → Limits**. Both views show the same Codex readings in this example. Once the macOS daemon is paired, IrisRail's **Subscription quota** page also lists both Antigravity model pools. The Claude / GPT pool has 18% left in its five-hour window.
+
+**Native T3 Code**
+
+<a href="docs/images/comparison/quota-native.png"><img src="docs/images/comparison/quota-native.png" alt="T3's Usage Limits view showing 82% of the Codex five-hour quota and 64% of the weekly quota remaining" width="696"></a>
+
+**With IrisRail**
+
+<a href="docs/images/comparison/quota-irisrail.png"><img src="docs/images/comparison/quota-irisrail.png" alt="IrisRail shows the same Codex readings alongside the Antigravity Pro Gemini and Claude / GPT pools. Claude / GPT has 18% of its five-hour quota left" width="580"></a>
+
+</details>
+
+*Captured in an isolated browser using the T3 Code Beta 0.1.13 frontend and IrisRail 0.8.0. The projects, threads, accounts, and quota readings are fictional.*
 
 ---
 
