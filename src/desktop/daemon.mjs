@@ -60,14 +60,15 @@ async function openIpc(dir, handle) {
 }
 
 export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity,
-  prompt = promptDock, reopen = relaunch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey } = {}) {
+  prompt = promptDock, reopen = relaunch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates } = {}) {
   const revision = revisions(), keys = windowCredentials(), windows = new Map();
   const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, prompting, lastPrompt, desktop = "waiting";
   const status = () => ({ service: "irisrail", version, daemon: "ready", desktop, windows: windows.size,
-    ...session.status(), source: sources.status(), revision: revision.value() });
+    ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => sources.read(),
     controller: (...args) => controller(...args) });
+  const unsubscribeUpdates = updates?.listen(revision.change);
   const endpoint = `http://127.0.0.1:${http.address().port}`;
   async function clearWindows() {
     keys.clear();
@@ -79,7 +80,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
   }
   async function close() {
     if (stopped) return;
-    stopped = true; clearInterval(interval);
+    stopped = true; clearInterval(interval); unsubscribeUpdates?.();
     revision.change();
     await scanning?.catch(() => {});
     await session.close();
@@ -98,7 +99,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         await scanning;
         await Promise.all([...windows.values()].map(window => window.setTelemetry(blocked)));
       }, changed: revision.change });
-    controller = controlApi({ keys, revision, status, session, sources, privacy });
+    controller = controlApi({ keys, revision, status, session, sources, privacy, updates });
     const promptFile = join(dir, "prompted-process");
     lastPrompt = await readFile(promptFile, "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return null; });
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
@@ -106,6 +107,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     const restored = session.restore();
     ipc = await openIpc(dir, async operation => {
       if (operation === "status") return status();
+      if (operation === "check-update" && updates) return updates.act({ action: "check" });
       if (operation === "pair") { await restored; await session.pair(); return status(); }
       throw new Error("未知本机操作");
     });
@@ -155,6 +157,8 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     await restored;
     await tick(false);
     interval = setInterval(tick, pollMs);
-    return { close, status, tick, port: http.address().port };
+    return { close, status, tick, port: http.address().port, windowVersion(id) {
+      return [...windows.values()].find(window => window.id === id)?.loadedVersion();
+    } };
   } catch (error) { await close(); throw error; }
 }

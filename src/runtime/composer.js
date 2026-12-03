@@ -97,6 +97,9 @@ export function createComposer(document, actions) {
   const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
   const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
   const reload = iconButton(document, "refresh", "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
+  const update = control(document, "", "查看 IrisRail 更新", event => actions.settings(event.currentTarget, "updates"));
+  update.className = "ir-update-chip";
+  update.append(icon(document, "export"), element(document, "span", "", "有新版本"), icon(document, "chevron"));
   heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
   shadow.append(summary, probe, panel);
   let footer, group, controls, model = {}, parts = [], signature, displayed, timer, manualPool, poolSelection;
@@ -428,6 +431,8 @@ export function createComposer(document, actions) {
     quotaStamp.hidden = !quotaStamp.textContent;
   }
   function detail() {
+    if (actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
+    else update.remove();
     renderContext();
     const { frame, selection, breakdown, tps, flags, children } = model;
     const draft = selection?.isDraft;

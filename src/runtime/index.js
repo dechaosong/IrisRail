@@ -23,6 +23,7 @@ import { createSettings, settingsStore } from "./settings.js";
 import { localizeShadow, stopTranslations, t } from "./i18n.js";
 import { desktopClient } from "./desktop-client.js";
 
+import { pluginUpdateClient, updateOffer } from "./update-client.js";
 import { version } from "../version.mjs";
 
 import { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } from "../adapters/quota-cache.mjs";
@@ -42,12 +43,16 @@ export function install(page = window, desktop) {
   const existing = document.getElementById("irisrail-root");
   if (existing && existing === activeRoot && existing.dataset.version === version && (!desktop || existing.dataset.channel === "daemon")) return true;
   if (!document.querySelector("#root") || !document.querySelector(`${slots.sidebar},${slots.composer},${slots.header},[data-settings-page-scroll]`)) return false;
+  const oldUpdate = existing && ["modal", "settings"].map(surface => {
+    const shadow = document.querySelector(`[data-irisrail-host="${surface}"]`)?.shadowRoot;
+    return shadow?.querySelector(`${surface === "modal" ? "dialog[open] " : ""}[role=tabpanel]:not([hidden]) .ir-updates[data-applying]`);
+  }).find(Boolean);
+  const resumeUpdates = oldUpdate && { surface: oldUpdate.getRootNode().host.dataset.irisrailHost, target: oldUpdate.dataset.applying };
   if (existing) { existing.dispatchEvent(new page.Event("irisrail:dispose")); existing.remove(); }
   const storage = page.localStorage;
   const root = element(document, "div");
   activeRoot = root;
   root.id = "irisrail-root";
-  root.dataset.version = version;
   root.dataset.channel = desktop ? "daemon" : "web";
   root.append(element(document, "style", "", rowCss));
   document.body.append(root);
@@ -245,6 +250,7 @@ export function install(page = window, desktop) {
     const source = desktop?.status().source;
     return source ? (frame?.custom ?? []).filter(item => source.state === "ready" && item.revision === source.revision) : frame?.custom;
   }
+  const pluginUpdates = pluginUpdateClient(page, desktop, render);
   const center = createSettings(document, settings, {
     status: () => ({ desktopWindow, ...desktop?.status() }),
     accounts: () => {
@@ -276,6 +282,7 @@ export function install(page = window, desktop) {
     schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
     refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
     taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
+    pluginUpdates,
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),
     hostNetwork: () => desktop.request("host-privacy?scope=network"),
@@ -286,7 +293,7 @@ export function install(page = window, desktop) {
       finally { await desktop.wake?.(); refresh(true); }
     }
   });
-  const hud = createComposer(document, { refreshQuota, notify,
+  const hud = createComposer(document, { refreshQuota, notify, updateVersion: () => updateOffer(pluginUpdates.status()),
     onOpen() {
       render();
       const ref = current(), generation = connectionGeneration(ref?.environmentId);
@@ -1213,7 +1220,7 @@ export function install(page = window, desktop) {
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
-    desktop?.close(); sameOrigin.close?.();
+    pluginUpdates.close(); desktop?.close(); sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
     hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); hud.dispose(); center.dispose(); root.remove();
@@ -1224,7 +1231,10 @@ export function install(page = window, desktop) {
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
   right.enable(flags.subagents || flags.composerSubtasks, render);
-  mount(); render(); refresh(true);
+  mount(); render(); refresh(true); pluginUpdates.start();
+  if (resumeUpdates) center.resumeUpdate(resumeUpdates);
+  // The daemon confirms a hot update using this mounted window version.
+  root.dataset.version = version;
   return true;
 }
 

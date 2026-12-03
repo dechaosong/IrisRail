@@ -123,10 +123,10 @@ export async function followWindow({ target, port, runtime, navigationBridge, ke
   }
   const guarded = code => `(() => { if (!(${pageGuard})) return; ${code}\n})()`;
   const bundleKey = `irisrail.bundle.${createHash("sha256").update(runtime).digest("hex").slice(0, 12)}`;
-  const bootstrap = guarded(`const bundle = Symbol.for(${JSON.stringify(bundleKey)});
-if (!globalThis[bundle]) {
+  const bootstrap = guarded(`const active = Symbol.for("irisrail.active-bundle.v1"), bundle = ${JSON.stringify(bundleKey)};
+if (globalThis[active] !== bundle) {
   delete globalThis[Symbol.for("irisrail.boot.v3")];
-  globalThis[bundle] = true;
+  globalThis[active] = bundle;
   globalThis[Symbol.for("irisrail.isolated.v2")] = true;
   ${runtime}
 }`);
@@ -225,7 +225,12 @@ if (!globalThis[bundle]) {
     await authorize();
     rotation = setInterval(renew, 40000);
     rotation.unref?.();
-    return { setTelemetry, async close() {
+    return { id, setTelemetry, async loadedVersion() {
+      if (stopped || context === null || !await verify()) return null;
+      const result = await client.call("Runtime.evaluate", { contextId: context, returnByValue: true,
+        expression: guarded('return document.querySelector("body > #irisrail-root[data-channel=daemon]")?.dataset.version;') });
+      return result.result?.value ?? null;
+    }, async close() {
       end();
       await Promise.allSettled([...scripts, telemetryScript].filter(Boolean).map(identifier => client.call("Page.removeScriptToEvaluateOnNewDocument", { identifier })));
       client.close();

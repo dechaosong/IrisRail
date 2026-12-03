@@ -1,3 +1,4 @@
+import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -162,7 +163,7 @@ assert.deepEqual(process.argv.slice(2), ["app-server"]); assert.equal(process.en
 let index = 0; const order = ["initialize","initialized","account/read","account/rateLimits/read"];
 createInterface({input:process.stdin}).on("line", line => {
   const request = JSON.parse(line); assert.equal(request.method, order[index++]);
-  if (request.id === 1) assert.equal(request.params.clientInfo.version, "0.8.0");
+  if (request.id === 1) assert.equal(request.params.clientInfo.version, ${JSON.stringify(pluginVersion)});
   const result = request.id === 2 ? {account:{type:"chatgpt",email:${JSON.stringify(email)},planType:"plus"}} :
     request.id === 3 ? ${JSON.stringify(limits)} : {};
   if (request.id) console.log(JSON.stringify({id:request.id,result}));

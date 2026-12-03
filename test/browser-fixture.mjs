@@ -1,3 +1,4 @@
+import { version as pluginVersion } from "../src/version.mjs";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,7 @@ import { shellData, threadData } from "../src/adapters/snapshots.mjs";
 import { antigravityQuota } from "../src/desktop/provider-quotas.mjs";
 
 async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideIds) {
+  if (!localStorage.getItem("irisrail.pluginUpdates.v1")) localStorage.setItem("irisrail.pluginUpdates.v1", '{"daily":false}');
   window.ui = (host, selector) => document.querySelector(`[data-irisrail-host="${host}"]`)?.shadowRoot.querySelector(selector);
   const main = document.querySelector("main");
   const panel = rightPanel ? (await import("/assets/rightPanelStore-fixture.js")).P : null;
@@ -279,7 +281,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
   const detail = bounded(), details = new Map(), requests = [];
   const data = shell(), commands = [], refreshes = [], views = [];
   if (threads) data.threads.push(...threads(data.threads[0]));
-  const extension = mv3 ? fileURLToPath(new URL("../dist/edge-mv3", import.meta.url)) : null;
+  const extension = typeof mv3 === "string" ? mv3 : mv3 ? fileURLToPath(new URL("../dist/edge-mv3", import.meta.url)) : null;
   const week = { kind: "weekly", id: "week", label: "周", usedPercent: 11, remainingPercent: 89 };
   const quotas = { "demo-primary": { status: "ready", instanceId: "demo-primary", label: "Codex", plan: "Pro 套餐", creditsBalance: 19632.08, resetCredits: 2, pools: { default: { windows: [week] } } },
     "remote-gateway": { status: "proxy", instanceId: "remote-gateway", label: "Remote Gateway" },
@@ -397,7 +399,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
   await withEdge(t, origin + "/a/thread%3A1", async page => {
     await page.evaluate(() => window.fixtureReady.then(() => true));
     if (mv3) {
-      await page.waitFor("MV3 运行时挂载", () => document.getElementById("irisrail-root")?.dataset.version === "0.8.0");
+      await page.waitFor("MV3 运行时挂载", expected => document.getElementById("irisrail-root")?.dataset.version === expected, pluginVersion);
       await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
     }
     if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large, state) => ui("hud", ".ir-hud")?.textContent.includes(week) &&

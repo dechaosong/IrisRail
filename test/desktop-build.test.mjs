@@ -1,3 +1,4 @@
+import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile, writeFile, stat } from "node:fs/promises";
@@ -223,10 +224,10 @@ test("three bundles contain the identical runtime and valid scoped packaging", a
   for (const script of [runtime, edge, user, bridge, options]) assert.doesNotThrow(() => new vm.Script(script));
   const extension = JSON.parse(manifest);
   assert.equal(extension.manifest_version, 3);
-  assert.equal(extension.version, "0.8.0");
+  assert.equal(extension.version, pluginVersion);
   assert.equal((await import("../src/version.mjs")).version, extension.version);
-  assert.match(runtime, /const version = "0\.8\.0"/);
-  assert.match(user, /@version\s+0\.8\.0/);
+  assert.ok(runtime.includes(`const version = "${pluginVersion}"`));
+  assert.equal(/^\/\/ @version\s+(\S+)/m.exec(user)?.[1], pluginVersion);
   for (const script of [runtime, bridge]) {
     assert.match(script, /src\/adapters\/right-panel\.mjs/);
     assert.match(script, /irisrail:open-right-thread-result:v1/);

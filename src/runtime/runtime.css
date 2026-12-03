@@ -331,3 +331,27 @@ svg { display: block; flex: none; }
 .ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }
 .ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }
 .ir-followup { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+
+.ir-update-chip, .ir-update-link { display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: var(--primary); }
+.ir-update-chip { padding: 2px 8px; min-height: 25px; border-radius: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; background: color-mix(in srgb, var(--primary) 10%, transparent); }
+.ir-update-chip svg:last-child { width: 10px; transform: rotate(-90deg); }
+.ir-updates { container-type: inline-size; }
+.ir-update-head, .ir-update-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ir-update-head { margin-bottom: 6px; }
+.ir-update-head h3 { margin: 0 auto 0 0; }
+.ir-update-link { padding: 3px; font-size: 11px; text-decoration: none; }
+.ir-update-links { justify-content: space-between; margin-top: 6px; }
+.ir-update-brief { padding: 13px 15px; background: var(--ir-soft); }
+[data-offer=true] > .ir-update-brief { background: color-mix(in srgb, var(--primary) 8%, transparent); }
+.ir-update-top { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+.ir-update-glyph { display: grid; place-items: center; height: 32px; border-radius: 8px; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); }
+.ir-update-glyph svg { width: 18px; height: 18px; }
+.ir-update-title { font-size: 16px; line-height: 1.35; }
+.ir-update-top p { margin: 3px 0 0; }
+.ir-update-apply { min-height: 30px; padding: 4px 12px; border-radius: 7px; color: var(--primary-foreground); background: var(--primary); font-weight: 600; }
+.ir-update-apply:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 85%, var(--foreground)); }
+.ir-update-summary, .ir-update-notes, .ir-update-guide { overflow-wrap: anywhere; font-size: 12px; margin: 9px 0 0; }
+.ir-update-notes p { white-space: pre-wrap; max-height: 12em; overflow: auto; }
+.ir-update-brief + .ir-setting-row { border-top: 1px solid var(--ir-line); }
+@container (max-width: 380px) { .ir-update-glyph { display: none; } .ir-update-top { grid-template-columns: minmax(0,1fr) auto; } }
+@container (max-width: 255px) { .ir-update-top { grid-template-columns: 1fr; } .ir-update-apply { justify-self: start; } }

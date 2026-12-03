@@ -1,3 +1,4 @@
+import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { stat } from "node:fs/promises";
@@ -273,7 +274,7 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   daemon = await startDaemon(options);
   await next();
   const status = await localRequest(dir, "status");
-  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], ["0.8.0", "connected", "connected", "a", 2]);
+  assert.deepEqual([status.version, status.desktop, status.connection, status.environmentId, status.windows], [pluginVersion, "connected", "connected", "a", 2]);
   assert.deepEqual(status.source, { state: "configured", origin: "https://quota.example", revision: 0 });
   assert.doesNotMatch(JSON.stringify(status), /fixture-access|fixture-bootstrap|account=fixture/);
   assert.equal((await post("pair", left, {})).status, 401);
