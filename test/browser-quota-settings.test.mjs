@@ -140,6 +140,11 @@ test("checking empty site quotas shows progress until the site responds", { time
     db.close(); document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
   });
   await page.waitFor("空态提供重新检查", () => ui("settings", '.ir-quota-empty button[aria-label="重新检查"]:enabled')?.checkVisibility());
+  const background = Promise.withResolvers(), backgroundIssued = Promise.withResolvers();
+  t.after(background.resolve);
+  fixture.control.shell = () => { backgroundIssued.resolve(); return background.promise; };
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await backgroundIssued.promise;
   const gate = Promise.withResolvers(), issued = Promise.withResolvers();
   t.after(gate.resolve);
   fixture.control.shell = () => { issued.resolve(); return gate.promise; };
@@ -148,6 +153,7 @@ test("checking empty site quotas shows progress until the site responds", { time
     return [button.textContent, button.disabled];
   });
   assert.deepEqual(feedback, ["正在读取…", true]);
+  background.resolve();
   await issued.promise;
   assert.ok(await page.evaluate(() => ui("settings", ".ir-quota-empty button").disabled));
   gate.resolve();

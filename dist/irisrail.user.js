@@ -6001,7 +6001,10 @@ function install(page = window, desktop) {
         await sameOrigin.siteEnvironment(subscriptions.signal);
       }
       refresh(true);
-      await watches.get(accountEnvironment())?.pending;
+      const watch = watches.get(accountEnvironment());
+      // readWatch starts the queued refresh as soon as the in-flight read settles.
+      if (watch?.dirty) await watch.pending;
+      await watch?.pending;
     },
     schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
     refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
