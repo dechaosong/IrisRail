@@ -9,7 +9,6 @@ export function windowCredentials({ now = Date.now, ttl = 90000, graceMs = 15000
     clearTimeout(entry.timer);
     byKey.delete(entry.key);
     entry.window.entries.delete(entry);
-    if (entry.window.current === entry) entry.window.current = null;
     if (!entry.window.entries.size) {
       byWindow.delete(entry.windowId);
       entry.window.lifetime.abort();
@@ -38,16 +37,22 @@ export function windowCredentials({ now = Date.now, ttl = 90000, graceMs = 15000
     issue(windowId) {
       const at = now();
       const window = byWindow.get(windowId) ?? { entries: new Set(), lifetime: new AbortController() };
-      const previous = window.current;
-      if (previous) expireAt(previous, Math.min(previous.expires, at + graceMs));
       const value = randomBytes(32).toString("base64url"), key = digest(value);
       const entry = { key, window, windowId };
       byWindow.set(windowId, window);
       byKey.set(key, entry);
       window.entries.add(entry);
-      window.current = entry;
       expireAt(entry, at + ttl);
       return value;
+    },
+    confirm(value) {
+      const entry = byKey.get(digest(value)), at = now();
+      if (!entry || entry.expires <= at) return false;
+      // Start the overlap only after the main document acknowledges delivery.
+      for (const other of entry.window.entries) {
+        if (other !== entry && other.expires > at + graceMs) expireAt(other, at + graceMs);
+      }
+      return true;
     },
     admit,
     valid: value => !!admit(value),

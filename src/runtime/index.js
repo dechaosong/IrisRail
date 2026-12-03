@@ -109,10 +109,11 @@ export function install(page = window, desktop) {
   }
   for (const event of ["pointerenter", "focusin"]) notice.addEventListener(event, pauseNotice);
   for (const event of ["pointerleave", "focusout"]) notice.addEventListener(event, () => page.queueMicrotask(resumeNotice));
-  function notify(message, undo, dialog) {
+  function notify(message, undo, dialog, duration = undo ? 8000 : 4000) {
+    if (disposed) return;
     page.clearTimeout(noticeTimer); noticeTimer = undefined;
     undoAction = undo ?? null;
-    noticeRemaining = undoAction ? 8000 : 4000;
+    noticeRemaining = duration;
     notice.replaceChildren(document.createTextNode(message));
     if (undo) notice.append(control(document, "撤销", "撤销归档", async event => {
       event.currentTarget.disabled = true;
@@ -503,50 +504,65 @@ export function install(page = window, desktop) {
       else arrived();
     });
   }
-  function waitConnection(environmentId, timeoutMs = 2000) {
+  function waitConnection(environmentId, pendingCommand = false) {
+    if (disposed) return Promise.resolve(null);
     const ready = connection(environmentId);
     if (ready || !desktop) return Promise.resolve(ready ?? null);
-    return new Promise(resolve => {
+    const timeoutMs = pendingCommand && desktop.status().environmentId === environmentId ? 60000 : 2000;
+    return new Promise((resolve, reject) => {
       const listeners = new AbortController(), { signal } = listeners;
-      const done = value => { listeners.abort(); page.clearTimeout(timer); resolve(value ?? null); };
+      let recoveryNotice;
+      const done = (value, error) => {
+        listeners.abort(); page.clearTimeout(timer);
+        if (recoveryNotice === pulse) clearNotice();
+        if (error) reject(error);
+        else resolve(value ?? null);
+      };
       const check = () => {
+        if (signal.aborted) return;
         const link = connection(environmentId);
         if (link) done(link);
+        else {
+          const status = desktop.status();
+          if (status.daemon === "ready" && ((status.environmentId && status.environmentId !== environmentId) ||
+              ["disconnected", "reconnect"].includes(status.connection))) done(null);
+        }
       };
       const timer = page.setTimeout(() => done(connection(environmentId)), timeoutMs);
       root.addEventListener("irisrail:state", check, { signal });
       subscriptions.signal.addEventListener("abort", () => done(null), { once: true, signal });
-      Promise.resolve(desktop.wake?.()).then(status => {
-        if (signal.aborted) return;
-        if (status?.connection === "disconnected" && status.daemon === "ready" && status.environmentId !== environmentId) done(null);
-        else check();
-      });
+      const routeEnvironment = pendingCommand && current()?.environmentId;
+      if (routeEnvironment) {
+        const routeChanged = () => {
+          const next = current()?.environmentId;
+          if (next && next !== routeEnvironment) done(null, new Error("已切换环境，已取消此次操作"));
+        };
+        for (const event of ["popstate", "hashchange"]) page.addEventListener(event, routeChanged, { signal });
+        page.navigation?.addEventListener("currententrychange", routeChanged, { signal });
+      }
+      check();
+      if (signal.aborted) return;
+      if (pendingCommand && !undoAction) {
+        notify("正在恢复本机连接，恢复后会继续操作", undefined, undefined, timeoutMs);
+        recoveryNotice = pulse;
+      }
+      Promise.resolve(desktop.wake?.()).then(check);
     });
   }
   async function dispatchReliable(ref, type, options) {
     const commandId = page.crypto.randomUUID();
     try { return await dispatch(ref, type, options, commandId); }
     catch (error) {
-      if (!desktop || (error?.status !== 401 && connection(ref.environmentId))) throw error;
-      if (error?.status === 401 && connection(ref.environmentId)) {
-        // Give a rotated credential time to arrive while probing the daemon.
-        void desktop.wake?.();
-        await new Promise(resolve => {
-          const listeners = new AbortController(), { signal } = listeners;
-          const done = () => { listeners.abort(); page.clearTimeout(timer); resolve(); };
-          const timer = page.setTimeout(done, 600);
-          root.addEventListener("irisrail:state", done, { once: true, signal });
-          subscriptions.signal.addEventListener("abort", done, { once: true, signal });
-        });
-      }
-      if (!await waitConnection(ref.environmentId)) throw error;
+      if (!desktop || (error?.status !== 401 && (error?.status || connection(ref.environmentId)))) throw error;
+      if (!await waitConnection(ref.environmentId, true)) throw new Error(desktopUnavailable(ref.environmentId));
       return dispatch(ref, type, options, commandId);
     }
   }
-  function notifyDesktopUnavailable() {
+  function desktopUnavailable(environmentId) {
     const status = desktop?.status();
-    notify(status?.daemon === "waiting" || status?.connection === "connecting" ?
-      "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
+    if (status?.environmentId && status.environmentId !== environmentId) return "请先在 IrisRail 中配对此环境";
+    return status && (status.daemon !== "ready" || ["connecting", "connected"].includes(status.connection)) ?
+      "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3";
   }
   async function forkChat(ref, options, stillWanted) {
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, subscriptions.signal);
@@ -591,7 +607,7 @@ export function install(page = window, desktop) {
     try {
       if (action === "branch") {
         const revision = routeRevision, target = page.crypto.randomUUID();
-        if (desktopWindow && !await waitConnection(ref.environmentId)) { notifyDesktopUnavailable(); return; }
+        if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
         if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
         clearNotice();
         if (!disposed && revision === routeRevision) {
@@ -601,7 +617,7 @@ export function install(page = window, desktop) {
         return;
       }
       if (action === "unread") {
-        if (await waitConnection(ref.environmentId)) {
+        if (await waitConnection(ref.environmentId, true)) {
           const latest = threads.get(key) ?? thread;
           if (!canMarkUnread(latest, row.dataset.irisrailState)) return;
           if (sameRef(ref, current())) await depart(ref, latest?.projectId, frames.get(ref.environmentId), false);
@@ -616,11 +632,11 @@ export function install(page = window, desktop) {
             document.documentElement.dataset.irisrailMarkUnread = JSON.stringify({ key, completedAt: latest.latestRunCompletedAt });
             document.dispatchEvent(new page.Event("irisrail:mark-unread:v1"));
           }
-        } else if (desktopWindow) notifyDesktopUnavailable();
+        } else if (desktopWindow) notify(desktopUnavailable(ref.environmentId));
         else await nativeAction(row, unreadLabel, "标为未读");
       }
       if (action === "archive") {
-        if (desktopWindow && !(await waitConnection(ref.environmentId))) { notifyDesktopUnavailable(); return; }
+        if (desktopWindow && !(await waitConnection(ref.environmentId))) { notify(desktopUnavailable(ref.environmentId)); return; }
         const latest = threads.get(key) ?? thread;
         if (!latest || isRunning(latest)) return;
         const frame = frames.get(ref.environmentId);

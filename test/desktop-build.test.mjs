@@ -95,7 +95,7 @@ test("daemon grants only the isolated main document a window credential and revo
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const keys = windowCredentials(), delivered = [], scripts = new Map(), network = [];
   const endpoint = "http://127.0.0.1:12345";
-  let peer, documentId = 0, main, isolated, frameOverride, rejectVerify;
+  let peer, documentId = 0, main, isolated, frameOverride, missVerification, missDeliveryReply;
   const status = () => ({ daemon: "ready", connection: "connected", revision: 7 });
   function documentAt(href) {
     documentId++;
@@ -119,8 +119,8 @@ test("daemon grants only the isolated main document a window credential and revo
       const { id, method, params } = JSON.parse(text);
       const url = main.location.href;
       let result = {};
-      if (rejectVerify && method === "Target.getTargetInfo") {
-        rejectVerify = false;
+      if (missVerification && method === "Target.getTargetInfo") {
+        missVerification = false;
         return;
       }
       switch (method) {
@@ -133,11 +133,14 @@ test("daemon grants only the isolated main document a window credential and revo
         case "Page.removeScriptToEvaluateOnNewDocument": scripts.delete(params.identifier); break;
         case "Runtime.evaluate": {
           if (params.contextId !== undefined) assert.equal(params.contextId, documentId);
+          const before = delivered.length;
           result = { result: { value: vm.runInContext(params.expression, params.contextId ? isolated : main) } };
+          if (missDeliveryReply && delivered.length !== before) { missDeliveryReply = false; return; }
           break;
         }
         case "Network.enable": network.push("enabled"); break;
         case "Network.setBlockedURLs": network.push(params.urls); break;
+        case "Runtime.addBinding": assert.deepEqual(params, { name: "irisrailRenewWindow", executionContextName: "IrisRail.v3" }); break;
         case "Page.enable": case "Runtime.enable": break;
         default: assert.fail(method);
       }
@@ -161,7 +164,13 @@ test("daemon grants only the isolated main document a window credential and revo
     assert.equal(await vm.runInContext('fetch("https://ingest.t3.codes/test")', main), true);
     assert.equal(delivered.length, 1);
     assert.ok(keys.valid(delivered[0]));
-    rejectVerify = true;
+    peer.message({ method: "Runtime.executionContextCreated", params: { context: { name: "IrisRail.v3", id: 77,
+      auxData: { frameId: "child", isDefault: false } } } });
+    peer.message({ method: "Runtime.bindingCalled", params: { name: "irisrailRenewWindow", executionContextId: 77 } });
+    t.mock.timers.tick(1);
+    await next();
+    assert.equal(delivered.length, 1, "child frame activity cannot rotate the main window credential");
+    missVerification = missDeliveryReply = true;
     t.mock.timers.tick(40000);
     await next();
     t.mock.timers.tick(5000);
@@ -170,27 +179,37 @@ test("daemon grants only the isolated main document a window credential and revo
     assert.ok(keys.valid(delivered[0]));
     t.mock.timers.tick(1500);
     await next();
-    assert.equal(delivered.length, 2, "rotation retry delivers a credential");
+    assert.equal(delivered.length, 2, "the window accepted the credential before its reply was lost");
+    t.mock.timers.tick(5000);
+    await next();
+    t.mock.timers.tick(1500);
+    await next();
+    assert.equal(delivered.length, 3, "rotation recovers from two consecutive timeouts");
+    assert.ok(delivered[2] === delivered[1], "a missing acknowledgement retries the same credential");
     assert.ok(keys.valid(delivered[0]) && keys.valid(delivered[1]));
     navigate("https://ordinary.example/");
     assert.equal(keys.valid(delivered[0]), false);
     assert.equal(keys.valid(delivered[1]), false);
     t.mock.timers.tick(1);
     await next();
-    assert.equal(delivered.length, 2);
+    assert.equal(delivered.length, 3);
     navigate(target.url);
     t.mock.timers.tick(1);
     await next();
-    assert.equal(delivered.length, 3, "a valid new document receives a credential");
-    assert.ok(keys.valid(delivered[2]) && !keys.valid(delivered[0]));
+    assert.equal(delivered.length, 4, "a valid new document receives a credential");
+    assert.ok(keys.valid(delivered[3]) && !keys.valid(delivered[0]));
+    peer.message({ method: "Runtime.bindingCalled", params: { name: "irisrailRenewWindow", executionContextId: documentId } });
+    t.mock.timers.tick(1);
+    await next();
+    assert.equal(delivered.length, 5, "the main document can wake the renewal timer");
     frameOverride = { parentId: "auxiliary" };
     peer.message({ method: "Page.domContentEventFired" });
     t.mock.timers.tick(1);
     await next();
-    assert.equal(keys.valid(delivered[2]), false);
-    assert.equal(delivered.length, 3);
+    assert.equal(keys.valid(delivered.at(-1)), false);
+    assert.equal(delivered.length, 5);
   } finally { await follower.close(); }
-  assert.equal(keys.valid(delivered[2]), false);
+  assert.equal(keys.valid(delivered.at(-1)), false);
   assert.equal(scripts.size, 0);
 });
 
