@@ -35,12 +35,12 @@ export function keychainStore() {
   } };
 }
 
-async function officialPair() {
+async function officialPair(signal) {
   const args = ["pair", ...scopes.flatMap(scope => ["--scope", scope]), "--label", "IrisRail"];
   const executable = (await Promise.all([join(homedir(), ".local/bin/t3"), "/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
     .map(async path => await access(path).then(() => path, () => null)))).find(Boolean) ?? "t3";
-  try { return (await execute(executable, args, { timeout: 20000, maxBuffer: 256 * 1024 })).stdout; }
-  catch { throw new Error("官方 t3 pair 未完成，请检查本机 T3 服务"); }
+  try { return (await execute(executable, args, { timeout: 20000, maxBuffer: 256 * 1024, signal })).stdout; }
+  catch { signal.throwIfAborted(); throw new Error("官方 t3 pair 未完成，请检查本机 T3 服务"); }
 }
 
 const loopbackHosts = ["127.0.0.1", "[::1]", "localhost"];
@@ -72,6 +72,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
   let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
   let configLive, liveShell, shellLive, fallback, shellRevision = 0;
   let restoring, restoringEnvironment, restorePending = true;
+  let lifetime = new AbortController();
   const retries = new Set(), details = new Map();
   function reset(nextState) {
     generation++;
@@ -189,8 +190,8 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       if (shellLive) shellChanged();
     }, loseShell);
   }
-  async function descriptor(origin, expected) {
-    const result = await httpReader(origin, fetcher, { credentials: "omit" }).descriptor(AbortSignal.timeout(5000));
+  async function descriptor(origin, expected, signal = lifetime.signal) {
+    const result = await httpReader(origin, fetcher, { credentials: "omit" }).descriptor(AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     if (result?.orchestrationProtocolVersion !== 2 || typeof result.environmentId !== "string" || !result.environmentId || (expected && expected !== result.environmentId)) {
       throw Object.assign(new Error("本机环境身份或协议不匹配"), { code: "ENVIRONMENT_MISMATCH" });
     }
@@ -225,11 +226,14 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     }).finally(() => { restoring = null; });
     return restoring;
   }
-  async function issue(expected) {
-    const { origin, code } = parseLocalPair(await runPair());
-    const environmentId = await descriptor(origin, expected);
+  async function issue(expected, signal) {
+    const epoch = generation;
+    const output = await runPair(signal);
+    signal.throwIfAborted();
+    const { origin, code } = parseLocalPair(output);
+    const environmentId = await descriptor(origin, expected, signal);
     const response = await fetcher(new URL("/oauth/token", origin), {
-      method: "POST", credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5000),
+      method: "POST", credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
       body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
         subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
         requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
@@ -242,7 +246,12 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
         !scopes.every(scope => granted.has(scope))) throw new Error("配对凭据、权限或有效期无效");
     const value = { origin, environmentId, token: grant.access_token, expiresAt: now() + grant.expires_in * 1000 };
     const upstream = transport(value);
-    try { await upstream.ready(); await store.set(value); }
+    try {
+      await upstream.ready();
+      if (epoch !== generation) throw new Error("环境连接已更换");
+      await store.set(value);
+      if (epoch !== generation) throw new Error("环境连接已更换");
+    }
     catch (error) { upstream.close(); throw error; }
     restorePending = false;
     start(value, upstream);
@@ -276,8 +285,13 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     return details.get(id);
   }
   return {
-    restore, close() {
+    restore, resume() {
+      if (lifetime.signal.aborted) lifetime = new AbortController();
+      restorePending = true;
+      return restore();
+    }, close() {
       const saved = quotas?.flushCache();
+      lifetime.abort(new Error("IrisRail 已停用"));
       restorePending = false; reset("disconnected");
       return saved;
     },
@@ -285,10 +299,13 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     status: () => ({ connection: restoringEnvironment ? "connecting" : state, environmentId: record?.environmentId ?? restoringEnvironment ?? null,
       ...(connectionGeneration && { connectionGeneration, shellRevision }) }),
     async pair(expected) {
+      const { signal } = lifetime;
       if (restoring) await restoring;
+      if (pairing?.signal.aborted) await Promise.allSettled([pairing.promise]);
+      signal.throwIfAborted();
       if (record && record.expiresAt > now()) { ensure(expected ?? record.environmentId); return record.environmentId; }
-      if (!pairing) pairing = issue(expected).finally(() => { pairing = null; });
-      const id = await pairing;
+      if (!pairing) pairing = { signal, promise: issue(expected, signal).finally(() => { pairing = null; }) };
+      const id = await pairing.promise;
       if (expected && expected !== id) throw new Error("本机环境身份不匹配");
       return id;
     },

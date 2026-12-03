@@ -63,10 +63,17 @@ export async function dockIdentity(options) {
   return main && !main.debugging ? main.identity : null;
 }
 
-export async function promptDock({ exec = execute, env = process.env } = {}) {
-  const script = 'display dialog "IrisRail 需要用调试端口重新打开 T3 Code。请先保存当前工作。" with title "启用 IrisRail" buttons {"暂不", "一键启用"} default button "暂不" cancel button "暂不"';
-  try { return (await exec("/usr/bin/osascript", ["-e", script], { env: guiEnv(env) })).stdout.includes("一键启用"); }
-  catch (error) { if (error.stderr?.includes("-128")) return false; throw new Error("无法显示 IrisRail 启用提示"); }
+export async function promptDock({ language = "auto", appearance = "system", exec = execute, env = process.env, signal } = {}) {
+  const script = fileURLToPath(new URL("../../packaging/macos/enable-dialog.js", import.meta.url));
+  const result = await exec("/usr/bin/osascript", ["-l", "JavaScript", script, language, appearance], { env: guiEnv(env), signal });
+  return result.stdout.trim() === "reopen";
+}
+
+export async function writeResumeLauncher(dir) {
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const path = join(dir, "Enable IrisRail.command");
+  await writeFile(path + ".next", `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(cli)} resume\n`, { mode: 0o700 });
+  await rename(path + ".next", path);
 }
 
 export async function relaunch(identity, { exec = execute, wait = delay, discover = discovery, env = process.env, platform = process.platform, blockTelemetry = false } = {}) {

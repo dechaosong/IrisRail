@@ -22,7 +22,7 @@ test("one usage reminder opens the update section with keyboard focus; skipping,
   await page.click('[aria-label="打开设置"]', "hud");
   await selectLanguage(page, "modal", "en");
   await page.click('[role="tab"]:last-child', "modal");
-  await page.click(".ir-update-head button", "modal");
+  await page.click(".ir-update-check button", "modal");
   await page.waitFor("release found", () => ui("modal", ".ir-update-title").textContent.includes("v25.10.0"));
   await page.click(".ir-update-apply", "modal");
   assert.ok(await page.evaluate(() => !ui("modal", ".ir-update-guide").hidden && ui("modal", ".ir-update-guide").textContent.includes("userscript manager")));
@@ -42,15 +42,46 @@ test("one usage reminder opens the update section with keyboard focus; skipping,
   await page.click(".ir-update-links button:last-child", "modal");
   await page.waitFor("reminder restored and daily control ready", () => ui("modal", ".ir-update-title").textContent.includes("is available") && !ui("modal", ".ir-updates [role=switch]").disabled);
   await page.click(".ir-updates [role=switch]", "modal");
-  await page.waitFor("daily preference persisted", () => JSON.parse(localStorage.getItem("irisrail.pluginUpdates.v1")).daily === true && !ui("modal", ".ir-update-head button").disabled);
+  await page.waitFor("daily preference persisted", () => JSON.parse(localStorage.getItem("irisrail.pluginUpdates.v1")).daily === true && !ui("modal", ".ir-update-check button").disabled);
   await page.evaluate(() => { window.releaseUnavailable = true; });
-  await page.click(".ir-update-head button", "modal");
+  await page.click(".ir-update-check button", "modal");
   await page.waitFor("HTTP failure visible", () => ui("modal", ".ir-update-summary").textContent.includes("HTTP 503"));
   assert.ok(await page.evaluate(() => ui("modal", ".ir-update-apply").hidden));
   await page.evaluate(() => { window.releaseUnavailable = false; });
-  await page.click(".ir-update-head button", "modal");
+  await page.click(".ir-update-check button", "modal");
   await page.waitFor("retry", () => ui("modal", ".ir-update-title").textContent.includes("v25.10.0"));
   assert.equal(await page.evaluate(() => window.releaseCalls), 3);
+}));
+
+test("an empty stable release check fits inside its settings card in both languages", t => withChat(t, async page => {
+  await page.evaluate(api => {
+    const original = window.fetch;
+    window.fetch = (url, options) => url === api ? Promise.resolve(new Response(null, { status: 404 })) :
+      url === api.replace("/latest", "?per_page=1") ? Promise.resolve(Response.json([])) : original(url, options);
+  }, releaseApi);
+  await page.click(".ir-hud", "hud");
+  await page.click('[aria-label="打开设置"]', "hud");
+  await page.click('[role="tab"]:last-child', "modal");
+  await page.click(".ir-update-check button", "modal");
+  await page.waitFor("no stable release", () => ui("modal", ".ir-update-title").textContent === "尚无正式发布版本");
+  for (const language of ["zh", "en"]) {
+    await selectLanguage(page, "modal", language);
+    for (const width of [640, 320]) {
+      await page.resize(width);
+      assert.ok(await page.evaluate(() => {
+        const section = ui("modal", ".ir-updates"), box = section.querySelector(".ir-setting-section").getBoundingClientRect();
+        const row = section.querySelector(".ir-update-check"), time = row.querySelector("small"), check = row.querySelector("button");
+        const inside = element => {
+          const r = element.getBoundingClientRect();
+          return r.width > 0 && r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom;
+        };
+        const a = time.getBoundingClientRect(), b = check.getBoundingClientRect();
+        const status = getComputedStyle(section.querySelector(".ir-update-title")), label = getComputedStyle(section.querySelector(".ir-setting-row .ir-setting-label"));
+        return time.textContent.length > 0 && inside(time) && inside(check) && (a.right <= b.left || a.bottom <= b.top) &&
+          status.fontSize === label.fontSize && status.fontWeight === label.fontWeight;
+      }), `${language} at ${width}px`);
+    }
+  }
 }));
 
 test("an unpacked Edge extension checks through its worker and shows its manual reload steps", { timeout: 30000 }, async t => {

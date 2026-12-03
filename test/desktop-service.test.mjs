@@ -1,7 +1,7 @@
 import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { stat } from "node:fs/promises";
+import { stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { localRequest, startDaemon } from "../src/desktop/daemon.mjs";
 import { dockIdentity, guiEnv, launch, launchAgent, parseAppProcesses, processIdentity, relaunch } from "../src/desktop/macos.mjs";
@@ -129,6 +129,38 @@ test("concurrent session pair calls share one official exchange and keep command
   await restarted.restore();
   assert.deepEqual(restarted.status(), { connection: "reconnect", environmentId: null });
   assert.equal(env.requests.length, count);
+});
+
+test("turning off the plugin cancels a pairing queued behind restoration or the pairing helper", async t => {
+  for (const waitingFor of ["restoration", "helper"]) {
+    const env = environment(t), gate = Promise.withResolvers();
+    if (waitingFor === "restoration") env.store.get = () => gate.promise;
+    else env.runPair.mock.mockImplementationOnce(() => gate.promise);
+    const session = createSession(env.options);
+    t.after(session.close);
+    if (waitingFor === "restoration") void session.restore();
+    const pending = session.pair("a");
+    await session.close();
+    gate.resolve(waitingFor === "restoration" ? null : pairOutput);
+    await assert.rejects(pending, /已停用/);
+    assert.equal(env.runPair.mock.callCount(), waitingFor === "restoration" ? 0 : 1);
+    assert.equal(env.requests.length, 0);
+    assert.equal(session.status().connection, "disconnected");
+    await session.resume();
+    assert.equal(await session.pair("a"), "a");
+  }
+  const env = environment(t), previous = Promise.withResolvers();
+  env.runPair.mock.mockImplementationOnce(() => previous.promise);
+  const session = createSession(env.options);
+  t.after(session.close);
+  const cancelled = assert.rejects(session.pair("a"), /已停用/);
+  await session.close();
+  await session.resume();
+  const current = session.pair("a");
+  previous.resolve(pairOutput);
+  await cancelled;
+  assert.equal(await current, "a");
+  assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
 });
 
 test("paired side chats and ordinary branches reconstruct the latest stable fork in the source environment", async t => {
@@ -288,17 +320,18 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
 });
 
-test("daemon remembers a declined Dock prompt across restart and recognizes a new process", async t => {
+test("only an explicit resume prompts for a Dock launch, including after a cancellation or a restart", async t => {
   const dir = await temporary(t), env = environment(t);
   let processId = "7|first";
-  const prompt = t.mock.fn(async () => false), reopen = t.mock.fn(async () => {});
+  const prompt = t.mock.fn(async () => false), reopen = t.mock.fn(async () => true);
   const options = { ...daemonOptions(dir, env.options), discover: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); },
     identity: () => processId, prompt, reopen };
   let daemon = await startDaemon(options);
   t.after(() => daemon.close());
   assert.equal(daemon.status().desktop, "dock");
   await daemon.tick();
-  assert.equal(prompt.mock.callCount(), 1);
+  assert.equal(prompt.mock.callCount(), 0);
+  assert.equal((await localRequest(dir, "resume")).cancelled, true);
   assert.equal(reopen.mock.callCount(), 0);
   await daemon.close();
   daemon = await startDaemon(options);
@@ -306,10 +339,37 @@ test("daemon remembers a declined Dock prompt across restart and recognizes a ne
   processId = "7|new-start";
   prompt.mock.mockImplementation(async () => true);
   await daemon.tick();
-  await next();
+  assert.equal(prompt.mock.callCount(), 1);
+  await localRequest(dir, "resume");
   assert.equal(prompt.mock.callCount(), 2);
   assert.deepEqual(reopen.mock.calls[0].arguments, [processId, { blockTelemetry: false }]);
   assert.equal(env.runPair.mock.callCount(), 0);
+});
+
+test("a paused daemon stays quiet across restarts and withdraws an unanswered enable prompt on exit", async t => {
+  const dir = await temporary(t), env = environment(t), shown = Promise.withResolvers();
+  await writeFile(join(dir, "activation.json"), JSON.stringify({ enabled: false, language: "en", appearance: "dark" }));
+  const identify = t.mock.fn(() => "fixture-process"), get = t.mock.fn(() => null), reopen = t.mock.fn();
+  const prompt = t.mock.fn(({ language, appearance, signal }) => {
+    assert.deepEqual([language, appearance], ["en", "dark"]);
+    shown.resolve();
+    return new Promise(resolve => signal.addEventListener("abort", () => resolve(false), { once: true }));
+  });
+  const options = { ...daemonOptions(dir, { ...env.options, store: { get } }), identity: identify, prompt, reopen,
+    discover: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); } };
+  let daemon = await startDaemon(options);
+  t.after(() => daemon.close());
+  await daemon.tick();
+  assert.equal(daemon.status().desktop, "disabled");
+  assert.deepEqual([get.mock.callCount(), identify.mock.callCount(), prompt.mock.callCount()], [0, 0, 0]);
+  const resume = localRequest(dir, "resume");
+  await shown.promise;
+  await daemon.close();
+  assert.equal((await resume).cancelled, true);
+  assert.equal(reopen.mock.callCount(), 0);
+  daemon = await startDaemon(options);
+  assert.equal(daemon.status().enabled, false);
+  assert.equal(prompt.mock.callCount(), 1);
 });
 
 test("daemon detects lost debugging ports, revokes every window, and attaches after T3 returns", async t => {

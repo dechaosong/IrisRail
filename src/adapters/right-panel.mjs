@@ -79,10 +79,15 @@ export function rightPanelAccess(page, load = url => import(url)) {
       if (published !== undefined && document.documentElement.dataset.irisrailRightThread === published) publish(undefined);
     };
   }
-  return { discover, observe };
+  function closeThreadSurface(parent, childThreadId) {
+    const state = store?.getState(), panel = state?.byThreadKey[`${parent.environmentId}:${parent.threadId}`];
+    const surface = panel?.surfaces.find(item => item.kind === "thread" && item.threadId === childThreadId);
+    if (surface) state.closeSurface(parent, surface.id);
+  }
+  return { discover, observe, closeThreadSurface };
 }
 
-export function rightThreadRequests({ discover, navigate, current }) {
+export function rightThreadRequests({ discover, navigate, current, closeThreadSurface }) {
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
@@ -93,14 +98,19 @@ export function rightThreadRequests({ discover, navigate, current }) {
       tail = tail.then(async () => {
         if (stale()) return "superseded";
         try {
-          const store = fullWidth ? null : await discover();
+          const parent = { environmentId, threadId: parentThreadId }, child = { environmentId, threadId: childThreadId };
+          if (fullWidth) {
+            closeThreadSurface?.(parent, childThreadId);
+            await navigate(child, true);
+            return stale() ? "superseded" : "main";
+          }
+          const store = await discover();
           if (stale()) return "superseded";
           if (!store) {
             if (panelOnly) return "failed";
-            await navigate({ environmentId, threadId: childThreadId }, false);
-            return stale() ? "superseded" : fullWidth ? "main" : "fallback";
+            await navigate(child, false);
+            return stale() ? "superseded" : "fallback";
           }
-          const parent = { environmentId, threadId: parentThreadId };
           const atParent = () => {
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;

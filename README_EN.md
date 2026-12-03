@@ -83,9 +83,9 @@ The sidebar and composer preview list only subtasks delegated through T3, whethe
 - **Follow progress from the parent thread.** **Subtasks N** shows counts for **to approve**, **running**, and **failed**. Each appears when its count is greater than zero. A successful run clears its running reminder. Opening a failed result clears its failure reminder. Expand the list to see successful results and read status. Side chats and branches appear under **Related chats**.
 - **Work through the subtask list.** Approval and plan review come first, followed by running tasks, requests for a reply or authentication, unread successes, and unread failures. Blocked, waiting, and unstarted tasks appear above read history, where successes precede failures.
 - **Find the newest task in each state.** Approvals sort by request time, running tasks by start time, and results by finish time, newest first. Submission time breaks ties. Opening a result moves it to read history, where it keeps its place by finish time.
-- **Open a subtask.** Each row shows the provider icon, instance initials, and status. Click to open a local task in T3's right pane, or use `Cmd/Ctrl + click` or middle-click for a full-width view. A cross-environment task opens in its own environment.
+- **Open subtasks and related chats.** Click an entry in the same environment to open it in T3's right pane. Right-click and choose **Open in main view**, or use `Cmd/Ctrl + click` or middle-click. For a branch, this opens the existing branch thread. Subtask rows show the provider icon, instance initials, and status. A cross-environment task opens in its own environment.
 - **Optional composer preview**: **Off by default** (enable in **Settings → Composer**); previews up to 2 pending or running subtasks above the main composer while folding the rest.
-- **Chat branches & quote to side chat**: Fork an independent branch from `latest_stable` and jump back to the branch point via **View source conversation**. Selecting text in the main timeline offers **Ask in side chat** to quote into an open or new side chat, and listed side chats include confirmed deletion.
+- **Chat branches and side chats.** Fork an independent branch from `latest_stable` and jump back to the branch point via **View source conversation**. Select text in the main timeline and choose **Ask in side chat** to quote it in a side chat. After the first side chat message, right-click its row and choose **Add to chat** to attach a reference to the parent thread's next draft. **Delete side chat** in the same menu asks for confirmation.
 
 ### Thread Organization, 20-Action Grid & Export
 
@@ -131,8 +131,9 @@ node bin/irisrail.mjs status
 ```
 
 1. `enable` installs and boots the user `LaunchAgent` (`io.github.dechaosong.irisrail`) and invokes official `t3 pair` to connect local T3 (you can also pair later in **Settings → Local connection**).
-2. If T3 is not running yet, start it first with `node bin/irisrail.mjs launch` and then run `enable`. If T3 is already running without a debugging port, macOS prompts to reopen it with `--remote-debugging-port=0`—**save your work first** before confirming.
-3. Re-run `node bin/irisrail.mjs enable` after moving the repo folder or switching Node binaries.
+2. When you enable IrisRail, it connects to T3 or starts it if needed. If T3 is running without a debugging port, **save your work** and choose **Reopen T3**. This prompt appears only when you request activation.
+3. Choose **IrisRail Settings → Local connection → Turn off IrisRail** to pause the plugin and keep your preferences. In an attached desktop window, choose **T3 Settings → Appearance → IrisRail → Enable IrisRail** to resume. After a normal T3 launch, open `~/Library/Application Support/IrisRail/Enable IrisRail.command` in Finder or run `node bin/irisrail.mjs resume`.
+4. Re-run `node bin/irisrail.mjs enable` after moving the repo folder or switching Node binaries.
 
 **How to verify**:
 - `node bin/irisrail.mjs status` prints JSON with `"daemon": "ready"`, `"desktop": "connected"`, `"windows": 1` (or `>= 1`), `"connection": "connected"`, and a non-null `"environmentId"` (`"desktop": "dock"` appears until you confirm reopening T3).
@@ -192,24 +193,25 @@ Live subscription readings, macOS Keychain, desktop daemon injection and the sys
 
 *Rendered in an isolated browser with a fictional grant count and database size.*
 
-The header offers live **Auto / 中文 / EN** language switching (default `Auto`, checking T3 page language, T3 client settings, then browser locale) and three presets (editing any individual option switches to **Custom**):
+Choose **Auto / 中文 / EN** in the header. The default, `Auto`, checks the T3 page language, T3 client settings and browser locale in that order. The preset dropdown shows the preset matching your feature settings or **Custom** for other combinations. Switching presets preserves your language, shortcut order and quota display preferences.
 
 | Preset | Best for | Differences |
 | --- | --- | --- |
-| **Full** (default) | Everyday full setup | Enables all HUD chips, status stripes, row actions, drag reorder, context-menu extension, subtasks, and hiding local device name; idle rows show last run duration; `composerSubtasks` and `notify` remain off. |
-| **Focus** | Lower visual noise | Keeps quota, context, status stripes, and subtasks; turns off TPS, cache rate, row actions, drag reorder, and right-click additions; restores relative idle time. |
+| **Full** (default) | Everyday full setup | Shows quota, output speed, cache hit rate, row tints, left status bars, row actions and related subtasks. Idle rows show the last run duration and local device names are visible. |
+| **Focus** | Lower visual noise | Keeps quota, status bars and subtasks. Turns off TPS, cache rate, row actions, drag reorder and right-click additions. Idle rows show relative time. |
 | **Power saver** | Lower background work | Enables `powerSave`, turns off all features and live polling clocks, keeping only a minimal settings trigger. |
 
 | Tab | Representative Setting | Default | Options & Notes |
 | --- | --- | --- | --- |
-| **Composer** | HUD metrics (quota / context / TPS / cache) | All **on** | Turning all off leaves a compact settings gear. |
+| **Composer** | HUD metrics (quota / context / TPS / cache) | Quota, TPS and cache **on**, context **off** | Turning all off leaves a compact settings gear. |
 | **Composer** | Show subtasks above the composer (`composerSubtasks`) | **Off** | Off across all three presets; opt in here to show the composer preview. |
-| **Sidebar** | Row actions (`actions`) & action grid | **On** (`Icons + ⋯`) | Defaults to 2 shortcut icons (**Archive conversation**, **Mark unread**; max 3) and 10 `⋯` items; `extendMenu` and `order` default on. |
+| **Sidebar** | Row actions (`actions`) & action grid | **On** (`Icons + ⋯`) | The shortcuts are Archive, Mark unread and Create chat branch. The `⋯` menu offers Rename, Pin, View subtasks, View related chats, View source conversation and Delete, in that order when applicable. |
 | **Sidebar** | Idle conversation time (`idleTime`) | `Last run duration` | `Last run duration` / `Relative time` / `Hide` (T3 running timers and unread badges stay intact). |
 | **Sidebar** | Background alerts (`notify`) | **Off** | Fires only when backgrounded and not covered by T3's native notifications; mute successful completions per scheduled task. |
-| **Sidebar** | Hide the local device name (`hideLocalMachine`) | **On** | Hides the device label on local rows while keeping remote device names visible. |
+| **Sidebar** | Show left status bar (`rowStripe`) | **On** | Fits each conversation header. Row tints and drag reordering have separate switches. |
+| **Sidebar** | Hide the local device name (`hideLocalMachine`) | **Off** | Enable to hide the device label on local rows. |
 | **Subscription quota** | Percentage display / HUD period | `Percent remaining` / `Weekly Only` | Switch to `Percent used`; periods: `5h + Weekly`, `Weekly Only` (falls back to 5h), or `Auto Alert`. |
-| **Subscription quota** | Account quotas | Current environment | On desktop, view accounts in the paired local environment from any local chat. Filter or refresh by provider. Antigravity lists Gemini and Claude / GPT separately. Selecting a remote environment shows where to view its quotas. Browser installs use readings from the current T3 site. |
+| **Subscription quota** | Account quotas | Current environment, reset times shown | Turn off reset times to hide them. IrisRail remembers the choice. On desktop, view accounts in the paired local environment from any local chat. Filter or refresh by provider. Antigravity lists Gemini and Claude / GPT separately. Selecting a remote environment shows where to view its quotas. Browser installs use readings from the current T3 site. |
 | **Subscription quota** | Custom HTTP quota source | Unconfigured | Supply missing windows by `providerInstanceId`. Saving verifies the source. Successful and failed reads are cached for 30 seconds and can be retried immediately. Settings show the domain. Removing a source clears its supplemental readings. |
 | **Local connection** | Connection diagnostics | Expanded | See the status of the local service, desktop window, environment pairing and T3 network listener. |
 | **Privacy & maintenance** | Access grants, telemetry, model tool updates and storage | Inherits host settings | Open T3’s authorized client list. Storage shows database size and the number of deleted conversations with remaining records before cleanup, then reports the space reclaimed. |
@@ -240,7 +242,7 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
 
 - **macOS Keychain**: service `io.github.dechaosong.irisrail.environment`, account `local-t3`.
 - **Browser `localStorage`**: `irisrail.settings.v1` (preferences), `irisrail.folderOrder.v1` (project folder order), `irisrail.relationRead.v1:*` (subtask read markers), `irisrail.quotas.cache.v1` (sanitized quota cache).
-- **macOS daemon directory** (`~/Library/Application Support/IrisRail/`, `0700`): `control.sock`, `quota-cache.json` (7-day retention), `quota-source.json`, `host-privacy.json`, `prompted-process`, `backups/` (`0600`, up to 2 recent `statev2.sqlite` backups).
+- **macOS daemon directory** (`~/Library/Application Support/IrisRail/`, `0700`): `control.sock`, `quota-cache.json` (7-day retention), `quota-source.json`, `host-privacy.json`, `activation.json` (activation state and prompt appearance), `Enable IrisRail.command`, `backups/` (`0600`, up to 2 recent `statev2.sqlite` backups).
 - **LaunchAgent plist**: `~/Library/LaunchAgents/io.github.dechaosong.irisrail.plist`.
 
 </details>

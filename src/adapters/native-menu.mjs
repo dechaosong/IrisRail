@@ -70,6 +70,21 @@ const nativeShortcutText = {
   delete: /^(?:Delete(?: thread| conversation)?|删除(?:会话)?)$/i
 };
 
+export function showRelationMenu(page, choices, position, source, signal, finish) {
+  const { document } = page, requestId = page.crypto.randomUUID();
+  function receive(event) {
+    let result;
+    try { result = JSON.parse(event.detail); } catch { return; }
+    if (result?.requestId !== requestId) return;
+    document.removeEventListener(rowMenuEvents.result, receive);
+    finish(result);
+  }
+  document.addEventListener(rowMenuEvents.result, receive, { signal });
+  return !document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+    cancelable: true, detail: JSON.stringify({ requestId, relation: true, choices, position, source })
+  }));
+}
+
 export function showRowShortcuts(page, target, anchor, choices, signal, finish) {
   const document = page.document, requestId = page.crypto.randomUUID();
   if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
@@ -175,6 +190,7 @@ export function extendRowMenus(page, sidebar, realRow, options, act, translate, 
   document.addEventListener("contextmenu", event => {
     if (!event.isTrusted) return;
     cancel(); clear(); hostRequest = null;
+    if (event.target.closest?.('[data-irisrail-host="relation-links"], [data-irisrail-host="task-preview"]')) return;
     const row = event.target.closest?.("li[data-thread-item]");
     if (!row || !realRow(sidebar(), row)) return;
     const choices = options(row).map(([name, label]) => [name, translate(label)]);

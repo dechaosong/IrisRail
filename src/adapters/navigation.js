@@ -65,9 +65,9 @@ export function navigateChecked(key, page, lifetime) {
   });
 }
 
-export function navigateRightThread(ref, parent, page, signal) {
+export function navigateRightThread(ref, direct, page, signal) {
   const key = `${ref.environmentId}:${ref.threadId}`;
-  if (!parent) return navigateThread(key, page);
+  if (!direct) return navigateThread(key, page);
   if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate({ to: "/$environmentId/$threadId", params: ref });
   return navigateChecked(key, page, signal);
 }
@@ -78,8 +78,8 @@ export function subagentNavigation(page, notify) {
   const document = page.document, access = rightPanelAccess(page);
   let listeners, stopDirect, bridged, pending;
   const requests = rightThreadRequests({
-    discover: access.discover, current: () => routeRef(page.location.href),
-    navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
+    discover: access.discover, closeThreadSurface: access.closeThreadSurface, current: () => routeRef(page.location.href),
+    navigate: (ref, direct) => navigateRightThread(ref, direct, page, listeners?.signal)
   });
   function bridge(enabled) {
     return !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.observe, {
@@ -133,17 +133,18 @@ export function subagentNavigation(page, notify) {
       } catch {}
       return null;
     },
-    async open(environmentId, parentThreadId, childThreadId, fullWidth, panelOnly = false) {
+    async open(environmentId, parentThreadId, childThreadId, fullWidth, sideAction) {
       if (!listeners) return { status: "superseded" };
       if (pending) complete(pending.id, "superseded");
-      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth, panelOnly };
+      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth,
+        panelOnly: !!sideAction, confirmDelete: sideAction === "delete" };
       const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
         timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
       }))) return result;
       void requests.open(request).then(async status => {
-        const hostConfirms = panelOnly && status === "opened" && await hostConfirmsSideChatDelete(page);
+        const hostConfirms = request.confirmDelete && status === "opened" && await hostConfirmsSideChatDelete(page);
         complete(request.requestId, status, hostConfirms);
       });
       return result;

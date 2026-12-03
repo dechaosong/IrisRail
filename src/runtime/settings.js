@@ -3,24 +3,34 @@ import { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames,
 import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
 import { updateSettings } from "./update-settings.js";
+import { activationControl, appearanceColumn } from "./activation.js";
 import { quotaSettings } from "./quota-settings.js";
 import { version } from "../version.mjs";
 
 const storageKey = "irisrail.settings.v1";
-const defaultIcons = ["archive", "unread"];
+const defaultIcons = ["archive", "unread", "branch"];
 const rowActionDefaults = { order: true, extendMenu: true };
-const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults, notify: false, composerSubtasks: false };
+const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults,
+  hideLocalMachine: false, context: false, notify: false, composerSubtasks: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
-  "完整增强": { ...basic, idleTime: "duration", powerSave: false },
-  "专注极简": { ...basic, actions: false, order: false, extendMenu: false, idleTime: "relative", cache: false, tps: false, powerSave: false },
+  "完整增强": { ...basic, idleTime: "duration" },
+  "专注极简": { ...basic, actions: false, order: false, extendMenu: false, idleTime: "relative", cache: false, tps: false },
   "静默省电": { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, false])),
-    ...rowActionDefaults, order: false, extendMenu: false, idleTime: "relative", powerSave: true }
+    ...rowActionDefaults, order: false, extendMenu: false, idleTime: "relative" }
+};
+const presetHints = {
+  "完整增强": "额度、测速、缓存与侧栏操作",
+  "专注极简": "保留额度、会话状态与关联聊天",
+  "静默省电": "收起增强功能，暂停实时采样"
 };
 function normalizeChoices(settings) {
+  settings.preset = Object.keys(presets).find(name =>
+    Object.entries(presets[name]).every(([key, flag]) => settings[key] === flag)) ?? "自定义";
+  settings.powerSave = settings.preset === "静默省电";
   settings.rowIcons = selectedCommands(Array.isArray(settings.rowIcons) ? settings.rowIcons : defaultIcons, iconChoices, 3);
   settings.menuActions = selectedCommands(Array.isArray(settings.menuActions) ? settings.menuActions : menuDefaults, menuChoices);
-  const saved = Array.isArray(settings.menuLayout) ? settings.menuLayout : [...defaultIcons, ...menuDefaults];
+  const saved = Array.isArray(settings.menuLayout) ? settings.menuLayout : menuChoices;
   const layout = selectedCommands([...saved, ...menuChoices], menuChoices);
   const icons = settings.rowIcons, menu = settings.menuActions.filter(id => !icons.includes(id));
   let nextIcon = 0, nextMenu = 0;
@@ -34,16 +44,17 @@ export function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", lang: "auto",
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", showQuotaResetTimes: true, lang: "auto",
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null, mutedSchedules: [] };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
+    if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
     if (Object.hasOwn(presets, saved.preset)) result.composerSubtasks = preset.composerSubtasks;
     if (!Array.isArray(saved.menuActions) && Array.isArray(saved.nativeShortcuts)) result.menuActions = [...extensionChoices, ...saved.nativeShortcuts];
     if (stored && !Object.hasOwn(saved, "idleTime")) {
       result.idleTime = saved.duration === true ? "duration" : saved.hideNativeTimestamp === true ? "hidden" : "relative";
     }
     if (stored && !Object.hasOwn(saved, "rowIcons")) {
-      result.rowIcons = [...defaultIcons, "branch"].filter(id => (id !== "archive" || saved.rowArchive !== false) && (id !== "unread" || saved.rowUnread !== false));
+      result.rowIcons = defaultIcons.filter(id => (id !== "archive" || saved.rowArchive !== false) && (id !== "unread" || saved.rowUnread !== false));
       if (saved.actions === false && !Object.hasOwn(saved, "extendMenu")) { result.extendMenu = false; result.order = false; }
     }
     if (["relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
@@ -68,11 +79,8 @@ export function settingsStore(storage) {
     publish({ ...saved, duration: derivedDuration, hideNativeTimestamp: derivedHidden });
   }
   return { get: () => value, set, reload: () => publish(read()), listen: callback => listeners.add(callback),
-    preset(name) { set({ ...presets[name], preset: name }); },
-    label() {
-      if (value.preset === "自定义") return value.preset;
-      return Object.keys(presets).find(name => Object.entries(presets[name]).every(([key, flag]) => value[key] === flag)) ?? "自定义";
-    }
+    preset(name) { if (Object.hasOwn(presets, name)) set(presets[name]); },
+    label: () => value.preset
   };
 }
 
@@ -200,7 +208,8 @@ const hints = {
   tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
   subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
-  status: "用每行左侧的颜色区分运行、等待和完成。",
+  status: "用淡色背景区分运行、等待和完成的会话。",
+  rowStripe: "沿会话行左侧显示状态色条。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
@@ -233,10 +242,22 @@ function settingsCard(document, store, actions, prefix, foreground) {
   });
   const top = element(document, "header", "ir-settings-top");
   top.append(head, language.group);
-  const names = Object.keys(presets);
-  const preset = choiceGroup(document, "场景预设", names.map(name => [name, name]), name => store.preset(name));
-  preset.group.classList.add("ir-presets");
-  const use = (key, value) => store.set({ [key]: value, preset: "自定义" });
+  const preset = element(document, "label", "ir-preset");
+  const presetField = element(document, "span", "ir-preset-field"), currentPreset = element(document, "span");
+  currentPreset.setAttribute("aria-hidden", "true");
+  const selectPreset = element(document, "select");
+  selectPreset.setAttribute("aria-label", "场景预设");
+  for (const [name, hint] of Object.entries(presetHints)) {
+    const option = element(document, "option", "", `${name} · ${hint}`);
+    option.value = name; selectPreset.append(option);
+  }
+  const custom = element(document, "option", "", "自定义");
+  custom.value = "自定义"; custom.disabled = true; selectPreset.append(custom);
+  selectPreset.addEventListener("change", () => store.preset(selectPreset.value));
+  const arrow = icon(document, "chevron"); arrow.setAttribute("aria-hidden", "true");
+  presetField.append(currentPreset, arrow, selectPreset);
+  preset.append(element(document, "span", "", "场景预设"), presetField);
+  const use = (key, value) => store.set({ [key]: value });
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
     if (index >= 2) panel.classList.add("ir-settings-page");
@@ -294,7 +315,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
         const flags = store.get(), layout = flags.menuLayout;
         const ordered = reorderItems(layout, layout.indexOf(from), layout.indexOf(to));
         store.set({ menuLayout: ordered, rowIcons: ordered.filter(id => flags.rowIcons.includes(id)),
-          menuActions: ordered.filter(id => flags.menuActions.includes(id)), preset: "自定义" });
+          menuActions: ordered.filter(id => flags.menuActions.includes(id)) });
       });
       const buttons = new Map(menuChoices.map(id => {
         const button = control(document, "", commandNames[id], () => {
@@ -391,7 +412,10 @@ function settingsCard(document, store, actions, prefix, foreground) {
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
   settingRow(display, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
   syncers.push(flags => { windows.sync(flags.quotaWindow); language.sync(flags.lang); });
-  const quota = quotaSettings(document, panels[2], actions, display, quotaStatusText, () => select(3));
+  const quota = quotaSettings(document, panels[2], actions, display, quotaStatusText, {
+    openConnection: () => select(3),
+    setResetTimes: showQuotaResetTimes => store.set({ showQuotaResetTimes })
+  });
   const el = (tag, cls, text) => element(document, tag, cls, text);
   const connectionTitle = el("strong", "ir-service-state"), connectionHint = el("span", "ir-setting-hint");
   const connectionCopy = el("div", "ir-setting-copy"), connectionRow = el("div", "ir-setting-row");
@@ -417,7 +441,10 @@ function settingsCard(document, store, actions, prefix, foreground) {
     field.append(el("dt", "", label), value); fields.append(field); return value;
   });
   const networkHint = el("dd", "ir-setting-hint"); fields.lastChild.append(networkHint);
+  panels[3].classList.add("ir-connection");
   panels[3].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
+  const activation = activationControl(document, true, actions.setActivation);
+  panels[3].append(activation);
   const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
   const privacyReason = el("span", "ir-setting-label"), privacyHint = el("span", "ir-setting-hint"), privacyCopy = el("div", "ir-setting-copy");
   const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(3));
@@ -528,17 +555,23 @@ function settingsCard(document, store, actions, prefix, foreground) {
     diskStatus.textContent = [host?.databaseBytes == null ? "" : `数据库占用 ${mb(host.databaseBytes)}`,
       host?.deletedThreads == null ? "" : `${host.deletedThreads} 个待清理会话`].filter(Boolean).join(" · ");
   }
-  body.append(preset.group, tabBar.group, ...panels); card.append(top, body);
+  body.append(preset, tabBar.group, ...panels); card.append(top, body);
   function sync() {
     const flags = store.get(), status = actions.status();
     const visible = !document.hidden && card.isConnected && foreground();
-    preset.sync(store.label());
+    if (currentPreset.dataset.value !== flags.preset) {
+      currentPreset.dataset.value = flags.preset;
+      currentPreset.textContent = flags.preset;
+      selectPreset.value = flags.preset;
+      custom.hidden = flags.preset !== custom.value;
+    }
     for (const callback of syncers) callback(flags);
     quota(flags, visible && !panels[2].hidden);
     if (!visible || (panels[3].hidden && panels[4].hidden)) { inspected = null; return; }
     if (!panels[4].hidden) updates.sync();
     syncHostControls();
     const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
+    activation.hidden = web || !online || typeof status.enabled !== "boolean";
     const connecting = pairing || status.daemon === "waiting" || (online && status.connection === "connecting");
     const title = web ? "正在使用浏览器版" : paired ? "已连接本机 T3" : connecting ? "正在连接本机 T3…" :
       online ? "本机 T3 环境待配对" : "本机服务未启动";
@@ -605,14 +638,16 @@ export function createSettings(document, store, actions) {
   });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
-    const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
-    const column = /^\/settings\/appearance\/?$/.test(route) && document.querySelector("[data-settings-page-scroll] #appearance-interface")?.parentElement;
+    const column = appearanceColumn(page);
     if (column && column.lastElementChild !== embed.host) {
       column.append(embed.host);
       translateSurface(document, embed.shadow);
       inline.sync();
     }
     else if (!column && embed.host.isConnected) { inline.cancelPick(); embed.host.remove(); inline.sync(); }
+  }, showConnection(surface) {
+    if (surface === "modal") this.open(null, "本机连接");
+    else inline.select(3);
   }, resumeUpdate({ surface, target }) {
     if (surface === "settings" && embed.host.isConnected) { inline.select(4); inline.focusUpdates(target); }
     if (surface === "modal") { this.open(null, "updates"); modal.focusUpdates(target); }

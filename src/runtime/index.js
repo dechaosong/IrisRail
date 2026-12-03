@@ -22,6 +22,7 @@ import { createComposer } from "./composer.js";
 import { createSettings, settingsStore } from "./settings.js";
 import { localizeShadow, stopTranslations, t } from "./i18n.js";
 import { desktopClient } from "./desktop-client.js";
+import { activationAppearance, changeActivation, mountPausedSettings } from "./activation.js";
 
 import { pluginUpdateClient, updateOffer } from "./update-client.js";
 import { version } from "../version.mjs";
@@ -34,6 +35,8 @@ const rowCss = "__IRISRAIL_ROWS_CSS__";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
 const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
 const folderOrderKey = "irisrail.folderOrder.v1";
+const addToChatLabels = new Set(["Add to chat", "添加到对话", "Zum Chat hinzufügen", "Añadir al chat", "Ajouter à la discussion",
+  "チャットに追加", "채팅에 추가", "Adicionar ao chat", "Добавить в чат", "Lägg till i chatten"]);
 
 let activeRoot = null;
 
@@ -41,28 +44,40 @@ export function install(page = window, desktop) {
   const document = page.document;
   if (page.top !== page || page.opener || !document.body) return false;
   const existing = document.getElementById("irisrail-root");
-  if (existing && existing === activeRoot && existing.dataset.version === version && (!desktop || existing.dataset.channel === "daemon")) return true;
+  const paused = desktop?.status().enabled === false;
+  if (existing && existing === activeRoot && existing.dataset.version === version && (!desktop || existing.dataset.channel === "daemon") &&
+      paused === existing.hasAttribute("data-paused")) return true;
   if (!document.querySelector("#root") || !document.querySelector(`${slots.sidebar},${slots.composer},${slots.header},[data-settings-page-scroll]`)) return false;
   const oldUpdate = existing && ["modal", "settings"].map(surface => {
     const shadow = document.querySelector(`[data-irisrail-host="${surface}"]`)?.shadowRoot;
     return shadow?.querySelector(`${surface === "modal" ? "dialog[open] " : ""}[role=tabpanel]:not([hidden]) .ir-updates[data-applying]`);
   }).find(Boolean);
   const resumeUpdates = oldUpdate && { surface: oldUpdate.getRootNode().host.dataset.irisrailHost, target: oldUpdate.dataset.applying };
-  if (existing) { existing.dispatchEvent(new page.Event("irisrail:dispose")); existing.remove(); }
+  const changingMode = existing && existing === activeRoot && paused !== existing.hasAttribute("data-paused");
+  const wasModal = changingMode && !!document.querySelector('[data-irisrail-host="modal"]')?.shadowRoot?.querySelector("dialog[open]");
+  if (existing) { existing.dispatchEvent(new page.Event(changingMode ? "irisrail:mode-change" : "irisrail:dispose")); existing.remove(); }
   const storage = page.localStorage;
   const root = element(document, "div");
   activeRoot = root;
   root.id = "irisrail-root";
   root.dataset.channel = desktop ? "daemon" : "web";
-  root.append(element(document, "style", "", rowCss));
+  root.toggleAttribute("data-paused", paused);
   document.body.append(root);
+  if (desktop) document.dispatchEvent(new page.Event("irisrail:activation:v1"));
+  const settings = settingsStore(storage);
+  if (paused) {
+    mountPausedSettings(page, root, desktop, settings.get().lang, wasModal);
+    root.dataset.version = version;
+    return true;
+  }
+  root.append(element(document, "style", "", rowCss));
   const frames = new Map(), watches = new Map(), rowFeedback = new Map();
   const connection = id => desktop?.connection(id);
   const connectionGeneration = id => { const link = connection(id); return link ? link.generation ?? true : null; };
   const desktopWindow = !!desktop || page.location.protocol === "t3code:";
   const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
   const busy = new Set(), textMeter = createTextTpsMeter(), childDetails = new Map();
-  const settings = settingsStore(storage), recentQuotas = quotaCache(storage);
+  const recentQuotas = quotaCache(storage);
   let flags = settings.get();
   localizeShadow(document, flags.lang);
   let threads = new Map(), related = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
@@ -283,6 +298,7 @@ export function install(page = window, desktop) {
     refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
     taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
     pluginUpdates,
+    setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),
     hostNetwork: () => desktop.request("host-privacy?scope=network"),
@@ -307,8 +323,8 @@ export function install(page = window, desktop) {
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
-  let pendingSideDelete;
-  const relations = createRelations(document, { rightOpen: right.open, deleteSideChat, readHistory, openSource, openRun, generationFor: connectionGeneration,
+  let pendingSideAction;
+  const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, openSource, openRun, generationFor: connectionGeneration,
     canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
   function syncClock() {
     clock(!disposed && !flags.powerSave && !document.hidden && flags.hud && [...threads.values()].some(isRunning));
@@ -728,8 +744,8 @@ export function install(page = window, desktop) {
     if (native !== quoteNative) {
       quoteResize.disconnect(); quoteMutation.disconnect();
       if (native) {
-        quoteResize.observe(native);
-        quoteMutation.observe(native, { attributes: true, attributeFilter: ["style"] });
+        quoteResize.observe(native); quoteResize.observe(followupButton);
+        quoteMutation.observe(native, { attributes: true, attributeFilter: ["style", "class"] });
       } else followupButton.removeAttribute("style");
       quoteNative = native;
     }
@@ -741,11 +757,29 @@ export function install(page = window, desktop) {
     const style = followupButton.style;
     if (native) {
       const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
-      Object.assign(style, { height: box.height + "px", borderRadius: css.borderRadius, zIndex: css.zIndex,
-        backdropFilter: css.backdropFilter, background: css.backgroundColor, borderColor: css.borderColor, color: css.color });
-      const width = followupButton.offsetWidth;
-      style.left = Math.max(4, box.right + width + 8 <= page.innerWidth ? box.right + 4 : box.left - width - 4) + "px";
-      style.top = box.top + "px";
+      for (const key of ["font-family", "font-size", "font-weight", "letter-spacing", "line-height", "column-gap", "padding",
+        "border", "border-radius", "backdrop-filter", "background-image", "box-shadow", "color", "z-index"]) {
+        style.setProperty(key, css.getPropertyValue(key));
+      }
+      style.setProperty("--ir-cite-bg", css.backgroundColor);
+      const glyph = native.querySelector("svg");
+      if (glyph) {
+        const iconStyle = page.getComputedStyle(glyph);
+        style.setProperty("--ir-cite-icon-width", iconStyle.width);
+        style.setProperty("--ir-cite-icon-height", iconStyle.height);
+        style.setProperty("--ir-cite-icon-stroke", iconStyle.strokeWidth);
+      }
+      style.height = `${box.height}px`;
+      const width = followupButton.getBoundingClientRect().width, gap = 4;
+      let x = box.right + gap, y = box.top;
+      if (x + width > page.innerWidth - gap) {
+        x = box.left - width - gap;
+        if (x < gap) {
+          x = Math.max(gap, Math.min(box.left, page.innerWidth - width - gap));
+          y = box.bottom + gap + box.height <= page.innerHeight - gap ? box.bottom + gap : box.top - box.height - gap;
+        }
+      }
+      style.left = `${x}px`; style.top = `${Math.max(gap, y)}px`;
     } else {
       const { offsetHeight: height, offsetWidth: width } = followupButton;
       style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
@@ -788,46 +822,61 @@ export function install(page = window, desktop) {
     return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
       node.dataset.sideChatPane === target && !node.closest("[inert]") && boxOf(node));
   }
-  async function deleteSideChat(parentKey, key) {
-    const parent = splitKey(parentKey), child = splitKey(key);
-    const eligible = () => !disposed && flags.subagents && parent.environmentId === child.environmentId &&
-      related.get(parentKey)?.chats.some(item => item.key === key && item.thread.relationshipToParent === "side_chat");
-    if (pendingSideDelete || !eligible()) return;
+  function sideHeaderButton(pane, action) {
+    const header = pane?.querySelector(":scope > div > h2")?.parentElement;
+    if (action === "delete") return header?.querySelector(':scope > button:is([aria-label="Delete side chat"],[aria-label="删除侧聊"],:has(svg.lucide-trash-2),:has(svg.lucide-trash))');
+    return [...header?.querySelectorAll(":scope > button") ?? []].find(button => addToChatLabels.has(button.textContent.trim()));
+  }
+  function canAddSideChat(parentKey, key) {
+    const parent = splitKey(parentKey);
+    if (sameRef(parent, current()) && right.active(parent) === key) {
+      const button = sideHeaderButton(sidePane(splitKey(key).threadId), "add");
+      if (button) return !button.matches(':disabled, [aria-disabled="true"]');
+    }
+    // Older shell snapshots omit this field. The native button checks again when selected.
+    return threads.get(key)?.latestUserMessageAt !== null;
+  }
+  async function sideChatAction(parentKey, key, action) {
+    const child = splitKey(key), group = splitKey(parentKey);
+    const parent = { environmentId: child.environmentId, threadId: threads.get(key)?.parentThreadId ?? group.threadId };
+    const eligible = () => !disposed && flags.subagents && group.environmentId === child.environmentId &&
+      related.get(parentKey)?.chats.some(item => item.key === key && item.thread.relationshipToParent === "side_chat" &&
+        (item.thread.parentThreadId ?? group.threadId) === parent.threadId);
+    if (!eligible()) return;
+    pendingSideAction?.abort();
     const request = new AbortController();
-    pendingSideDelete = request;
+    pendingSideAction = request;
     const atTarget = () => sameRef(parent, current()) && right.active(parent) === key;
     let arrived = atTarget();
     document.addEventListener(rightThreadEvents.change, () => {
       if (atTarget()) arrived = true;
-      else if (arrived) {
-        request.abort();
-        pendingSideDelete = null;
-      }
+      else if (arrived) request.abort();
     }, { signal: request.signal });
     try {
-      const { status, hostConfirms } = await right.open(parent.environmentId, parent.threadId, child.threadId, false, true);
+      const { status, hostConfirms } = await right.open(parent.environmentId, parent.threadId, child.threadId, false, action);
       if (status !== "opened") return;
       const currentTarget = () => !request.signal.aborted && eligible() && atTarget();
       const deadline = Date.now() + 2500;
       while (currentTarget() && Date.now() < deadline) {
         const pane = sidePane(child.threadId);
-        const header = pane?.querySelector(":scope > div > h2")?.parentElement;
-        const button = header?.querySelector(':scope > button:is([aria-label="Delete side chat"],[aria-label="删除侧聊"],:has(svg.lucide-trash-2),:has(svg.lucide-trash))');
-        if (button && !button.disabled && boxOf(button)) {
-          if (!hostConfirms && !page.confirm(`${t(document, "删除侧聊")}「${threads.get(key).title}」？\n${t(document, "这会永久清除它的对话记录。")}`)) return;
-          if (currentTarget() && button.isConnected && !button.disabled && sidePane(child.threadId) === pane) button.click();
+        const button = sideHeaderButton(pane, action);
+        if (boxOf(button) && !button.matches(':disabled, [aria-disabled="true"]')) {
+          if (action === "delete" && !hostConfirms &&
+              !page.confirm(`${t(document, "删除侧聊")}「${threads.get(key).title}」？\n${t(document, "这会永久清除它的对话记录。")}`)) return;
+          if (currentTarget() && button.isConnected && sidePane(child.threadId) === pane) button.click();
           return;
         }
         await new Promise(resolve => page.setTimeout(resolve, 50));
       }
-      if (currentTarget()) notify("此侧聊的原生删除按钮暂不可用");
+      if (currentTarget()) notify(action === "delete" ? "此侧聊的原生删除按钮暂不可用" : "此侧聊暂时无法添加到对话");
     } finally {
       request.abort();
-      if (pendingSideDelete === request) pendingSideDelete = null;
+      if (pendingSideAction === request) pendingSideAction = null;
     }
   }
   async function fillFollowup(ref, target, text) {
     const deadline = Date.now() + 2500;
+    let requestedExpansion = false;
     while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
       const pane = sidePane(target);
       const composer = pane?.querySelector(`[data-workspace-area="composer"], ${slots.composer}`) ?? pane;
@@ -851,6 +900,11 @@ export function install(page = window, desktop) {
           if (!document.execCommand("insertText", false, separator + content)) notify("无法将引用填入侧栏输入框");
         }
         return;
+      }
+      const expand = pane?.querySelector('button[data-chat-composer-transition-prompt="true"]:enabled');
+      if (!requestedExpansion && boxOf(expand)) {
+        requestedExpansion = true;
+        expand.click();
       }
       await new Promise(resolve => page.setTimeout(resolve, 50));
     }
@@ -1141,11 +1195,20 @@ export function install(page = window, desktop) {
     });
   }
   const observer = new page.MutationObserver(hostChanged);
+  let lastAppearance;
+  function rememberAppearance() {
+    if (desktop?.status().enabled !== true || document.hidden) return;
+    const next = activationAppearance(page, flags.lang);
+    if (lastAppearance?.language === next.language && lastAppearance.appearance === next.appearance) return;
+    lastAppearance = next;
+    void desktop.request("activation", next).catch(() => { if (lastAppearance === next) lastAppearance = null; });
+  }
   const localeObserver = new page.MutationObserver(() => {
     localizeShadow(document, flags.lang);
+    rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
   });
-  localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+  localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
     attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
@@ -1194,6 +1257,7 @@ export function install(page = window, desktop) {
   settings.listen(next => {
     flags = next;
     localizeShadow(document, flags.lang);
+    rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
     right.enable(flags.subagents || flags.composerSubtasks, render);
     center.sync();
@@ -1215,24 +1279,29 @@ export function install(page = window, desktop) {
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
-  function dispose() {
+  function dispose(event) {
     if (activeRoot === root) activeRoot = null;
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
-    pluginUpdates.close(); desktop?.close(); sameOrigin.close?.();
+    pluginUpdates.close();
+    if (event?.type !== "irisrail:mode-change") desktop?.close();
+    sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
     hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
+  on(root, "irisrail:mode-change", dispose);
   on(root, "irisrail:state", () => { render(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
   right.enable(flags.subagents || flags.composerSubtasks, render);
   mount(); render(); refresh(true); pluginUpdates.start();
+  rememberAppearance();
   if (resumeUpdates) center.resumeUpdate(resumeUpdates);
+  if (changingMode) center.showConnection(wasModal ? "modal" : "settings");
   // The daemon confirms a hot update using this mounted window version.
   root.dataset.version = version;
   return true;
@@ -1243,10 +1312,15 @@ export function boot(page = window) {
   const key = Symbol.for("irisrail.boot.v3");
   if (page[key]) return;
   page[key] = true;
-  const desktop = page[Symbol.for("irisrail.isolated.v2")] && desktopClient(page, () =>
-    page.document.getElementById("irisrail-root")?.dispatchEvent(new page.Event("irisrail:state")));
-  if (install(page, desktop)) return;
-  const observer = new page.MutationObserver(() => { if (install(page, desktop)) observer.disconnect(); });
+  const desktop = page[Symbol.for("irisrail.isolated.v2")] && desktopClient(page, () => {
+    if (mount()) page.document.getElementById("irisrail-root")?.dispatchEvent(new page.Event("irisrail:state"));
+  });
+  function mount() {
+    if (desktop && desktop.status().daemon === "waiting") return false;
+    return install(page, desktop);
+  }
+  if (mount()) return;
+  const observer = new page.MutationObserver(() => { if (mount()) observer.disconnect(); });
   observer.observe(page.document, { childList: true, subtree: true });
   page.addEventListener("pagehide", () => observer.disconnect(), { once: true });
 }

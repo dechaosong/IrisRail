@@ -1,7 +1,8 @@
 import { control, element, icon, iconButton } from "./controls.js";
+import { locale } from "./i18n.js";
 import { observed, resetTime } from "../adapters/usage.mjs";
 
-export function quotaSettings(document, panel, actions, preferences, statusText, openConnection) {
+export function quotaSettings(document, panel, actions, preferences, statusText, { openConnection, setResetTimes }) {
   const el = (tag, cls, text) => element(document, tag, cls, text);
   const button = (text, run) => control(document, text, text, run);
   const plain = (tag, text) => { const node = el(tag, "", text); node.translate = false; return node; };
@@ -13,8 +14,10 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
   refresh.replaceChildren(icon(document, "refresh"), refreshLabel); head.append(copy, refresh);
   const toolbar = el("div", "ir-quota-tools"), filters = el("div", "ir-pills");
   filters.setAttribute("role", "group"); filters.setAttribute("aria-label", "按提供方筛选");
-  const resets = button("重置时间", () => { showResets = !showResets; update(); });
-  toolbar.append(filters, resets);
+  const resetOption = el("label", "ir-reset-option", "显示重置时间");
+  const resets = control(document, "", "显示重置时间", () => setResetTimes(!settings.showQuotaResetTimes));
+  resets.className = "ir-switch"; resets.setAttribute("role", "switch");
+  resets.append(el("span")); resetOption.append(resets); toolbar.append(filters, resetOption);
   const list = el("div", "ir-accounts"), empty = el("div", "ir-setting-section ir-setting-row ir-quota-empty");
   const emptyCopy = el("div", "ir-setting-copy"), emptyTitle = el("span", "ir-setting-label"), emptyHint = el("span", "ir-setting-hint");
   const emptyAction = button("查看本机连接", () => {
@@ -84,7 +87,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     sourceActions.hidden = !present || !available;
   }
 
-  let active = false, filter = "", showResets = false, scope, visibleList = [], last, settings;
+  let active = false, filter = "", scope, visibleList = [], last, settings;
   const attempts = new Map(), articles = new Map(), filterButtons = new Map();
   async function check() {
     const target = scope;
@@ -113,10 +116,14 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     const meter = el("div", "ir-account-meter"), track = el("span", "ir-account-track"), fill = el("i");
     meter.dataset.tone = reading.stale ? "stale" : reading.remaining <= 5 ? "critical" : reading.remaining <= 20 ? "low" : "normal";
     fill.style.width = `${value}%`; track.append(fill); track.setAttribute("aria-hidden", "true");
-    meter.append(track, el("span", "", `${Number(value.toFixed(1))}%`)); cell.append(meter);
-    if (showResets && reading.resetsAt) {
-      const reset = el("small", "", resetTime(reading.resetsAt, Date.now()));
-      reset.title = new Date(reading.resetsAt).toLocaleString(); cell.append(reset);
+    meter.append(el("span", "", `${Number(value.toFixed(1))}%`), track); cell.append(meter);
+    const countdown = settings.showQuotaResetTimes && resetTime(reading.resetsAt, Date.now());
+    if (countdown) {
+      const reset = el("time", "ir-account-reset");
+      reset.dateTime = new Date(reading.resetsAt).toISOString();
+      reset.setAttribute("aria-label", countdown === "等待重置" ? countdown : `距重置 ${countdown}`);
+      reset.append(icon(document, "snooze"), document.createTextNode(countdown));
+      reset.title = new Date(reading.resetsAt).toLocaleString(locale(document, settings.lang)); cell.append(reset);
     }
     if (reading.supplemental) { const tag = el("small", "ir-supplement", "补充来源"); tag.title = origin ?? ""; cell.append(tag); }
     return cell;
@@ -177,7 +184,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     if (!groups.includes(filter)) filter = "";
     visibleList = accounts.filter(item => !filter || item.group === filter);
     const signature = JSON.stringify([data, status.desktopWindow, status.daemon, status.connection, status.source, settings.quotaMode, filter,
-      showResets, sourceBusy, !!checking, checkFailed, Math.floor(Date.now() / 60000)]);
+      settings.showQuotaResetTimes, locale(document, settings.lang), sourceBusy, !!checking, checkFailed, Math.floor(Date.now() / 60000)]);
     if (signature === last) return;
     last = signature;
     const desktop = status.desktopWindow, canRefresh = desktop && !!data.generation;
@@ -193,7 +200,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
       filterButtons.get(group).setAttribute("aria-pressed", String(filter === group));
     }
     filters.hidden = groups.length < 2; toolbar.hidden = !accounts.length;
-    resets.setAttribute("aria-pressed", String(showResets));
+    resets.setAttribute("aria-checked", String(settings.showQuotaResetTimes));
     const refreshable = visibleList.filter(account => account.refreshable);
     refresh.hidden = !canRefresh || !refreshable.length; refresh.disabled = refreshable.every(account => account.refreshing);
     const refreshText = refresh.disabled ? "刷新中…" : filter ? "刷新本组" : "刷新全部";

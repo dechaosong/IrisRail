@@ -1,10 +1,10 @@
 import { version } from "../version.mjs";
 import net from "node:net";
-import { chmod, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { discovery, followWindow, watchTargets } from "./cdp.mjs";
-import { stateDir, dockIdentity, promptDock, relaunch } from "./macos.mjs";
-import { createHostPrivacy } from "./host-privacy.mjs";
+import { stateDir, dockIdentity, promptDock, relaunch, launch, writeResumeLauncher } from "./macos.mjs";
+import { createHostPrivacy, fileState, atomicJson } from "./host-privacy.mjs";
 import { t3StateDir } from "./quota-probes.mjs";
 import { createSession } from "./session.mjs";
 import { controlApi, revisions, windowCredentials } from "./control.mjs";
@@ -15,7 +15,7 @@ const ipcFile = dir => join(dir, "control.sock");
 export function localRequest(dir, operation) {
   return new Promise((resolve, reject) => {
     const peer = net.connect(ipcFile(dir));
-    peer.setTimeout(30000, () => peer.destroy(new Error("IrisRail 守护响应超时")));
+    if (operation !== "resume") peer.setTimeout(30000, () => peer.destroy(new Error("IrisRail 守护响应超时")));
     peer.once("error", reject);
     peer.on("connect", () => peer.write(operation + "\n"));
     let text = "";
@@ -38,6 +38,7 @@ async function openIpc(dir, handle) {
       if (input.length > 64) { peer.destroy(); return; }
       if (!input.includes("\n")) return;
       peer.off("data", receive);
+      if (input.trim() === "resume") peer.setTimeout(0);
       handle(input.trim()).then(result => peer.end(JSON.stringify(result)), error => peer.end(JSON.stringify({ error: error.message })));
     };
     peer.on("data", receive);
@@ -60,13 +61,14 @@ async function openIpc(dir, handle) {
 }
 
 export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity,
-  prompt = promptDock, reopen = relaunch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates } = {}) {
-  const revision = revisions(), keys = windowCredentials(), windows = new Map();
+  prompt = promptDock, reopen = relaunch, openApp = launch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates } = {}) {
+  const revision = revisions(), keys = windowCredentials(), windows = new Map(), lifetime = new AbortController();
   const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), ...sessionOptions, changed: revision.change });
-  let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, prompting, lastPrompt, desktop = "waiting";
-  const status = () => ({ service: "irisrail", version, daemon: "ready", desktop, windows: windows.size,
+  let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
+  let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve();
+  const status = () => ({ service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
     ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
-  const http = await listenQuota({ port, managementKey, source: () => sources.read(),
+  const http = await listenQuota({ port, managementKey, source: () => activation.enabled ? sources.read() : { version: 1, accounts: [] },
     controller: (...args) => controller(...args) });
   const unsubscribeUpdates = updates?.listen(revision.change);
   const endpoint = `http://127.0.0.1:${http.address().port}`;
@@ -80,9 +82,9 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
   }
   async function close() {
     if (stopped) return;
-    stopped = true; clearInterval(interval); unsubscribeUpdates?.();
+    stopped = true; lifetime.abort(); clearInterval(interval); unsubscribeUpdates?.();
     revision.change();
-    await scanning?.catch(() => {});
+    await Promise.allSettled([scanning, writing]);
     await session.close();
     await clearWindows();
     http.closeAllConnections();
@@ -93,22 +95,59 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     const info = await stat(dir);
     if (info.uid !== process.getuid()) throw new Error("IrisRail 目录所有者不匹配");
     if ((info.mode & 0o077) !== 0) await chmod(dir, 0o700);
+    const activationFile = join(dir, "activation.json");
+    Object.assign(activation, (await fileState(activationFile)).value);
     sources = await quotaSource(dir, http.address().port, revision.change, fetchSource);
     const privacy = await createHostPrivacy({ dir, stateDir: sessionOptions?.stateDir ?? t3StateDir, ...privacyOptions,
       origin: session.origin, telemetry: async blocked => {
         await scanning;
         await Promise.all([...windows.values()].map(window => window.setTelemetry(blocked)));
       }, changed: revision.change });
-    controller = controlApi({ keys, revision, status, session, sources, privacy, updates });
-    const promptFile = join(dir, "prompted-process");
-    lastPrompt = await readFile(promptFile, "utf8").catch(error => { if (error.code !== "ENOENT") throw error; return null; });
+    function setActivation({ enabled: requested, language, appearance }) {
+      const change = writing.then(async () => {
+        const previous = activation.enabled;
+        const enabled = requested ?? previous;
+        if (enabled === previous && language === activation.language && appearance === activation.appearance) return status();
+        const next = { enabled, language, appearance };
+        await atomicJson(activationFile, next, 0o600);
+        activation = next;
+        if (enabled !== previous) {
+          revision.change();
+          if (enabled) await session.resume();
+          else await session.close();
+          if (privacy.telemetry()) {
+            await scanning;
+            await Promise.all([...windows.values()].map(window => window.setTelemetry(enabled)));
+          }
+        }
+        return status();
+      });
+      writing = change.catch(() => {});
+      return change;
+    }
+    controller = controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation });
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
       .map(name => readFile(new URL("../../dist/" + name, import.meta.url), "utf8")));
-    const restored = session.restore();
+    const restored = activation.enabled && session.restore();
+    async function resume() {
+      await tick(false);
+      if (["dock", "waiting", "disabled"].includes(desktop)) {
+        const target = await identity();
+        if (target) {
+          if (!await prompt({ ...activation, signal: lifetime.signal }) || stopped) return { ...status(), cancelled: true };
+          if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
+        } else await openApp({ blockTelemetry: privacy.telemetry() });
+      }
+      if (!activation.enabled) await setActivation({ ...activation, enabled: true });
+      await tick();
+      return status();
+    }
     ipc = await openIpc(dir, async operation => {
       if (operation === "status") return status();
+      if (operation === "resume") return resuming ??= resume().finally(() => { resuming = null; });
+      if (!activation.enabled) throw new Error("IrisRail 已停用");
       if (operation === "check-update" && updates) return updates.act({ action: "check" });
-      if (operation === "pair") { await restored; await session.pair(); return status(); }
+      if (operation === "pair") { await session.pair(); return status(); }
       throw new Error("未知本机操作");
     });
     const setDesktop = value => { if (desktop !== value) { desktop = value; revision.change(); } };
@@ -118,15 +157,8 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       catch (error) {
         if (error.code !== "ENOENT") { setDesktop("unavailable"); return; }
         await clearWindows();
-        const process = await identity();
-        setDesktop(process ? "dock" : "waiting");
-        if (process && process !== lastPrompt && !prompting && !stopped) {
-          lastPrompt = process;
-          await writeFile(promptFile, process, { mode: 0o600 });
-          prompting = Promise.resolve().then(() => prompt()).then(async yes => {
-            if (yes && !stopped) { await reopen(process, { blockTelemetry: privacy.telemetry() }); if (!stopped) void tick(); }
-          }).catch(() => setDesktop("prompt-failed")).finally(() => { prompting = null; });
-        }
+        if (!activation.enabled) setDesktop("disabled");
+        else setDesktop(await identity() ? "dock" : "waiting");
         return;
       }
       if (found.browserSocket && browserAddress !== found.browserSocket) {
@@ -140,7 +172,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const key = `${found.port}/${target.id}`;
         if (windows.has(key) || stopped) continue;
         try {
-          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status, telemetry: privacy.telemetry(),
+          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status, telemetry: activation.enabled && privacy.telemetry(),
             closed: () => { if (windows.delete(key)) revision.change(); } });
           windows.set(key, window); revision.change();
         } catch { keys.revoke(target.id); }
@@ -149,11 +181,12 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     }
     function tick(restore = true) {
       if (!scanning && !stopped) {
-        if (restore) void session.restore();
+        if (restore && activation.enabled) void session.restore();
         scanning = scan().catch(() => setDesktop("unavailable")).finally(() => { scanning = null; });
       }
       return scanning;
     }
+    await writeResumeLauncher(dir);
     await restored;
     await tick(false);
     interval = setInterval(tick, pollMs);

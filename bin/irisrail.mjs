@@ -11,6 +11,7 @@ import { listenQuota } from "../src/quota/server.mjs";
 
 const help = `IrisRail ${metadata.version}
   irisrail enable                         启用 macOS 登录项并连接本机 T3
+  irisrail resume                         重新启用已安装的桌面插件
   irisrail disable                        停止并移除登录项
   irisrail status                         查看守护与本机 T3 状态
   irisrail check-update                   检查 GitHub 上的 IrisRail 正式版
@@ -42,9 +43,11 @@ async function main() {
         catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes(error.code) || attempt >= 49) throw new Error("守护未就绪，请检查 47331 端口占用和登录项状态"); }
         await delay(200);
       }
-      print(await localRequest(stateDir, "pair"));
+      const activation = await localRequest(stateDir, "resume");
+      if (!activation.cancelled) print(await localRequest(stateDir, "pair"));
       break;
     }
+    case "resume": flags(args, []); print(await localRequest(stateDir, "resume")); break;
     case "disable": flags(args, []); await launchAgent("disable"); console.log("已停用 IrisRail 登录项"); break;
     case "status": {
       flags(args, []);

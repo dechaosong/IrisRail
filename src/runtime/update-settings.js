@@ -9,12 +9,13 @@ export function updateSettings(document, panel, prefix, client, language) {
     const node = el("button", cls); node.type = "button"; node.addEventListener("click", click); return node;
   };
   const section = el("section", "ir-updates"); section.translate = false;
-  const header = el("header", "ir-update-head"), heading = el("h3", "ir-section-title");
+  const heading = el("h3", "ir-section-title");
   heading.id = `${prefix}-updates`; heading.tabIndex = -1; section.setAttribute("aria-labelledby", heading.id);
+  const checkRow = el("div", "ir-update-check");
   const lastCheck = el("small", "ir-setting-hint"), check = button("ir-update-link", () => run({ action: "check" }));
-  const checkText = el("span"); check.append(icon(document, "refresh"), checkText); header.append(heading, lastCheck, check);
+  const checkText = el("span"); check.append(icon(document, "refresh"), checkText); checkRow.append(lastCheck, check);
   const box = el("div", "ir-setting-section"), brief = el("div", "ir-update-brief"), top = el("div", "ir-update-top");
-  const glyph = el("span", "ir-update-glyph"), copy = el("div"), title = el("strong", "ir-update-title"), installed = el("p", "ir-setting-hint");
+  const glyph = el("span", "ir-update-glyph"), copy = el("div"), title = el("span", "ir-setting-label ir-update-title"), installed = el("p", "ir-setting-hint");
   title.setAttribute("role", "status"); copy.append(title, installed); glyph.append(icon(document, "export"));
   const apply = button("ir-update-apply", () => {
     const target = client.status()?.release?.version;
@@ -33,11 +34,11 @@ export function updateSettings(document, panel, prefix, client, language) {
   const guide = el("ol", "ir-update-guide"); guide.hidden = true;
   const steps = Array.from({ length: 3 }, () => guide.appendChild(el("li")));
   notes.id = `${prefix}-release-notes`; guide.id = `${prefix}-update-guide`; details.setAttribute("aria-controls", notes.id);
-  brief.append(top, summary, links, notes, guide);
+  brief.append(top, summary, links, notes, guide, checkRow);
   const row = el("div", "ir-setting-row"), dailyCopy = el("div", "ir-setting-copy"), dailyLabel = el("span", "ir-setting-label"), hint = el("span", "ir-setting-hint");
   const daily = button("ir-switch", () => run({ action: "daily", enabled: !client.status()?.daily }));
   daily.setAttribute("role", "switch"); dailyLabel.id = `${prefix}-update-daily`; daily.setAttribute("aria-labelledby", dailyLabel.id);
-  daily.append(el("span")); dailyCopy.append(dailyLabel, hint); row.append(dailyCopy, daily); box.append(brief, row); section.append(header, box); panel.prepend(section);
+  daily.append(el("span")); dailyCopy.append(dailyLabel, hint); row.append(dailyCopy, daily); box.append(brief, row); section.append(heading, box); panel.prepend(section);
   let pending, failed = false, lastRelease, signature;
   async function run(body) {
     if (pending) return;

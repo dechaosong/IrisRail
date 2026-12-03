@@ -7,7 +7,10 @@ import { servePage, withEdge } from "./edge.mjs";
 import { shellData, threadData } from "../src/adapters/snapshots.mjs";
 import { antigravityQuota } from "../src/desktop/provider-quotas.mjs";
 
-async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideIds) {
+async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideChats, preferences) {
+  if (preferences && !localStorage.getItem("irisrail.settings.v1")) {
+    localStorage.setItem("irisrail.settings.v1", JSON.stringify({ idleTime: "duration", ...preferences }));
+  }
   if (!localStorage.getItem("irisrail.pluginUpdates.v1")) localStorage.setItem("irisrail.pluginUpdates.v1", '{"daily":false}');
   window.ui = (host, selector) => document.querySelector(`[data-irisrail-host="${host}"]`)?.shadowRoot.querySelector(selector);
   const main = document.querySelector("main");
@@ -26,9 +29,18 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
       pane.dataset.sideChatPane = active.threadId;
       if (switched) {
         pane.replaceChildren(document.getElementById("side-composer").content.cloneNode(true));
-        if (sideIds.includes(active.threadId)) {
+        const side = sideChats.find(item => item.id === active.threadId);
+        if (side) {
           const header = document.getElementById("side-header").content.cloneNode(true);
-          const remove = header.querySelector("button"), childId = active.threadId;
+          const add = header.querySelector("[data-add]"), remove = header.querySelector('[aria-label="Delete side chat"]'), childId = active.threadId;
+          if (!side.hasMessage || window.fixtureAddDisabled) add.setAttribute("aria-disabled", "true");
+          add.onclick = () => {
+            if (add.getAttribute("aria-disabled") === "true") throw Error("Clicked disabled Add to chat");
+            const composer = main.querySelector('[data-slot="composer-host"]');
+            const context = document.createElement("span");
+            context.dataset.threadContext = childId; context.textContent = childId;
+            composer.prepend(context);
+          };
           remove.disabled = window.fixtureDeleteDisabled === true;
           remove.onclick = async () => {
             const setting = JSON.parse(localStorage.getItem("t3code:client-settings:v1"));
@@ -160,7 +172,7 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   });
 }
 
-function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideIds) {
+function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightPanel, extension, sideChats, preferences) {
   const row = `<div role="button" tabindex="0" data-sidebar-row="a:thread:1" data-testid="sidebar-row-card" aria-current="page">
     <span>合成会话</span><span class="group/sidebar-status-slot">●</span>
     <div class="mt-0.5"><svg class="text-icon-muted" width="12" height="12"></svg><span class="flex-1 truncate">MacBook Pro</span><span class="ml-auto">MC</span><span>+2 −1</span></div></div>`;
@@ -197,13 +209,13 @@ function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightP
     <div data-slot="composer-shell"><div data-slot="composer-host"><div data-chat-composer-main-surface="true"><textarea aria-label="草稿"></textarea>
     <div data-chat-composer-footer="true"><div data-chat-composer-actions="right"><div data-chat-composer-footer-controls="true">
     <button id="model">模型</button></div><button id="voice">麦</button><button id="send">发</button></div></div></div></div></div></template>
-    ${rightPanel ? `<template id="side-header"><div><h2>Side chat</h2><button aria-label="Delete side chat">Delete</button></div></template>
+    ${rightPanel ? `<template id="side-header"><div><h2>Side chat</h2><button data-add>Add to chat</button><button aria-label="Delete side chat">Delete</button></div></template>
     <template id="side-composer"><textarea aria-label="右栏草稿"></textarea><div data-chat-composer-footer="true"><div data-chat-composer-actions="right">
     <div data-chat-composer-footer-controls="true"><button>模型</button></div><button>发</button></div></div></template>` : ""}
     <template id="appearance"><div data-settings-page-scroll><div><section id="appearance-interface">外观</section>
     <section id="native-appearance-end">原生外观选项</section></div></div></template>
     <template id="access-page"><div data-settings-page-scroll><section id="authorized-clients">Authorized clients</section></div></template>
-    <script>window.fixtureReady = (${bootFixture})(${Boolean(paired)},${Boolean(liveStore)},${JSON.stringify(hostMode)},${JSON.stringify(cachedDetail ?? null)},${JSON.stringify(cachedShell ?? null)},${Boolean(rightPanel)},${Boolean(extension)},${JSON.stringify(sideIds)});</script></body></html>`;
+    <script>window.fixtureReady = (${bootFixture})(${Boolean(paired)},${Boolean(liveStore)},${JSON.stringify(hostMode)},${JSON.stringify(cachedDetail ?? null)},${JSON.stringify(cachedShell ?? null)},${Boolean(rightPanel)},${Boolean(extension)},${JSON.stringify(sideChats)},${JSON.stringify(preferences)});</script></body></html>`;
 }
 
 function rightPanelFixture() {
@@ -216,7 +228,12 @@ function rightPanelFixture() {
     calls: [],
     get count() { return listeners.size; },
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    getState() { return { byThreadKey, openThread: (ref, threadId) => {
+    getState() { return { byThreadKey, closeSurface: (ref, id) => {
+      const key = `${ref.environmentId}:${ref.threadId}`, current = byThreadKey[key];
+      const surfaces = current.surfaces.filter(surface => surface.id !== id);
+      const activeSurfaceId = current.activeSurfaceId === id ? surfaces[0]?.id : current.activeSurfaceId;
+      set(key, { surfaces, activeSurfaceId, isOpen: current.isOpen && surfaces.length > 0 });
+    }, openThread: (ref, threadId) => {
       const key = `${ref.environmentId}:${ref.threadId}`, id = `thread:${threadId}`;
       this.calls.push({ ref, threadId, path: location.pathname });
       const surfaces = byThreadKey[key]?.surfaces ?? [];
@@ -274,7 +291,7 @@ export function selectLanguage(page, host, value) {
   return page.click(`.ir-language [data-lang="${value}"]`, host);
 }
 
-export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads, initialRowState = "completed-unread" } = {}) {
+export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads, preferences, initialRowState = "completed-unread" } = {}) {
   let runtime = await readFile(new URL("../dist/ui-runtime.js", import.meta.url), "utf8");
   if (paired) runtime = runtime.replace('modules["src/runtime/index.js"].boot();', 'if (!document.querySelector("#irisrail-root")) modules["src/runtime/index.js"].install(window, window.fixtureDesktop);');
   const bridge = await readFile(new URL("../dist/edge-mv3/navigation-bridge.js", import.meta.url));
@@ -332,7 +349,9 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
     if (path === "/bridge.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(bridge);
     if (path === "/runtime.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(runtime);
     if (path === "/a/thread%3A1") return response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(pageHtml(paired, liveStore, hostMode, cacheDetail ? detail : null, cachedShell, rightPanel, extension,
-      data.threads.filter(thread => thread.relationshipToParent === "side_chat").map(thread => thread.id)));
+      data.threads.filter(thread => thread.relationshipToParent === "side_chat").map(thread => ({
+        id: thread.id, hasMessage: thread.latestUserMessageAt != null
+      })), preferences));
     response.setHeader("content-type", "application/json");
     if (path.startsWith("/fixture/")) {
       let text = ""; for await (const chunk of request) text += chunk;
@@ -402,9 +421,9 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       await page.waitFor("MV3 运行时挂载", expected => document.getElementById("irisrail-root")?.dataset.version === expected, pluginVersion);
       await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
     }
-    if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large, state) => ui("hud", ".ir-hud")?.textContent.includes(week) &&
-      ui("hud", '.ir-hud [data-part="context"]')?.textContent === (large ? "46.5%" : "35%") && document.querySelector("#live").dataset.irisrailState === state,
-    paired ? "89%" : "59%", large, initialRowState);
+    if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large, state, context) => ui("hud", ".ir-hud")?.textContent.includes(week) &&
+      (context ? ui("hud", '.ir-hud [data-part="context"]')?.textContent === (large ? "46.5%" : "35%") : !ui("hud", '.ir-hud [data-part="context"]')) && document.querySelector("#live").dataset.irisrailState === state,
+    paired ? "89%" : "59%", large, initialRowState, preferences?.context);
     await run(page, { data, detail, details, config, quotas, commands, refreshes, views, requests, control, removedSideChats, historyReads });
   }, { extension });
   if (paired) assert.ok(views.length > 0);
