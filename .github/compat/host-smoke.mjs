@@ -65,7 +65,7 @@ try {
   const threads = [
     { id: "sample-parent", title: "Field notes", provider: "codex" },
     { id: "sample-second", title: "Map index", provider: "claudeAgent" },
-    { id: "sample-child", title: "Check the legend", provider: "codex" }
+    { id: "sample-child", title: "Check the legend", provider: "claudeAgent" }
   ];
   for (const { id, title, provider } of threads) {
     await rpc.request("orchestration.dispatchCommand", { type: "thread.create", commandId: randomUUID(), threadId: id,

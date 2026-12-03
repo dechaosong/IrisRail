@@ -196,7 +196,7 @@ function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightP
     [data-chat-composer-actions] {flex:1;min-width:0;justify-content:flex-end}
     [data-chat-composer-footer-controls], [data-chat-composer-actions] button {flex:none}
     #model {width:112px} #voice,#send {width:32px} [data-settings-page-scroll] {height:100%;overflow:auto}
-    [data-side-chat-pane] { width: 240px; padding: 6px; border: 1px solid var(--border); }
+    [data-side-chat-pane] { width: 480px; padding: 6px; border: 1px solid var(--border); }
     @media(max-width:479px) {#root {grid-template-columns:1fr} aside {display:none}}
     </style><body><div id="root">
     <aside data-slot="sidebar-inner"><nav><a id="go-chat" href="/a/thread%3A1">会话</a><a id="go-settings" href="/settings/appearance">外观</a><button id="new-thread" aria-label="New thread">＋</button></nav>
@@ -211,7 +211,7 @@ function pageHtml(paired, liveStore, hostMode, cachedDetail, cachedShell, rightP
     <button id="model">模型</button></div><button id="voice">麦</button><button id="send">发</button></div></div></div></div></div></template>
     ${rightPanel ? `<template id="side-header"><div><h2>Side chat</h2><button data-add>Add to chat</button><button aria-label="Delete side chat">Delete</button></div></template>
     <template id="side-composer"><textarea aria-label="右栏草稿"></textarea><div data-chat-composer-footer="true"><div data-chat-composer-actions="right">
-    <div data-chat-composer-footer-controls="true"><button>模型</button></div><button>发</button></div></div></template>` : ""}
+    <div data-chat-composer-footer-controls="true"><button data-chat-provider-model-picker="true">模型</button></div><button data-voice>麦</button><button>发</button></div></div></template>` : ""}
     <template id="appearance"><div data-settings-page-scroll><div><section id="appearance-interface">外观</section>
     <section id="native-appearance-end">原生外观选项</section></div></div></template>
     <template id="access-page"><div data-settings-page-scroll><section id="authorized-clients">Authorized clients</section></div></template>

@@ -157,7 +157,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
       account.status === "idle" ? "待首次读取" : "";
     view.state.textContent = status; view.state.hidden = !status;
     view.state.dataset.warning = String(account.refreshFailed && !account.refreshing);
-    const stamp = observed(account.checkedAt, account.stale && account.refreshFailed, true);
+    const stamp = observed(account.checkedAt, account.stale && account.refreshFailed);
     view.stamp.textContent = stamp; view.stamp.hidden = !stamp; view.stamp.title = account.checkedAt ?? "";
     const suffix = mode === "used" ? "已用" : "剩余";
     view.table.tHead.rows[0].cells[1].textContent = `5 小时${suffix}`;

@@ -2,10 +2,14 @@ import { translateSurface } from "./i18n.js";
 import { element, control, icon, iconButton, svgNode, shadowHost, boxOf } from "./controls.js";
 import { modelDisplay } from "../adapters/selection.mjs";
 import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
-import { formatTps, quotaReadFailed, subscriptionView } from "../adapters/metrics.mjs";
+import { quotaReadFailed, subscriptionView } from "../adapters/metrics.mjs";
+import { throughputCard } from "./throughput-card.js";
+import { formatTps } from "../adapters/throughput.mjs";
 import { observed, quotaPace, resetTime, windowKind } from "../adapters/usage.mjs";
 import { quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
+const zeroRate = { value: 0, estimated: false };
+const draftBreakdown = { input: 0, uncached: 0, cached: 0, written: 0, output: 0, cacheRate: null };
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
 const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
@@ -47,47 +51,8 @@ function ring(document, value) {
   return svg;
 }
 
-function sparkline(document, points, average) {
-  const width = 320, height = 40, edge = 4;
-  const svg = svgNode(document, "svg", { viewBox: `0 0 ${width} ${height}`, height, class: "ir-spark", role: "img",
-    "aria-label": "近期吞吐趋势" });
-  const max = Math.max(1e-6, ...points.map(point => point.value));
-  const coordinates = points.map((point, index) => [edge + (width - edge * 2) * index / (points.length - 1),
-    height - edge - (height - edge * 2) * point.value / max]);
-  const [startX, startY] = coordinates[0], [endX, endY] = coordinates.at(-1);
-  let path = "M " + startX + " " + startY;
-  for (let i = 1; i < coordinates.length; i++) {
-    const [x, y] = coordinates[i], [previousX, previousY] = coordinates[i - 1], mid = (x + previousX) / 2;
-    path += " C " + [mid, previousY, mid, y, x, y].join(" ");
-  }
-  const defs = svgNode(document, "defs", {}), gradient = svgNode(document, "linearGradient", { id: "ir-spark-fill", x2: 0, y2: 1 });
-  for (const [offset, opacity] of [[0, .25], [1, 0]]) gradient.append(svgNode(document, "stop", { offset, "stop-color": "currentColor", "stop-opacity": opacity }));
-  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + ` ${height} L ${startX} ${height} Z`, fill: "url(#ir-spark-fill)" }));
-  if (average != null) {
-    const y = height - edge - (height - edge * 2) * average / max;
-    svg.append(svgNode(document, "line", { x1: edge, y1: y, x2: width - edge, y2: y, class: "ir-spark-mean" }));
-  }
-  svg.append(svgNode(document, "path", { d: path, class: "ir-spark-line" }),
-    svgNode(document, "circle", { cx: endX, cy: endY, r: 3, fill: "currentColor" }));
-  const caption = element(document, "small", "ir-spark-caption"), step = (width - edge * 2) / (points.length - 1);
-  const resting = "最近 " + points.filter(point => !point.estimated).length + " 个完成回合";
-  caption.textContent = resting;
-  for (const [index, [x]] of coordinates.entries()) {
-    const point = points[index], left = index === 0 ? 0 : x - step / 2;
-    const target = svgNode(document, "rect", { x: left, y: 0, width: index === 0 || index === points.length - 1 ? step / 2 + edge : step,
-      height, fill: "transparent", "data-spark-point": index });
-    target.addEventListener("pointerenter", () => {
-      caption.textContent = [point.estimated ? "当前流式" : "第 " + (point.ordinal ?? index + 1) + " 轮",
-        formatTps(point), point.outputTokens != null ? tokens(point.outputTokens) + " 输出 tokens" : ""].filter(Boolean).join(" · ");
-    });
-    target.addEventListener("pointerleave", () => { caption.textContent = resting; });
-    svg.append(target);
-  }
-  return [svg, caption];
-}
-
-export function createComposer(document, actions) {
-  const page = document.defaultView, { host, shadow } = shadowHost(document, "hud");
+export function createComposer(document, actions, side = false) {
+  const page = document.defaultView, { host, shadow } = shadowHost(document, side ? "side-hud" : "hud");
   const signal = new AbortController();
   const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
   summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
@@ -95,8 +60,8 @@ export function createComposer(document, actions) {
   const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
   panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
   const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
-  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
-  const reload = iconButton(document, "refresh", "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
+  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget, side ? "sideUsage" : undefined));
+  const reload = iconButton(document, "refresh", side ? "刷新用量" : "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
   const update = control(document, "", "查看 IrisRail 更新", event => actions.settings(event.currentTarget, "updates"));
   update.className = "ir-update-chip";
   update.append(icon(document, "export"), element(document, "span", "", "有新版本"), icon(document, "chevron"));
@@ -121,11 +86,15 @@ export function createComposer(document, actions) {
   });
   contextSection.badge.before(compactButton);
   const contextTotals = element(document, "div", "ir-context-totals");
-  const contextPercent = element(document, "span", "ir-context-percent");
+  const contextUsed = element(document, "span", "ir-context-used");
+  const contextPercent = element(document, "span", "ir-context-percent ir-reading");
+  const percentNumber = document.createTextNode("");
+  contextPercent.append(percentNumber, element(document, "span", "ir-percent-sign", "%"));
+  contextUsed.append(element(document, "span", "ir-reading-label", "已用"), " ", contextPercent);
   const contextCounts = element(document, "span", "ir-metric-value");
   const thresholdLabel = element(document, "span", "ir-metric-value");
   thresholdLabel.hidden = true;
-  contextTotals.append(contextPercent, contextCounts, thresholdLabel);
+  contextTotals.append(contextUsed, contextCounts, thresholdLabel);
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
   contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
@@ -190,9 +159,9 @@ export function createComposer(document, actions) {
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
   overview.node.append(metrics);
-  const spark = element(document, "section", "ir-metric-section ir-spark-card");
-  content.append(spark);
-  let sparkSignature, overviewSignature;
+  const throughput = side ? null : throughputCard(document);
+  if (throughput) content.append(throughput.node);
+  let overviewSignature;
   const quotaSection = section("");
   quotaSection.node.classList.add("ir-quota-card");
   const poolChoices = [["gemini", "Gemini"], ["claude-gpt", "Claude/GPT"]];
@@ -276,7 +245,7 @@ export function createComposer(document, actions) {
     contextSection.node.hidden = !context && !breakdown;
     if (!context && !breakdown) return;
     contextSection.badge.textContent = context?.compacted ? "已压缩" : frame?.detailSource === "cached" ? "缓存快照" : "会话快照";
-    compactButton.hidden = !(context?.usedPercent != null &&
+    compactButton.hidden = side || !(context?.usedPercent != null &&
       (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
@@ -286,8 +255,9 @@ export function createComposer(document, actions) {
       contextCounts.textContent = text(contextCount);
       contextCounts.title = text(tokens);
       const percent = context.usedPercent;
-      contextPercent.textContent = percent == null ? "" : `${percent.toFixed(1)}% 已用`;
+      contextUsed.hidden = percent == null;
       if (percent != null) {
+        percentNumber.data = percent.toFixed(1);
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
         const auto = context.autoCompactThreshold ?? 80;
         for (const [index, mark] of [65, auto].entries()) {
@@ -364,7 +334,7 @@ export function createComposer(document, actions) {
     else if (failed) quotaNotice.textContent = "本次额度读取失败";
     else if (pending) quotaNotice.textContent = "正在同步最新额度";
     if (hasReading && (otherPool || !hasCredits)) {
-      quotaStamp.textContent = observed(checkedAt, stale, !otherPool);
+      quotaStamp.textContent = observed(checkedAt, stale);
       quotaStamp.title = checkedAt ?? "";
     }
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
@@ -374,7 +344,7 @@ export function createComposer(document, actions) {
     if (ordered.length) quotaBody.append(cards);
     for (const item of ordered) {
       const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
-      const pace = quotaPace(item, now, flags.quotaMode, stale || item.stale);
+      const pace = quotaPace(item, now, flags.quotaMode, stale || item.stale, item.checkedAt ?? checkedAt);
       const line = element(document, "div", "ir-quota-line");
       line.dataset.warning = warning(item.remainingPercent);
       const card = element(document, "div", "ir-quota-window");
@@ -408,7 +378,7 @@ export function createComposer(document, actions) {
       const line = element(document, "div", "ir-quota-line ir-credit-line");
       const label = element(document, "div", "ir-credit-label", "可用点数");
       const amount = element(document, "b", "ir-credit-value", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
-      const stamp = !otherPool && observed(checkedAt, stale, true);
+      const stamp = !otherPool && observed(checkedAt, stale);
       if (stamp) {
         const note = element(document, "small", "ir-note", stamp);
         note.title = checkedAt ?? "";
@@ -431,14 +401,13 @@ export function createComposer(document, actions) {
     quotaStamp.hidden = !quotaStamp.textContent;
   }
   function detail() {
-    if (actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
+    if (!side && actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
     else update.remove();
     renderContext();
-    const { frame, selection, breakdown, tps, flags, children } = model;
-    const draft = selection?.isDraft;
+    const { frame, selection, breakdown, tps, chart, flags, children } = model;
     const rows = [
       ["当前模型", modelDisplay(selection, frame?.config)],
-      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? (draft ? "" : "—") : pct(breakdown.cacheRate))]
+      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? "—" : pct(breakdown.cacheRate))]
     ];
     const overviewKey = JSON.stringify([rows, children]);
     if (overviewSignature !== overviewKey) {
@@ -460,28 +429,15 @@ export function createComposer(document, actions) {
       }
       overview.node.hidden = !metrics.childElementCount;
     }
-    spark.hidden = !flags?.tps || draft;
-    if (!spark.hidden) {
-      const history = frame?.detail?.tpsHistory ?? [];
-      const points = tps?.estimated ? [...history, { ...tps, outputTokens: frame?.detail?.turn?.streamTokens }] : history;
-      const { peakTps, avgTps } = frame?.detail ?? {}, displayedTps = tps ?? history.at(-1);
-      const signature = JSON.stringify([points, peakTps, avgTps, displayedTps]);
-      if (sparkSignature !== signature) {
-        sparkSignature = signature;
-        const head = element(document, "div", "ir-metric-title");
-        const copy = element(document, "div", "ir-spark-heading");
-        copy.append(element(document, "strong", "", "吞吐速率"));
-        if (peakTps != null) copy.append(element(document, "small", "ir-note",
-          "峰值 " + formatTps({ value: peakTps }) + " · 均值 " + formatTps({ value: avgTps })));
-        head.append(copy, element(document, "b", "ir-kv-value", displayedTps ? formatTps(displayedTps) : "—"));
-        spark.replaceChildren(head);
-        if (points.length >= 2) spark.append(...sparkline(document, points, avgTps));
-      }
+    if (throughput) {
+      throughput.node.hidden = !flags?.tps;
+      if (flags?.tps) throughput.update(tps, chart, model.session, model.waitingHint);
     }
     renderQuota();
   }
-  function mount() {
-    const match = [...document.querySelectorAll('[data-chat-composer-footer="true"]')].find(node => !node.closest("[inert], [data-side-chat-pane]") && boxOf(node));
+  function mount(pane) {
+    const match = [...(pane ?? document).querySelectorAll('[data-chat-composer-footer="true"]')].find(node =>
+      !node.closest("[inert]") && node.closest("[data-side-chat-pane]") === (pane ?? null) && boxOf(node));
     group = match?.querySelector('[data-chat-composer-actions="right"]');
     controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
     footer = match;
@@ -494,16 +450,19 @@ export function createComposer(document, actions) {
     layout();
   }
   function layout() {
-    if (!host.isConnected || !controls || !group) return;
+    if (!host.isConnected || !controls) return;
+    const px = value => parseFloat(value) || 0;
     const style = page.getComputedStyle(group), native = page.getComputedStyle(controls);
     const widths = nodes => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0);
     const shown = nodes => [...nodes].filter(node => node !== host && node !== controls && boxOf(node) && !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
     const others = shown(group.children), items = shown(controls.children);
-    const px = value => parseFloat(value) || 0;
-    const reserved = Math.max(44, widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight));
+    const fullControls = widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight);
+    // The native side picker can truncate its label and put secondary controls in its own overflow.
+    // Use a stable width budget there so showing the HUD cannot make its own space disappear.
+    const reserved = side ? Math.min(144, Math.max(72, group.clientWidth * .4)) : Math.max(44, fullControls);
     const available = group.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - widths(others) -
       (others.length + 1) * px(style.columnGap) - reserved;
-    const hidden = native.display === "none" || !boxOf(footer) || page.matchMedia("(max-width: 479px)").matches;
+    const hidden = native.display === "none" || !boxOf(footer) || (!side && page.matchMedia("(max-width: 479px)").matches);
     const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
     const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
     const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
@@ -512,38 +471,42 @@ export function createComposer(document, actions) {
     const primary = withoutCache.filter(node => node.dataset.part !== "five" || !model.subscription?.week);
     const context = primary.filter(node => node.dataset.part === "context");
     const selected = hidden ? [] : [parts, withoutTps, withoutCache, primary, context.length ? context : primary.slice(0, 1)]
-      .find(list => list.length && fits(list)) ?? [];
+      .find(list => list.length && fits(list)) ?? (side ? context : []);
+    host.toggleAttribute("data-context-icon", side && !!context.length && !fits(context));
     const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
     if (displayed !== key) { displayed = key; fill(summary, selected); }
     host.dataset.collapsed = String(!selected.length);
     summary.hidden = !selected.length;
     if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
   }
-  function render(frame, selection, tps, flags, managed, refreshing, thread, children) {
+  function render(frame, selection, tps, flags, managed, refreshing, thread, children, chart, session) {
     const draftModel = selection?.isDraft && frame?.config?.providers?.find(item => item.instanceId === selection.instanceId)
       ?.models?.find(item => item.slug === selection.model);
     const context = frame?.detail?.context ?? (selection?.isDraft ? { usedTokens: 0, usedPercent: 0,
       maxTokens: draftModel?.contextWindowTokens ?? draftModel?.maxContextTokens } : null);
-    const breakdown = frame?.detail?.breakdown;
+    const breakdown = selection?.isDraft ? draftBreakdown : frame?.detail?.breakdown;
+    if (selection?.isDraft) tps = zeroRate;
     const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
     const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
     if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
     const canRefresh = !!account && status !== "proxy" && !refreshing && !!frame?.canRefreshQuota;
-    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children, refreshing };
-    reload.disabled = !canRefresh;
-    reload.setAttribute("aria-busy", String(!!refreshing));
+    const waitingHint = tps?.running && tps.value === 0 ? "任务运行中，近 5 秒未收到新的输出样本" : "";
+    model = { frame, selection, context, breakdown, subscription, tps, chart, session, waitingHint, flags, managed, children, refreshing };
+    const busy = !!refreshing || (side && !!frame?.detailPending);
+    reload.disabled = side ? !frame?.canRefreshDetail || busy : !canRefresh;
+    reload.setAttribute("aria-busy", String(busy));
     const urgent = five && week ? five.remainingPercent < week.remainingPercent ? five : week : week ?? five;
     const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : flags.quotaWindow === "urgent" ? [urgent] : [five, week])
       .filter(item => flags.quota && item);
     const quotaLabel = flags.quota && managed && !quotas.length &&
       ["loading", "pendingVerification", "failed", "unavailable", "reconnecting", "reconnect", "pairingRequired", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
-    const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
+    const hasConversation = selection?.isDraft || frame?.detail || thread;
     const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
-    const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
-    const speed = flags.tps && (tpsText || (realSession ? "— tok/s" : ""));
+    const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : hasConversation ? "—" : "");
+    const speed = flags.tps && (tpsText || (hasConversation ? "— tok/s" : ""));
     const percent = flags.context ? context?.usedPercent : null;
     const stale = account?.refreshFailed && !refreshing;
-    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode, stale]);
+    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, waitingHint, cache, percent, side && percent == null && context?.usedTokens, flags.quotaMode, stale]);
     if (signature !== next) {
       signature = next; parts = [];
       if (flags.hud) {
@@ -558,15 +521,23 @@ export function createComposer(document, actions) {
           node.dataset.warning = warning(item.remainingPercent); parts.push(node);
         }
         if (cache) parts.push(part("cache", "缓存", cache));
-        if (speed) parts.push(part("tps", "", speed));
+        if (speed) {
+          const node = part("tps", "", speed);
+          node.title = waitingHint || "最近 5 秒的输出速度"; parts.push(node);
+        }
         if (percent != null) parts.push(part("context", "", pct(percent), percent));
+        else if (side) {
+          const node = part("context", "", context?.usedTokens != null ? compact(context.usedTokens) : "—", 0);
+          node.title = context?.usedTokens != null ? `${tokens(context.usedTokens)} tokens` : "上下文用量暂无数据";
+          parts.push(node);
+        }
       }
       if (!parts.length) {
         const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
         compact.append(icon(document, "gear")); parts.push(compact);
       }
       fill(probe, parts);
-      summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "",
+      summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "", flags.hud && speed && waitingHint,
         flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
     }
     if (panel.matches(":popover-open")) detail();

@@ -12,7 +12,7 @@ test("Edge selects a never-run schedule, scopes muting to its environment and re
   await page.waitFor("主会话已挂载仪表栏", () => ui("hud", ".ir-hud")?.checkVisibility());
   await page.click('.ir-hud', "hud");
   await page.click('[aria-label="打开设置"]', "hud");
-  await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
+  await page.click('[role="tab"][aria-label="会话栏"]', "modal");
   await page.waitFor("从未运行的任务出现在目录中", () => ui("modal", '[aria-label="自动任务"]').options.length === 2);
   await page.evaluate(() => {
     const list = ui("modal", '[aria-label="自动任务"]');

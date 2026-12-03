@@ -28,11 +28,10 @@ export function windowKind(item) {
   return null;
 }
 
-export function observed(at, stale, withUpdated) {
+export function observed(at, stale) {
   const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
   if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
-  const age = minutes ? `${minutes}分前` : "刚刚";
-  const stamp = withUpdated ? `${age}更新` : age;
+  const stamp = minutes ? `${minutes} 分钟前更新` : "刚刚更新";
   return stale ? `上次读数 · ${stamp}` : stamp;
 }
 
@@ -51,7 +50,7 @@ function localTime(at, now, date) {
   return date || value.toDateString() !== today.toDateString() ? `${value.getMonth() + 1}月${value.getDate()}日 ${clock}` : clock;
 }
 
-export function quotaPace(window, now, quotaMode = "remaining", stale = false) {
+export function quotaPace(window, now, quotaMode = "remaining", stale = false, checkedAt = window.checkedAt) {
   const resetAt = new Date(window.resetsAt ?? NaN).getTime();
   if (!Number.isFinite(resetAt) || resetAt <= 0) return { text: "" };
   const kind = windowKind(window);
@@ -67,16 +66,25 @@ export function quotaPace(window, now, quotaMode = "remaining", stale = false) {
   const result = { text: reset, tick };
   const percent = window.usedPercent ?? 100 - window.remainingPercent;
   const remaining = window.remainingPercent ?? 100 - percent;
-  if (!stale && (percent >= 100 || remaining <= 0)) {
+  const startAt = resetAt - durationMs;
+  const sampledAt = Math.min(now, checkedAt == null ? now : new Date(checkedAt).getTime());
+  if (stale || remainingMs <= 0 || !Number.isFinite(sampledAt) || sampledAt < startAt) return result;
+  if (percent >= 100 || remaining <= 0) {
     return { ...result, text: `${reset} · 本周期额度已用尽`, tone: "critical" };
   }
-  if (stale || !Number.isFinite(durationMs) || remainingMs <= 0 || elapsedRatio < 0.05 || !Number.isFinite(percent)) return result;
-  const projectedUsed = percent * (durationMs / elapsedMs);
-  if (projectedUsed > 100) {
-    const exhaustAt = resetAt - durationMs + elapsedMs * (100 / percent);
+  if (!Number.isFinite(durationMs) || !Number.isFinite(percent)) return result;
+  const forecastFrom = startAt + durationMs * 0.05;
+  if (sampledAt < forecastFrom) {
+    const note = now < forecastFrom ? `观察至 ${localTime(forecastFrom, now)}` : "等待读数更新";
+    return { ...result, text: `${reset} · ${note}` };
+  }
+  const observedMs = sampledAt - startAt;
+  const projectedUsed = percent * (durationMs / observedMs);
+  if (projectedUsed >= 100) {
+    const exhaustAt = startAt + observedMs * (100 / percent);
     const tone = exhaustAt - now < durationMs * 0.1 || remaining <= 5 ? "critical" : "low";
     return { ...result, text: `${reset} · 按此速度，预计 ${localTime(exhaustAt, now)} 用完`, tone };
   }
-  const prediction = percent === 0 ? "节奏充裕" : `按此速度，重置前预计余 ${Math.max(0, Math.round(100 - projectedUsed))}%`;
+  const prediction = percent === 0 ? "节奏充裕" : `预计本周期用不完，重置时约余 ${Math.round(100 - projectedUsed)}%`;
   return { ...result, text: `${reset} · ${prediction}` };
 }

@@ -12,7 +12,9 @@ function host(thread, environmentId) {
     !thread.archivedAt && !thread.deletedAt;
 }
 
-function parentOf(thread, environmentId, threads) {
+function familyRoot(key, thread, threads) {
+  const { environmentId } = splitKey(key);
+  if (foreign(thread, environmentId)) return null;
   const keyOf = id => `${environmentId}:${id}`;
   if (thread.rootThreadId && thread.rootThreadId !== thread.id) {
     const root = keyOf(thread.rootThreadId);
@@ -35,13 +37,11 @@ function sortTime(thread) {
   return Number.isFinite(created) ? created : Number.isFinite(updated) ? updated : -Infinity;
 }
 
-function groupChildren(threads, includes) {
+function groupChildren(threads, includes, owner = familyRoot) {
   const groups = new Map();
   for (const [key, thread] of threads) {
     if (!includes(thread) || thread.archivedAt || thread.deletedAt) continue;
-    const { environmentId } = splitKey(key);
-    if (foreign(thread, environmentId)) continue;
-    const parent = parentOf(thread, environmentId, threads);
+    const parent = owner(key, thread, threads);
     if (!parent) continue;
     if (!groups.has(parent)) groups.set(parent, []);
     groups.get(parent).push({ key, thread });
@@ -65,6 +65,11 @@ export function isDelegatedJob(thread) {
     (!thread.relationshipToParent && !!thread.delegatedFrom?.threadId));
 }
 
+export function groupUsageChildren(threads) {
+  return groupChildren(threads, thread => thread.relationshipToParent === "workflow_step" ||
+    thread.relationshipToParent === "subagent" || isDelegatedJob(thread), owningConversation);
+}
+
 export function relationSource(key, threads) {
   const thread = threads.get(key), ref = splitKey(key);
   if (!thread || !ref) return null;
@@ -85,22 +90,28 @@ export function relationSource(key, threads) {
     runId: fork?.type === "run" && fork.threadId === sourceId ? fork.runId ?? null : null };
 }
 
+function owningConversation(key, thread, threads) {
+  const seen = new Set([key]);
+  let ancestor = relationSource(key, threads);
+  while (ancestor && !seen.has(ancestor.key) && (childKinds.has(ancestor.thread.relationshipToParent) || isDelegatedJob(ancestor.thread)) &&
+      !ancestor.thread.archivedAt) {
+    seen.add(ancestor.key);
+    ancestor = relationSource(ancestor.key, threads);
+  }
+  const parent = ancestor?.key ?? (!thread.delegatedFrom && !thread.parentThreadId && thread.rootThreadId ?
+    `${splitKey(key).environmentId}:${thread.rootThreadId}` : null);
+  if (!parent || seen.has(parent) || !host(threads.get(parent), splitKey(parent).environmentId) || isDelegatedJob(threads.get(parent))) return null;
+  return parent;
+}
+
 export function groupRelations(threads) {
   const groups = new Map();
   for (const [key, thread] of threads) {
     const kind = thread.relationshipToParent;
     const job = isDelegatedJob(thread);
     if ((!job && kind !== "side_chat" && kind !== "fork") || thread.archivedAt || thread.deletedAt) continue;
-    const { environmentId } = splitKey(key);
-    const seen = new Set([key]);
-    let ancestor = relationSource(key, threads);
-    while (ancestor && !seen.has(ancestor.key) && (childKinds.has(ancestor.thread.relationshipToParent) || isDelegatedJob(ancestor.thread)) &&
-        !ancestor.thread.archivedAt) {
-      seen.add(ancestor.key);
-      ancestor = relationSource(ancestor.key, threads);
-    }
-    const parent = ancestor?.key ?? (!thread.delegatedFrom && !thread.parentThreadId && thread.rootThreadId ? `${environmentId}:${thread.rootThreadId}` : null);
-    if (!parent || seen.has(parent) || !host(threads.get(parent), splitKey(parent).environmentId) || isDelegatedJob(threads.get(parent))) continue;
+    const parent = owningConversation(key, thread, threads);
+    if (!parent) continue;
     if (!groups.has(parent)) groups.set(parent, { jobs: [], chats: [] });
     groups.get(parent)[job ? "jobs" : "chats"].push({ key, thread });
   }

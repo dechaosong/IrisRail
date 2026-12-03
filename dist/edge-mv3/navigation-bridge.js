@@ -721,11 +721,26 @@ function bindBridge() {
   const state = () => store?.getState() ?? composerState(localStorage);
   function publish() {
     publishHost();
-    const route = composerRoute(location.href), selection = composerSelection(route, state());
-    const value = JSON.stringify(route ? { ...route, ...Object.fromEntries(["environmentId", "instanceId", "model", "effort"]
-      .filter(field => typeof selection?.[field] === "string").map(field => [field, selection[field]])) } : {});
-    if (signal.aborted || !document.documentElement || value === document.documentElement.dataset.irisrailSelection) return;
-    document.documentElement.dataset.irisrailSelection = value;
+    if (signal.aborted || !document.documentElement) return;
+    const route = composerRoute(location.href), data = document.documentElement.dataset, draft = state();
+    function describe(ref) {
+      const selection = composerSelection(ref, draft);
+      return JSON.stringify(ref ? { ...ref, ...Object.fromEntries(["environmentId", "instanceId", "model", "effort"]
+        .filter(field => typeof selection?.[field] === "string").map(field => [field, selection[field]])) } : {});
+    }
+    let child;
+    if (route?.threadId && data.irisrailRightThread) {
+      try {
+        const panel = JSON.parse(data.irisrailRightThread);
+        if (panel.environmentId === route.environmentId && panel.parentThreadId === route.threadId && typeof panel.childThreadId === "string") {
+          child = describe({ environmentId: route.environmentId, threadId: panel.childThreadId });
+        }
+      } catch {}
+    }
+    const value = describe(route);
+    if (value === data.irisrailSelection && child === data.irisrailSideSelection) return;
+    data.irisrailSelection = value;
+    if (child) data.irisrailSideSelection = child; else delete data.irisrailSideSelection;
     document.dispatchEvent(new Event("irisrail:selection:v1"));
   }
   function afterInteraction() {
@@ -758,6 +773,7 @@ function bindBridge() {
     } catch {}
   }
   on(document, "irisrail:read-selection:v1", publish);
+  on(document, rightThreadEvents.change, publish);
   for (const type of ["click", "keyup"]) on(document, type, afterInteraction, { capture: true });
   on(self, "storage", event => { if (event.key === composerKey || event.key === null) publish(); });
   for (const type of ["popstate", "hashchange", "pageshow"]) on(self, type, publish);

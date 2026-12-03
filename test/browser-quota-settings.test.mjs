@@ -4,6 +4,40 @@ import { withChat, selectLanguage } from "./browser-fixture.mjs";
 import { temporary, quota } from "./fixtures.mjs";
 import { quotaSource } from "../src/desktop/source.mjs";
 
+test("Codex and Antigravity show each window's observation period, forecast and reading age", t => withChat(t, async (page, fixture) => {
+  const observedAt = Date.now() - 120000, minute = 60000;
+  const reset = (duration, elapsed) => new Date(observedAt + (duration - elapsed) * minute).toISOString();
+  const primary = fixture.quotas["demo-primary"], agy = fixture.quotas.demo_secondary;
+  primary.checkedAt = agy.checkedAt = new Date(observedAt).toISOString();
+  Object.assign(primary.pools.default.windows[0], { usedPercent: 9, remainingPercent: 91, resetsAt: reset(10080, 30) });
+  for (const window of agy.pools.gemini.windows) {
+    window.resetsAt = window.kind === "weekly" ? reset(10080, 30) : reset(300, 45);
+  }
+  await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await page.click("button.ir-hud", "hud");
+  await page.waitFor("Codex 周额度在早期显示观察截止时间和最近读数", () => ui("hud", ".ir-quota-pace")?.innerText.includes("观察至") &&
+    ui("hud", ".ir-quota-line b")?.innerText.includes("91%") &&
+    ui("hud", ".ir-credit-label small")?.innerText === "2 分钟前更新");
+  await page.evaluate(() => choose("demo_secondary", "gemini-fast"));
+  await page.waitFor("Antigravity 五小时额度已有预测，周额度仍在观察", () => {
+    const forecasts = [...ui("hud", ".ir-quota-body").querySelectorAll(".ir-quota-pace")].map(node => node.innerText);
+    return forecasts.length === 2 && /预计 .* 用完/.test(forecasts[0]) && forecasts[1].includes("观察至") &&
+      ui("hud", ".ir-quota-meta small")?.innerText === "2 分钟前更新";
+  });
+  await page.click('[aria-label="打开设置"]', "hud");
+  await selectLanguage(page, "modal", "en");
+  await page.press("Escape");
+  await page.waitFor("英文展示预计耗尽和观察截止时间", () => {
+    const body = ui("hud", ".ir-quota-body")?.textContent;
+    return body?.includes("Runs out around") && body.includes("Observing until") &&
+      ui("hud", ".ir-quota-meta small")?.textContent === "Updated 2 minutes ago";
+  });
+  primary.pools.default.windows[0].resetsAt = reset(10080, 12 * 60);
+  await page.evaluate(() => choose("demo-primary", "m1"));
+  await page.waitFor("已过观察期的 Codex 周额度显示耗尽时间", () => ui("hud", ".ir-credit-value")?.checkVisibility() &&
+    ui("hud", ".ir-quota-pace")?.textContent.includes("Runs out around"));
+}, { paired: true }));
+
 const quotaTab = '[role=tab][aria-label="套餐配额"]';
 async function openQuota(page) {
   await page.waitFor("输入框仪表栏已挂载", () => ui("hud", ".ir-hud")?.checkVisibility());
@@ -41,7 +75,7 @@ test("the quota tab reads inactive instances on demand, filters pools and keeps 
   await openQuota(page);
   const proRow = '[data-account="demo_secondary"]';
   await page.waitFor("只开 Codex 时自动读取过期的 agy", row => ui("modal", row)?.innerText.includes("正在读取") &&
-    ui("modal", row).innerText.includes("10分前更新") && ui("modal", row).innerText.includes("Claude / GPT"), proRow);
+    ui("modal", row).innerText.includes("10 分钟前更新") && ui("modal", row).innerText.includes("Claude / GPT"), proRow);
   assert.equal(await page.evaluate(row => ui("modal", `${row} .ir-account-status`).dataset.warning, proRow), "false");
   assert.deepEqual(refreshes, [{ instanceId: pro.instanceId, environmentId: "a", ifStale: true }]);
   await page.click('[aria-label="Antigravity"]', "modal");

@@ -568,6 +568,136 @@ function openProjectDraft(ref, projectId, page = window, project, threads = []) 
 
 return { routeRef, sameRef, hostAccessRoute, openHostAccess, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
 })();
+modules["src/adapters/throughput.mjs"] = (() => {
+const tpsWindowMs = 5000;
+const tpsHistoryMs = 180000;
+const bucketCount = tpsHistoryMs / tpsWindowMs;
+
+function textTokenEstimate(text) {
+  let tokens = 0;
+  for (const char of text) {
+    if (/\s/u.test(char)) continue;
+    tokens += /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char) ? 0.6 : 0.26;
+  }
+  return tokens;
+}
+
+function rateNumber(value) {
+  return value === 0 ? "0" : value < 10 ? value.toFixed(1) : String(Math.round(value));
+}
+
+function formatTps({ value }) {
+  return `${rateNumber(value)} tok/s`;
+}
+
+// Each meter belongs to one environment/thread. Only numeric time and token samples are retained.
+function createTpsMeter() {
+  const turns = new Map();
+  let lastOutputAt = -Infinity, history, historyEnd, revision = 0, historyRevision;
+  function getTurn(id, start) {
+    if (!turns.has(id)) turns.set(id, { start, through: start, confirmed: [], pending: [], pastPending: 0, total: 0 });
+    return turns.get(id);
+  }
+  function prune(now, activeId) {
+    const before = now - tpsHistoryMs - tpsWindowMs;
+    for (const [id, turn] of turns) {
+      while (turn.pending.length && turn.pending[0].at <= before) turn.pastPending += turn.pending.shift().tokens;
+      turn.confirmed = turn.confirmed.filter(sample => sample.at > before);
+      if (id !== activeId && !turn.confirmed.length && !turn.pending.length && (turn.end ?? turn.through) <= before) turns.delete(id);
+    }
+  }
+  function addText(id, start, tokens, at) {
+    if (!(tokens > 0)) return;
+    const turn = getTurn(id, start);
+    if (turn.end != null || at <= turn.through) return;
+    const tail = turn.pending.at(-1);
+    if (tail?.at === at) tail.tokens += tokens;
+    else turn.pending.push({ from: at, at, tokens });
+    lastOutputAt = Math.max(lastOutputAt, at);
+    revision++;
+  }
+  // Replace the estimates covered by this receipt. Preserve their timing when observed.
+  // Without text observations only the interval average is known.
+  function settle(turn, at, tokens, final = false) {
+    const covered = [], remaining = [];
+    for (const sample of turn.pending) (final || sample.at <= at ? covered : remaining).push(sample);
+    const weight = covered.reduce((sum, sample) => sum + sample.tokens, turn.pastPending);
+    if (tokens > 0 && weight > 0) {
+      const span = { start: turn.pastPending ? turn.through : Math.min(covered[0].at, at),
+        end: Math.min(covered.at(-1)?.at ?? at, at) };
+      for (const sample of covered) {
+        const time = Math.min(sample.at, at);
+        turn.confirmed.push({ from: time, at: time, tokens: tokens * sample.tokens / weight, span });
+      }
+    } else if (tokens > 0) {
+      // A higher final total may include missed intermediate receipts. Their timing is unknown.
+      turn.confirmed.push({ from: final ? turn.start : turn.through, at, tokens });
+    }
+    if (tokens > 0 && turn.confirmed.length) lastOutputAt = Math.max(lastOutputAt, turn.confirmed.at(-1).at);
+    turn.pending = remaining;
+    turn.pastPending = 0;
+    turn.through = at;
+    turn.total += tokens;
+    revision++;
+  }
+  function response(id, start, at, tokens) {
+    const turn = getTurn(id, start);
+    if (turn.end != null || at <= turn.through) return;
+    // Codex reports the last model response, not a monotonically increasing turn counter.
+    settle(turn, at, tokens);
+  }
+  function complete(id, start, at, total) {
+    const turn = getTurn(id, start);
+    if (turn.end === at && turn.total === total) return;
+    if (turn.total > 0 && total !== turn.total && (total < turn.total || turn.end != null)) {
+      for (const sample of turn.confirmed) {
+        sample.tokens *= total / turn.total;
+        sample.span = { start: turn.start, end: at };
+      }
+      turn.total = total;
+    }
+    settle(turn, at, total - turn.total, true);
+    turn.end = at;
+  }
+  function rate(end) {
+    const start = end - tpsWindowMs;
+    let tokens = 0, estimated = false;
+    for (const turn of turns.values()) {
+      for (const sample of turn.confirmed) {
+        if (sample.at <= start || sample.from > end || !sample.tokens) continue;
+        const duration = sample.at - sample.from;
+        const fraction = duration > 0 ? Math.max(0, Math.min(end, sample.at) - Math.max(start, sample.from)) / duration : 1;
+        tokens += sample.tokens * fraction;
+        estimated ||= fraction > 0 && (fraction < 1 || sample.span?.start <= start || sample.span?.end > end);
+      }
+      for (const sample of turn.pending) if (sample.at > start && sample.at <= end) {
+        tokens += sample.tokens;
+        estimated = true;
+      }
+    }
+    return { value: tokens / (tpsWindowMs / 1000), estimated };
+  }
+  function chart(now) {
+    const end = Math.max(Math.floor(now / tpsWindowMs) * tpsWindowMs, Math.min(lastOutputAt, now));
+    if (historyEnd !== end || historyRevision !== revision) {
+      const points = Array.from({ length: bucketCount }, (_, i) => rate(end - (bucketCount - 1 - i) * tpsWindowMs));
+      history = { points, average: { value: points.reduce((sum, point) => sum + point.value, 0) / bucketCount,
+        estimated: points.some(point => point.estimated) } };
+      historyEnd = end;
+      historyRevision = revision;
+    }
+    return history;
+  }
+  return { addText, response, complete, rate, chart, prune,
+    get lastOutputAt() { return lastOutputAt; },
+    identify(previous, id) {
+      if (turns.has(previous) && !turns.has(id)) { turns.set(id, turns.get(previous)); turns.delete(previous); }
+    }
+  };
+}
+
+return { tpsWindowMs, tpsHistoryMs, textTokenEstimate, rateNumber, formatTps, createTpsMeter };
+})();
 modules["src/adapters/usage.mjs"] = (() => {
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -599,11 +729,10 @@ function windowKind(item) {
   return null;
 }
 
-function observed(at, stale, withUpdated) {
+function observed(at, stale) {
   const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 60000));
   if (!Number.isFinite(minutes)) return stale ? "上次读数" : "";
-  const age = minutes ? `${minutes}分前` : "刚刚";
-  const stamp = withUpdated ? `${age}更新` : age;
+  const stamp = minutes ? `${minutes} 分钟前更新` : "刚刚更新";
   return stale ? `上次读数 · ${stamp}` : stamp;
 }
 
@@ -622,7 +751,7 @@ function localTime(at, now, date) {
   return date || value.toDateString() !== today.toDateString() ? `${value.getMonth() + 1}月${value.getDate()}日 ${clock}` : clock;
 }
 
-function quotaPace(window, now, quotaMode = "remaining", stale = false) {
+function quotaPace(window, now, quotaMode = "remaining", stale = false, checkedAt = window.checkedAt) {
   const resetAt = new Date(window.resetsAt ?? NaN).getTime();
   if (!Number.isFinite(resetAt) || resetAt <= 0) return { text: "" };
   const kind = windowKind(window);
@@ -638,17 +767,26 @@ function quotaPace(window, now, quotaMode = "remaining", stale = false) {
   const result = { text: reset, tick };
   const percent = window.usedPercent ?? 100 - window.remainingPercent;
   const remaining = window.remainingPercent ?? 100 - percent;
-  if (!stale && (percent >= 100 || remaining <= 0)) {
+  const startAt = resetAt - durationMs;
+  const sampledAt = Math.min(now, checkedAt == null ? now : new Date(checkedAt).getTime());
+  if (stale || remainingMs <= 0 || !Number.isFinite(sampledAt) || sampledAt < startAt) return result;
+  if (percent >= 100 || remaining <= 0) {
     return { ...result, text: `${reset} · 本周期额度已用尽`, tone: "critical" };
   }
-  if (stale || !Number.isFinite(durationMs) || remainingMs <= 0 || elapsedRatio < 0.05 || !Number.isFinite(percent)) return result;
-  const projectedUsed = percent * (durationMs / elapsedMs);
-  if (projectedUsed > 100) {
-    const exhaustAt = resetAt - durationMs + elapsedMs * (100 / percent);
+  if (!Number.isFinite(durationMs) || !Number.isFinite(percent)) return result;
+  const forecastFrom = startAt + durationMs * 0.05;
+  if (sampledAt < forecastFrom) {
+    const note = now < forecastFrom ? `观察至 ${localTime(forecastFrom, now)}` : "等待读数更新";
+    return { ...result, text: `${reset} · ${note}` };
+  }
+  const observedMs = sampledAt - startAt;
+  const projectedUsed = percent * (durationMs / observedMs);
+  if (projectedUsed >= 100) {
+    const exhaustAt = startAt + observedMs * (100 / percent);
     const tone = exhaustAt - now < durationMs * 0.1 || remaining <= 5 ? "critical" : "low";
     return { ...result, text: `${reset} · 按此速度，预计 ${localTime(exhaustAt, now)} 用完`, tone };
   }
-  const prediction = percent === 0 ? "节奏充裕" : `按此速度，重置前预计余 ${Math.max(0, Math.round(100 - projectedUsed))}%`;
+  const prediction = percent === 0 ? "节奏充裕" : `预计本周期用不完，重置时约余 ${Math.round(100 - projectedUsed)}%`;
   return { ...result, text: `${reset} · ${prediction}` };
 }
 
@@ -727,6 +865,7 @@ function quotaCache(storage) {
 return { quotaCacheKey, hasQuota, isAntigravity, quotaFreshUntil, staleQuotas, retainQuotas, quotaCache };
 })();
 modules["src/adapters/metrics.mjs"] = (() => {
+const { tpsHistoryMs, tpsWindowMs } = modules["src/adapters/throughput.mjs"];
 const { tokenBreakdown, windowKind } = modules["src/adapters/usage.mjs"];
 const { isAntigravity, quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
@@ -734,6 +873,63 @@ const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 function timeMs(value) {
   return typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+}
+
+const ended = new Set(["completed", "interrupted", "cancelled", "failed", "rolled_back"]);
+
+// A T3 run can span several provider turns or attempts. Count its running time once.
+function sessionOutput(projection) {
+  if (!projection?.thread || !Array.isArray(projection.runs) || !Array.isArray(projection.providerTurns)) return null;
+  const runs = new Map();
+  for (const run of projection.runs) {
+    if (run.threadId !== projection.thread.id || !ended.has(run.status)) continue;
+    if (run.startedAt == null && ["cancelled", "failed"].includes(run.status)) continue;
+    runs.set(run.id, { providerThreadId: run.providerThreadId, durationMs: timeMs(run.completedAt) - timeMs(run.startedAt),
+      tokens: null, incomplete: false });
+  }
+  if (!runs.size) return null;
+  const attempts = new Map((projection.attempts ?? []).map(item => [item.id, item]));
+  const nodes = new Map((projection.nodes ?? []).map(item => [item.id, item.runId]));
+  const measuredTurns = new Set();
+  let itemRuns;
+  for (const turn of projection.providerTurns) {
+    if (turn.promptDropped) { measuredTurns.add(turn.id); continue; }
+    const attempt = attempts.get(turn.runAttemptId);
+    let runId = attempt?.runId ?? nodes.get(turn.nodeId) ?? turn.runId;
+    if (!runId) {
+      itemRuns ??= new Map((projection.turnItems ?? []).filter(item => item.providerTurnId && item.runId)
+        .map(item => [item.providerTurnId, item.runId]));
+      runId = itemRuns.get(turn.id);
+    }
+    const run = runs.get(runId);
+    if (!run) {
+      if (!runId && ended.has(turn.status)) return null;
+      continue;
+    }
+    const provider = attempt?.providerThreadId ?? run.providerThreadId;
+    if (provider && provider !== turn.providerThreadId) continue;
+    const report = turn.turnTokenUsage;
+    if (report?.usageScope && report.usageScope !== "main_agent") continue;
+    if (report?.usageScope !== "main_agent" || report.usageStatus !== "complete" || count(report.outputTokens) === null) {
+      run.incomplete = true;
+      continue;
+    }
+    run.tokens = (run.tokens ?? 0) + report.outputTokens;
+    measuredTurns.add(turn.id);
+  }
+  for (const attempt of attempts.values()) {
+    const run = runs.get(attempt.runId);
+    if (run && attempt.providerTurnId && !measuredTurns.has(attempt.providerTurnId)) run.incomplete = true;
+  }
+  // Omit both the tokens and time of a run if any of its main-agent receipts are missing.
+  let tokens = 0, durationMs = 0, turns = 0;
+  for (const run of runs.values()) {
+    if (run.incomplete || run.tokens === null || !(run.durationMs > 0)) continue;
+    tokens += run.tokens;
+    durationMs += run.durationMs;
+    turns++;
+  }
+  return turns ? { tokens, durationMs, turns, totalTurns: runs.size, value: tokens * 1000 / durationMs } : null;
 }
 
 const dialogueTypes = new Set(["user_message", "assistant_message", "plan", "todo_list", "handoff"]);
@@ -812,7 +1008,7 @@ function compactThreshold(value, maxTokens) {
   return percent <= 100 ? percent : null;
 }
 
-function projectionMetrics(projection) {
+function projectionMetrics(projection, now = Date.now()) {
   const thread = projection?.thread;
   if (!thread) return { context: null, turn: null };
   const activeId = thread.activeProviderThreadId;
@@ -867,84 +1063,18 @@ function projectionMetrics(projection) {
     id: latestTurn.id, ...(latestTurn.runId && { runId: latestTurn.runId }), status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
     scope: latestTurn.turnTokenUsage?.usageScope, usageStatus: latestTurn.turnTokenUsage?.usageStatus,
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
-    streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt, reportAt: latestTurn.turnTokenUsage?.updatedAt
+    ...(provider?.driver === "codex" && { responseTokens: count(latestTurn.tokenUsage?.outputTokens), responseAt: latestTurn.tokenUsage?.updatedAt })
   };
   const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
     item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
   const breakdown = tokenBreakdown(reports) ?? (!compacted && usage ? tokenBreakdown([usage]) : null);
-  const tpsHistory = (projection.providerTurns ?? []).flatMap(item => {
-    const report = item.turnTokenUsage, outputTokens = count(report?.outputTokens);
-    const seconds = (timeMs(item.completedAt) - timeMs(item.startedAt)) / 1000;
-    return !item.promptDropped && report?.usageScope === "main_agent" && report.usageStatus === "complete" &&
-      outputTokens > 0 && seconds > 0 ?
-      [{ ordinal: item.ordinal, value: outputTokens / seconds, outputTokens, completedAt: item.completedAt }] : [];
-  }).sort((a, b) => timeMs(a.completedAt) - timeMs(b.completedAt) || (a.ordinal ?? 0) - (b.ordinal ?? 0)).slice(-12);
-  const peakTps = tpsHistory.length ? Math.max(...tpsHistory.map(item => item.value)) : null;
-  const avgTps = tpsHistory.length ? tpsHistory.reduce((sum, item) => sum + item.value, 0) / tpsHistory.length : null;
-  return { context, turn, breakdown, tpsHistory, peakTps, avgTps };
-}
-
-function createTpsMeter() {
-  let baseline = null, previous = null, estimate = null;
-  function reset() { baseline = previous = estimate = null; }
-  return {
-    reset,
-    sample(key, turn, now = Date.now()) {
-      if (!turn?.id) { reset(); return null; }
-      const identity = JSON.stringify([key, turn.id]);
-      if (previous?.identity !== identity) reset();
-      const seconds = (timeMs(turn.completedAt) - timeMs(turn.startedAt)) / 1000;
-      if (turn.scope === "main_agent" && turn.usageStatus === "complete" && count(turn.outputTokens) !== null && Number.isFinite(seconds) && seconds > 0) {
-        reset();
-        return { value: turn.outputTokens / seconds, estimated: false };
-      }
-      if (turn.status !== "running" || (turn.scope && turn.scope !== "main_agent")) { reset(); return null; }
-      const stream = count(turn.streamTokens), tokens = stream ?? count(turn.outputTokens);
-      const timestamp = timeMs(stream !== null ? turn.sampleAt : turn.reportAt);
-      const at = Number.isFinite(timestamp) ? timestamp : now;
-      if (tokens === null || !Number.isFinite(at)) { reset(); return null; }
-      const next = { identity, tokens, at };
-      if (!previous || tokens < previous.tokens || at < previous.at) {
-        baseline = previous = next;
-        estimate = null;
-      } else if (tokens > previous.tokens) {
-        previous = next;
-        if (at - baseline.at >= 250) {
-          estimate = { value: (tokens - baseline.tokens) * 1000 / (at - baseline.at), estimated: true };
-          baseline = next;
-        }
-      }
-      return estimate;
-    }
-  };
-}
-
-function textTokenEstimate(text) {
-  let tokens = 0;
-  for (const char of text) {
-    if (/\s/u.test(char)) continue;
-    tokens += /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char) ? 0.6 : 0.26;
-  }
-  return tokens;
-}
-
-function createTextTpsMeter() {
-  let previous, samples = [];
-  function reset() { previous = undefined; samples = []; }
-  return { reset, sample(tokens, at, official = false) {
-    const oldest = at - 2000;
-    samples = samples.filter(sample => sample.at > oldest);
-    if (official || (previous && tokens < previous.tokens)) reset();
-    if (previous && tokens > previous.tokens) samples.push({ at, from: previous.at, delta: tokens - previous.tokens });
-    previous = { at, tokens };
-    if (!samples.length) return null;
-    const seconds = (at - Math.max(oldest, samples[0].from)) / 1000;
-    return seconds > 0 ? { value: samples.reduce((sum, sample) => sum + sample.delta, 0) / seconds, estimated: true } : null;
-  } };
-}
-
-function formatTps(sample) {
-  return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
+  const recentOutput = turns.flatMap(item => {
+    const report = item.turnTokenUsage, tokens = count(report?.outputTokens);
+    const start = timeMs(item.startedAt), end = timeMs(item.completedAt);
+    return item.id && !item.promptDropped && report?.usageScope === "main_agent" && report.usageStatus === "complete" &&
+      tokens !== null && end > start && end >= now - tpsHistoryMs - tpsWindowMs ? [{ id: item.id, start, end, tokens }] : [];
+  });
+  return { context, turn, breakdown, recentOutput };
 }
 
 function instanceWindows(config, providerInstanceId, custom, hostWindows) {
@@ -1080,7 +1210,7 @@ function subscriptionView(frame, selection, managed = false, selectedPool) {
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }
 
-return { timeMs, projectionMetrics, createTpsMeter, textTokenEstimate, createTextTpsMeter, formatTps, quotaWindows, quotaReadFailed, accountOverview, subscriptionView };
+return { timeMs, sessionOutput, projectionMetrics, quotaWindows, quotaReadFailed, accountOverview, subscriptionView };
 })();
 modules["src/adapters/subagents.mjs"] = (() => {
 const { timeMs } = modules["src/adapters/metrics.mjs"];
@@ -1097,7 +1227,9 @@ function host(thread, environmentId) {
     !thread.archivedAt && !thread.deletedAt;
 }
 
-function parentOf(thread, environmentId, threads) {
+function familyRoot(key, thread, threads) {
+  const { environmentId } = splitKey(key);
+  if (foreign(thread, environmentId)) return null;
   const keyOf = id => `${environmentId}:${id}`;
   if (thread.rootThreadId && thread.rootThreadId !== thread.id) {
     const root = keyOf(thread.rootThreadId);
@@ -1120,13 +1252,11 @@ function sortTime(thread) {
   return Number.isFinite(created) ? created : Number.isFinite(updated) ? updated : -Infinity;
 }
 
-function groupChildren(threads, includes) {
+function groupChildren(threads, includes, owner = familyRoot) {
   const groups = new Map();
   for (const [key, thread] of threads) {
     if (!includes(thread) || thread.archivedAt || thread.deletedAt) continue;
-    const { environmentId } = splitKey(key);
-    if (foreign(thread, environmentId)) continue;
-    const parent = parentOf(thread, environmentId, threads);
+    const parent = owner(key, thread, threads);
     if (!parent) continue;
     if (!groups.has(parent)) groups.set(parent, []);
     groups.get(parent).push({ key, thread });
@@ -1150,6 +1280,11 @@ function isDelegatedJob(thread) {
     (!thread.relationshipToParent && !!thread.delegatedFrom?.threadId));
 }
 
+function groupUsageChildren(threads) {
+  return groupChildren(threads, thread => thread.relationshipToParent === "workflow_step" ||
+    thread.relationshipToParent === "subagent" || isDelegatedJob(thread), owningConversation);
+}
+
 function relationSource(key, threads) {
   const thread = threads.get(key), ref = splitKey(key);
   if (!thread || !ref) return null;
@@ -1170,22 +1305,28 @@ function relationSource(key, threads) {
     runId: fork?.type === "run" && fork.threadId === sourceId ? fork.runId ?? null : null };
 }
 
+function owningConversation(key, thread, threads) {
+  const seen = new Set([key]);
+  let ancestor = relationSource(key, threads);
+  while (ancestor && !seen.has(ancestor.key) && (childKinds.has(ancestor.thread.relationshipToParent) || isDelegatedJob(ancestor.thread)) &&
+      !ancestor.thread.archivedAt) {
+    seen.add(ancestor.key);
+    ancestor = relationSource(ancestor.key, threads);
+  }
+  const parent = ancestor?.key ?? (!thread.delegatedFrom && !thread.parentThreadId && thread.rootThreadId ?
+    `${splitKey(key).environmentId}:${thread.rootThreadId}` : null);
+  if (!parent || seen.has(parent) || !host(threads.get(parent), splitKey(parent).environmentId) || isDelegatedJob(threads.get(parent))) return null;
+  return parent;
+}
+
 function groupRelations(threads) {
   const groups = new Map();
   for (const [key, thread] of threads) {
     const kind = thread.relationshipToParent;
     const job = isDelegatedJob(thread);
     if ((!job && kind !== "side_chat" && kind !== "fork") || thread.archivedAt || thread.deletedAt) continue;
-    const { environmentId } = splitKey(key);
-    const seen = new Set([key]);
-    let ancestor = relationSource(key, threads);
-    while (ancestor && !seen.has(ancestor.key) && (childKinds.has(ancestor.thread.relationshipToParent) || isDelegatedJob(ancestor.thread)) &&
-        !ancestor.thread.archivedAt) {
-      seen.add(ancestor.key);
-      ancestor = relationSource(ancestor.key, threads);
-    }
-    const parent = ancestor?.key ?? (!thread.delegatedFrom && !thread.parentThreadId && thread.rootThreadId ? `${environmentId}:${thread.rootThreadId}` : null);
-    if (!parent || seen.has(parent) || !host(threads.get(parent), splitKey(parent).environmentId) || isDelegatedJob(threads.get(parent))) continue;
+    const parent = owningConversation(key, thread, threads);
+    if (!parent) continue;
     if (!groups.has(parent)) groups.set(parent, { jobs: [], chats: [] });
     groups.get(parent)[job ? "jobs" : "chats"].push({ key, thread });
   }
@@ -1217,7 +1358,7 @@ function subagentBadge(instanceId, providers = []) {
   return text ? { text, name, ...(mark && { mark }) } : null;
 }
 
-return { groupSubagents, groupExecutionChildren, isDelegatedJob, relationSource, groupRelations, subagentBadge };
+return { groupSubagents, groupExecutionChildren, isDelegatedJob, groupUsageChildren, relationSource, groupRelations, subagentBadge };
 })();
 modules["src/adapters/native-menu.mjs"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
@@ -1469,7 +1610,7 @@ return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, showRelatio
 modules["src/adapters/snapshots.mjs"] = (() => {
 const { retainQuotas, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
 const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
-const { projectionMetrics } = modules["src/adapters/metrics.mjs"];
+const { projectionMetrics, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
 
 const databaseName = "t3code:connection-runtime";
@@ -1487,6 +1628,8 @@ function modelData(thread) {
 
 function rowData(thread) {
   const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
+  const relationship = lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
+    lineage?.relationshipToParent ?? thread.relationshipToParent;
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
     providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
@@ -1495,8 +1638,7 @@ function rowData(thread) {
     creationSource: thread.creationSource,
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
-    relationshipToParent: lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
-      lineage?.relationshipToParent ?? thread.relationshipToParent,
+    relationshipToParent: relationship,
     ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
       forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
     }),
@@ -1556,12 +1698,45 @@ function scheduledRuns({ thread, runs = [], messages = [] }) {
   });
 }
 
+function latestSideReply({ thread, messages = [], visibleTurnItems = [] }) {
+  // A fork can show its parent's timeline. Only a reply authored in this side chat counts.
+  let latest, stamp = -Infinity;
+  function consider(id, date, text) {
+    const at = timeMs(date);
+    if (id && text?.trim() && at >= stamp && Number.isFinite(at)) {
+      latest = { id, updatedAt: date };
+      stamp = at;
+    }
+  }
+  for (const { item, sourceThreadId } of visibleTurnItems) {
+    if (sourceThreadId !== thread.id || item?.type !== "assistant_message") continue;
+    consider(item.messageId, item.updatedAt ?? item.completedAt, item.text);
+  }
+  for (const message of messages) {
+    if (message.threadId === thread.id && message.role === "assistant") {
+      consider(message.id, message.updatedAt, message.text);
+    }
+  }
+  return latest;
+}
+
 function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
-  const thread = snapshot.projection.thread;
+  const projection = snapshot.projection, thread = projection.thread;
+  const side = thread.lineage?.sideChat || thread.relationshipToParent === "side_chat";
+  // Bounded snapshots trim older runs as well as timeline items. Only a completed
+  // run or a changed receipt should invalidate an open panel's full-history read.
+  const cropped = snapshot.hasMoreHistory !== false || (projection.runs?.length > 0 && projection.runs[0].ordinal > 1);
+  const historyKey = cropped && JSON.stringify([
+    (projection.runs ?? []).filter(run => run.completedAt).map(run => [run.id, run.startedAt, run.completedAt]),
+    (projection.providerTurns ?? []).filter(turn => turn.completedAt).map(turn =>
+      [turn.id, turn.turnTokenUsage?.usageStatus, turn.turnTokenUsage?.outputTokens])
+  ]);
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    ...modelData(thread), ...projectionMetrics(snapshot.projection), scheduledRuns: scheduledRuns(snapshot.projection)
+    ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
+    ...(side && { sideReply: latestSideReply(projection) }),
+    ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
   };
 }
 
@@ -2322,6 +2497,56 @@ function bindNotifications(page, signal, reveal) {
 
 return { notificationPermission, requestNotificationPermission, showNotification, deliverNotification, bindNotifications };
 })();
+modules["src/runtime/stream-text.js"] = (() => {
+const { textTokenEstimate } = modules["src/adapters/throughput.mjs"];
+
+// Markdown can replace a paragraph or remount a virtualized row. Keep the length by
+// native message ID so that rebuilding the same text does not count as model output.
+function createStreamTextSampler(document, timelineSelector, excludedChat) {
+  let ref, turnId;
+  const lengths = new Map(), dirty = new Map();
+  function remember(body, baseline, at) {
+    const source = body.closest("[data-assistant-citation-source]");
+    if (!source || source.dataset.assistantCitationEnvironment !== ref.environmentId ||
+        source.dataset.assistantCitationThread !== ref.threadId || !source.closest(timelineSelector) || source.closest(excludedChat)) return;
+    const id = source.dataset.assistantCitationSource;
+    if (baseline) lengths.set(id, body.textContent.length);
+    else dirty.set(id, { body, at });
+  }
+  function select(next, id) {
+    if (turnId === id && ref?.threadId === next?.threadId && ref?.environmentId === next?.environmentId) return;
+    ref = next; turnId = id; dirty.clear(); lengths.clear();
+    if (ref) for (const body of document.querySelectorAll("[data-streaming]")) remember(body, true);
+  }
+  function observe(records, now) {
+    if (!ref || document.hidden) return;
+    for (const record of records) {
+      const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+      if (!target || (record.type === "attributes" && record.attributeName !== "data-streaming")) continue;
+      const body = target.closest("[data-streaming]");
+      if (body) { remember(body, false, now); continue; }
+      if (record.type !== "childList" || target.closest(excludedChat)) continue;
+      for (const node of record.addedNodes) if (node.nodeType === 1) {
+        if (node.matches("[data-streaming]")) remember(node, false, now);
+        else for (const child of node.querySelectorAll("[data-streaming]")) remember(child, false, now);
+      }
+    }
+  }
+  function flush(add) {
+    for (const [id, { body, at }] of dirty) {
+      const text = body.textContent, previous = lengths.get(id) ?? 0;
+      if (text.length > previous) {
+        add(textTokenEstimate(text.slice(previous)), at);
+        lengths.set(id, text.length);
+      }
+    }
+    dirty.clear();
+  }
+  return { select, observe, flush };
+}
+
+return { createStreamTextSampler };
+})();
 modules["src/runtime/i18n.js"] = (() => {
 const english = {
   "有新版本": "Update available", "查看 IrisRail 更新": "View IrisRail updates",
@@ -2332,15 +2557,22 @@ const english = {
   "保留额度、会话状态与关联聊天": "Quota, conversation status and related chats",
   "收起增强功能，暂停实时采样": "Hide enhancements and pause live sampling",
   "输入框": "Composer", "选择要看的指标": "Choose which metrics to show",
-  "会话侧栏": "Sidebar", "调整会话列表": "Customize the conversation list",
+  "会话栏": "Sidebar", "主输入框": "Main composer", "输入框上方": "Above the composer", "右栏输入框": "Side-pane composer",
+  "会话行": "Conversation rows", "行尾与右键": "Row actions and context menu", "通知": "Notifications", "调整会话列表": "Customize the conversation list",
   "套餐配额": "Subscription quota", "查看账号与限额": "View accounts and limits",
   "本机连接": "Local connection", "连接桌面环境": "Connect the desktop environment",
   "显示底部仪表栏": "Show HUD", "在模型选择器旁查看当前会话的用量。": "Show current conversation usage next to the model picker.",
   "显示套餐配额": "Show subscription quota", "跟随当前账号与模型，显示套餐的可用额度。": "Show the limits for the current account and model.",
   "显示上下文占用": "Show context usage", "圆环表示本轮上下文已占用的比例。": "The ring shows how much of this turn’s context window is used.",
-  "显示输出速度 (TPS)": "Show output speed (TPS)", "显示每秒输出的 token 数，流式估算带有 ≈。": "Show output tokens per second. Live estimates are marked ≈.",
+  "显示输出速度 (TPS)": "Show output speed (TPS)", "输入框显示当前速率，点开明细可看均值。": "Shows the current rate. Open usage details for averages.",
   "显示缓存命中率": "Show cache hit rate", "显示累计输入中从缓存读取的比例。": "Show the share of input tokens read from cache.",
-  "显示关联子任务": "Show subtasks and related chats", "从父会话查看委派任务的结果、聊天分支与侧聊。": "View delegated results, chat branches and side chats from the parent conversation.",
+  "在侧栏显示子任务与关联聊天": "Show subtasks and related chats in the sidebar",
+  "从父会话查看委派任务的结果、聊天分支与侧聊。": "View delegated results, chat branches and side chats from the parent conversation.",
+  "左侧状态亮条": "Left status stripe", "状态渐变底色": "Gradient background",
+  "标出待审批、运行中和有未读结果的子任务。": "Mark subtasks awaiting approval, running or with unread results.",
+  "沿子任务行显示渐变，可与亮条同时开启。": "Tint each subtask row. The stripe can be enabled alongside it.",
+  "提示侧聊未读回复": "Mark unread side chat replies", "侧聊有新回复时显示圆点，读到该回复后消失。": "Show a dot for a new side chat reply until you view it.",
+  "有未读回复": "Unread reply", "右栏用量": "Side panel usage", "查看设置": "View settings",
   "在输入框上方显示子任务": "Show subtasks above the composer",
   "有子任务时，最多预览两条待处理或运行中的任务，其余收起。": "Preview up to two subtasks that need attention or are running. Expand to see the rest.",
   "会话状态色条": "Conversation status colors", "用每行左侧的颜色区分运行、等待和完成。": "Distinguish running, waiting and completed conversations by color.",
@@ -2470,7 +2702,18 @@ const english = {
   "缓存读取": "Cache read", "其余输入": "Other input", "输出": "Output", "压缩后上下文": "Compacted context", "当前上下文": "Current context",
   "总输入": "Total input", "未缓存输入": "Uncached input", "缓存写入": "Cache write", "按可见会话结构估算": "Estimated from visible messages",
   "会话概览": "Conversation overview", "当前模型": "Current model", "缓存命中": "Cache hit rate", "缓存命中暂无数据": "Cache hit rate unavailable",
-  "吞吐速率": "Throughput", "输出速度暂无数据": "Output speed unavailable", "当前流式": "Live stream", "近期吞吐趋势": "Recent throughput",
+  "在侧聊与子任务中显示用量明细": "Show usage details in side chats and subtasks", "刷新用量": "Refresh usage", "上下文用量暂无数据": "Context usage unavailable",
+  "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。": "Show context, account quota and cache hit rate for the conversation in the side panel.",
+  "查看统计口径": "How rates are calculated", "近 5 秒速率": "5-second rate", "近 3 分钟均值": "3-minute average", "会话均值": "Session average",
+  "任务运行中，近 5 秒未收到新的输出样本": "Run active. No new output samples in the last 5 seconds.",
+  "近 5 秒速率按主会话观测到的输出计算。近 5 秒没有新样本或任务已停止时显示 0。流式输出先估算，收到用量回执后校准。": "The 5-second rate uses observed main-chat output. It shows 0 when no samples arrive for 5 seconds or the run has stopped. Streaming output is estimated until usage is reported.",
+  "近 3 分钟均值包含空闲时间，图中用虚线表示。": "The 3-minute average includes idle time. The dashed line shows this average.",
+  "会话均值只计入用量和运行时间完整的已结束主轮次。部分轮次缺数据时显示已统计轮数，没有可统计的轮次时显示 —。": "The session average uses finished main-agent runs with complete usage and timing. A count shows how many runs qualified when some are missing data. A dash means none qualified.",
+  "已统计轮数 / 已结束轮数": "Measured runs / finished runs",
+  "3 分钟均值": "3-min avg", "现在": "Now", "每 5 秒一个点": "5-second intervals",
+  "近 3 分钟暂无输出记录": "No output recorded in the last 3 minutes", "输出速率": "Output rate", "均值": "Average", "输出速度": "Output speed",
+  "吞吐速率": "Throughput", "输出速度暂无数据": "Output speed unavailable", "最近 3 分钟的输出速度": "Output speed over the last 3 minutes",
+  "最近 5 秒的输出速度": "Output speed over the last 5 seconds", "最近 3 分钟 · 每 5 秒一个点": "Last 3 minutes · 5-second intervals",
   "正在汇总…": "Syncing…", "模型额度池": "Model quota pool", "可用点数": "Available credits",
   "充裕": "Healthy", "适中": "Moderate", "偏紧": "Low", "告急": "Critical", "等待重置": "Awaiting reset",
   "5h 窗口": "5h window", "周额度": "Weekly quota", "周": "Week", "剩余": "Remaining", "已用": "Used", "缓存": "Cache",
@@ -2535,6 +2778,7 @@ const english = {
 };
 
 const patterns = [
+  [/^(\d+\/\d+) 轮$/, "$1 runs"],
   [/(\d+) 个账号实例/g, (_, n) => `${n} account instance${n === "1" ? "" : "s"}`],
   [/(\d+) 个低余量窗口/g, (_, n) => `${n} low window${n === "1" ? "" : "s"}`],
   [/数据库占用 ([\d.]+ MB)/g, "Database size $1"],
@@ -2548,16 +2792,17 @@ const patterns = [
   [/其中 (\d+) 个已产生用量/g, "$1 with usage data"],
   [/(展开|收起) (\d+) 个关联子任务/g, (_, action, count) => (action === "展开" ? "Show " : "Hide ") + count + " related subtasks"],
   [/，有运行中或待处理任务/g, ", active or pending"], [/，当前有选中项/g, ", contains the selected subtask"],
-  [/展开更早 (\d+) 条/g, "Show $1 older"], [/最近 (\d+) 个完成回合/g, "Last $1 completed turns"],
-  [/第 (\d+) 轮/g, "Turn $1"], [/ 输出 tokens/g, " output tokens"], [/峰值 /g, "Peak "], [/均值 /g, "Avg "],
+  [/展开更早 (\d+) 条/g, "Show $1 older"], [/3 分钟均值 /g, "3-minute average "],
+  [/(\d+)–(\d+) 秒前/g, "$1–$2 s ago"], [/^(\d+) 分钟前$/, "$1 min ago"],
   [/\b(Pro|Plus|Team|Business|Enterprise|Free) 套餐/g, "$1 plan"],
-  [/可重置 (\d+) 次/g, "$1 resets available"], [/(\d+)分前更新/g, "Updated $1m ago"], [/(\d+)分前/g, "$1m ago"],
+  [/可重置 (\d+) 次/g, "$1 resets available"], [/(\d+) 分钟前更新/g, (_, n) => `Updated ${n} minute${n === "1" ? "" : "s"} ago`], [/(\d+)分前/g, "$1m ago"],
   [/占总窗口 (<?[\d.]+%)/g, "$1 of the context window"],
   [/本周期时间已过 (\d+%)/g, "$1 of period elapsed"], [/本周期时间剩余 (\d+%)/g, "$1 of period remaining"],
   [/(\d+)月(\d+)日 /g, "$1/$2 "], [/重置于 /g, "Resets "],
+  [/观察至 /g, "Observing until "], [/等待读数更新/g, "Waiting for the next reading"],
   [/本周期额度已用尽/g, "Period quota exhausted"],
   [/按此速度，预计 (.+?) 用完/g, "Runs out around $1 at this pace"],
-  [/按此速度，重置前预计余 (\d+%)/g, "About $1 left at reset at this pace"],
+  [/预计本周期用不完，重置时约余 (\d+%)/g, "Expected to last until reset with about $1 left"],
   [/已过 (\d+%)/g, "$1 elapsed"], [/节奏充裕/g, "On pace"],
   [/预计提前耗尽/g, "Expected to run out early"], [/距重置 /g, "Until reset "], [/额度已耗尽/g, "Quota exhausted"],
   [/立即刷新 /g, "Refresh "], [/上下文已用 /g, "Context used "],
@@ -2607,7 +2852,7 @@ function localized(node, key, value, language, state) {
   }
   return rendered;
 }
-const attributes = ["title", "aria-label", "data-ir-tip"];
+const attributes = ["title", "aria-label", "aria-valuetext", "data-ir-tip"];
 function translate(node, state) {
   if (node.nodeType === 3) {
     if (node.parentElement?.closest('[translate="no"]')) return;
@@ -2691,7 +2936,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host([data-irisrail-host=hud]) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-metric-title > .ir-button { margin-inline-start: auto; }\n.ir-metric-title > .ir-button:not([hidden]) + .ir-source { margin-inline-start: 0; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.ir-context-percent { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }\n.ir-metric-value { color: var(--ir-dim); font-size: 12px; font-weight: 500; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-credit-line { align-items: baseline; }\n.ir-credit-label { display: grid; justify-items: start; gap: 1px; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 6px 0 0; font-size: 11px; }\n.ir-token-grid > div { background: var(--ir-soft); padding: 5px 10px; border-radius: 8px; }\n.ir-token-grid dt { color: var(--ir-dim); line-height: 1.2; }\n.ir-token-grid dd { margin: 0; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-preset { display: flex; align-items: center; gap: 8px; width: fit-content; color: var(--ir-dim); font-size: 12px; }\n.ir-preset-field { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 26px; padding: 3px 8px;\n  border: 1px solid var(--ir-line); border-radius: 6px; background: var(--popover); color: var(--foreground); }\n.ir-preset-field svg { width: 12px; height: 12px; color: var(--ir-dim); }\n.ir-preset-field select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font: inherit; }\n.ir-preset-field:has(select:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-settings-page { border: 0; border-radius: 0; overflow: visible; min-width: 0; }\n.ir-settings-page h3 { font-size: 13px; line-height: 1.4; font-weight: 600; margin: 0; }\n.ir-settings-page .ir-section-title { margin: 14px 0 6px; }\n.ir-settings-page > .ir-section-title:first-child { margin-top: 0; }\n.ir-setting-section, .ir-settings-drawer, .ir-accounts:not(:empty), .ir-accounts + .ir-figures {\n  border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }\n.ir-activation .ir-feedback:empty { display: none; }\n.ir-recovery { font-size: 11px; color: var(--ir-dim); margin: 0 16px 12px; }\n.ir-recovery summary { width: fit-content; cursor: pointer; }\n.ir-recovery code { color: var(--foreground); overflow-wrap: anywhere; user-select: all; }\n.ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button,\n.ir-source-form button, .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }\n.ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }\n.ir-page-head, .ir-quota-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 9px; }\n.ir-quota-tools { margin-top: 10px; }\n.ir-quota-tools .ir-pills { max-width: 100%; border-radius: 8px; }\n.ir-quota-tools [aria-pressed=true] { background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); color: var(--foreground); }\n.ir-reset-option { display: inline-flex; align-items: center; gap: 7px; margin-inline-start: auto; min-height: 26px;\n  font-size: 12px; color: var(--ir-dim); cursor: pointer; }\n.ir-accounts:not(:empty) { border-radius: 9px 9px 0 0; }\n.ir-account { display: grid; align-items: center; grid-template-columns: minmax(0,.72fr) minmax(0,1fr); gap: 8px 15px; padding: 10px 12px; font-size: 12px; }\n.ir-account + .ir-account { border-top: 1px solid var(--ir-line); }\n.ir-account-identity { min-width: 0; }\n.ir-account-name { flex-wrap: wrap; gap: 2px 6px; }\n.ir-account .ir-icon { width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; }\n.ir-account :is(.ir-account-stamp,.ir-account-status,td small) { color: var(--ir-dim); font-size: 10px; }\n.ir-account-status[data-warning=true] { color: var(--destructive, #ba5147); }\n.ir-account table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; font-size: 12px; }\n.ir-account :is(td,th) { text-align: start; vertical-align: top; overflow-wrap: anywhere; padding: 3px; font-weight: 450; }\n.ir-account thead th { font-size: 10px; color: var(--ir-dim); }\n.ir-account-meter { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }\n.ir-account-meter > :first-child { min-width: 4.7ch; font-weight: 550; }\n.ir-account-track { flex: 1 1 25px; max-width: 35px; height: 3px; border-radius: 2px; background: var(--ir-soft); overflow: hidden; }\n.ir-account-track i { display: block; height: 100%; background: var(--ir-dim); }\n.ir-account-meter[data-tone=low] i { background: #d39b36; }\n.ir-account-meter[data-tone=critical] i { background: #d36a62; }\n.ir-account-meter[data-tone=stale] { color: var(--ir-dim); }\n.ir-account td small { display: block; }\n.ir-account-reset { display: flex; align-items: baseline; gap: 3px; margin-top: 2px; color: var(--ir-dim);\n  font-size: 10px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-account-reset svg { align-self: center; width: 10px; height: 10px; }\n.ir-accounts + .ir-figures { color: var(--ir-dim); padding: 7px 12px; font-size: 11px; border-top: 0; border-radius: 0 0 9px 9px; }\n.ir-settings-drawer { margin-top: 10px; }\n.ir-settings-drawer summary { padding: 9px 12px; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }\n.ir-settings-drawer > summary small { margin-inline-start: 9px; }\n.ir-other-list { margin: 0; padding: 0 12px 8px; list-style: none; }\n.ir-other-list li { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere; }\n.ir-source-body { display: grid; gap: 8px; padding: 0 12px 12px; font-size: 12px; }\n.ir-source-actions { display: flex; flex-wrap: wrap; gap: 6px; }\n.ir-format-help summary { padding: 0; color: var(--ir-dim); }\n.ir-format-help p { margin: 5px 0 0; }\n.ir-grant-count { display: inline-block; margin-inline-start: 7px; color: var(--ir-dim); font-size: 11px; }\n.ir-enable-steps { padding: 0 16px 12px; }\n@container ir-settings (max-width: 27rem) {\n  .ir-account { grid-template-columns: minmax(0,1fr); }\n  .ir-account-track { max-width: 45px; }\n  .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }\n}\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.ir-source-form input { flex: 1 1 12rem; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { font-size: 13px; overflow-wrap: anywhere; }\n.ir-connection { display: grid; gap: 12px; }\n.ir-connection > .ir-section-title { margin: 0; }\n.ir-pairing { min-width: 0; padding: 12px 16px; border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-pairing .ir-section-title { margin: 0 0 3px; }\n.ir-pairing dl { margin: 0; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(48%); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field:last-child { padding-bottom: 0; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; z-index: 1; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }\n.ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }\n.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-pick-cell { position: relative; min-width: 0; }\n.ir-pick-cell:has(> [data-dragging])::before { content: \"\"; position: absolute; inset: 0; border-radius: 6px;\n  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }\n.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }\n.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }\n.ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);\n  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }\n.ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }\n.ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);\n  border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }\n.ir-schedule-controls label { display: inline-flex; align-items: center; gap: 4px; }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n.ir-export { width: min(360px, calc(100vw - 24px)); margin: auto; padding: 16px; border: 1px solid var(--ir-line);\n  border-radius: 12px; background: var(--popover); color: var(--foreground); box-shadow: var(--ir-surface-shadow); }\n.ir-export::backdrop { background: #0005; }\n.ir-export h2 { margin: 0 0 12px; font: 600 15px/1.4 var(--font-sans, system-ui, sans-serif); }\n.ir-export-file { overflow-wrap: anywhere; }\n.ir-export p { margin: 5px 0 16px; color: var(--ir-dim); font-size: 12px; }\n.ir-export-actions { display: flex; justify-content: flex-end; gap: 6px; }\n.ir-export-actions button { padding: 5px 10px; border: 1px solid var(--ir-line); }\n.ir-export-actions button:last-child { background: var(--primary); color: var(--primary-foreground, var(--background)); }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; display: inline-flex; align-items: center; justify-content: center; gap: 4px;\n  padding: 3px 8px; border: 1px solid var(--ir-line); border-radius: 999px; background-color: var(--ir-cite-bg, var(--ir-glass));\n  backdrop-filter: blur(12px); box-shadow: var(--ir-highlight), 0 1px 3px var(--ir-shadow); font-size: 12px; font-weight: 500;\n  white-space: nowrap; }\n.ir-followup:not(:disabled):hover { background-color: color-mix(in srgb, var(--foreground) 7%, var(--ir-cite-bg, var(--ir-glass))); }\n.ir-followup svg { width: var(--ir-cite-icon-width, 14px); height: var(--ir-cite-icon-height, 14px); stroke-width: var(--ir-cite-icon-stroke, 2); }\n\n.ir-spark-card { position: relative; }\n.ir-spark-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }\n.ir-spark-card .ir-kv-value { flex: none; }\n.ir-spark { width: 100%; height: 40px; margin-top: 2px; color: var(--primary); }\n.ir-spark-line, .ir-spark-mean { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.6; }\n.ir-spark-mean { stroke-dasharray: 3 3; opacity: .45; }\n.ir-spark-caption { position: absolute; inset: auto 0 12px auto; padding-inline: 4px; border-radius: 3px; color: var(--ir-dim);\n  background: var(--ir-glass); font-size: 10px; pointer-events: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; min-width: 0; flex-wrap: wrap; row-gap: 2px; }\n.ir-language { flex: none; flex-wrap: nowrap; border-radius: 7px; gap: 1px; padding: 2px; }\n.ir-language button { border-radius: 5px; padding: 3px 6px; font-size: 11px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n@container ir-settings (max-width: 22rem) {\n  .ir-settings-top .ir-settings-head { padding-inline-start: 10px; column-gap: 4px; }\n  .ir-settings-head > svg:first-child { width: 20px; height: 20px; }\n  .ir-settings-head .ir-version { padding-inline: 4px; }\n}\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;\n  flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout > button { padding: 3px 8px; background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n\n.ir-update-chip, .ir-update-link { display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: var(--primary); }\n.ir-update-chip { padding: 2px 8px; min-height: 25px; border-radius: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; background: color-mix(in srgb, var(--primary) 10%, transparent); }\n.ir-update-chip svg:last-child { width: 10px; transform: rotate(-90deg); }\n.ir-updates { container-type: inline-size; }\n.ir-updates > .ir-section-title { margin: 0 0 6px; }\n.ir-update-check, .ir-update-links { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; }\n.ir-update-check .ir-setting-hint { min-width: 0; overflow-wrap: anywhere; }\n.ir-update-check .ir-update-link { margin-inline-start: auto; }\n.ir-update-link { padding: 3px; font-size: 11px; text-decoration: none; }\n.ir-update-brief { padding: 12px 16px 8px; border-radius: inherit; border-end-start-radius: 0; border-end-end-radius: 0; background: var(--ir-soft); }\n[data-offer=true] > .ir-update-brief { background: color-mix(in srgb, var(--primary) 8%, transparent); }\n.ir-update-top { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }\n.ir-update-glyph { display: grid; place-items: center; height: 32px; border-radius: 8px; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-update-glyph svg { width: 18px; height: 18px; }\n.ir-update-top { overflow-wrap: anywhere; }\n.ir-update-top p { margin: 3px 0 0; }\n.ir-update-apply { min-height: 30px; padding: 4px 12px; border-radius: 7px; color: var(--primary-foreground); background: var(--primary); font-weight: 600; }\n.ir-update-apply:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 85%, var(--foreground)); }\n.ir-update-summary, .ir-update-notes, .ir-update-guide { overflow-wrap: anywhere; font-size: 12px; margin: 9px 0 0; }\n.ir-update-notes p { white-space: pre-wrap; max-height: 12em; overflow: auto; }\n.ir-update-brief + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n@container (max-width: 380px) { .ir-update-glyph { display: none; } .ir-update-top { grid-template-columns: minmax(0,1fr) auto; } }\n@container (max-width: 255px) { .ir-update-top { grid-template-columns: 1fr; } .ir-update-apply { justify-self: start; } }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n  --ir-rel-ink: light-dark(color-mix(in srgb, var(--foreground) 55%, var(--ir-dim)), var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }\n.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }\n.ir-rel-count::before {\n  content: \"\"; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;\n  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);\n}\n[aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }\n.ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }\n.ir-rel-badge { color: color-mix(in srgb, var(--ir-state) 60%, var(--foreground)); font-weight: 500; font-variant-numeric: tabular-nums; }\n.ir-rel-status { color: var(--ir-dim); }\n.ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 45%, var(--ir-rel-ink)); }\n[data-group=history] .ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 30%, var(--ir-rel-ink)); }\n.ir-rel-list { margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-menu { border-radius: 10px; background: var(--ir-glass); backdrop-filter: blur(18px); }\n.ir-rel-menu hr { margin: 3px 5px; border: 0; border-top: 1px solid var(--ir-line); }\n.ir-rel-menu [data-action=delete] { color: var(--destructive, #c74943); }\n.ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 3px 4px; border-radius: 4px; }\n.ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-rel-mark { display: inline-grid; place-items: center start; position: relative; flex: 0 0 1.55em; height: 1.25em; }\n.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }\n.ir-rel-mark[data-brand]::before { content: \"\"; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAQAElEQVR4nOx9CbhsVXXmWvucqst7AmpQwDmoDUgQpTtGmcRIBEHhAwxEMRpCjEOa2NoK7/Hw02drGGSUJE3brdGOHe2gaaLSUdMmxAAyPhklpuOswYHG/sLorTp776z/X+vUvQY1DHeoe9/deqnp1Kl6tdZew7/+tU6StbVVryRra6teawqwla81BdjK15oCbOWrla1o3XHB0/doyvCANJanSSc7aLa/WZ2RonfION0hpd7WZLlq3Xk3f162kqWyytftH3rGS+o4H6s5HdaM66M1N9WELzpWSblW7cwIdmq3glvha/7c55siF8/m2T995Adu/aGs0rUqFeDbFz1xXcrbnpyynKgm9JQhUKmJwsWfVgg7Zbsdi5oyVM0azwuVIJmi1M5ew/NFLzYF2rTuw9d8XVbZWnUK8K2Ld3+FlnSmjMvjG+zsYv/EkQkU93P127EdaEqho2LCTRXWwJ6rkhvRXOx4e81ukr1GBSlUIDFXceE9dw/e8dhPXnGXrJK1ahTg6xc/+1F1MP6QjPSl2hXBrtdSadqxwxsTvmQIv9rjVJMJ2IRLq1DHiYphFsEFnU34cBF2jOI8Zi1qp0qlyPLNLOm4R/zpVV+UVbBWRRbwpf+913NnB/XWcUkvzUlrSal2VWquardaXa6pmuBMtqnWJLhfqtrrYqbeVMVsgR1n7zV9MLWxcyiO8cf2vG0V0yB7X9Kn2KMrfvSrz/tdWQVrxSvAl/9y71+sST9rVvqxFGKF8BsTJm7VrDbvFyhDqU0pqSk4JptEcZwpQ8GxJmEKHvscAq/Y7/aaeRC7H3+NiV5wDB+/595f3eetssLXilaAL35u731mVf5PTml9B8Fjl3NXw9qbEMWEbTu92C53wUulkohbBgi6QAlMQUyJTNj4g4WwW2iG/TyVlsPcPxWkVwZ/r0UO75o9et+TZQWvFRsDbLl0n6fX0l1lQdv28NmWv1fuYUbwAj9eG0T+JnVFtD+q0mYEeoz8zcfTvzMWSIgF8NiE3thx6umgIoDEuZRZRKVtaMzUMDuwwxgj2NP2zAkzf3blR2UFrhWpAJddtv+jm9HoWhPCkyEsM+xVEPAVCA9CrQj6LOoXpntQiqaLgNAi+zQriAQ8+jcBtwgORx44th2VRF3wkQZakCjmQ/i44D2wGVACZgtqZqazkOGQ9Rd/4UpZYWtluoCS/8RM+5MzfL2Z67GJo9PWNmYLE17GJt6xNAj8BH5fzPwXuANt49ZkVuEWEPwl3s90DY2dp3FXInGLILKx6A+mP8H02+fDdSQEj/ifWQ+V1l686O4jnruTrLC14qDgSy/f703jXA7CPofttR1p+1AQ2EtmqM5QDs6e8mlgsZHWKQM8gDq1tSwBRqNRyNXeZP9p0sDiAcVOt2OZCZqc6ecR+eEBIwJEgBYrmJrYR9gXwCkSPlZlhySD99uRh8sKWivKBXzm8v1+oSnNVSakgUIWELBJsvSm3cw+c3i7NRNuOT6AHyG6Z767SLgC5Pt0EwCEzJ83hvqlcdam81gCmgQXQB8/TvY6XAFjC7qBhFygII2AWtj7CxWHamCKd/J2n7zsD2SFrBWjABdddEzzyCfcfpXZ6z0Fib35cCJ1kL7taqJ+UIrO9rEFdyGwwrhgTAi4wr+bsIgEQsCtxwUmeNYFCAXDvw8yj3c/DxTRtn0DZYLQsf1z8QAQsQL2vj3fwExQCXSUmvTM9f/rb74jK2CtGBew7on//w2jkvaE4C0flzRCCofVmlCJ2FoiaEJGaKbunBPdQaJLQLAD841UEOm8uQZoh7kBpIqGFpgczU3YYysBKC2+RRHY3gIUEL5GUoIlgVOw+MFOmuw16F8suhL7DsOc63n2+BhZAWtFWIBPXHXQTjk3N0vO23GfM+VTRv72splyz9GJ5xeYeSHub7uyKNI6yM8AgyZbdm8R/QC6M0akb6khYOJCV6F0DWZBWsC+Y1cKaJYJXZsxwkXsfksFgRxg9wNORjqYCRshwoB1EKIE0hy97Scu/axM+VoRWUAng3daVL5ttijf/hDt13FpZFztz/z3yAzxyFI4wLqAb/F4bFH6yKzDSAdlVDxDGCFTaOy5Oqg4VwF4xKi/QdZAFLEmOwZBIm7NBlRFgE8E0Xa9w8yZgBNBJ1gVgk/MEkwd7HXTzwYPzqmbp//3bWTK10evfPHP20b7Lz0ea0ISFOzghYniFaR6cMMNIdxsimF7t5ikYZPtcWsRP1E9Hos/QkZCbBc2AudU5BHiaSNhP7HzwLxofG5x04/sQgj9MD9wqTMXkMgVJXyB6KO77+/yrdO+/PWbZIrX1GuoGel35zwwy9yaNbZdWWzHpkEZ19YUoRXs6nHx3TqbB9V2u3SWuI8t5x/BUrAWgN07b7fbe0ZlILAk3cDSP5xPYDEMO+Bxg9Ilh48DF7DqcbLPN8GnxotGsASIH5QFJk8AEFzgNRaVoHz6tluO2WMoU7ymOgj88OVH7Gau+WhkWURcCoJwpn/YpRBCMT9gwiGzB45XILfioLD5fK/rm00wZ4Bw0DY8gj/4eoSQsAt2v0UWQaDfwf6Ck6OqaAfCmCcgPdnzTooa0WDhYyICNAjVY0+hLSk0KOavnvCk+x7/cpFb/1imdE21Aozb5g0I6iqTvgbYDjEZR/0J1ADhqRUpHP7H2q1IE0dhlyJQbG3H5wyYKKEsZFkAwCCTVG6FypSgRPZjQNoZ+WNLTWgZE9it+RygwQ1PWsy2QNwgmZhC2Hs72+74Gi3BIeQHDdJD5o32nVE2nloFmNos4AOXH7FdTcNv2EZbR8mjnFsc/jHbCv9dkP+j9AfejwE7ntcht8eOBhLYJQi4tID1LEMYVAeGmqwsEiGlaxC1W0bQQsUs8k+jogOTXEsmUNYh3oPIfxwAUM5pyM8EgMTaIWqJ/EMmYOEisgRYKOgGapGmQOng7S/5zFTWCabWAozSzG/Yj7y+0HDb78nd7cGXOVumewzKuDQCr8pdjl3d1ajuQQ9Q5EFcCEEzXEtmOJAHpEovDmNgCjEwcbbI8QpxfwBApIPgUxATJhM4cIaR7ewBviSMPfISdYi4wY7ne0wJ+JI7CTvsdXb0mgI8mGWO9/U5I2GHDBqm/IgBKiP1iF2ZeDUo/gtlVih8h+4h/JpYEqB9DmAIicAAcjGlQJHH/D9/hIYF3hy+38y+CbypiPoh1EJP0eBTEE9o40wCFhISy4O4jwAD9WX6B/KQXB0tRjjizqMO2mH7i//qDpmyNZUKcMHVLz+g6/RpyLWVFTmBItTiPyfZPEy5CNlBGZT7zuJB2418jWrQ0QLgPkAhZXaOoK8wCRSU8Fg8Ml0ATGy727PiglpxB78CX99ZRtjQBBUzA22akMbwOmL/6p9eGUtQ7lACuBcYqswgph3Xdb9up36vTNmaSgWw4Oy3slf0yMrJXod1KID1u8YtAzN9CBSYfMsgfgTsv3poo0jZ7ByG/FE5EApAxDDTMPs4tJhrgN8vqPKZZpj8rNLE8EJBJEXa1yJjQFGZT9AXINZnBRJKNbYPblF4gA40hZYACQo+PCVgDxn68VqZQgWYuiDwvEuPf1QZ1u9x12d1UCfjt2wY++MW1qB2ZH8yzGZRGHEBIoOe2WuvUSVQ6UOJF8d0iOBJ6aiNFXkGxPTs/phBnG1TE34hpCOtKUWL4039TKZqWxjZAFQPloPwL19HjFCcYtpWFokYEDoTEeedCxTti73k8RdfcrlM0Zo6C1Bm0iu7XLlLweQuhYImvCrCTaX0tSBowSubC8CGhJMuUApG3uoJuecHrAUQrwdKn5z+xeKdvb/N7kQgRDcclQEnLYzleXwDrEWidskgFwYcCeXEIBsgjBwQZDDcALloeISWcASSA1gIZJQJbmCqFGDqkEAz1SdksnkQcg3NFRsCyGgbeH9r4dZAkJyNu4F2RAMbMcTP/xL3q0XphvDZcSMZWv6erB7Uyqw5grHF7rN1aFXfGQsf7DXhn6GLhhPYc3zdnh81A3vfoOLPagkVzxk6aFmlfa79jSxWyPa8IZKGOA8Q8wNltOdaoIisExS8374TagrVUUgoylG3HX74epmiNVUW4IzLTnhWZyXfSmgXvhNFPcusgddzbykDLtB3EdYFq9e3M/r5CMsqk/TETAHFXpaGmSOijtAyhENOX7D/EWZ4+tZhxxbAuQJkhx4lJzggU4vqoE4HmkGWIflA8CkoJGvgUs4SSeo0pBbAE2rOGSXnxOfti8+UYTraPvJ/yJSsqVIA2zGvQt6fvXgDYTLZqjT9ZhEsbyueCjLkLplkMGQFCsoXbThDM/zXXQMTNyKAwAK0jODLGdtZ1jAyqAlUcJh3CLj4a0gi2uoMD4QeaCMBhWzA4l82S5MV+f+AfQWZeT/jxMQuBIeTNXnaqE5Wayr1Dsug4TUFuP8CIeey9GvZsmxsJbjazJy/rV7t4561TYl+PcgaX92PQUxQ0BIkvRNHnq7E8Bn6M2mDIwd4jLgxEdVLLC0A3TOBi29ilvghcGaSibUHtAojFCEUaSJuQUgIwSOZLAYlMnOAKUBcYLue6WJ2cgJPQkcBNSz7fe2IV+z01E9+9PsyBWtqFODUv/33B5hwd+x6+q24Jche7gXzB25ArGynMPUoBdtrpG1XYvbI1ZuoCzhNlBgilQGgDvEE27UQLyBblhEMVEjVwzQzNybLBh0j9jm0Oybowm8HcLewmoREEbhAG8hEzZ22pIAAJXSb5TgAmgqql6sT6oaF1ecWNPLh4Eg76ftkCtb0WABNx3Tmz5nmiRDtg39nqZVKgGY9YAJI7iDMvl7vlqGK1/NZIOoIv9kmJYhrcmioJ2DxkOtFfEGiYIOiDoqKJZoAveSE5gJL6hMLPzTmGbGA6UILbFkIP2qYeCsVtsCem8xSI9xFi6JEgiolEFIrPyyjDAm1zEfJmgL8+DLU7mXw6R36sqr7d+xl+H77eenrq3P3oRiK35I7k4qhvvtB9M4EbYHIIiSz7WyRuO1XEjktBrANmyxZILaAmMFwPgVQ1DJM9DDCc0qAQZ3zRHA/9UAwgAQoJtLGzNgBhYJiwh8QCmZJET0HwAXIJbT4tY5RFDLhj5EjaHruLcccv/OeH/vQ92SZ11QowIZL37K/Wd7HeN9eQwYPzD3A+q6jOwiTj7CfUAx3qWcA9qMDc4WCoA6HzQlLALgHNE+D5qAt1dI9cProHNgpCrROuZthGFjWzaR61gxhmqAtyBOPLbP6D+WccWGG0KAcWAvr1Rn0UtaHUTuw7wN3AFyAISi0oXWKMpSE7sQQwkPthB+UZV5ToQBjTYcz1SttAEDI+227Fk/T8GMzDawM3cQqsnbcgGANHDdpXgB+usbLAHYexOCE7akMA8JCVrczM16iuQPoHJs/GfbD2lg6WLsO4SVRR3LKKUAGfcIGA3AIUDRqlTtfhyggmbIOaBFSCNzTwxbWgD1rpoAZ4S0HDCjB7ZIOkzUF8GVAz9GCPmtxfAAAEABJREFU3B+7memep4AkVyL6J06PFLDlLYsCIHmQCI64i3EB+3iQKiLp6wpTQ9v9jTowl3gm0MpglfHOxLrR0MN3Myx5lBMDOpC+GiANRQwRtkegomZ1PjCifwA8EHLmpJGWbUKd2Rj8nJ4hwEmY27FPNPgI57Qc1AJGEXYqw6LkA759zJvXPelj590ny7iWXQFOvPSU3c3kP8Xz/4YKQMYtBI4dTd+bWKWBGLw0nHhrlsGTeNKCkgeCygKQ7TIL3+x1kjjh1HOY/+KkLbKGWBVi0o5GEQsRBshA7QxAAM0NILUDFk1uICBgBH4NTT7VCmchHNTJTJPqLJpKmrEdBkvTsT0ZWMEInYvFaWbOU8J3boa3DfNBdpJLZBnXsiuACe4wMn0h0NoyuifcT/MPc99wlyErgAkvxPLCUiANx17KYF3AFSgzBbKFePKWpF62itAMBD8AFJBSSSNAoYc5XybNUDlOACAE0T4I2sneLWmAEfgpaggljs/8PrMAhuhzCBzUYBiTstTCNSBeAInRUoQWDqKhA3uRbO0KYHj+ITT5kfYBVIOgPc3rKd0tf1gEWuaDmf8jNUMFsOO+bn3yA/Iu7WMCFnGUrd2UfnR2wh4QNhay+RN5A+r4MBBGfBmcovO+IYDRQKII+cDWd5kQkRWKoKVWb3Ba+sB5Q8qhQ96YFAoKAIp1ZUXPAfuOlOgUjM9BssxrWcvBr/3U5vVW/bvDhJ2Y9lWPA5DS0RIUNm/A1BMUQmnX9mIpHXH+ynSxNGwMLWD8FYL5zhIAX5CVwIbMDi/xmZ2AyNnjzzoiWkrB5rEKIUu4hJAGnBjE5BGzB+BMKsjoLQGljKjBbMxIaY9g9l1lLSlAiQhMY7sV0MbMNGWUndC14CWjNqMshBJy57XMkvf95Q9t/rIs01pWC5CH7UFouUEw1wM/gH6rR/oM7HIIWeqw0jWw5As3YQHZuPFdj8dWlfMacSIlLMFXe3aAOMEet0zyWRUGE8SqevAdUIPCHJ2WBQJFfAjQzvYoJkgMCkeJIBJ1N8Ie8zYNyPZhScjOMeOkQWYAg0TwgMWkQYMYwBTCMAVS2QaNp4qC4hYUp8IKbKUKUNMhHvh5DEAXwOAuHpd4XN3Pi+9FloY5xku8TgCwBwQR7Fmmg3wNUJ8pRWai4O16BIdpL8AlVAyVYFwfDKKWsb739rFtWLexbIKE8QqghzMFxIXLn86RP8vtM9oSTPbm7wEuIEZg1pCcIErQOXnqCGvBOTaJMYn5o1+xk/2hLNNaVj6ABXiHw69D2Kzt219nuTXuI8+vqP1XjwcAy1jdXtERBKAVwCwLRVbT93hhEGVi4noWx80QS+BxZcAUEnUBUxJLBWdYuDUjjc/iMfY55r1TypYLdNjd4ACYOMd1KONmoMji8VpNAwsrwC1o+d6x8nXhcw1em5HObpH8gUMAjsLYnAX5BFZDwHF4bZTwPjumndn/U69937JxBJbNArz602ftZf7+cQzyfOdXpE/0srQCyPkTIVgAQYX8GuzggQu8cAoYi0Zk5mXnCCSf7uUFo+xN4SRrFU77sE3LQNBwGbA24SgaFhEBBqDvPAbGRWUxikS4QeIAH5Eq1Q71xQRcgD7J2aAtcQtMnVCHiElj90kTAIicVJqZwbS0KIgGsjmJ8QtlmbKBZVOAcWkOK8H0IcDDXZ/8Fi1dLARZPNAx7ye6h51fOJipCep1cso4WBxsFEVxkHUB99XCEA9Bn3ozZyLxC+3eqOgBmMtkCyMLQI7P8h28takbAk/k7igYoPPMysAmtMyKUSagYK+nAfOI7Px/M1qDTu392XvMIOzqgBFxAGqaio8p5XybmDuXli0dXDYFMFP/YmG5d8Cijfv7SPtC2KwCFgaGQhI3hz22hF7B9gF/W6J0jFyfrdygCKMKyMJew2mPYpkDf3iiRk0NbWDNB8QR5wAPnDVgcUPOrETZJyWSBEgrqhJTIoWl54b5vY8qAD8dCkUNbMQnT/LkyRWR342DioBbYKqJVx1xy47j8iJZprUsaeAxF53xyDLc9gce5Q8C1UsBAg24GZHWYVcDEJI+OyiBACIFzO46MPKlcvc7p5+dH+wCUBL8i7sFniOoolAMzn9Baxd/BOQRJAdQytV7iZOziREUZq8YAhpGOufIQyEshW4hj1RAAyDEK4MYPGuqDWiLqR+dm78OpjDTxpbnG3u3Uir7vfz8V/+dLPFaFgvQzWx3UO2BnhC+m/9hZfcPzLYpAIGUCAALtx4COXVqL0h7QtiYwR2j/uK8AKC3jUS+3zCW4JAn8oLZzS+OKXDIH0sD5B+23ncM6IcugXUIzAeKOZHS2wEUiiFkFIIauiQFSji0+2hjN1BBkVH46AhvNgUA5MUH8/9tdrCRtkdpMqxsgDhg61AA270Hg3HvuD6E1vI2fLeDOg4IcZ95zAXT6ameU7Xt18zBAaieUhXyvhrO8QOkk8ASyi7vktgN4MQ8Yn4eF0QXTyLg61BhRTNH13nlUDkAjFGCOtvcg7sWlUNWdYXdQwOzWuMgrhH9M/yaytaw8ZAwpJ0YfAJS06B0UDEGhcxpul+WZUgHlyUNtLLvwVHZ8wAwtzThUALQuT0e4AAHDwzLwJWFytB4Pw7jhIHE+2KSc+slWVqKBmBSYs2vgx9u1QXNsrLJhpVGteohcf8Kj64tx0cVMoeSBXNNYtsAqvtO69aO3GHla2NL8TqJ1JKpIAEp4AtkEOD1MejoyVLGFlT0GYy7YZppqWJQzc2BtCg+zex/we/+xYws8VpyC3D4xz+4u0XeT6DfZsTfgz3qAmUXBn7kxtvA0IfrHcFUAMVoUMC7tQnuYO8yGoIuvsvRkev1A6cIqqOCGuaf+D3YY4kBISxHk2q4GQL49ONCCqlPkxzYfZSYYbcgvIYnKHyTTxtHUNIScsLn8KsQglJaHwQtjPpBRzIFHrLg3fnEC1irJs8YcrGvfblLZQnXkiuA5f4vikCOplUC6SPPP8rBNdwCyRw5drzTwvjjQfiO+Km7hj4TSG10ELc0/QzZJ0bOewpAAxLPwsQhYuf9es5eWV2E2clJozHd6Xwd1TSRQtaqD4LIHBlevUEV3gPTJxHQQFVZObBikb02QCbpdERPGSs4iChPJ/FUEefEACu6gdWtAMh5+1IvwB4Xdm/W+Ve9+tdG2zcDvxjkNKhe2VPWA7iTE2gfnN4XSqIheJL7fG4AEjzQw4qn5w4S8RmWbJW8nUgMixsMITOwbzysEkMIkC1g9oCiR8ArBc4AZJqqbA0mk6gj8lQYWTgITQuVECXA76PghT6izD6GyiDRNAd1gbfLEq4lTQMP/YsLZro7d/yB/egz/Y73wI+7vRLxo2AHXqyvLVm/tBRe5xcRrx3AfOcoCTt324s/ZO3ApHZuysWxPboDZdYf5H/SyNnU41NipO8qgBMhkMgO4riCgETXQV+qYhjpHYvOSW6qdy96xxEgLG9RQfWQuQ5Zg/aY1UCGspMGOIybGjj3SYb17l3fePpht8sSrSW1AKO7djrA/tkzLIKUNvh4PWs3IGH8dCFsZt7VLYMG7VvC/FvgqMRlgQx657+neTVF1O8wjgRVrLcIXtSrXpL3sf8+MDo6yDT2bXR5E+4tbBpXzoqH54aLIauQMKH6AALGFSj0SBDO2TkszlJHg2vn/eiIIkhZ9ggB/oYKzYjGikplW1iB/ylLtJZUASxeOpjWsrgvF/r3YPcQ2mWqF1F95Pxk5qQ5BnAfN2BfEscJtE+c+FHqnOknV6D65L4giMBN83nvKkjiE2Xo5ZlOak8aDV4PLIGy8p+9dkg2oDAeIG2UkBF7zon3kVVADEEIG7D3EKEkKpPebELGMGZbAKISgEQcQZd5MYqmaVavAlj6dwjbb2Dyq8Zu7hk8jZdxnd/v5hwCyl7/92CRFqD6ENgUbBti+qRz135SkPKqUP6AwI8PdGQIVv2fXHzAmESox6k/Gn2EGhPnSeCOQ5RcRUZ6DhA3ZI4xoOPEMcwQYFcyWMUo89rruPSYKycnWLVUh7jggATf2NJANKEkmiYkmnqw+BT7KkuwliwGOODDf/a4qsOv+URNB30oxD4LIPzeVg/Pm9i9seNZNXOmUK29Kwh3QNJf8t8su/DdoqdoEZMw3/i1w9r3GRo0AFf/ILjoVkPZG+AxQQolYFgJ348tTpAgEaFABTBUl/mJMxOysw5YUNLq1ylDxk/VJZyc+rjBy1ssbieHkmktLOU86NTNz1qSy9ItmQUwgOfw/tIOGuncRIDc7RzVFMFeG1WXcAXeHha5foq0K80Jn4pUSbqgBYi6AE14KISPefSJ4Dyhzw6iNpSYLMbFKmHhsT6GpvpIOG52nKXhlBBgTDGzRH32hNNNcgyRTCwtIV3hcDqUi8g4rkFEZqThDoIwOCcIOMvdLEsFSWRJFGDpkMDUHMLUjoFdIHqIqTO4fG0UdFKfyvUBofQwby/8Gt3AZPlw/Ffy671JBIeoyTorUMn+DQCAxyV/rC4vn+7t9zRmins9iNRv9cwd9kF9GHiWGAfIa8uJP3ZmoKex3rxCQ26KwLi/4zWr8J5obgXyx1sniTjC2DhABBJK4lCJX5ElWkviAva46KLh9vdu/wPzkkOafgoVVb+k3mcV5nziEhgbBP2bHHp3A+KpXNC7+lkAwf1j94Xb+OpBHzd7XN3Dh7z2UYJ7WGdx68TjOmc4oHx/GFbEP0n7FlT1XJKP4/oE3phGLNFTQ566RAhbSUBDMMGqBwvgNS5l6Q0obdx6h0ORdVmfsnnzv7lTFnktiQXYbvaRB5pwhvTzAHq6wO/VIVzi+rmdw/XhGYuXf3vhi84Fir2r4Co+L9bLvb1iUIR+lSBCsn4swVtP/RC932n693cm8WvtGTRperW4tx4ROoR3iPeBUMiZBH3RySfU+sQKn2Zm+EK2vzGtRSN+/WlNY9Yp3BqMoQ6wFA4L06J0pI5xWDXqDnpvIwfLEqwliQGs5H2IB3etC5SlWo8Fau5TuNQHetwLfermibv2Y95dEXqqV/D/PViMrR1TQ0neqN7/bY+vM5l+3p663H76rw0GM9+68j/q/VqynvPu+iQ71RMNr/sle++B5uP3t+Rie4cRa1wkSoJCAulz7geH1wDRa9TTvhSYRPY8loFEEz1HxZ2Fdx0zKElhI0oPK9O6GOQIksjHZZHX0iiADA6D8MnKCwjX/X3crx7xs8GjttGj7QHixO/3wq8hfHGLEPP8e+Mdwici9GWrv7x7dvRPn7l18453P5Dvee3b9Nt2gz+MdeVMv31PHz3HPvNEE+XLNaJGzxG8skxCGMrDSCiaqCeIhxVsOorJo8hSxxgfJ2xaZCicffy1ki9Q+suVZZ9tUGVJWEKLHgPs/Ud/u0fK9Vq/wE4bETqbNXzcW58NAP6NHT0x+TlJlNP4mKhf+SnCL9xN0I2bzKCetmXDI/5cFnDtf1rdtTbjt9t3eZl6hMgYwOMDZ+lxsZYAABAASURBVI4mDyOdoMa00fuOJboAengYVytE9bHx97FrOJGbWGIQLi96i+Lzwe/dtMvVsohr0S2Ahcov8UIPGzcI26I+z/AIJjXAn6BpODpIV8AYXd2Ee3lVadJ9NpAHdr7rPbYj6rJ5y4bhuaIzCw6iXL5J/6/d/PrzThtf2DTpIzWXnZMXCNhEzg4kpyozWggvxSsVNpFxohGRVcrkiaB4HVM7NrM7twWbhOkhz53MdcqiKsCiB4HmNw/jxZu9bi/Ot1Rn9aD4o8MyAXuKY/bOBkoO8RaHWPy6AW0wazn9I2oJUITma/ajHrhlwzbn9Nd5XKx11abBFVruenZq9dM07CViTwaIHseUsAs+nyppf02pjD4FdQVnR1JKkTMklItBMsGQU0W/Iwkl2r5YFnktqgvY879dtZOFSV/xHdzyOjypTgI9YOzVsQGhwP3anG3s7kAC8SVBrYupYGRXcHnqZ/+/dPa+O495oH5+Ide+p49PNSvwDpgAyp4ziD09lKCmBGVF+nkEOkdonyCCUI/AOHlR4qaEY0yca7Ln72/Y4TuySGtRLYD94w8nSIqGjxKesXrJlu3XRSc1gZ4PMFfwmcvxK327RAAoUUVjMPZXd62bOXI5hI/1hVMGv2ew3Vt9Ig1LgN5rSCDJU0dONKGo/WKjEpeeZZTI3ge3ABEekj4Ey9DReyaZVV3US9EuqgJYpH9UhEjOtCFaNmRbfQ3IJJA+maSBceUtQu3SzAWBfkkerT16Z8JPjxoe+ZU36qws47p80/ACC+ffyjqEc048bQ1XkD1cDCCKpQY2r3RRmkZrMvCCsU85pYvA+9ARBQpaTvUoWcS1aC5grwuv2LHI8B8U4xGYyw/ZZF+cxBGRP34xTvUQmWP0EmOlC0hh8kuKkr3DtrbZbrlzm+F+yy38+euAM8Zn2Zf7D7xODBvUYjylOizlpJJ+1hnj35L6xjb1JBjXoW98JFZcuNoRxXY0u9v7T91pUQZLLpoFqDo4UrwdAhx/595UL+M6J4C5fq06ZwEmeX9KnuJltn/HGTUolvrDphkeNU3Cx9r5qe1G+8rX1NITS50GLn5BaXcN4rc1JhSylU3UzT17h4gC8gKYTkZ1VRjNrH+ZLNJaNAWwci7Mfw3z7dF8mVfyDYo3hR6xQB9N1x4fCFg20MMw/s0rr30LAZupWh87VnN7X3OkgULfrUEr4dxBRoe8wqSWYCNzJJH6PGGJ/oRcHQsDkpjFM6BMohlb2hbNDSyKAuzxh7fsbMDO82JWHwexgCAlJHF5TOwJtDjKFzEdaTXRGCrirN4e4ROv375zy4bBpTKl62826/+zTf2KGj6/BBxNcpHb9CgzazAAImicHB/vSa4cJeBjqy0854Qz73m8LMJaHAug3ZGRt9cqPanDTT0Hc8V95/CFb69Nj9tLX82L6wFJ1HSvv+G+bc6UKV9XbtQv2Bc+hzudXlwnlxTCP74kdwMqc26BOsI55M5NwO7IdBsS2YNlA40cKYuwFkUBTLhHscwbNG+mejlas1DpU4dxJfiB3jkhMqkBiF9rzREgoGhltmvKcbJZi6yA9cP70tvt3/L3k05C5xIEiFW1HyuTw/zzouTBaWQmIDEpLadQCF4CcVHcwIIrwK4X3vAEc3y/6DAtTL2PVqrxD3S17rvzJiaeVULt/b5GgZ7CB0DUbrjppHVflxWybt2sI/vH/RpDmAgCWZ2k+U+Eg2tcbxxpohPLJJSkjxP8eboFRQubPueYc+99gizwWnAF0K59pbN32lp6DMAL61Hs8f5cp805PCw6oXA5O4PduX1mINd+ceNwKiZrP5h1xUb9kgnyDOlJySIcLiHEAGjmAzJ25Lo0RJVp4mqUNzwQlGhPY/r8SlngtbAKsBmkKz3eo383+dqbeWF0E+PdA/jhrldn3cz7KtGmhR2DgXC/KSt0PfIR6V22i79BW1YcICrcz31Q60JGuRjjZwozBXH3kLyalNmI6vUQyyxOcOh04daCKsDuO3zpRVbNeqwLM+r6HtayEbTn+M/V7n2pj9yR3k2IRhe/ytlfPGWbr8gKXZ82rKJJ8hrubHXquESKGHKMhkX3+X4hDI5BUY6YTp4hVZ9QjDhh56PO6RaUL7iwFkDbV3lQh9Ko8+F9wPL86F6dPxVB33zBu9vXPiD8xg0bZt4pK3xddrJ+3n6MixwGVI6mJ6PQWexRMyjqRNiekO6egZbBa2EESr2iWo6XBVwLpgBPu/ArOypGnyYf2uzDVlKkeQ6MslJb/Wog6nWwSafvhI7p98DM3SirZNVxOskCgG5Syk49pWQyvyLSG6eiE/XEEIkanU4ZHBI2l6M7/tAjzq87yQKtBVOAdlx/U9hp69fc7i/f6o2bMdgxO6Ln/8AI+ELkXirz+6Yk19ywsf2ErJJ15dv0Hw3kP59ooJIQ5EXiKBREv0qf4/IKBN5a5sc6b8AxFAZQ4+7VskBrYRRgM4efHNdPVK99G1d20rN35gRRIxojwuQHhVvm0ECahZk3yipb3b1yugn7DkcFhTOJavz7Ufj3WQMOHvUkE595G97S/9SnnspvLVQwuCAKsOsOXz2k1sFj4e/9et9+XT8HwXraVlC++scaaJ8QEuPQBiKF2nzk+o16o6yydfVmvTNLeWffllY82/WLHVb3j4QGAgbmBPwIHNmfSC6k+gW1VHY+YoGCwQVRAKts/I7/i7zCx13eB32TOMAVVie7XyetXYwZEnv+7x2m5lRZpevJu6T32c74aq8Enu9LT2H3aWURD7BApE4KqREAFl4pQ6N9TE6UBVgPWwF2+/2v7Gdmfu9Jxy5LvE2AQDEDYF7e72PcNFqpdEKoi6jx7GtP1mW/ktZiLVQM7Wc50eO82PEUfiQ+bglIiSi9QgThmZPukhPIvAlFDnzpGaNnycNcD98CdOlNk6qdekNHb/a9q3ZeRS8i3NRz/ueQANz7zj3r2/Nkla+rTtLP2e9wSV/68DI4X1Lf5VE46mlTIp4e8m5lSkj3ANpY22ySh7kelgLsev5Xn2M7/rn074HvS5j2xES3z+/7GGBO4P7/OeUwv/eWaSN5LNYaV3mLBHc56G/ady0SJOLP5imgX/LIMQIPDOe5ilIPOeRhWoGHpQBJmzdF6daDvuKj1xzta+okq5f+9l8oQdxaGPDXN21sPyVbybruFP2a7fLfm+xwcVPQX7aylH6wiTeRC2eLaQBDGjB5YGbJMIaHsR6yAjz9nG/sbd9g3+RTdb3nD5SvHAhHBIF+mWadQwIdDtK5wFDvs2rf62QrW49+hKWFol/vHxeZ2y3BISG30JFC3/IxuJR60xEyZuh02MFn193lIa6HrABtSm+Mnn0v5ZAI6WkqGz9jx9e4TNuE5DHx/e4TrND5rus36G2ylS3UCczyvabqHGZWexSQ0b+niMXRQfpRWoHqAaLTy3nhcysi5ZPlIa6HpAC7nf/tvey7PV97/+7ovri/nysBT8w+b2JKZ5C6wxrceP2G4QWyla4rrU5gUv8w7vcmvUzaCT0G0B5QrX2yFMVTn0rF1+0tRx10Tt1VHsJ6SApgqvkOXlqz9OZ93g6XueBuTrUZ3ugkE3B6N2ZsvV628lVKeqsJ/PYQbO1BMloG6f9COSI99GmEHiH2DSe1yw+JLvegFWC3c795rH2PZ85H+Nzkp3mnnFgA7S2CM99lbjiLyLtu3jhzs2zl65pNhIePd6vIWeSx3QPwyT2rKMAC6ZXDrUWh9eV8pANfeFb3oLuIHpQC7PaB27czQZ8kfbmHbrzptTac2aSzd+6NgW7MwwNuvOFH7dmytriuPkX/0nbyf58YTHSM+OXQ5jJl8dtc+2JSYAg8zi2CoUxn7nNuXScPYj0oBUh3/ehUU4Dt/CJJGuMRwqeT8ZCc05Q8JtDa7/YeBu7HrbS/sVIInku1BipvtvTu2720kSyVwIJK/7v1WQAPkN49aPYiAoKHnWe68qDAoQesALuf/a1DzNQfrnEJ96B3iX/h3gWEQvS1TvVaQPyL4tj6ppstD5a19WPrig16V0r6KmePz+WE/Xi73nrWcKGTZlNOpXVmkWME8oYD3zM+4IF+7gNSgF3P/vvHaGo2O9IXs/rw4cU5/iHcOh/Z6/2V9rO3XHc/deMpwz+StfUT11Un6xX2u73N+wTCIQRjPk+AoqpBLvXk0GNBJ9nWfnpKunC/M+t2D+QzH5ACpLTte0zoj+jr+hOWTwR7kzBVJKqA4RgmfX38cl9eNzP4bVlbP3Ndc4paNF8/3Y+vqz04EEa1BqhWoz5QQggsE6eAiqvu1NT8Bw/k8/5VBXjGef94sgl174B3g9OvTuvQPv9v+tw+LtGqEcUG5afoPbXJx/2kyVxr6/7rnlk9zn65b/aXK6mBEYE1Ij0M7FDAxLW6BegtAWcnH3rAWflN/9pn/UwFeMbZtx1pn3Is0jz3+OnHzTyDkmZyqn7wemQA6uQwu0362yupsWO5162b9W4r9h1tP999fUjImxQNtDqXGvrlq10eOTqRsmsEWu83Pv/08c+cN/hTFeAXLvj+swynPcXn1nlw57P44pItHoHw2MlQ5j506blM7vfffv3G9tOyth7Uuvokvcl+xldWZ9Pyucrp5U4Zj7JKPC9hbSXSQpYJFHMKS2ouPOC0usdP+5yfqAB7nfW9HevYkKXq19hQ6SP+voffmftzp+gBIR+qKzIZ0f4nFvQ9IF+0tu6/rt2oViHVN0gI2EWs8zZj0INkghjHtQmDgu2zj9fbo4+94Nz69J/0GfdTgKdf8A8z41TOsp2/vQ93SJOALwX0gzyfY9Em5t8HMIv2p2T+99c3zrZvlrX1sJYFhe+3X/S9zhvQCUHUU8QoElZ3A95u5jEA2cR4jaxieVQ3qh9//ln37fIvz38/BRjmbTeacHdRvxyKTzOYTOjsGzxjztv8NE8i8ifNS66/e/3g1Wtgz8KsqzfqSfar/vm8KloUjSZUrAlHAOY/96kCHmKPklhaH5PzzMf2O+PeJ88/948pwO7nfu+1dp4X9P36cyXc8PN9e4rtfA5JdFQiUj6fiGXf7JZG7zp2a2H3LNUqP2fxQK2XTCB1DUKxhP/v/QOvdetTapxvGGUYtxCPLbrNH7/gvPqo/rwTBXjGed99Sar12JTdfysbuuaBPrUHdeOafdmtfp92+ChX+UI7GhyxZePP/ZOsrQVdW16n4+s2pZfZb/0RH0MoPmY5iDUlgkWohiOJdZI8OIeAdDN0mT5lNKof7M9LBdj9vO/+vJn635F50C4vt+bYs6d6gftjaYxCg1ol7aHg+rnxbHvcls16r6ytRVvXbpQT7Mf+ryWQv0m/TfVYoMcI6iRejw3KodRBRy+y1z5nVlLJKNE9zvnuf1Zpd+E4zppav1ZaavyyN7j8cfLh/pxmmxoQ/7y3G3OvWYr6xI2bhquum2ea1787vf4nkzGE6FPxhReviLjPh/JUz8ty9ate+iVL2W4AyKBQBBmKAAABz0lEQVSW0qWD057nfv9gixSePJmEToDHyV2xuwPdE3cJ3t0agQcYSXLamvCXfm05Rd9uEnu5/d3Z22WvCdQJ5wKrBJWoTyMDKBKOpG/Lsdi9L07Fx7NUb1t1dy8e+TulI9yChPl3RbnN1OFlN67A6R2rZV23UT9h2/nfmuAv87qBOJtIHCGMUEDnEwqqxLQ9HpwONMc+eHwP5CT1qfUMAznQMtpXe2BHo0JR9LPjHw0OvX7jcNX18K20BULtlk36Ytu6bKmr4smZz6rsiVg1rrLugWENK15qeVxKRX4g/XV4Yh6v7/ZGYqaJxmQLDLIe2Sk2m8k/EXi1rK2pWYYavtekvI9J97oejO8zAwdjomYvfqFbTx7SDRbqDy7WCYQTbL15/Xq80p7DfFeUlF960ykzH5W1NZXrulP1lus26QtN4q83z30bc7ri81l6BNE7jv3aRqrj8ynoZ5157y8Vya+xgP9pHvmLD/RRvdmcyZaayiU3bVi/aDPr19bCr0MvqDO33yvHm7SfbfnBk+yppxqwvz2ajs0EXG253Xuu2UBrMbeeeXp9dE2jnUvN99y6cf23ZG2t+qWytrbq9fDbw9fWil5rCrCVrzUF2MrXPwMAAP//z9dnYQAAAAZJREFUAwCDZN+FnSK/OAAAAABJRU5ErkJggg==\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }\n.ir-rel-title { flex: 1 1 0%; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding: 3px 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"],[data-status=\"completed\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host(:is([data-irisrail-host=hud], [data-irisrail-host=side-hud])) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-context-icon]) .ir-hud:not(.ir-probe) [data-part=context] b { display: none; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-metric-title > .ir-button { margin-inline-start: auto; }\n.ir-metric-title > .ir-button:not([hidden]) + .ir-source { margin-inline-start: 0; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }\n.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; margin: 6px 0 7px; font-variant-numeric: tabular-nums; }\n.ir-context-used { display: inline-flex; align-items: baseline; gap: 7px; }\n.ir-reading-label { color: var(--ir-dim); font-size: 11.5px; font-weight: 400; line-height: 1.45; }\n.ir-reading { color: var(--foreground); font-size: 16px; font-weight: 540; line-height: 1.2; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }\n.ir-percent-sign { font-size: .79em; padding-inline-start: 1px; }\n.ir-metric-value { margin-inline-start: auto; text-align: end; color: var(--ir-dim); font-size: 11px; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }\n.ir-quota-meta .ir-note { text-align: end; }\n.ir-credit-line { align-items: baseline; }\n.ir-credit-label { display: grid; justify-items: start; gap: 1px; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px 5px; margin: 8px 0 0; }\n.ir-token-grid > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; background: var(--ir-soft); padding: 5px 8px; border-radius: 6px; }\n.ir-token-grid dt { color: var(--ir-dim); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }\n.ir-token-grid dd { margin: 0; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-preset { display: flex; align-items: center; gap: 8px; width: fit-content; color: var(--ir-dim); font-size: 12px; }\n.ir-preset-field { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 26px; padding: 3px 8px;\n  border: 1px solid var(--ir-line); border-radius: 6px; background: var(--popover); color: var(--foreground); }\n.ir-preset-field svg { width: 12px; height: 12px; color: var(--ir-dim); }\n.ir-preset-field select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font: inherit; }\n.ir-preset-field:has(select:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-settings-page { border: 0; border-radius: 0; overflow: visible; min-width: 0; }\n.ir-settings-page h3 { font-size: 13px; line-height: 1.4; font-weight: 600; margin: 0; }\n.ir-settings-page .ir-section-title { margin: 14px 0 6px; }\n.ir-settings-page > .ir-section-title:first-child { margin-top: 0; }\n.ir-setting-section, .ir-settings-drawer, .ir-accounts:not(:empty), .ir-accounts + .ir-figures {\n  border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }\n.ir-activation .ir-feedback:empty { display: none; }\n.ir-recovery { font-size: 11px; color: var(--ir-dim); margin: 0 16px 12px; }\n.ir-recovery summary { width: fit-content; cursor: pointer; }\n.ir-recovery code { color: var(--foreground); overflow-wrap: anywhere; user-select: all; }\n.ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button,\n.ir-source-form button, .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }\n.ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }\n.ir-page-head, .ir-quota-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 9px; }\n.ir-quota-tools { margin-top: 10px; }\n.ir-quota-tools .ir-pills { max-width: 100%; border-radius: 8px; }\n.ir-quota-tools [aria-pressed=true] { background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); color: var(--foreground); }\n.ir-reset-option { display: inline-flex; align-items: center; gap: 7px; margin-inline-start: auto; min-height: 26px;\n  font-size: 12px; color: var(--ir-dim); cursor: pointer; }\n.ir-accounts:not(:empty) { border-radius: 9px 9px 0 0; }\n.ir-account { display: grid; align-items: center; grid-template-columns: minmax(0,.72fr) minmax(0,1fr); gap: 8px 15px; padding: 10px 12px; font-size: 12px; }\n.ir-account + .ir-account { border-top: 1px solid var(--ir-line); }\n.ir-account-identity { min-width: 0; }\n.ir-account-name { flex-wrap: wrap; gap: 2px 6px; }\n.ir-account .ir-icon { width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; }\n.ir-account :is(.ir-account-stamp,.ir-account-status,td small) { color: var(--ir-dim); font-size: 10px; }\n.ir-account-status[data-warning=true] { color: var(--destructive, #ba5147); }\n.ir-account table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; font-size: 12px; }\n.ir-account :is(td,th) { text-align: start; vertical-align: top; overflow-wrap: anywhere; padding: 3px; font-weight: 450; }\n.ir-account thead th { font-size: 10px; color: var(--ir-dim); }\n.ir-account-meter { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }\n.ir-account-meter > :first-child { min-width: 4.7ch; font-weight: 550; }\n.ir-account-track { flex: 1 1 25px; max-width: 35px; height: 3px; border-radius: 2px; background: var(--ir-soft); overflow: hidden; }\n.ir-account-track i { display: block; height: 100%; background: var(--ir-dim); }\n.ir-account-meter[data-tone=low] i { background: #d39b36; }\n.ir-account-meter[data-tone=critical] i { background: #d36a62; }\n.ir-account-meter[data-tone=stale] { color: var(--ir-dim); }\n.ir-account td small { display: block; }\n.ir-account-reset { display: flex; align-items: baseline; gap: 3px; margin-top: 2px; color: var(--ir-dim);\n  font-size: 10px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-account-reset svg { align-self: center; width: 10px; height: 10px; }\n.ir-accounts + .ir-figures { color: var(--ir-dim); padding: 7px 12px; font-size: 11px; border-top: 0; border-radius: 0 0 9px 9px; }\n.ir-settings-drawer { margin-top: 10px; }\n.ir-settings-drawer summary { padding: 9px 12px; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }\n.ir-settings-drawer > summary small { margin-inline-start: 9px; }\n.ir-other-list { margin: 0; padding: 0 12px 8px; list-style: none; }\n.ir-other-list li { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere; }\n.ir-source-body { display: grid; gap: 8px; padding: 0 12px 12px; font-size: 12px; }\n.ir-source-actions { display: flex; flex-wrap: wrap; gap: 6px; }\n.ir-format-help summary { padding: 0; color: var(--ir-dim); }\n.ir-format-help p { margin: 5px 0 0; }\n.ir-grant-count { display: inline-block; margin-inline-start: 7px; color: var(--ir-dim); font-size: 11px; }\n.ir-enable-steps { padding: 0 16px 12px; }\n@container ir-settings (max-width: 27rem) {\n  .ir-account { grid-template-columns: minmax(0,1fr); }\n  .ir-account-track { max-width: 45px; }\n  .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }\n}\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.ir-source-form input { flex: 1 1 12rem; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { font-size: 13px; overflow-wrap: anywhere; }\n.ir-connection { display: grid; gap: 12px; }\n.ir-connection > .ir-section-title { margin: 0; }\n.ir-pairing { min-width: 0; padding: 12px 16px; border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-pairing .ir-section-title { margin: 0 0 3px; }\n.ir-pairing dl { margin: 0; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(48%); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field:last-child { padding-bottom: 0; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; z-index: 1; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }\n.ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }\n.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-pick-cell { position: relative; min-width: 0; }\n.ir-pick-cell:has(> [data-dragging])::before { content: \"\"; position: absolute; inset: 0; border-radius: 6px;\n  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }\n.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }\n.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }\n.ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);\n  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }\n.ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }\n.ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);\n  border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }\n.ir-schedule-controls label { display: inline-flex; align-items: center; gap: 4px; }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n.ir-export { width: min(360px, calc(100vw - 24px)); margin: auto; padding: 16px; border: 1px solid var(--ir-line);\n  border-radius: 12px; background: var(--popover); color: var(--foreground); box-shadow: var(--ir-surface-shadow); }\n.ir-export::backdrop { background: #0005; }\n.ir-export h2 { margin: 0 0 12px; font: 600 15px/1.4 var(--font-sans, system-ui, sans-serif); }\n.ir-export-file { overflow-wrap: anywhere; }\n.ir-export p { margin: 5px 0 16px; color: var(--ir-dim); font-size: 12px; }\n.ir-export-actions { display: flex; justify-content: flex-end; gap: 6px; }\n.ir-export-actions button { padding: 5px 10px; border: 1px solid var(--ir-line); }\n.ir-export-actions button:last-child { background: var(--primary); color: var(--primary-foreground, var(--background)); }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; display: inline-flex; align-items: center; justify-content: center; gap: 4px;\n  padding: 3px 8px; border: 1px solid var(--ir-line); border-radius: 999px; background-color: var(--ir-cite-bg, var(--ir-glass));\n  backdrop-filter: blur(12px); box-shadow: var(--ir-highlight), 0 1px 3px var(--ir-shadow); font-size: 12px; font-weight: 500;\n  white-space: nowrap; }\n.ir-followup:not(:disabled):hover { background-color: color-mix(in srgb, var(--foreground) 7%, var(--ir-cite-bg, var(--ir-glass))); }\n.ir-followup svg { width: var(--ir-cite-icon-width, 14px); height: var(--ir-cite-icon-height, 14px); stroke-width: var(--ir-cite-icon-stroke, 2); }\n\n.ir-detail:has(.ir-spark-card:not([hidden])) { max-height: min(calc(100dvh - 16px), 740px); }\n.ir-detail:has(.ir-spark-card:not([hidden])) .ir-metric-section { padding-block: 8px; }\n.ir-detail:has(.ir-spark-card:not([hidden])) .ir-metric-section:last-child { padding-bottom: 0; }\n.ir-spark-card { --ir-curve: light-dark(#277b68, #63c5aa); }\n.ir-spark-card .ir-rate-unit { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; }\n.ir-spark-card .ir-metric-title .ir-icon { margin-inline-start: 0; width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; background: transparent; }\n.ir-spark-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px 10px; margin: 8px 0 10px; }\n.ir-spark-stats > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; }\n.ir-spark-stats dt { overflow-wrap: anywhere; }\n.ir-spark-stats dd { margin: 0; }\n.ir-session-rate dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 5px; }\n.ir-rate-coverage { font-size: 10.5px; font-weight: 400; letter-spacing: normal; white-space: nowrap; color: var(--ir-dim); }\n.ir-rate-coverage:empty { display: none; }\n.ir-current-rate [data-live] { color: var(--ir-curve); }\n.ir-reading[data-missing] { color: var(--ir-dim); font-weight: 450; }\n.ir-spark-foot { color: var(--ir-dim); font-size: 10px; }\n.ir-rate-help { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--ir-line); font-size: 11px; color: var(--ir-dim); }\n.ir-rate-help p { margin: 3px 0; }\n.ir-rate-formula { font-variant-numeric: tabular-nums; }\n.ir-rate-formula:empty { display: none; }\n.ir-spark-grid { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 1px 5px; }\n.ir-spark, .ir-spark-plot, .ir-spark-axis { height: 96px; }\n.ir-spark-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: end; }\n.ir-spark-time { display: flex; justify-content: space-between; grid-column: 2; }\n.ir-spark-axis, .ir-spark-time { color: var(--ir-dim); font: 400 10px/1.1 var(--font-sans, system-ui, sans-serif); font-variant-numeric: tabular-nums; }\n.ir-spark-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--ir-dim); font-size: 11px; }\n.ir-spark-plot { position: relative; min-width: 0; cursor: crosshair; }\n.ir-spark-plot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-spark { width: 100%; color: var(--ir-curve); }\n.ir-spark-line, .ir-spark-mean, .ir-spark-gridline, .ir-spark-guide { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.7; stroke-linejoin: round; }\n.ir-spark-gridline { stroke: var(--ir-line); stroke-dasharray: 2 4; }\n.ir-spark-mean, .ir-spark-guide { stroke: var(--ir-dim); stroke-dasharray: 4 3; }\n.ir-spark-guide { stroke-dasharray: 2 3; }\n.ir-spark-foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; margin-top: 4px; }\n.ir-spark-caption { margin-inline-start: auto; font-size: inherit; }\n.ir-spark-key::before { content: \"\"; display: inline-block; width: 11px; margin-inline-end: 3px; vertical-align: middle; border-top: 2px solid var(--ir-curve); }\n.ir-mean-key::before { border-top: 1px dashed var(--ir-dim); }\n.ir-spark-card[data-idle=true] { --ir-curve: var(--ir-dim); }\n.ir-spark-card[data-idle=true] .ir-spark-axis { justify-content: end; }\n.ir-spark-card[data-idle=true] :is(.ir-mean-key, .ir-spark-mean, .ir-spark-gridline, .ir-spark-axis span:not(:last-child)) { display: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-quota-line { margin-top: 0; }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; min-width: 0; flex-wrap: wrap; row-gap: 2px; }\n.ir-language { flex: none; flex-wrap: nowrap; border-radius: 7px; gap: 1px; padding: 2px; }\n.ir-language button { border-radius: 5px; padding: 3px 6px; font-size: 11px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n@container ir-settings (max-width: 22rem) {\n  .ir-settings-top .ir-settings-head { padding-inline-start: 10px; column-gap: 4px; }\n  .ir-settings-head > svg:first-child { width: 20px; height: 20px; }\n  .ir-settings-head .ir-version { padding-inline: 4px; }\n}\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;\n  flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout > button { padding: 3px 8px; background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n\n.ir-update-chip, .ir-update-link { display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: var(--primary); }\n.ir-update-chip { padding: 2px 8px; min-height: 25px; border-radius: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; background: color-mix(in srgb, var(--primary) 10%, transparent); }\n.ir-update-chip svg:last-child { width: 10px; transform: rotate(-90deg); }\n.ir-updates { container-type: inline-size; }\n.ir-updates > .ir-section-title { margin: 0 0 6px; }\n.ir-update-check, .ir-update-links { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; }\n.ir-update-check .ir-setting-hint { min-width: 0; overflow-wrap: anywhere; }\n.ir-update-check .ir-update-link { margin-inline-start: auto; }\n.ir-update-link { padding: 3px; font-size: 11px; text-decoration: none; }\n.ir-update-brief { padding: 12px 16px 8px; border-radius: inherit; border-end-start-radius: 0; border-end-end-radius: 0; background: var(--ir-soft); }\n[data-offer=true] > .ir-update-brief { background: color-mix(in srgb, var(--primary) 8%, transparent); }\n.ir-update-top { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }\n.ir-update-glyph { display: grid; place-items: center; height: 32px; border-radius: 8px; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-update-glyph svg { width: 18px; height: 18px; }\n.ir-update-top { overflow-wrap: anywhere; }\n.ir-update-top p { margin: 3px 0 0; }\n.ir-update-apply { min-height: 30px; padding: 4px 12px; border-radius: 7px; color: var(--primary-foreground); background: var(--primary); font-weight: 600; }\n.ir-update-apply:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 85%, var(--foreground)); }\n.ir-update-summary, .ir-update-notes, .ir-update-guide { overflow-wrap: anywhere; font-size: 12px; margin: 9px 0 0; }\n.ir-update-notes p { white-space: pre-wrap; max-height: 12em; overflow: auto; }\n.ir-update-brief + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n@container (max-width: 380px) { .ir-update-glyph { display: none; } .ir-update-top { grid-template-columns: minmax(0,1fr) auto; } }\n@container (max-width: 255px) { .ir-update-top { grid-template-columns: 1fr; } .ir-update-apply { justify-self: start; } }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n  --ir-rel-ink: light-dark(color-mix(in srgb, var(--foreground) 55%, var(--ir-dim)), var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-links:has(.ir-rel-list) { display: grid; grid-template-columns: minmax(0, 1fr); padding-inline-end: 8px; }\n.ir-rel-links .ir-rel-list { margin-inline: 4px 0; }\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }\n.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }\n.ir-rel-count::before {\n  content: \"\"; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;\n  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);\n}\n[aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }\n.ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }\n.ir-rel-badge { color: color-mix(in srgb, var(--ir-state) 60%, var(--foreground)); font-weight: 500; font-variant-numeric: tabular-nums; }\n.ir-rel-status { color: var(--ir-dim); }\n.ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 45%, var(--ir-rel-ink)); }\n[data-group=history] .ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 30%, var(--ir-rel-ink)); }\n.ir-rel-list { min-inline-size: 0; margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-menu { border-radius: 10px; background: var(--ir-glass); backdrop-filter: blur(18px); }\n.ir-rel-menu hr { margin: 3px 5px; border: 0; border-top: 1px solid var(--ir-line); }\n.ir-rel-menu [data-action=delete] { color: var(--destructive, #c74943); }\n.ir-rel-item { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) max-content; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 1px 4px; border-block: 2px solid transparent; border-radius: 6px; }\n.ir-rel-item:is([aria-current=true],:hover,:focus-visible) { background-color: var(--sidebar-row-hover, var(--ir-soft)); }\n:host([data-task-tint]) .ir-rel-item[data-status] {\n  background-image: var(--ir-state-gradient);\n  background-clip: padding-box;\n}\n:host([data-task-stripe]) .ir-rel-item[data-status]::before {\n  content: \"\"; position: absolute; pointer-events: none; inset: 3px auto 3px 0; width: 2px;\n  border-radius: 2px; background: var(--ir-state);\n}\n.ir-rel-item[data-group=chats] { grid-template-columns: 20px minmax(0, 1fr) 10px; }\n.ir-reply-dot { justify-self: center; width: 6px; height: 6px; border-radius: 50%; background: var(--color-emerald-500, #10b981); }\n:is([data-unread-reply], [data-group=results], [data-group=failure]) .ir-rel-title { font-weight: 600; }\n.ir-rel-mark { display: inline-grid; place-items: center; position: relative; flex: 0 0 20px; height: 18px; }\n.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }\n.ir-rel-item[data-group=chats] .ir-rel-mark svg { width: 14px; height: 14px; }\n.ir-rel-mark[data-brand]::before { content: \"\"; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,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\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }\n.ir-rel-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding-inline: 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"],[data-status=\"completed\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-row-opacity: 1;\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(.10 / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(.105 / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -2700,6 +2945,7 @@ function shadowHost(document, kind) {
 }
 
 const paths = {
+  info: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6m0-10v.2",
   globe: "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M2 12h20M12 2c5 5 5 15 0 20-5-5-5-15 0-20Z",
   trash: "M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 6l1 14h10l1-14M10 10v6m4-6v6",
   branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
@@ -2856,8 +3102,10 @@ function dragScrolling(start, place, { boundary, range } = {}) {
 
 const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
-  status: "会话状态底色", rowStripe: "显示左侧亮条", actions: "更多会话操作 (⋯)",
-  subagents: "显示关联子任务", composerSubtasks: "在输入框上方显示子任务", notify: "后台待处理与完成提醒",
+  status: "会话状态底色", rowStripe: "显示左侧亮条",
+  subagents: "在侧栏显示子任务与关联聊天", subtaskStripe: "左侧状态亮条", subtaskTint: "状态渐变底色",
+  composerSubtasks: "在输入框上方显示子任务", sideChatUnread: "提示侧聊未读回复", sideUsage: "在侧聊与子任务中显示用量明细",
+  actions: "更多会话操作 (⋯)", notify: "后台待处理与完成提醒",
   hideLocalMachine: "隐藏本机设备名"
 };
 const statusLabels = {
@@ -2897,8 +3145,8 @@ function isUnread(thread) {
 
 function canMarkUnread(thread, renderedState) {
   if (!isCompletedRun(thread)) return false;
-  if (renderedState && renderedState !== "idle") return false;
-  return renderedState === "idle" || !isUnread(thread);
+  if (renderedState) return renderedState === "idle" || renderedState === "draft";
+  return !isUnread(thread);
 }
 
 function rowStatus(thread) {
@@ -3097,7 +3345,16 @@ function domStatus(row, surface, time, status, feedback, authority) {
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 
+function setRowAppearance(row, flags, status) {
+  setRowAttribute(row, "data-irisrail-state", (flags.status || flags.rowStripe) && status);
+  setRowAttribute(row, "data-irisrail-tint", flags.status && status && "true");
+  setRowAttribute(row, "data-irisrail-stripe", flags.rowStripe && "true");
+}
+
 function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment, paired = false, feedback, authorityFor, attention) {
+  for (const draft of sidebar?.querySelectorAll('li:not([inert], [inert] *) > [data-testid="sidebar-draft-row"]') ?? []) {
+    setRowAppearance(draft.parentElement, flags, "draft");
+  }
   for (const row of sidebar?.querySelectorAll('li:is([data-irisrail-duration], [data-irisrail-hide-timestamp]):is([inert], [inert] *)') ?? []) {
     row.removeAttribute("data-irisrail-duration");
     row.removeAttribute("data-irisrail-hide-timestamp");
@@ -3119,9 +3376,8 @@ function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment
       const authority = authorityFor(key, thread, event);
       status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
     }
-    setRowAttribute(row, "data-irisrail-state", (flags.status || flags.rowStripe) && status);
-    setRowAttribute(row, "data-irisrail-tint", flags.status && status && "true");
-    setRowAttribute(row, "data-irisrail-stripe", flags.rowStripe && "true");
+    if ((!status || status === "idle") && button?.querySelector('[data-testid^="sidebar-draft-indicator-"]')) status = "draft";
+    setRowAppearance(row, flags, status);
     const card = button?.matches(cardKind), folder = button?.matches(folderKind);
     const hideMachine = flags.hideLocalMachine && localEnvironment && (card || folder || button?.matches(slimKind)) &&
       splitKey(row.dataset.threadItem)?.environmentId === localEnvironment;
@@ -3569,6 +3825,95 @@ function rowTools(document, act, startDrag, onMenuOpen) {
 
 return { duration, promptDuration, relativeTimestamp, rowSection, decorateRows, sidebarOrdering, rowDrag, sharedClock, rowTools };
 })();
+modules["src/runtime/side-chat-reads.js"] = (() => {
+const { splitKey } = modules["src/adapters/selectors.js"];
+const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { loadValue } = modules["src/runtime/controls.js"];
+
+const keyPrefix = "irisrail.sideChatRead.v1:";
+
+// T3 can visit a thread as soon as it opens. After the initial migration use the actual
+// assistant message in view, including its revision if the same message is updated.
+function sideChatReads(document, changed) {
+  const page = document.defaultView, receipts = new Map(), watched = new Map();
+  function save(key, receipt) {
+    receipts.set(key, receipt);
+    try { page.localStorage.setItem(keyPrefix + key, JSON.stringify(receipt)); }
+    catch { /* Keep the receipt in this window when storage is unavailable. */ }
+  }
+  function unread(key, thread, reply, open = false) {
+    if (thread?.relationshipToParent !== "side_chat") return false;
+    const at = timeMs(reply?.updatedAt);
+    if (!open && !Number.isFinite(at)) return false;
+    if (!receipts.has(key)) {
+      const stored = loadValue(page.localStorage, keyPrefix + key, null);
+      if (stored) receipts.set(key, stored);
+      else save(key, !open && timeMs(thread.lastVisitedAt) >= at ? { id: reply.id, at } : { at: 0 });
+    }
+    const read = receipts.get(key);
+    if (!Number.isFinite(at)) return false;
+    return at > read.at || (at === read.at && reply.id !== read.id);
+  }
+  function forget(key) {
+    watched.get(key)?.observer.disconnect();
+    watched.delete(key);
+  }
+  function stopWatching() {
+    for (const key of watched.keys()) forget(key);
+  }
+  function sync(threads, replies, routeKey, childKey) {
+    const active = new Set();
+    if (!document.hidden && document.hasFocus()) {
+      for (const key of [routeKey, childKey]) {
+        if (!replies.has(key)) continue;
+        const reply = replies.get(key);
+        if (!unread(key, threads.get(key), reply, true)) continue;
+        const { id, updatedAt } = reply, at = timeMs(updatedAt);
+        const { environmentId, threadId } = splitKey(key), escape = page.CSS.escape;
+        const pane = key === childKey && document.querySelector(`[data-side-chat-pane="${escape(threadId)}"]:not([inert], [inert] *)`);
+        if (key === childKey && !pane) continue;
+        const citation = `[data-assistant-citation-source="${escape(id)}"][data-assistant-citation-thread="${escape(threadId)}"][data-assistant-citation-environment="${escape(environmentId)}"]`;
+        const row = `[data-message-id="${escape(id)}"][data-message-role="assistant"]`;
+        const node = [...(pane || document).querySelectorAll(pane ? `${citation}, ${row}` : citation)].find(item =>
+          item.closest("[data-timeline-root], [data-chat-message-timeline]") &&
+          item.closest("[data-side-chat-pane]") === (pane || null) &&
+          !item.closest("[inert], [hidden], [data-slot=composer-host]") &&
+          item.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+        if (!node) continue;
+        active.add(key);
+        const existing = watched.get(key);
+        if (existing?.node === node && existing.id === id && existing.at === at) continue;
+        forget(key);
+        const observer = new page.IntersectionObserver(entries => {
+          if (watched.get(key)?.observer !== observer || document.hidden || !document.hasFocus() ||
+              !node.isConnected || !entries.some(entry => entry.isIntersecting && entry.intersectionRect.height > 0 && entry.intersectionRect.width > 0)) return;
+          save(key, { id, at }); forget(key); changed();
+        });
+        watched.set(key, { node, id, at, observer });
+        observer.observe(node);
+      }
+    }
+    for (const key of watched.keys()) if (!active.has(key)) forget(key);
+  }
+  function storage(event) {
+    if (event.key === null) receipts.clear();
+    else if (event.key.startsWith(keyPrefix)) receipts.delete(event.key.slice(keyPrefix.length));
+    else return;
+    changed();
+  }
+  page.addEventListener("storage", storage);
+  page.addEventListener("blur", stopWatching);
+  page.addEventListener("focus", changed);
+  return { unread, sync, dispose() {
+    stopWatching();
+    page.removeEventListener("storage", storage);
+    page.removeEventListener("blur", stopWatching);
+    page.removeEventListener("focus", changed);
+  } };
+}
+
+return { sideChatReads };
+})();
 modules["src/runtime/relations.js"] = (() => {
 const { isDelegatedJob, relationSource, subagentBadge } = modules["src/adapters/subagents.mjs"];
 const { slots, splitKey } = modules["src/adapters/selectors.js"];
@@ -3577,6 +3922,7 @@ const { resultToken, rowStatus, taskGroup } = modules["src/runtime/attention.js"
 const { element, icon, shadowHost } = modules["src/runtime/controls.js"];
 const { showRelationMenu } = modules["src/adapters/native-menu.mjs"];
 const { t } = modules["src/runtime/i18n.js"];
+const { sideChatReads } = modules["src/runtime/side-chat-reads.js"];
 
 const kinds = { jobs: "子任务", chats: "关联聊天" };
 const priority = ["review", "running", "me", "results", "failure", "blocked", "other", "inactive", "history", "read-failure"];
@@ -3638,7 +3984,7 @@ function taskLabel(thread, group) {
   }
   if (group === "history") return thread.status === "failed" ? "失败" : "完成";
   return { failure: "失败", results: "完成", other: "等待子任务", blocked: "受阻",
-    running: "进行中", inactive: "未运行" }[group];
+    running: "运行中", inactive: "未运行" }[group];
 }
 
 function taskRank(thread, group) {
@@ -3670,7 +4016,7 @@ function summaryCounts(jobs) {
   return counts;
 }
 
-function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, readHistory, openSource, canLocateRun, openRun, onRead, generationFor }) {
+function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, canLocateRun, openRun, onRead, generationFor }) {
   const entries = new Map(), expanded = new Map(), readTokens = new Map(), runInstances = new Map();
   const preview = shadowHost(document, "task-preview");
   let threads = new Map(), groups = new Map(), rows = [], flags = {}, providers, routeKey, activeChild;
@@ -3678,6 +4024,13 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
   const storeKey = key => `irisrail.relationRead.v1:${key}`;
   const epoch = key => generationFor?.(splitKey(key).environmentId);
   const openedRun = selectedRelationHistory(readHistory, refresh);
+  const sideReads = sideChatReads(document, refresh);
+  const replies = new Map();
+
+  function appearance(host) {
+    host.toggleAttribute("data-task-stripe", !!flags.subtaskStripe);
+    host.toggleAttribute("data-task-tint", !!flags.subtaskTint);
+  }
 
   function seenResult(key, thread) {
     const token = resultToken(thread);
@@ -3751,6 +4104,8 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
       const rank = taskRank(thread, group);
       const tone = rank === "results" || rank === "history" ? "completed" : status;
       return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),
+        accent: { review: "waiting-approval", running: "running", results: "completed", failure: "failed" }[rank],
+        unreadReply: kind === "chats" && flags.sideChatUnread && sideReads.unread(key, thread, replies.get(key), key === activeChild || key === routeKey),
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
     });
@@ -3874,13 +4229,20 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
     const name = plain("span", item.title, "ir-rel-title");
     name.title = item.title;
     node.append(mark, name);
+    if (item.accent) node.dataset.status = item.accent;
+    if (item.unreadReply) {
+      node.dataset.unreadReply = "";
+      node.append(element(document, "span", "ir-reply-dot"), element(document, "span", "ir-rel-sr", "有未读回复"));
+    }
     if (item.label) {
       const status = element(document, "small", "ir-rel-status");
       const outcome = element(document, "span", "ir-rel-outcome", item.label);
       outcome.dataset.status = item.tone;
       status.append(outcome);
       if (["results", "failure", "history"].includes(item.group)) {
-        status.append(" · ", element(document, "span", "", item.group === "history" ? "已读" : "未读"));
+        const readState = item.group === "history" ? "已读" : "未读";
+        status.title = readState;
+        status.append(" ", element(document, "span", "ir-rel-sr", readState));
       }
       node.append(status);
     }
@@ -3925,6 +4287,7 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
     const shell = flags.composerSubtasks && groups.get(routeKey)?.jobs.length && [...document.querySelectorAll('[data-slot="composer-shell"] > [data-slot="composer-host"]')]
       .find(node => !node.closest("[data-side-chat-pane], [inert]") && node.checkVisibility())?.parentElement;
     if (!shell || !parent) { preview.host.remove(); previewSignature = undefined; return; }
+    appearance(preview.host);
     if (preview.host.nextElementSibling !== shell) shell.before(preview.host);
     const identity = JSON.stringify([routeKey, parent.activeRunId ?? parent.latestRunId ?? null]);
     if (identity !== previewIdentity) {
@@ -3978,6 +4341,7 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
         entries.set(row, entry);
       }
       if (entry.host.parentNode !== row) row.append(entry.host);
+      appearance(entry.host);
       const jobs = group?.jobs.length ? itemViews(key, "jobs", view?.kind === "jobs") : [];
       const counts = summaryCounts(jobs), kind = view?.kind;
       const items = kind === "jobs" ? jobs : kind === "chats" ? itemViews(key, kind) : [];
@@ -3989,6 +4353,7 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
       entry.value = request?.value;
       const focus = entry.shadow.activeElement?.dataset.focus;
       const links = element(document, "div", "ir-rel-links");
+      const content = element(document, "div", "ir-rel-list");
       for (const tab of Object.keys(kinds)) {
         if (!group?.[tab].length) continue;
         const toggle = countButton(`${kinds[tab]} ${group[tab].length}`, tab === "jobs" ? counts : null, kind === tab, trigger => {
@@ -3996,16 +4361,16 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
         }, tab);
         toggle.dataset.related = tab;
         links.append(toggle);
+        if (kind === tab) links.append(content);
       }
-      const content = element(document, "div", "ir-rel-list");
       if (kind === "origin") content.append(originBody(key, view, data));
       else for (const item of items) {
         const wrap = element(document, "div", "ir-rel-entry");
-        if (item.group === "history") wrap.dataset.history = "";
+        if (item.group === "history" || item.group === "inactive") wrap.dataset.history = "";
         wrap.append(relationItem(key, item));
         content.append(wrap);
       }
-      entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind ? [content] : []));
+      entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind === "origin" ? [content] : []));
       if (focus && !refocus(entry.shadow, focus)) refocus(entry.shadow, kind);
     }
     if (pendingFocus) {
@@ -4014,7 +4379,25 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
       if (target?.key === parentKey && target.host.getBoundingClientRect().right > 0 && refocus(target.shadow, id, true)) pendingFocus = null;
     }
   }
-  function refresh() { trackOpenedTask(); refreshRows(); refreshPreview(); }
+  function refresh() {
+    trackOpenedTask();
+    replies.clear();
+    if (!document.hidden && flags.subagents) {
+      for (const key of [routeKey, activeChild]) if (threads.get(key)?.relationshipToParent === "side_chat") replies.set(key, null);
+      if (flags.sideChatUnread) for (const row of rows) {
+        const parent = row.dataset.threadItem;
+        if (expanded.get(parent)?.kind !== "chats") continue;
+        for (const { key, thread } of groups.get(parent)?.chats ?? []) {
+          if (thread.relationshipToParent === "side_chat") replies.set(key, null);
+        }
+      }
+      for (const key of replies.keys()) {
+        replies.set(key, readSideReply(key, threads.get(key)));
+      }
+    }
+    sideReads.sync(threads, replies, routeKey, activeChild);
+    refreshRows(); refreshPreview();
+  }
   function focusRequest(parentKey, id, trigger) {
     pendingFocus = { parentKey, id, row: trigger?.getRootNode().host?.closest("[data-thread-item]") };
   }
@@ -4044,7 +4427,7 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
             !groups.get(key)?.[kind]?.length)) fold(key);
     }
   }
-  return { openList, openOrigin, seenResult,
+  return { openList, openOrigin, seenResult, wantsReply: key => replies.has(key),
     render(nextRows, state) {
       if (routeKey !== state.routeKey) closeContextMenu();
       if (routeKey !== state.routeKey || !state.flags.subagents) pendingFocus = null;
@@ -4061,6 +4444,7 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
     },
     dispose() {
       closeContextMenu();
+      sideReads.dispose();
       openedRun.clear();
       for (const key of expanded.keys()) fold(key);
       for (const entry of entries.values()) entry.host.remove();
@@ -4639,7 +5023,7 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
       account.status === "idle" ? "待首次读取" : "";
     view.state.textContent = status; view.state.hidden = !status;
     view.state.dataset.warning = String(account.refreshFailed && !account.refreshing);
-    const stamp = observed(account.checkedAt, account.stale && account.refreshFailed, true);
+    const stamp = observed(account.checkedAt, account.stale && account.refreshFailed);
     view.stamp.textContent = stamp; view.stamp.hidden = !stamp; view.stamp.title = account.checkedAt ?? "";
     const suffix = mode === "used" ? "已用" : "剩余";
     view.table.tHead.rows[0].cells[1].textContent = `5 小时${suffix}`;
@@ -4836,7 +5220,7 @@ function choiceGroup(document, label, options, choose, role = "radiogroup") {
     });
   } };
 }
-const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与维护"];
+const tabs = ["输入框", "会话栏", "套餐配额", "本机连接", "隐私与维护"];
 
 function bindPickOrdering(grid, move) {
   let press, landing, suppressClick = false;
@@ -4934,8 +5318,12 @@ function bindPickOrdering(grid, move) {
 }
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
-  tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
+  tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
+  sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
   subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
+  subtaskStripe: "标出待审批、运行中和有未读结果的子任务。",
+  subtaskTint: "沿子任务行显示渐变，可与亮条同时开启。",
+  sideChatUnread: "侧聊有新回复时显示圆点，读到该回复后消失。",
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
@@ -4989,7 +5377,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const use = (key, value) => store.set({ [key]: value });
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
-    if (index >= 2) panel.classList.add("ir-settings-page");
+    panel.classList.add("ir-settings-page");
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
@@ -5012,88 +5400,106 @@ function settingsCard(document, store, actions, prefix, foreground) {
     line.append(copy, widget); parent.append(line);
     return line;
   }
-  const row = (index, label, hint, widget) => settingRow(panels[index], label, hint, widget);
-  function feature(parent, key, label) {
+  function feature(parent, key, label = featureLabels[key]) {
     const toggle = control(document, "", label, () => {
       const value = !store.get()[key];
       use(key, value);
       if (key === "notify" && value) actions.enableNotifications();
     });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
+    toggle.dataset.setting = key;
     toggle.append(element(document, "span")); settingRow(parent, label, hints[key], toggle);
     syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
+    return toggle;
   }
-  for (const [key, label] of Object.entries(featureLabels)) {
-    const parent = panels[["hud", "quota", "context", "tps", "cache", "composerSubtasks"].includes(key) ? 0 : 1];
-    if (key !== "actions") feature(parent, key, label);
-    else {
-      const mode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
-      settingRow(parent, "行尾入口", "指向或聚焦会话时显示快捷操作。", mode.group);
-      const sub = element(document, "div", "ir-sub-settings");
-      parent.append(sub);
-      let scope = "rowIcons";
-      const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
-        value => { scope = value; updatePicks(store.get()); });
-      const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
-      counter.setAttribute("aria-label", "已选");
-      bar.append(picker.group, counter);
-      const hint = element(document, "div", "ir-pick-hint", "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。");
-      const choices = element(document, "div", "ir-quick-picks");
-      choices.setAttribute("role", "group");
-      cancelPick = bindPickOrdering(choices, (from, to) => {
-        const flags = store.get(), layout = flags.menuLayout;
-        const ordered = reorderItems(layout, layout.indexOf(from), layout.indexOf(to));
-        store.set({ menuLayout: ordered, rowIcons: ordered.filter(id => flags.rowIcons.includes(id)),
-          menuActions: ordered.filter(id => flags.menuActions.includes(id)) });
-      });
-      const buttons = new Map(menuChoices.map(id => {
-        const button = control(document, "", commandNames[id], () => {
-          const flags = store.get(), selected = flags[scope];
-          if (button.disabled) return;
-          if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
-          else use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
-        });
-        const cell = element(document, "div", "ir-pick-cell"), grip = icon(document, "grip");
-        grip.classList.add("ir-pick-grip");
-        button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]), grip);
-        button.dataset.pick = id; cell.append(button); choices.append(cell);
-        return [id, button];
-      }));
-      let previousPicks;
-      function updatePicks(flags) {
-        const signature = JSON.stringify([scope, flags.actions, flags.rowIcons, flags.menuActions, flags.menuLayout]);
-        if (previousPicks === signature) return;
-        cancelPick();
-        previousPicks = signature;
-        mode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
-        const direct = scope === "rowIcons", selected = flags[scope];
-        choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
-        counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
-        const focus = choices.getRootNode().activeElement;
-        for (const [index, id] of flags.menuLayout.entries()) {
-          const button = buttons.get(id), cell = button.parentElement;
-          if (choices.children[index] !== cell) choices.insertBefore(cell, choices.children[index]);
-          const occupied = !direct && flags.rowIcons.includes(id);
-          const menuOnly = direct && !iconChoices.includes(id);
-          const chosen = !occupied && selected.includes(id);
-          button.setAttribute("aria-pressed", String(chosen));
-          if (chosen) button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
-          else button.removeAttribute("aria-keyshortcuts");
-          button.disabled = occupied || menuOnly || (direct && !chosen && selected.length >= 3);
-          button.title = menuOnly ? "仅可加入 ⋯ 菜单" : occupied ? "已设为快捷图标" : commandNames[id];
-        }
-        if (choices.contains(focus) && focus !== choices.getRootNode().activeElement) focus.focus({ preventScroll: true });
-      }
-      sub.append(bar, hint, choices);
-      syncers.push(updatePicks);
-      feature(parent, "extendMenu", "追加 IrisRail 操作");
-      feature(parent, "order", "拖动调整顺序");
+  function section(panel, title) {
+    const group = element(document, "section", "ir-setting-section");
+    group.setAttribute("aria-label", title);
+    panel.append(element(document, "h3", "ir-section-title", title), group);
+    return group;
+  }
+  const mainInput = section(panels[0], "主输入框");
+  for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
+  feature(section(panels[0], "输入框上方"), "composerSubtasks");
+  const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
+  function focusSideUsage() {
+    select(0);
+    sideUsageToggle.focus({ preventScroll: true });
+    sideUsageToggle.closest(".ir-setting-row").scrollIntoView({ block: "nearest" });
+  }
+  const appearance = section(panels[1], "会话行");
+  for (const key of ["rowStripe", "status", "hideLocalMachine"]) feature(appearance, key);
+  feature(appearance, "order", "拖动调整顺序");
+  const rowActions = section(panels[1], "行尾与右键");
+  const rowMode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
+  settingRow(rowActions, "行尾入口", "指向或聚焦会话时显示快捷操作。", rowMode.group);
+  const sub = element(document, "div", "ir-sub-settings");
+  rowActions.append(sub);
+  let scope = "rowIcons";
+  const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
+    value => { scope = value; updatePicks(store.get()); });
+  const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
+  counter.setAttribute("aria-label", "已选");
+  bar.append(picker.group, counter);
+  const hint = element(document, "div", "ir-pick-hint", "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。");
+  const choices = element(document, "div", "ir-quick-picks");
+  choices.setAttribute("role", "group");
+  cancelPick = bindPickOrdering(choices, (from, to) => {
+    const flags = store.get(), layout = flags.menuLayout;
+    const ordered = reorderItems(layout, layout.indexOf(from), layout.indexOf(to));
+    store.set({ menuLayout: ordered, rowIcons: ordered.filter(id => flags.rowIcons.includes(id)),
+      menuActions: ordered.filter(id => flags.menuActions.includes(id)) });
+  });
+  const buttons = new Map(menuChoices.map(id => {
+    const button = control(document, "", commandNames[id], () => {
+      const flags = store.get(), selected = flags[scope];
+      if (button.disabled) return;
+      if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
+      else use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
+    });
+    const cell = element(document, "div", "ir-pick-cell"), grip = icon(document, "grip");
+    grip.classList.add("ir-pick-grip");
+    button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]), grip);
+    button.dataset.pick = id; cell.append(button); choices.append(cell);
+    return [id, button];
+  }));
+  let previousPicks;
+  function updatePicks(flags) {
+    const signature = JSON.stringify([scope, flags.actions, flags.rowIcons, flags.menuActions, flags.menuLayout]);
+    if (previousPicks === signature) return;
+    cancelPick();
+    previousPicks = signature;
+    rowMode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
+    const direct = scope === "rowIcons", selected = flags[scope];
+    choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
+    counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
+    const focus = choices.getRootNode().activeElement;
+    for (const [index, id] of flags.menuLayout.entries()) {
+      const button = buttons.get(id), cell = button.parentElement;
+      if (choices.children[index] !== cell) choices.insertBefore(cell, choices.children[index]);
+      const occupied = !direct && flags.rowIcons.includes(id);
+      const menuOnly = direct && !iconChoices.includes(id);
+      const chosen = !occupied && selected.includes(id);
+      button.setAttribute("aria-pressed", String(chosen));
+      if (chosen) button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
+      else button.removeAttribute("aria-keyshortcuts");
+      button.disabled = occupied || menuOnly || (direct && !chosen && selected.length >= 3);
+      button.title = menuOnly ? "仅可加入 ⋯ 菜单" : occupied ? "已设为快捷图标" : commandNames[id];
     }
+    if (choices.contains(focus) && focus !== choices.getRootNode().activeElement) focus.focus({ preventScroll: true });
   }
+  sub.append(bar, hint, choices);
+  syncers.push(updatePicks);
+  feature(rowActions, "extendMenu", "追加 IrisRail 操作");
+  const related = section(panels[1], "子任务与关联聊天");
+  related.classList.add("ir-related-settings");
+  for (const key of ["subagents", "subtaskStripe", "subtaskTint", "sideChatUnread"]) feature(related, key);
+  const notifications = section(panels[1], "通知");
+  feature(notifications, "notify");
   const idleTime = choiceGroup(document, "静息会话时间", [
     ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
   ], value => use("idleTime", value));
-  row(1, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
+  settingRow(appearance, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   const display = element(document, "div", "ir-setting-section");
@@ -5104,7 +5510,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
   muteLabel.append(mute, document.createTextNode("静音这项任务的成功完成提醒"));
   taskControls.append(taskList, muteLabel);
-  row(1, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
+  settingRow(notifications, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
   let taskFilter, scheduleSignature, availableTasks = [];
   const taskKey = task => JSON.stringify([task.environmentId, task.taskId]);
   const selectedTask = () => availableTasks.find(task => taskKey(task) === taskList.value);
@@ -5338,7 +5744,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     }
   }
   select(0);
-  return { card, sync, select, cancelPick, focusUpdates: updates.focus, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
+  return { card, sync, select, cancelPick, focusSideUsage, focusUpdates: updates.focus, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
     focusTask: () => taskList.focus() };
 }
 
@@ -5383,25 +5789,164 @@ function createSettings(document, store, actions) {
   }, open(button, tab, tasks) {
     trigger = button; fallbackTrigger = button?.closest(".ir-detail-head")?.lastElementChild;
     modal.filterTasks(tasks);
-    if (tab) modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
+    if (tab && tab !== "sideUsage") modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
     if (!dialog.open) dialog.showModal();
     sync();
-    if (tab === "updates") modal.focusUpdates(); else if (tasks) modal.focusTask(); else close.focus();
+    if (tab === "sideUsage") modal.focusSideUsage();
+    else if (tab === "updates") modal.focusUpdates(); else if (tasks) modal.focusTask(); else close.focus();
   },
   dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }
 
 return { settingsStore, choiceGroup, proxyQuotaNote, quotaStatusText, createSettings };
 })();
+modules["src/runtime/throughput-card.js"] = (() => {
+const { formatTps, rateNumber, tpsHistoryMs, tpsWindowMs } = modules["src/adapters/throughput.mjs"];
+const { element, iconButton, svgNode } = modules["src/runtime/controls.js"];
+
+const count = tpsHistoryMs / tpsWindowMs;
+const width = 350, height = 80, inset = 4;
+const x = index => inset + index * (width - 2 * inset) / (count - 1);
+
+function ceiling(peak) {
+  if (!peak) return 1;
+  const unit = 10 ** Math.floor(Math.log10(peak));
+  return [1, 2, 5, 10].find(step => step * unit >= peak) * unit;
+}
+
+function throughputCard(document) {
+  const el = (tag, cls, text) => element(document, tag, cls, text);
+  const svg = (tag, attrs) => svgNode(document, tag, attrs);
+  const card = el("section", "ir-metric-section ir-spark-card");
+  const head = el("div", "ir-metric-title");
+  const help = el("div", "ir-rate-help");
+  help.id = "ir-throughput-help"; help.hidden = true;
+  const helpButton = iconButton(document, "info", "查看统计口径", () => {
+    help.hidden = !help.hidden;
+    helpButton.setAttribute("aria-expanded", String(!help.hidden));
+  });
+  helpButton.setAttribute("aria-controls", help.id); helpButton.setAttribute("aria-expanded", "false");
+  const unit = el("small", "ir-rate-unit", "tok/s");
+  head.append(el("strong", "", "吞吐速率"), unit, helpButton);
+  const stats = el("dl", "ir-spark-stats");
+  function metric(cls, label) {
+    const column = el("div", cls), value = el("dd", "ir-reading");
+    column.append(el("dt", "ir-reading-label", label), value);
+    stats.append(column);
+    return value;
+  }
+  const current = metric("ir-current-rate", "近 5 秒速率");
+  const mean = metric("ir-mean-rate", "近 3 分钟均值");
+  const session = metric("ir-session-rate", "会话均值");
+  const sessionValue = el("span"), coverage = el("small", "ir-rate-coverage");
+  coverage.title = "已统计轮数 / 已结束轮数";
+  session.append(sessionValue, coverage);
+  const formula = el("p", "ir-rate-formula");
+  help.append(el("p", "", "近 5 秒速率按主会话观测到的输出计算。近 5 秒没有新样本或任务已停止时显示 0。流式输出先估算，收到用量回执后校准。"),
+    el("p", "", "近 3 分钟均值包含空闲时间，图中用虚线表示。"),
+    el("p", "", "会话均值只计入用量和运行时间完整的已结束主轮次。部分轮次缺数据时显示已统计轮数，没有可统计的轮次时显示 —。"), formula);
+  const graph = el("div", "ir-spark-grid"), axis = el("div", "ir-spark-axis");
+  const axisLabels = [el("span"), el("span"), el("span", "", "0")];
+  axis.append(...axisLabels); axis.setAttribute("aria-hidden", "true");
+  const plot = el("div", "ir-spark-plot");
+  plot.tabIndex = 0; plot.setAttribute("role", "slider");
+  plot.setAttribute("aria-label", "最近 3 分钟的输出速度");
+  plot.setAttribute("aria-valuemin", "1"); plot.setAttribute("aria-valuemax", String(count));
+  const drawing = svg("svg", { class: "ir-spark", viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: "none", "aria-hidden": true });
+  const defs = svg("defs", {}), gradient = svg("linearGradient", { id: "ir-spark-fill", x2: "0%", y2: "100%" });
+  for (const [offset, opacity] of [[0, .25], [1, .015]]) gradient.append(svg("stop", { offset, "stop-color": "currentColor", "stop-opacity": opacity }));
+  defs.append(gradient); drawing.append(defs);
+  for (const y of [inset, height / 2, height - inset]) drawing.append(svg("line", { x1: inset, x2: width - inset, y1: y, y2: y, class: "ir-spark-gridline" }));
+  const area = svg("path", { fill: "url(#ir-spark-fill)" }), line = svg("path", { class: "ir-spark-line" });
+  const meanLine = svg("line", { x1: inset, x2: width - inset, class: "ir-spark-mean" });
+  const cursor = svg("line", { y1: inset, y2: height - inset, class: "ir-spark-guide" });
+  const marker = svg("circle", { r: 2.8, fill: "currentColor" });
+  drawing.append(area, meanLine, line, cursor, marker);
+  let chart, scale, selected;
+  const caption = el("small", "ir-spark-caption");
+  const y = value => height - inset - (height - 2 * inset) * value / scale;
+  function select(index) {
+    if (!chart) return;
+    selected = index;
+    const i = index ?? count - 1, point = chart.points[i], seconds = (count - i) * tpsWindowMs / 1000;
+    const text = `${seconds}–${seconds - tpsWindowMs / 1000} 秒前 · ${formatTps(point)}`;
+    caption.textContent = index != null ? text : "每 5 秒一个点";
+    plot.setAttribute("aria-valuenow", String(i + 1)); plot.setAttribute("aria-valuetext", text);
+    marker.setAttribute("cx", x(i)); marker.setAttribute("cy", y(point.value));
+    cursor.setAttribute("x1", x(i)); cursor.setAttribute("x2", x(i)); cursor.style.display = index == null ? "none" : "";
+  }
+  for (let i = 0; i < count; i++) {
+    const left = i ? (x(i - 1) + x(i)) / 2 : 0, right = i + 1 < count ? (x(i) + x(i + 1)) / 2 : width;
+    const hit = svg("rect", { x: left, y: 0, width: right - left, height, fill: "transparent", "data-spark-point": i });
+    hit.addEventListener("pointerenter", () => select(i));
+    drawing.append(hit);
+  }
+  plot.addEventListener("pointerleave", () => select(undefined));
+  plot.addEventListener("blur", () => select(undefined));
+  plot.addEventListener("keydown", event => {
+    const i = selected ?? count - 1, next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: count - 1 }[event.key];
+    if (next !== undefined) { event.preventDefault(); select(Math.max(0, Math.min(next, count - 1))); }
+  });
+  const empty = el("span", "ir-spark-empty", "近 3 分钟暂无输出记录");
+  plot.append(drawing, empty);
+  const time = el("div", "ir-spark-time");
+  time.setAttribute("aria-hidden", "true");
+  for (const label of ["3 分钟前", "2 分钟前", "1 分钟前", "现在"]) time.append(el("span", "", label));
+  graph.append(axis, plot, time);
+  const foot = el("div", "ir-spark-foot");
+  foot.append(el("span", "ir-spark-key", "输出速率"), el("span", "ir-spark-key ir-mean-key", "3 分钟均值"), caption);
+  card.append(head, stats, graph, foot, help);
+  function reading(node, rate) {
+    const next = rate ? rateNumber(rate.value) : "—";
+    if (node.textContent !== next) node.textContent = next;
+    node.closest("dd").toggleAttribute("data-missing", !rate);
+  }
+  let lastCoverage;
+  return { node: card, update(rate, next, totals, waitingHint) {
+    reading(current, rate); reading(mean, next?.average); reading(sessionValue, totals);
+    const covered = totals && totals.turns < totals.totalTurns ? `${totals.turns}/${totals.totalTurns} 轮` : "";
+    if (lastCoverage !== covered) { coverage.textContent = covered; lastCoverage = covered; }
+    current.toggleAttribute("data-live", !!rate?.value);
+    if (Boolean(waitingHint) !== current.hasAttribute("title")) {
+      if (waitingHint) {
+        current.title = waitingHint;
+        current.setAttribute("aria-label", `${formatTps(rate)} · ${waitingHint}`);
+      } else {
+        current.removeAttribute("title");
+        current.removeAttribute("aria-label");
+      }
+    }
+    const calculation = totals ? `${totals.tokens.toLocaleString("en-US")} tokens ÷ ${Number((totals.durationMs / 1000).toFixed(3))} s = ${formatTps(totals)}` : "";
+    if (formula.textContent !== calculation) formula.textContent = calculation;
+    graph.hidden = foot.hidden = !next;
+    if (!next) { chart = null; selected = undefined; return; }
+    const idle = String(!rate?.value && !next.points.some(point => point.value > 0));
+    if (chart === next && card.dataset.idle === idle) return;
+    card.dataset.idle = idle; empty.hidden = idle !== "true"; chart = next;
+    scale = ceiling(Math.max(...next.points.map(point => point.value)));
+    axisLabels[0].textContent = String(scale); axisLabels[1].textContent = String(Number((scale / 2).toPrecision(3)));
+    const path = next.points.map((point, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(point.value).toFixed(2)}`).join(" ");
+    line.setAttribute("d", path); area.setAttribute("d", `${path} L${x(count - 1)} ${height - inset} H${inset} Z`);
+    meanLine.setAttribute("y1", y(next.average.value)); meanLine.setAttribute("y2", y(next.average.value));
+    select(selected);
+  } };
+}
+
+return { throughputCard };
+})();
 modules["src/runtime/composer.js"] = (() => {
 const { translateSurface } = modules["src/runtime/i18n.js"];
 const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { modelDisplay } = modules["src/adapters/selection.mjs"];
 const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
-const { formatTps, quotaReadFailed, subscriptionView } = modules["src/adapters/metrics.mjs"];
+const { quotaReadFailed, subscriptionView } = modules["src/adapters/metrics.mjs"];
+const { throughputCard } = modules["src/runtime/throughput-card.js"];
+const { formatTps } = modules["src/adapters/throughput.mjs"];
 const { observed, quotaPace, resetTime, windowKind } = modules["src/adapters/usage.mjs"];
 const { quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
+const zeroRate = { value: 0, estimated: false };
+const draftBreakdown = { input: 0, uncached: 0, cached: 0, written: 0, output: 0, cacheRate: null };
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
 const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
@@ -5443,47 +5988,8 @@ function ring(document, value) {
   return svg;
 }
 
-function sparkline(document, points, average) {
-  const width = 320, height = 40, edge = 4;
-  const svg = svgNode(document, "svg", { viewBox: `0 0 ${width} ${height}`, height, class: "ir-spark", role: "img",
-    "aria-label": "近期吞吐趋势" });
-  const max = Math.max(1e-6, ...points.map(point => point.value));
-  const coordinates = points.map((point, index) => [edge + (width - edge * 2) * index / (points.length - 1),
-    height - edge - (height - edge * 2) * point.value / max]);
-  const [startX, startY] = coordinates[0], [endX, endY] = coordinates.at(-1);
-  let path = "M " + startX + " " + startY;
-  for (let i = 1; i < coordinates.length; i++) {
-    const [x, y] = coordinates[i], [previousX, previousY] = coordinates[i - 1], mid = (x + previousX) / 2;
-    path += " C " + [mid, previousY, mid, y, x, y].join(" ");
-  }
-  const defs = svgNode(document, "defs", {}), gradient = svgNode(document, "linearGradient", { id: "ir-spark-fill", x2: 0, y2: 1 });
-  for (const [offset, opacity] of [[0, .25], [1, 0]]) gradient.append(svgNode(document, "stop", { offset, "stop-color": "currentColor", "stop-opacity": opacity }));
-  defs.append(gradient); svg.append(defs, svgNode(document, "path", { d: path + " L " + endX + ` ${height} L ${startX} ${height} Z`, fill: "url(#ir-spark-fill)" }));
-  if (average != null) {
-    const y = height - edge - (height - edge * 2) * average / max;
-    svg.append(svgNode(document, "line", { x1: edge, y1: y, x2: width - edge, y2: y, class: "ir-spark-mean" }));
-  }
-  svg.append(svgNode(document, "path", { d: path, class: "ir-spark-line" }),
-    svgNode(document, "circle", { cx: endX, cy: endY, r: 3, fill: "currentColor" }));
-  const caption = element(document, "small", "ir-spark-caption"), step = (width - edge * 2) / (points.length - 1);
-  const resting = "最近 " + points.filter(point => !point.estimated).length + " 个完成回合";
-  caption.textContent = resting;
-  for (const [index, [x]] of coordinates.entries()) {
-    const point = points[index], left = index === 0 ? 0 : x - step / 2;
-    const target = svgNode(document, "rect", { x: left, y: 0, width: index === 0 || index === points.length - 1 ? step / 2 + edge : step,
-      height, fill: "transparent", "data-spark-point": index });
-    target.addEventListener("pointerenter", () => {
-      caption.textContent = [point.estimated ? "当前流式" : "第 " + (point.ordinal ?? index + 1) + " 轮",
-        formatTps(point), point.outputTokens != null ? tokens(point.outputTokens) + " 输出 tokens" : ""].filter(Boolean).join(" · ");
-    });
-    target.addEventListener("pointerleave", () => { caption.textContent = resting; });
-    svg.append(target);
-  }
-  return [svg, caption];
-}
-
-function createComposer(document, actions) {
-  const page = document.defaultView, { host, shadow } = shadowHost(document, "hud");
+function createComposer(document, actions, side = false) {
+  const page = document.defaultView, { host, shadow } = shadowHost(document, side ? "side-hud" : "hud");
   const signal = new AbortController();
   const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
   summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
@@ -5491,8 +5997,8 @@ function createComposer(document, actions) {
   const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
   panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
   const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
-  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget));
-  const reload = iconButton(document, "refresh", "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
+  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget, side ? "sideUsage" : undefined));
+  const reload = iconButton(document, "refresh", side ? "刷新用量" : "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
   const update = control(document, "", "查看 IrisRail 更新", event => actions.settings(event.currentTarget, "updates"));
   update.className = "ir-update-chip";
   update.append(icon(document, "export"), element(document, "span", "", "有新版本"), icon(document, "chevron"));
@@ -5517,11 +6023,15 @@ function createComposer(document, actions) {
   });
   contextSection.badge.before(compactButton);
   const contextTotals = element(document, "div", "ir-context-totals");
-  const contextPercent = element(document, "span", "ir-context-percent");
+  const contextUsed = element(document, "span", "ir-context-used");
+  const contextPercent = element(document, "span", "ir-context-percent ir-reading");
+  const percentNumber = document.createTextNode("");
+  contextPercent.append(percentNumber, element(document, "span", "ir-percent-sign", "%"));
+  contextUsed.append(element(document, "span", "ir-reading-label", "已用"), " ", contextPercent);
   const contextCounts = element(document, "span", "ir-metric-value");
   const thresholdLabel = element(document, "span", "ir-metric-value");
   thresholdLabel.hidden = true;
-  contextTotals.append(contextPercent, contextCounts, thresholdLabel);
+  contextTotals.append(contextUsed, contextCounts, thresholdLabel);
   const contextBar = element(document, "div", "ir-bar ir-context-bar");
   contextBar.setAttribute("role", "group");
   const legend = element(document, "div", "ir-context-legend");
@@ -5586,9 +6096,9 @@ function createComposer(document, actions) {
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
   overview.node.append(metrics);
-  const spark = element(document, "section", "ir-metric-section ir-spark-card");
-  content.append(spark);
-  let sparkSignature, overviewSignature;
+  const throughput = side ? null : throughputCard(document);
+  if (throughput) content.append(throughput.node);
+  let overviewSignature;
   const quotaSection = section("");
   quotaSection.node.classList.add("ir-quota-card");
   const poolChoices = [["gemini", "Gemini"], ["claude-gpt", "Claude/GPT"]];
@@ -5672,7 +6182,7 @@ function createComposer(document, actions) {
     contextSection.node.hidden = !context && !breakdown;
     if (!context && !breakdown) return;
     contextSection.badge.textContent = context?.compacted ? "已压缩" : frame?.detailSource === "cached" ? "缓存快照" : "会话快照";
-    compactButton.hidden = !(context?.usedPercent != null &&
+    compactButton.hidden = side || !(context?.usedPercent != null &&
       (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
     contextTotals.hidden = !context;
     contextBar.hidden = context?.usedPercent == null;
@@ -5682,8 +6192,9 @@ function createComposer(document, actions) {
       contextCounts.textContent = text(contextCount);
       contextCounts.title = text(tokens);
       const percent = context.usedPercent;
-      contextPercent.textContent = percent == null ? "" : `${percent.toFixed(1)}% 已用`;
+      contextUsed.hidden = percent == null;
       if (percent != null) {
+        percentNumber.data = percent.toFixed(1);
         contextBar.setAttribute("aria-label", `上下文已用 ${pct(percent)}`);
         const auto = context.autoCompactThreshold ?? 80;
         for (const [index, mark] of [65, auto].entries()) {
@@ -5760,7 +6271,7 @@ function createComposer(document, actions) {
     else if (failed) quotaNotice.textContent = "本次额度读取失败";
     else if (pending) quotaNotice.textContent = "正在同步最新额度";
     if (hasReading && (otherPool || !hasCredits)) {
-      quotaStamp.textContent = observed(checkedAt, stale, !otherPool);
+      quotaStamp.textContent = observed(checkedAt, stale);
       quotaStamp.title = checkedAt ?? "";
     }
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
@@ -5770,7 +6281,7 @@ function createComposer(document, actions) {
     if (ordered.length) quotaBody.append(cards);
     for (const item of ordered) {
       const percent = percentOf(item, flags), kind = windowKind(item), reset = resetTime(item.resetsAt, now);
-      const pace = quotaPace(item, now, flags.quotaMode, stale || item.stale);
+      const pace = quotaPace(item, now, flags.quotaMode, stale || item.stale, item.checkedAt ?? checkedAt);
       const line = element(document, "div", "ir-quota-line");
       line.dataset.warning = warning(item.remainingPercent);
       const card = element(document, "div", "ir-quota-window");
@@ -5804,7 +6315,7 @@ function createComposer(document, actions) {
       const line = element(document, "div", "ir-quota-line ir-credit-line");
       const label = element(document, "div", "ir-credit-label", "可用点数");
       const amount = element(document, "b", "ir-credit-value", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
-      const stamp = !otherPool && observed(checkedAt, stale, true);
+      const stamp = !otherPool && observed(checkedAt, stale);
       if (stamp) {
         const note = element(document, "small", "ir-note", stamp);
         note.title = checkedAt ?? "";
@@ -5827,14 +6338,13 @@ function createComposer(document, actions) {
     quotaStamp.hidden = !quotaStamp.textContent;
   }
   function detail() {
-    if (actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
+    if (!side && actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
     else update.remove();
     renderContext();
-    const { frame, selection, breakdown, tps, flags, children } = model;
-    const draft = selection?.isDraft;
+    const { frame, selection, breakdown, tps, chart, flags, children } = model;
     const rows = [
       ["当前模型", modelDisplay(selection, frame?.config)],
-      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? (draft ? "" : "—") : pct(breakdown.cacheRate))]
+      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? "—" : pct(breakdown.cacheRate))]
     ];
     const overviewKey = JSON.stringify([rows, children]);
     if (overviewSignature !== overviewKey) {
@@ -5856,28 +6366,15 @@ function createComposer(document, actions) {
       }
       overview.node.hidden = !metrics.childElementCount;
     }
-    spark.hidden = !flags?.tps || draft;
-    if (!spark.hidden) {
-      const history = frame?.detail?.tpsHistory ?? [];
-      const points = tps?.estimated ? [...history, { ...tps, outputTokens: frame?.detail?.turn?.streamTokens }] : history;
-      const { peakTps, avgTps } = frame?.detail ?? {}, displayedTps = tps ?? history.at(-1);
-      const signature = JSON.stringify([points, peakTps, avgTps, displayedTps]);
-      if (sparkSignature !== signature) {
-        sparkSignature = signature;
-        const head = element(document, "div", "ir-metric-title");
-        const copy = element(document, "div", "ir-spark-heading");
-        copy.append(element(document, "strong", "", "吞吐速率"));
-        if (peakTps != null) copy.append(element(document, "small", "ir-note",
-          "峰值 " + formatTps({ value: peakTps }) + " · 均值 " + formatTps({ value: avgTps })));
-        head.append(copy, element(document, "b", "ir-kv-value", displayedTps ? formatTps(displayedTps) : "—"));
-        spark.replaceChildren(head);
-        if (points.length >= 2) spark.append(...sparkline(document, points, avgTps));
-      }
+    if (throughput) {
+      throughput.node.hidden = !flags?.tps;
+      if (flags?.tps) throughput.update(tps, chart, model.session, model.waitingHint);
     }
     renderQuota();
   }
-  function mount() {
-    const match = [...document.querySelectorAll('[data-chat-composer-footer="true"]')].find(node => !node.closest("[inert], [data-side-chat-pane]") && boxOf(node));
+  function mount(pane) {
+    const match = [...(pane ?? document).querySelectorAll('[data-chat-composer-footer="true"]')].find(node =>
+      !node.closest("[inert]") && node.closest("[data-side-chat-pane]") === (pane ?? null) && boxOf(node));
     group = match?.querySelector('[data-chat-composer-actions="right"]');
     controls = group?.querySelector(':scope > [data-chat-composer-footer-controls="true"]');
     footer = match;
@@ -5890,16 +6387,19 @@ function createComposer(document, actions) {
     layout();
   }
   function layout() {
-    if (!host.isConnected || !controls || !group) return;
+    if (!host.isConnected || !controls) return;
+    const px = value => parseFloat(value) || 0;
     const style = page.getComputedStyle(group), native = page.getComputedStyle(controls);
     const widths = nodes => nodes.reduce((sum, node) => sum + node.getBoundingClientRect().width, 0);
     const shown = nodes => [...nodes].filter(node => node !== host && node !== controls && boxOf(node) && !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
     const others = shown(group.children), items = shown(controls.children);
-    const px = value => parseFloat(value) || 0;
-    const reserved = Math.max(44, widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight));
+    const fullControls = widths(items) + Math.max(0, items.length - 1) * px(native.columnGap) + px(native.paddingLeft) + px(native.paddingRight);
+    // The native side picker can truncate its label and put secondary controls in its own overflow.
+    // Use a stable width budget there so showing the HUD cannot make its own space disappear.
+    const reserved = side ? Math.min(144, Math.max(72, group.clientWidth * .4)) : Math.max(44, fullControls);
     const available = group.clientWidth - px(style.paddingLeft) - px(style.paddingRight) - widths(others) -
       (others.length + 1) * px(style.columnGap) - reserved;
-    const hidden = native.display === "none" || !boxOf(footer) || page.matchMedia("(max-width: 479px)").matches;
+    const hidden = native.display === "none" || !boxOf(footer) || (!side && page.matchMedia("(max-width: 479px)").matches);
     const sizes = new Map([...probe.querySelectorAll(".ir-part")].map(node => [node.dataset.part, node.getBoundingClientRect().width]));
     const gap = px(page.getComputedStyle(probe).columnGap), dot = probe.querySelector(".ir-dot-sep")?.getBoundingClientRect().width ?? 0;
     const fits = list => 12 + list.reduce((sum, node) => sum + (sizes.get(node.dataset.part) ?? 0), 0) + Math.max(0, list.length - 1) * (2 * gap + dot + 4) <= available;
@@ -5908,38 +6408,42 @@ function createComposer(document, actions) {
     const primary = withoutCache.filter(node => node.dataset.part !== "five" || !model.subscription?.week);
     const context = primary.filter(node => node.dataset.part === "context");
     const selected = hidden ? [] : [parts, withoutTps, withoutCache, primary, context.length ? context : primary.slice(0, 1)]
-      .find(list => list.length && fits(list)) ?? [];
+      .find(list => list.length && fits(list)) ?? (side ? context : []);
+    host.toggleAttribute("data-context-icon", side && !!context.length && !fits(context));
     const key = signature + "/" + selected.map(node => node.dataset.part).join(",");
     if (displayed !== key) { displayed = key; fill(summary, selected); }
     host.dataset.collapsed = String(!selected.length);
     summary.hidden = !selected.length;
     if (summary.hidden && panel.matches(":popover-open")) open(false); else positionPanel();
   }
-  function render(frame, selection, tps, flags, managed, refreshing, thread, children) {
+  function render(frame, selection, tps, flags, managed, refreshing, thread, children, chart, session) {
     const draftModel = selection?.isDraft && frame?.config?.providers?.find(item => item.instanceId === selection.instanceId)
       ?.models?.find(item => item.slug === selection.model);
     const context = frame?.detail?.context ?? (selection?.isDraft ? { usedTokens: 0, usedPercent: 0,
       maxTokens: draftModel?.contextWindowTokens ?? draftModel?.maxContextTokens } : null);
-    const breakdown = frame?.detail?.breakdown;
+    const breakdown = selection?.isDraft ? draftBreakdown : frame?.detail?.breakdown;
+    if (selection?.isDraft) tps = zeroRate;
     const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
     const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
     if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
     const canRefresh = !!account && status !== "proxy" && !refreshing && !!frame?.canRefreshQuota;
-    model = { frame, selection, context, breakdown, subscription, tps, flags, managed, children, refreshing };
-    reload.disabled = !canRefresh;
-    reload.setAttribute("aria-busy", String(!!refreshing));
+    const waitingHint = tps?.running && tps.value === 0 ? "任务运行中，近 5 秒未收到新的输出样本" : "";
+    model = { frame, selection, context, breakdown, subscription, tps, chart, session, waitingHint, flags, managed, children, refreshing };
+    const busy = !!refreshing || (side && !!frame?.detailPending);
+    reload.disabled = side ? !frame?.canRefreshDetail || busy : !canRefresh;
+    reload.setAttribute("aria-busy", String(busy));
     const urgent = five && week ? five.remainingPercent < week.remainingPercent ? five : week : week ?? five;
     const quotas = (flags.quotaWindow === "primary" ? [week ?? five] : flags.quotaWindow === "urgent" ? [urgent] : [five, week])
       .filter(item => flags.quota && item);
     const quotaLabel = flags.quota && managed && !quotas.length &&
       ["loading", "pendingVerification", "failed", "unavailable", "reconnecting", "reconnect", "pairingRequired", "noSource", "proxy"].includes(status) ? quotaStatusText(status) : "";
-    const realSession = !selection?.isDraft && Boolean(frame?.detail || thread);
+    const hasConversation = selection?.isDraft || frame?.detail || thread;
     const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
-    const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : realSession ? "—" : "");
-    const speed = flags.tps && (tpsText || (realSession ? "— tok/s" : ""));
+    const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : hasConversation ? "—" : "");
+    const speed = flags.tps && (tpsText || (hasConversation ? "— tok/s" : ""));
     const percent = flags.context ? context?.usedPercent : null;
     const stale = account?.refreshFailed && !refreshing;
-    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, cache, percent, flags.quotaMode, stale]);
+    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, waitingHint, cache, percent, side && percent == null && context?.usedTokens, flags.quotaMode, stale]);
     if (signature !== next) {
       signature = next; parts = [];
       if (flags.hud) {
@@ -5954,15 +6458,23 @@ function createComposer(document, actions) {
           node.dataset.warning = warning(item.remainingPercent); parts.push(node);
         }
         if (cache) parts.push(part("cache", "缓存", cache));
-        if (speed) parts.push(part("tps", "", speed));
+        if (speed) {
+          const node = part("tps", "", speed);
+          node.title = waitingHint || "最近 5 秒的输出速度"; parts.push(node);
+        }
         if (percent != null) parts.push(part("context", "", pct(percent), percent));
+        else if (side) {
+          const node = part("context", "", context?.usedTokens != null ? compact(context.usedTokens) : "—", 0);
+          node.title = context?.usedTokens != null ? `${tokens(context.usedTokens)} tokens` : "上下文用量暂无数据";
+          parts.push(node);
+        }
       }
       if (!parts.length) {
         const compact = element(document, "span", "ir-part"); compact.dataset.part = "settings";
         compact.append(icon(document, "gear")); parts.push(compact);
       }
       fill(probe, parts);
-      summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "",
+      summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "", flags.hud && speed && waitingHint,
         flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
     }
     if (panel.matches(":popover-open")) detail();
@@ -6074,6 +6586,7 @@ function desktopClient(page, changed) {
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
         listScheduledTasks: signal => request(`scheduled-tasks?environmentId=${encodeURIComponent(environmentId)}`, undefined, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
+        sessionOutput: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "throughput" }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
     close() { stopped = true; key = null; renewal?.resolve(); probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }
@@ -6286,7 +6799,7 @@ const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["
 const { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, subagentNavigation } = modules["src/adapters/navigation.js"];
 const { rightThreadEvents } = modules["src/adapters/right-panel.mjs"];
 const { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
-const { groupExecutionChildren, groupRelations, relationSource } = modules["src/adapters/subagents.mjs"];
+const { groupExecutionChildren, groupRelations, groupUsageChildren, relationSource } = modules["src/adapters/subagents.mjs"];
 const { createSnapshotTracker, readLiveDetail } = modules["src/adapters/snapshots.mjs"];
 const { scheduledTasksForThread } = modules["src/adapters/scheduled-tasks.mjs"];
 const { sameOriginConnection } = modules["src/adapters/connections.mjs"];
@@ -6295,10 +6808,12 @@ const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/ad
 const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } = modules["src/adapters/native-menu.mjs"];
 const { bindHostRowMenu, shortcutIds } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
-const { accountOverview, createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } = modules["src/adapters/metrics.mjs"];
+const { accountOverview, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
+const { createTpsMeter, tpsHistoryMs, tpsWindowMs } = modules["src/adapters/throughput.mjs"];
+const { createStreamTextSampler } = modules["src/runtime/stream-text.js"];
 const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } = modules["src/runtime/rows.js"];
 const { commandNames, extensionChoices } = modules["src/runtime/row-commands.js"];
-const { createRelations } = modules["src/runtime/relations.js"];
+const { createRelations, selectedRelationHistory } = modules["src/runtime/relations.js"];
 const { element, control, icon, loadValue, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { attentionRows, canMarkUnread, rowStatus } = modules["src/runtime/attention.js"];
 const { notificationTracker } = modules["src/runtime/notifications.js"];
@@ -6315,7 +6830,7 @@ const { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } = modules["src
 const { historyMessages, visibleMessages } = modules["src/adapters/markdown.mjs"];
 const { markdownExport } = modules["src/runtime/export.js"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-tint]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);\n}\nli[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-state, var(--muted-foreground)); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]) { --ir-row-tint: 16%; }\nli[data-irisrail-state=\"idle\"] { --ir-row-tint: 6%; }\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-direction: column; }\nul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: calc(100% - 12px);\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, calc(100% - 6px))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\n@property --ir-row-drag-y { syntax: \"<length>\"; inherits: true; initial-value: 0px; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) {\n  position: relative; z-index: 25; overflow: visible; content-visibility: visible;\n}\nli[data-irisrail-dragging] { pointer-events: none; cursor: grabbing; }\nul:has(> li[data-irisrail-dragging]), ul:has(> li[data-irisrail-dragging]) * { cursor: grabbing !important; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) > *,\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { translate: 0 var(--ir-row-drag-y); }\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: \"\"; position: absolute; inset: 0; z-index: -1;\n  pointer-events: none; border-radius: 6px; background: var(--sidebar, var(--background, Canvas)); box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n";
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-tint]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: var(--ir-state-gradient);\n}\n/* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */\nli[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }\nli[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-state, var(--muted-foreground)); opacity: .85;\n}\nli:is([data-irisrail-state=\"waiting-approval\"], [data-irisrail-state=\"waiting-input\"]):not([inert], [inert] *) > [data-sidebar-row]::before {\n  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\nli[data-irisrail-state=\"idle\"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-direction: column; }\nul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli:is([data-thread-item], [data-irisrail-state=\"draft\"]):not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: calc(100% - 12px);\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, calc(100% - 6px))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\n@property --ir-row-drag-y { syntax: \"<length>\"; inherits: true; initial-value: 0px; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) {\n  position: relative; z-index: 25; overflow: visible; content-visibility: visible;\n}\nli[data-irisrail-dragging] { pointer-events: none; cursor: grabbing; }\nul:has(> li[data-irisrail-dragging]), ul:has(> li[data-irisrail-dragging]) * { cursor: grabbing !important; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) > *,\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { translate: 0 var(--ir-row-drag-y); }\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: \"\"; position: absolute; inset: 0; z-index: -1;\n  pointer-events: none; border-radius: 6px; background: var(--sidebar, var(--background, Canvas)); box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-row-opacity: 1;\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(.10 / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(.105 / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
 const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
 const folderOrderKey = "irisrail.folderOrder.v1";
@@ -6359,14 +6874,17 @@ function install(page = window, desktop) {
   const connection = id => desktop?.connection(id);
   const connectionGeneration = id => { const link = connection(id); return link ? link.generation ?? true : null; };
   const desktopWindow = !!desktop || page.location.protocol === "t3code:";
-  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
-  const busy = new Set(), textMeter = createTextTpsMeter(), childDetails = new Map();
+  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); });
+  const busy = new Set(), childDetails = new Map();
+  const meters = new Map(), stream = createStreamTextSampler(document, timelineSelector, excludedChat);
+  const zeroMeter = createTpsMeter();
+  const idleRate = { value: 0, estimated: false };
   const recentQuotas = quotaCache(storage);
   let flags = settings.get();
   localizeShadow(document, flags.lang);
-  let threads = new Map(), related = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
+  let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
-  let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
+  let meter, sampledSecond, measuredDetail, textTurn, textStart, tps, chart;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
@@ -6377,11 +6895,11 @@ function install(page = window, desktop) {
   const clock = sharedClock(() => {
     render();
     const ref = current(), now = Date.now();
-    if (flags.hud && ref?.threadId && !childKeys.has(previousKey) && isRunning(threads.get(previousKey)) && now - detailRefreshAt >= 1500) {
+    if ((flags.hud || relations.wantsReply(previousKey)) && ref?.threadId && isRunning(threads.get(previousKey)) && now - detailRefreshAt >= 1500) {
       detailRefreshAt = now;
       void watches.get(ref.environmentId)?.tracker.refreshDetail(ref, connectionGeneration(ref.environmentId));
     }
-    if (flags.hud) refresh(false);
+    if (flags.hud && [...threads.values()].some(isRunning)) refresh(false);
   }, page);
   const notices = shadowHost(document, "notices");
   const notice = element(document, "div", "ir-notice");
@@ -6439,8 +6957,8 @@ function install(page = window, desktop) {
     resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
-  function selection(route, detail, thread) {
-    const data = document.documentElement.dataset.irisrailSelection;
+  function selection(route, detail, thread, side = false) {
+    const data = document.documentElement.dataset[side ? "irisrailSideSelection" : "irisrailSelection"];
     if (data !== undefined) {
       try {
         const selected = JSON.parse(data), resolved = composerSelection(route, null, detail, thread);
@@ -6604,14 +7122,17 @@ function install(page = window, desktop) {
           !account.refreshing && quotaFreshUntil(account) <= Date.now()) refresh(true);
     }, settings: (button, tab) => center.open(button, tab) });
   const ordering = sidebarOrdering(), optimistic = new Map();
+  const fullSession = selectedRelationHistory((ref, signal) => readHistory(ref, signal, true), render);
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
   let pendingSideAction;
-  const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, openSource, openRun, generationFor: connectionGeneration,
+  const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,
     canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
   function syncClock() {
-    clock(!disposed && !flags.powerSave && !document.hidden && flags.hud && [...threads.values()].some(isRunning));
+    const tail = flags.tps && meter && Date.now() < meter.lastOutputAt + (hud.isOpen() ? tpsHistoryMs + tpsWindowMs : tpsWindowMs + 1000);
+    clock(!disposed && !flags.powerSave && !document.hidden && ((flags.hud && tail) ||
+      [...threads].some(([key, thread]) => (flags.hud || key === sideView?.key || relations.wantsReply(key)) && isRunning(thread))));
   }
   const tools = rowTools(document, act, drag.start, refreshRowSchedules);
   const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
@@ -6659,11 +7180,15 @@ function install(page = window, desktop) {
       disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || (paired && !unread),
         branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
   }
-  async function readHistory(ref, lifetime) {
+  async function readHistory(ref, lifetime, throughputOnly = false) {
     const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(15000)].filter(Boolean));
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
     if (!link?.history || link.environmentId !== ref.environmentId) throw new Error("无法读取此会话的消息");
-    return link.history(ref.threadId, signal);
+    if (throughputOnly && link.sessionOutput) return link.sessionOutput(ref.threadId, signal);
+    const snapshot = await link.history(ref.threadId, signal);
+    if (!throughputOnly) return snapshot;
+    return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId) &&
+      !snapshot.hasMoreHistory ? sessionOutput(snapshot.projection) : null;
   }
   async function openSource(ref) {
     try { await navigateChecked(`${ref.environmentId}:${ref.threadId}`, page, subscriptions.signal); return true; }
@@ -6888,11 +7413,11 @@ function install(page = window, desktop) {
         (!["branch", "export"].includes(action) && (!row?.isConnected || row.dataset.threadItem !== key || row.closest("[inert]")))) return;
     const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
-    if (action === "customize") { center.open(anchor, "会话侧栏"); return; }
+    if (action === "customize") { center.open(anchor, "会话栏"); return; }
     if (action === "mute") {
       const tasks = schedulesFor(ref);
       if (tasks.length === 1) setTaskMuted(tasks[0], !taskMuted(tasks[0]));
-      else if (tasks.length) center.open(anchor, "会话侧栏", tasks);
+      else if (tasks.length) center.open(anchor, "会话栏", tasks);
       return;
     }
     if (flags.subagents && ["tasks", "chats"].includes(action)) { relations.openList(key, action === "tasks" ? "jobs" : "chats", anchor); return; }
@@ -7220,11 +7745,14 @@ function install(page = window, desktop) {
     finally { followupBusy = false; }
   }
   const childQueue = [];
-  let childInFlight = 0;
+  let childInFlight = 0, sideView;
+  function wantsChild(key, ref) {
+    return relations.wantsReply(key) || (sameRef(current(), ref) && (hud.isOpen() || sideView?.key === key));
+  }
   function pumpChildren() {
     while (childInFlight < 4 && childQueue.length) {
-      const { childKey, entry, ref, threadId, generation } = childQueue.shift();
-      if (disposed || childDetails.get(childKey) !== entry || !hud.isOpen() || !sameRef(current(), ref) ||
+      const { childKey, entry, parent, ref, generation } = childQueue.shift();
+      if (disposed || document.hidden || childDetails.get(childKey) !== entry || !wantsChild(childKey, parent) ||
           connectionGeneration(ref.environmentId) !== generation) {
         if (childDetails.get(childKey) === entry) childDetails.delete(childKey);
         continue;
@@ -7232,38 +7760,55 @@ function install(page = window, desktop) {
       childInFlight++;
       const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(10000)]);
       Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
-        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, { environmentId: ref.environmentId, threadId }, signal);
+        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, ref, signal);
       }).then(detail => {
-        if (detail) { entry.breakdown = detail.breakdown; entry.complete = true; }
+        if (detail) {
+          if (!entry.detail || detail.sequence >= entry.detail.sequence) entry.detail = detail;
+          entry.loadedAt = Date.now();
+        }
         else entry.retryAt = Date.now() + 1500;
       }, () => { entry.retryAt = Date.now() + 1500; }).finally(() => {
         childInFlight--; entry.pending = false;
         pumpChildren();
-        if (!disposed && childDetails.get(childKey) === entry && hud.isOpen() && sameRef(current(), ref)) render();
+        if (!disposed && childDetails.get(childKey) === entry && wantsChild(childKey, parent)) render();
       });
     }
   }
+  function childReading(parent, childKey, thread, force = false) {
+    const ref = splitKey(childKey);
+    const generation = connectionGeneration(ref.environmentId), now = Date.now();
+    const running = isRunning(thread);
+    const signature = JSON.stringify([thread?.activeRunId, thread?.latestRunId, thread?.latestRunCompletedAt, thread?.model,
+      thread?.providerInstanceId, running]);
+    let entry = childDetails.get(childKey);
+    const sameConnection = entry && entry.generation === generation;
+    const changedReply = thread?.relationshipToParent === "side_chat" && entry?.updatedAt !== thread.updatedAt;
+    const due = running ? entry?.loadedAt + 5000 <= now &&
+      (sideView?.key === childKey || relations.wantsReply(childKey) || entry.updatedAt !== thread.updatedAt) : changedReply;
+    if (!sameConnection || (!entry.pending && (force || entry.signature !== signature || entry.retryAt <= now || due))) {
+      entry = { signature, generation, updatedAt: thread?.updatedAt, pending: true, detail: sameConnection ? entry.detail : null };
+      childDetails.set(childKey, entry);
+      childQueue.push({ childKey, entry, parent, ref, generation });
+    }
+    return entry;
+  }
+  function readSideReply(key, thread) {
+    const ref = splitKey(key);
+    if (sameRef(ref, current())) return visibleFrame(ref)?.detail?.sideReply;
+    const entry = childReading(ref, key, thread);
+    pumpChildren();
+    return entry.detail?.sideReply;
+  }
   function syncChildDetails(ref) {
     const key = ref?.threadId && ref.environmentId + ":" + ref.threadId;
-    if (!key || !hud.isOpen()) return null;
-    const children = executionChildren.get(key);
+    if (!key || !hud.isOpen() || document.hidden) return null;
+    const children = usageChildren.get(key);
     if (!children?.length) return null;
-    const generation = connectionGeneration(ref.environmentId), now = Date.now();
     let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false, syncing = false;
     for (const { key: childKey, thread } of children) {
-      const running = isRunning(thread);
-      const signature = JSON.stringify([generation, thread.latestRunId, thread.latestRunCompletedAt, thread.updatedAt]);
-      let entry = childDetails.get(childKey);
-      if (!entry?.pending && (entry?.signature !== signature || entry.retryAt <= now) &&
-          !(entry?.complete && !running && !entry.running && entry.runId === thread.latestRunId &&
-            entry.completedAt === thread.latestRunCompletedAt)) {
-        entry = { signature, pending: true, running, runId: thread.latestRunId, completedAt: thread.latestRunCompletedAt,
-          breakdown: entry?.breakdown };
-        childDetails.set(childKey, entry);
-        childQueue.push({ childKey, entry, ref, threadId: thread.id, generation });
-      }
+      const entry = childReading(ref, childKey, thread);
       syncing ||= entry.pending;
-      const usage = entry.breakdown;
+      const usage = entry.detail?.breakdown;
       if (!usage) continue;
       reported++; input += usage.input; cached += usage.cached;
       if (usage.total != null) { total += usage.total; knownTotal = true; }
@@ -7271,32 +7816,97 @@ function install(page = window, desktop) {
     pumpChildren();
     return { count: children.length, reported, syncing, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
   }
-  function isCurrentTurn(thread) {
-    if (!officialTurn || !thread || !isRunning(thread)) return true;
-    const runId = thread.activeRunId ?? thread.latestRunId;
-    if (runId && officialTurn.runId) return runId === officialTurn.runId;
-    const newer = timeMs(thread.activityRunStartedAt ?? thread.latestRunStartedAt) > timeMs(officialTurn.completedAt);
-    return !newer;
+  function usageFrame(visible, env, selected) {
+    const sameConnection = visible?.connectionGeneration === connectionGeneration(env);
+    const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
+    const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
+    const failure = refreshFailures.get(refreshKey);
+    if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
+    return desktop ? { ...visible, custom: currentSources(visible), quotas: account && refreshFailures.has(refreshKey) ?
+      { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
+      quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
   }
-  function measureText(ref, key, thread, now) {
-    const liveTurn = isCurrentTurn(thread);
-    if (!flags.hud || !flags.tps || flags.powerSave || document.hidden || !ref?.threadId || childKeys.has(key) ||
-        !isRunning(thread) || (liveTurn && officialTurn?.status && officialTurn.status !== "running")) {
-      textMeter.reset(); textTps = null; sampledAt = -Infinity;
+  function syncSideUsage(parent) {
+    const key = flags.sideUsage && right.active(parent), ref = key && splitKey(key);
+    const pane = ref && sidePane(ref.threadId);
+    if (sideView && (!pane || key !== sideView.key || parent.threadId !== sideView.parentId)) {
+      sideView.hud.dispose(); sideView = null;
+    }
+    if (!pane || document.hidden) return;
+    const thread = threads.get(key);
+    if (!sideView) {
+      const childHud = createComposer(document, { notify, settings: (button, tab) => center.open(button, tab),
+        onOpen: render,
+        refreshQuota(instanceId) {
+          if (sideView?.key !== key || !sameRef(current(), parent)) return;
+          childReading(parent, key, threads.get(key), true); pumpChildren(); render();
+          if (!desktop) { refresh(true); return; }
+          const account = frames.get(ref.environmentId)?.quotas?.[instanceId];
+          if (connection(ref.environmentId) && account && !["proxy", "disabled", "unauthenticated", "externalUsage", "unverified", "interactionRequired"].includes(account.status)) {
+            return refreshQuota(instanceId, false, ref.environmentId);
+          }
+        }
+      }, true);
+      sideView = { key, parentId: parent.threadId, hud: childHud };
+    }
+    const entry = childReading(parent, key, thread); pumpChildren();
+    const model = selection(ref, entry.detail, thread, true);
+    const env = ref.environmentId, frame = usageFrame(frames.get(env), env, model);
+    const generation = connectionGeneration(env), account = frame?.quotas?.[model?.instanceId];
+    const accountKey = JSON.stringify([generation, model?.instanceId, account?.quotaScope, account?.checkedAt]);
+    if (generation && frame?.connectionGeneration === generation && account && !account.refreshing &&
+        (account.status === "idle" || (account.status === "ready" && quotaFreshUntil(account) <= Date.now())) &&
+        sideView.probed !== accountKey) {
+      sideView.probed = accountKey;
+      void refreshQuota(model.instanceId, true, env);
+    }
+    const childFrame = { ...frame, detail: entry.detail, detailSource: entry.retryAt ? "cached" : "live",
+      canRefreshDetail: !!generation || (!desktop && sameOrigin.verified(env)), detailPending: entry.pending };
+    sideView.hud.mount(pane);
+    sideView.hud.render(childFrame, model, null, { ...flags, hud: true, quota: true, cache: true, context: true, tps: false },
+      !!desktop, refreshing.has(JSON.stringify([env, model?.instanceId])), thread, null);
+  }
+  function measureOutput(ref, key, thread, detail, now) {
+    const enabled = flags.hud && flags.tps && !document.hidden && !!ref?.threadId;
+    if (!enabled) {
+      stream.select(null); meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
       return;
     }
-    if (now - sampledAt < 300) return;
-    sampledAt = now;
-    const timeline = mainTimelines()[0];
-    if (!timeline) { textMeter.reset(); textTps = null; return; }
-    const walker = document.createTreeWalker(timeline, page.NodeFilter.SHOW_ELEMENT | page.NodeFilter.SHOW_TEXT, node => {
-      if (node.nodeType === 3) return page.NodeFilter.FILTER_ACCEPT;
-      return node.matches(excludedChat + ", [hidden], [aria-hidden=true], style, script") ?
-        page.NodeFilter.FILTER_REJECT : page.NodeFilter.FILTER_SKIP;
-    });
-    let tokens = 0, node;
-    while ((node = walker.nextNode())) tokens += textTokenEstimate(node.data);
-    textTps = textMeter.sample(tokens, now, (liveTurn && now - officialAt < 2000) || now - wheelAt < 400);
+    if (!meter) {
+      for (const [other, entry] of meters) if (other !== key && entry.lastOutputAt + tpsHistoryMs + tpsWindowMs < now) meters.delete(other);
+      meter = meters.get(key) ?? createTpsMeter(); meters.set(key, meter);
+    }
+    const turn = detail?.turn, start = timeMs(turn?.startedAt);
+    const runStart = timeMs(thread?.activityRunStartedAt ?? thread?.latestRunStartedAt);
+    const runId = thread?.activeRunId ?? thread?.latestRunId;
+    const provisional = runId || Number.isFinite(runStart) ? "run:" + (runId ?? runStart) : null;
+    const currentTurn = turn?.id && Number.isFinite(start) && (!turn.runId || !runId || turn.runId === runId) &&
+      !(timeMs(turn.completedAt) < runStart);
+    const running = !flags.powerSave && isRunning(thread) && (!currentTurn || (turn.status === "running" && (!turn.scope || turn.scope === "main_agent")));
+    const nextTurn = running ? (currentTurn ? turn.id : provisional) : null;
+    const second = Math.floor(now / 1000), tick = second !== sampledSecond;
+    if (textTurn && (tick || textTurn !== nextTurn || measuredDetail !== detail)) {
+      stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
+    }
+    if (currentTurn && provisional) meter.identify(provisional, turn.id);
+    if (currentTurn) textStart = start;
+    else if (Number.isFinite(runStart)) textStart = runStart;
+    else if (nextTurn !== textTurn) textStart = now;
+    textTurn = nextTurn;
+    stream.select(nextTurn ? ref : null, nextTurn);
+    if (detail !== measuredDetail) {
+      measuredDetail = detail;
+      const responseAt = timeMs(turn?.responseAt);
+      if (turn?.id && (!turn.scope || turn.scope === "main_agent") && turn.responseTokens != null && responseAt > start &&
+          responseAt >= now - tpsHistoryMs - tpsWindowMs) meter.response(turn.id, start, responseAt, turn.responseTokens);
+      for (const point of detail?.recentOutput ?? []) meter.complete(point.id, point.start, point.end, point.tokens);
+    }
+    if (tick || !tps || running !== !!tps.running) {
+      sampledSecond = second;
+      if (tick) meter.prune(now, nextTurn);
+      tps = running ? { ...meter.rate(now), running: true } : idleRate;
+    }
+    chart = hud.isOpen() ? meter.chart(now) : null;
   }
   function render() {
     if (disposed) return;
@@ -7304,14 +7914,15 @@ function install(page = window, desktop) {
     const thread = threads.get(key);
     if (key !== previousKey) {
       hideFollowup();
-      previousKey = key; meter.reset(); textMeter.reset();
-      tps = textTps = officialTurn = null;
-      sampledAt = detailRefreshAt = officialAt = -Infinity;
+      if (textTurn) stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
+      stream.select(null); previousKey = key;
+      meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
+      detailRefreshAt = -Infinity;
     }
     if (quote && (!sameRef(quote.ref, ref) || !quoteAllowed(ref))) hideFollowup();
     const visible = visibleFrame(ref), selected = selectedModel(ref, visible);
     const now = Date.now(), side = sidebar();
-    measureText(ref, key, thread, now);
+    measureOutput(ref, key, thread, visible?.detail, now);
     const local = localEnvironment(), waiting = attentionRows(threads, now, relations.seenResult);
     decorateRows(side, threads, flags, promptDurations, local, !!connection(local), rowFeedback, (key, thread, entry) => {
       const frame = frames.get(splitKey(key)?.environmentId);
@@ -7321,17 +7932,17 @@ function install(page = window, desktop) {
     }, new Map(waiting.map(entry => [entry.key, entry])));
     groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders, pendingOrder);
     drag.validate();
-    const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
-    const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
-    const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
-    const failure = refreshFailures.get(refreshKey);
-    if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
-    const hudFrame = desktop ? { ...visible, custom: currentSources(visible), quotas: account && refreshFailures.has(refreshKey) ?
-      { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
-      quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
+    const hudFrame = usageFrame(visible, ref?.environmentId ?? accountEnvironment(), selected);
+    let session = visible?.detail?.sessionOutput;
+    if (ref?.threadId && flags.hud && flags.tps && hud.isOpen() && !document.hidden && visible?.detail?.sessionHistoryKey) {
+      const revision = JSON.stringify([connectionGeneration(ref.environmentId), visible.detail.sessionHistoryKey]);
+      session = fullSession.select(key, revision, value => value)?.value;
+    } else fullSession.clear();
     hud.render(hudFrame,
-      selected, isCurrentTurn(thread) && tps && (!tps.estimated || now - officialAt < 2000) ? tps : textTps, flags, !!desktop,
-      refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
+      selected, tps, flags, !!desktop,
+      refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
+      chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
+    syncSideUsage(ref);
     center.sync();
     syncMenu();
     const rows = realRows(side);
@@ -7353,8 +7964,9 @@ function install(page = window, desktop) {
     related = groupRelations(complete);
     childKeys = new Set([...related.values()].flatMap(({ jobs, chats }) =>
       [...jobs, ...chats.filter(child => child.thread.relationshipToParent === "side_chat")].map(child => child.key)));
-    executionChildren = groupExecutionChildren(complete);
-    for (const child of childDetails.keys()) if (!threads.has(child)) childDetails.delete(child);
+    usageChildren = groupUsageChildren(complete);
+    const executionChildren = groupExecutionChildren(complete);
+    for (const child of childDetails.keys()) if (!threads.has(child) && child !== sideView?.key) childDetails.delete(child);
     promptDurations = new Map();
     for (const [key, thread] of complete) {
       const span = promptDuration(thread, executionChildren.get(key));
@@ -7384,18 +7996,6 @@ function install(page = window, desktop) {
         if (link?.environmentId === ref.environmentId) return readLiveDetail(link, ref, signal);
       } });
     reconcileOrder(frame);
-    const ref = current();
-    if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
-      const key = `${ref.environmentId}:${ref.threadId}`;
-      const turn = frame.detail?.turn;
-      if (turn?.id !== officialTurn?.id || key !== previousKey) {
-        textMeter.reset(); textTps = null; sampledAt = officialAt = -Infinity;
-      }
-      if (turn?.streamTokens > (officialTurn?.streamTokens ?? 0) && turn.id === officialTurn?.id) officialAt = Date.now();
-      officialTurn = turn;
-      tps = meter.sample(key, turn);
-      if (key !== previousKey) { previousKey = key; detailRefreshAt = -Infinity; }
-    }
     render();
     refreshSelection();
   }
@@ -7468,6 +8068,7 @@ function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
+    stream.observe(mutations, Date.now());
     if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&
       [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;
     pendingFrame = page.requestAnimationFrame(() => {
@@ -7495,11 +8096,10 @@ function install(page = window, desktop) {
   localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["data-state", "data-streaming", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "scroll", hud.layout, true);
-  on(document, "wheel", () => { wheelAt = Date.now(); }, true);
   on(page, "pointerdown", event => {
     if (!event.isPrimary || event.button !== 0) return;
     if (event.composedPath().includes(followup.host)) {
@@ -7543,7 +8143,7 @@ function install(page = window, desktop) {
     localizeShadow(document, flags.lang);
     rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
-    right.enable(flags.subagents || flags.composerSubtasks, render);
+    right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage, render);
     center.sync();
     render();
     if (!flags.powerSave) refresh(false);
@@ -7562,7 +8162,10 @@ function install(page = window, desktop) {
   on(document, "irisrail:access-failed:v1", () => notify("未能打开 T3 的授权列表"));
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
-  on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
+  on(document, "visibilitychange", () => {
+    if (document.hidden) { stream.select(null); textTurn = sampledSecond = undefined; clock(false); }
+    else { render(); refresh(true); }
+  });
   function dispose(event) {
     if (activeRoot === root) activeRoot = null;
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
@@ -7573,7 +8176,7 @@ function install(page = window, desktop) {
     sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); hud.dispose(); center.dispose(); root.remove();
+    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:mode-change", dispose);
@@ -7581,7 +8184,7 @@ function install(page = window, desktop) {
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  right.enable(flags.subagents || flags.composerSubtasks, render);
+  right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage, render);
   mount(); render(); refresh(true); pluginUpdates.start();
   rememberAppearance();
   if (resumeUpdates) center.resumeUpdate(resumeUpdates);

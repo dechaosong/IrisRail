@@ -107,7 +107,7 @@ export function choiceGroup(document, label, options, choose, role = "radiogroup
     });
   } };
 }
-const tabs = ["输入框", "会话侧栏", "套餐配额", "本机连接", "隐私与维护"];
+const tabs = ["输入框", "会话栏", "套餐配额", "本机连接", "隐私与维护"];
 
 function bindPickOrdering(grid, move) {
   let press, landing, suppressClick = false;
@@ -205,8 +205,12 @@ function bindPickOrdering(grid, move) {
 }
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
-  tps: "显示每秒输出的 token 数，流式估算带有 ≈。", cache: "显示累计输入中从缓存读取的比例。",
+  tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
+  sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
   subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
+  subtaskStripe: "标出待审批、运行中和有未读结果的子任务。",
+  subtaskTint: "沿子任务行显示渐变，可与亮条同时开启。",
+  sideChatUnread: "侧聊有新回复时显示圆点，读到该回复后消失。",
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
@@ -260,7 +264,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const use = (key, value) => store.set({ [key]: value });
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
-    if (index >= 2) panel.classList.add("ir-settings-page");
+    panel.classList.add("ir-settings-page");
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
@@ -283,88 +287,106 @@ function settingsCard(document, store, actions, prefix, foreground) {
     line.append(copy, widget); parent.append(line);
     return line;
   }
-  const row = (index, label, hint, widget) => settingRow(panels[index], label, hint, widget);
-  function feature(parent, key, label) {
+  function feature(parent, key, label = featureLabels[key]) {
     const toggle = control(document, "", label, () => {
       const value = !store.get()[key];
       use(key, value);
       if (key === "notify" && value) actions.enableNotifications();
     });
     toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
+    toggle.dataset.setting = key;
     toggle.append(element(document, "span")); settingRow(parent, label, hints[key], toggle);
     syncers.push(flags => toggle.setAttribute("aria-checked", String(flags[key])));
+    return toggle;
   }
-  for (const [key, label] of Object.entries(featureLabels)) {
-    const parent = panels[["hud", "quota", "context", "tps", "cache", "composerSubtasks"].includes(key) ? 0 : 1];
-    if (key !== "actions") feature(parent, key, label);
-    else {
-      const mode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
-      settingRow(parent, "行尾入口", "指向或聚焦会话时显示快捷操作。", mode.group);
-      const sub = element(document, "div", "ir-sub-settings");
-      parent.append(sub);
-      let scope = "rowIcons";
-      const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
-        value => { scope = value; updatePicks(store.get()); });
-      const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
-      counter.setAttribute("aria-label", "已选");
-      bar.append(picker.group, counter);
-      const hint = element(document, "div", "ir-pick-hint", "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。");
-      const choices = element(document, "div", "ir-quick-picks");
-      choices.setAttribute("role", "group");
-      cancelPick = bindPickOrdering(choices, (from, to) => {
-        const flags = store.get(), layout = flags.menuLayout;
-        const ordered = reorderItems(layout, layout.indexOf(from), layout.indexOf(to));
-        store.set({ menuLayout: ordered, rowIcons: ordered.filter(id => flags.rowIcons.includes(id)),
-          menuActions: ordered.filter(id => flags.menuActions.includes(id)) });
-      });
-      const buttons = new Map(menuChoices.map(id => {
-        const button = control(document, "", commandNames[id], () => {
-          const flags = store.get(), selected = flags[scope];
-          if (button.disabled) return;
-          if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
-          else use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
-        });
-        const cell = element(document, "div", "ir-pick-cell"), grip = icon(document, "grip");
-        grip.classList.add("ir-pick-grip");
-        button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]), grip);
-        button.dataset.pick = id; cell.append(button); choices.append(cell);
-        return [id, button];
-      }));
-      let previousPicks;
-      function updatePicks(flags) {
-        const signature = JSON.stringify([scope, flags.actions, flags.rowIcons, flags.menuActions, flags.menuLayout]);
-        if (previousPicks === signature) return;
-        cancelPick();
-        previousPicks = signature;
-        mode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
-        const direct = scope === "rowIcons", selected = flags[scope];
-        choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
-        counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
-        const focus = choices.getRootNode().activeElement;
-        for (const [index, id] of flags.menuLayout.entries()) {
-          const button = buttons.get(id), cell = button.parentElement;
-          if (choices.children[index] !== cell) choices.insertBefore(cell, choices.children[index]);
-          const occupied = !direct && flags.rowIcons.includes(id);
-          const menuOnly = direct && !iconChoices.includes(id);
-          const chosen = !occupied && selected.includes(id);
-          button.setAttribute("aria-pressed", String(chosen));
-          if (chosen) button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
-          else button.removeAttribute("aria-keyshortcuts");
-          button.disabled = occupied || menuOnly || (direct && !chosen && selected.length >= 3);
-          button.title = menuOnly ? "仅可加入 ⋯ 菜单" : occupied ? "已设为快捷图标" : commandNames[id];
-        }
-        if (choices.contains(focus) && focus !== choices.getRootNode().activeElement) focus.focus({ preventScroll: true });
-      }
-      sub.append(bar, hint, choices);
-      syncers.push(updatePicks);
-      feature(parent, "extendMenu", "追加 IrisRail 操作");
-      feature(parent, "order", "拖动调整顺序");
+  function section(panel, title) {
+    const group = element(document, "section", "ir-setting-section");
+    group.setAttribute("aria-label", title);
+    panel.append(element(document, "h3", "ir-section-title", title), group);
+    return group;
+  }
+  const mainInput = section(panels[0], "主输入框");
+  for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
+  feature(section(panels[0], "输入框上方"), "composerSubtasks");
+  const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
+  function focusSideUsage() {
+    select(0);
+    sideUsageToggle.focus({ preventScroll: true });
+    sideUsageToggle.closest(".ir-setting-row").scrollIntoView({ block: "nearest" });
+  }
+  const appearance = section(panels[1], "会话行");
+  for (const key of ["rowStripe", "status", "hideLocalMachine"]) feature(appearance, key);
+  feature(appearance, "order", "拖动调整顺序");
+  const rowActions = section(panels[1], "行尾与右键");
+  const rowMode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
+  settingRow(rowActions, "行尾入口", "指向或聚焦会话时显示快捷操作。", rowMode.group);
+  const sub = element(document, "div", "ir-sub-settings");
+  rowActions.append(sub);
+  let scope = "rowIcons";
+  const picker = choiceGroup(document, "快捷操作设置", [["rowIcons", "快捷图标"], ["menuActions", "⋯ 菜单"]],
+    value => { scope = value; updatePicks(store.get()); });
+  const counter = element(document, "output"), bar = element(document, "div", "ir-pick-bar");
+  counter.setAttribute("aria-label", "已选");
+  bar.append(picker.group, counter);
+  const hint = element(document, "div", "ir-pick-hint", "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。");
+  const choices = element(document, "div", "ir-quick-picks");
+  choices.setAttribute("role", "group");
+  cancelPick = bindPickOrdering(choices, (from, to) => {
+    const flags = store.get(), layout = flags.menuLayout;
+    const ordered = reorderItems(layout, layout.indexOf(from), layout.indexOf(to));
+    store.set({ menuLayout: ordered, rowIcons: ordered.filter(id => flags.rowIcons.includes(id)),
+      menuActions: ordered.filter(id => flags.menuActions.includes(id)) });
+  });
+  const buttons = new Map(menuChoices.map(id => {
+    const button = control(document, "", commandNames[id], () => {
+      const flags = store.get(), selected = flags[scope];
+      if (button.disabled) return;
+      if (selected.includes(id)) use(scope, selected.filter(name => name !== id));
+      else use(scope, flags.menuLayout.filter(name => name === id || selected.includes(name)));
+    });
+    const cell = element(document, "div", "ir-pick-cell"), grip = icon(document, "grip");
+    grip.classList.add("ir-pick-grip");
+    button.append(icon(document, id === "delete" ? "trash" : id), element(document, "span", "", commandNames[id]), grip);
+    button.dataset.pick = id; cell.append(button); choices.append(cell);
+    return [id, button];
+  }));
+  let previousPicks;
+  function updatePicks(flags) {
+    const signature = JSON.stringify([scope, flags.actions, flags.rowIcons, flags.menuActions, flags.menuLayout]);
+    if (previousPicks === signature) return;
+    cancelPick();
+    previousPicks = signature;
+    rowMode.sync(flags.actions); sub.hidden = !flags.actions; picker.sync(scope);
+    const direct = scope === "rowIcons", selected = flags[scope];
+    choices.setAttribute("aria-label", direct ? "快捷图标" : "⋯ 菜单");
+    counter.value = direct ? `${selected.length} / 3` : String(selected.filter(id => !flags.rowIcons.includes(id)).length);
+    const focus = choices.getRootNode().activeElement;
+    for (const [index, id] of flags.menuLayout.entries()) {
+      const button = buttons.get(id), cell = button.parentElement;
+      if (choices.children[index] !== cell) choices.insertBefore(cell, choices.children[index]);
+      const occupied = !direct && flags.rowIcons.includes(id);
+      const menuOnly = direct && !iconChoices.includes(id);
+      const chosen = !occupied && selected.includes(id);
+      button.setAttribute("aria-pressed", String(chosen));
+      if (chosen) button.setAttribute("aria-keyshortcuts", "Alt+ArrowLeft Alt+ArrowRight");
+      else button.removeAttribute("aria-keyshortcuts");
+      button.disabled = occupied || menuOnly || (direct && !chosen && selected.length >= 3);
+      button.title = menuOnly ? "仅可加入 ⋯ 菜单" : occupied ? "已设为快捷图标" : commandNames[id];
     }
+    if (choices.contains(focus) && focus !== choices.getRootNode().activeElement) focus.focus({ preventScroll: true });
   }
+  sub.append(bar, hint, choices);
+  syncers.push(updatePicks);
+  feature(rowActions, "extendMenu", "追加 IrisRail 操作");
+  const related = section(panels[1], "子任务与关联聊天");
+  related.classList.add("ir-related-settings");
+  for (const key of ["subagents", "subtaskStripe", "subtaskTint", "sideChatUnread"]) feature(related, key);
+  const notifications = section(panels[1], "通知");
+  feature(notifications, "notify");
   const idleTime = choiceGroup(document, "静息会话时间", [
     ["duration", "上次运行总耗时"], ["relative", "默认相对时间"], ["hidden", "隐藏"]
   ], value => use("idleTime", value));
-  row(1, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
+  settingRow(appearance, "静息会话时间", "T3 继续显示运行中计时与未读徽章。", idleTime.group);
   syncers.push(flags => idleTime.sync(flags.idleTime));
   const mode = choiceGroup(document, "百分比显示方式", [["remaining", "剩余百分比"], ["used", "已用百分比"]], value => use("quotaMode", value));
   const display = element(document, "div", "ir-setting-section");
@@ -375,7 +397,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
   muteLabel.append(mute, document.createTextNode("静音这项任务的成功完成提醒"));
   taskControls.append(taskList, muteLabel);
-  row(1, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
+  settingRow(notifications, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
   let taskFilter, scheduleSignature, availableTasks = [];
   const taskKey = task => JSON.stringify([task.environmentId, task.taskId]);
   const selectedTask = () => availableTasks.find(task => taskKey(task) === taskList.value);
@@ -609,7 +631,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     }
   }
   select(0);
-  return { card, sync, select, cancelPick, focusUpdates: updates.focus, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
+  return { card, sync, select, cancelPick, focusSideUsage, focusUpdates: updates.focus, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
     focusTask: () => taskList.focus() };
 }
 
@@ -654,10 +676,11 @@ export function createSettings(document, store, actions) {
   }, open(button, tab, tasks) {
     trigger = button; fallbackTrigger = button?.closest(".ir-detail-head")?.lastElementChild;
     modal.filterTasks(tasks);
-    if (tab) modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
+    if (tab && tab !== "sideUsage") modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
     if (!dialog.open) dialog.showModal();
     sync();
-    if (tab === "updates") modal.focusUpdates(); else if (tasks) modal.focusTask(); else close.focus();
+    if (tab === "sideUsage") modal.focusSideUsage();
+    else if (tab === "updates") modal.focusUpdates(); else if (tasks) modal.focusTask(); else close.focus();
   },
   dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }

@@ -98,6 +98,7 @@ export function desktopClient(page, changed) {
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
         listScheduledTasks: signal => request(`scheduled-tasks?environmentId=${encodeURIComponent(environmentId)}`, undefined, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
+        sessionOutput: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "throughput" }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
     close() { stopped = true; key = null; renewal?.resolve(); probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }

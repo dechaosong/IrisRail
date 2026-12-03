@@ -5,6 +5,7 @@ import { resultToken, rowStatus, taskGroup } from "./attention.js";
 import { element, icon, shadowHost } from "./controls.js";
 import { showRelationMenu } from "../adapters/native-menu.mjs";
 import { t } from "./i18n.js";
+import { sideChatReads } from "./side-chat-reads.js";
 
 const kinds = { jobs: "子任务", chats: "关联聊天" };
 const priority = ["review", "running", "me", "results", "failure", "blocked", "other", "inactive", "history", "read-failure"];
@@ -66,7 +67,7 @@ export function taskLabel(thread, group) {
   }
   if (group === "history") return thread.status === "failed" ? "失败" : "完成";
   return { failure: "失败", results: "完成", other: "等待子任务", blocked: "受阻",
-    running: "进行中", inactive: "未运行" }[group];
+    running: "运行中", inactive: "未运行" }[group];
 }
 
 function taskRank(thread, group) {
@@ -98,7 +99,7 @@ function summaryCounts(jobs) {
   return counts;
 }
 
-export function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, readHistory, openSource, canLocateRun, openRun, onRead, generationFor }) {
+export function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, canLocateRun, openRun, onRead, generationFor }) {
   const entries = new Map(), expanded = new Map(), readTokens = new Map(), runInstances = new Map();
   const preview = shadowHost(document, "task-preview");
   let threads = new Map(), groups = new Map(), rows = [], flags = {}, providers, routeKey, activeChild;
@@ -106,6 +107,13 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
   const storeKey = key => `irisrail.relationRead.v1:${key}`;
   const epoch = key => generationFor?.(splitKey(key).environmentId);
   const openedRun = selectedRelationHistory(readHistory, refresh);
+  const sideReads = sideChatReads(document, refresh);
+  const replies = new Map();
+
+  function appearance(host) {
+    host.toggleAttribute("data-task-stripe", !!flags.subtaskStripe);
+    host.toggleAttribute("data-task-tint", !!flags.subtaskTint);
+  }
 
   function seenResult(key, thread) {
     const token = resultToken(thread);
@@ -179,6 +187,8 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
       const rank = taskRank(thread, group);
       const tone = rank === "results" || rank === "history" ? "completed" : status;
       return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),
+        accent: { review: "waiting-approval", running: "running", results: "completed", failure: "failed" }[rank],
+        unreadReply: kind === "chats" && flags.sideChatUnread && sideReads.unread(key, thread, replies.get(key), key === activeChild || key === routeKey),
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
     });
@@ -302,13 +312,20 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
     const name = plain("span", item.title, "ir-rel-title");
     name.title = item.title;
     node.append(mark, name);
+    if (item.accent) node.dataset.status = item.accent;
+    if (item.unreadReply) {
+      node.dataset.unreadReply = "";
+      node.append(element(document, "span", "ir-reply-dot"), element(document, "span", "ir-rel-sr", "有未读回复"));
+    }
     if (item.label) {
       const status = element(document, "small", "ir-rel-status");
       const outcome = element(document, "span", "ir-rel-outcome", item.label);
       outcome.dataset.status = item.tone;
       status.append(outcome);
       if (["results", "failure", "history"].includes(item.group)) {
-        status.append(" · ", element(document, "span", "", item.group === "history" ? "已读" : "未读"));
+        const readState = item.group === "history" ? "已读" : "未读";
+        status.title = readState;
+        status.append(" ", element(document, "span", "ir-rel-sr", readState));
       }
       node.append(status);
     }
@@ -353,6 +370,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
     const shell = flags.composerSubtasks && groups.get(routeKey)?.jobs.length && [...document.querySelectorAll('[data-slot="composer-shell"] > [data-slot="composer-host"]')]
       .find(node => !node.closest("[data-side-chat-pane], [inert]") && node.checkVisibility())?.parentElement;
     if (!shell || !parent) { preview.host.remove(); previewSignature = undefined; return; }
+    appearance(preview.host);
     if (preview.host.nextElementSibling !== shell) shell.before(preview.host);
     const identity = JSON.stringify([routeKey, parent.activeRunId ?? parent.latestRunId ?? null]);
     if (identity !== previewIdentity) {
@@ -406,6 +424,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
         entries.set(row, entry);
       }
       if (entry.host.parentNode !== row) row.append(entry.host);
+      appearance(entry.host);
       const jobs = group?.jobs.length ? itemViews(key, "jobs", view?.kind === "jobs") : [];
       const counts = summaryCounts(jobs), kind = view?.kind;
       const items = kind === "jobs" ? jobs : kind === "chats" ? itemViews(key, kind) : [];
@@ -417,6 +436,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
       entry.value = request?.value;
       const focus = entry.shadow.activeElement?.dataset.focus;
       const links = element(document, "div", "ir-rel-links");
+      const content = element(document, "div", "ir-rel-list");
       for (const tab of Object.keys(kinds)) {
         if (!group?.[tab].length) continue;
         const toggle = countButton(`${kinds[tab]} ${group[tab].length}`, tab === "jobs" ? counts : null, kind === tab, trigger => {
@@ -424,16 +444,16 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
         }, tab);
         toggle.dataset.related = tab;
         links.append(toggle);
+        if (kind === tab) links.append(content);
       }
-      const content = element(document, "div", "ir-rel-list");
       if (kind === "origin") content.append(originBody(key, view, data));
       else for (const item of items) {
         const wrap = element(document, "div", "ir-rel-entry");
-        if (item.group === "history") wrap.dataset.history = "";
+        if (item.group === "history" || item.group === "inactive") wrap.dataset.history = "";
         wrap.append(relationItem(key, item));
         content.append(wrap);
       }
-      entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind ? [content] : []));
+      entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind === "origin" ? [content] : []));
       if (focus && !refocus(entry.shadow, focus)) refocus(entry.shadow, kind);
     }
     if (pendingFocus) {
@@ -442,7 +462,25 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
       if (target?.key === parentKey && target.host.getBoundingClientRect().right > 0 && refocus(target.shadow, id, true)) pendingFocus = null;
     }
   }
-  function refresh() { trackOpenedTask(); refreshRows(); refreshPreview(); }
+  function refresh() {
+    trackOpenedTask();
+    replies.clear();
+    if (!document.hidden && flags.subagents) {
+      for (const key of [routeKey, activeChild]) if (threads.get(key)?.relationshipToParent === "side_chat") replies.set(key, null);
+      if (flags.sideChatUnread) for (const row of rows) {
+        const parent = row.dataset.threadItem;
+        if (expanded.get(parent)?.kind !== "chats") continue;
+        for (const { key, thread } of groups.get(parent)?.chats ?? []) {
+          if (thread.relationshipToParent === "side_chat") replies.set(key, null);
+        }
+      }
+      for (const key of replies.keys()) {
+        replies.set(key, readSideReply(key, threads.get(key)));
+      }
+    }
+    sideReads.sync(threads, replies, routeKey, activeChild);
+    refreshRows(); refreshPreview();
+  }
   function focusRequest(parentKey, id, trigger) {
     pendingFocus = { parentKey, id, row: trigger?.getRootNode().host?.closest("[data-thread-item]") };
   }
@@ -472,7 +510,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
             !groups.get(key)?.[kind]?.length)) fold(key);
     }
   }
-  return { openList, openOrigin, seenResult,
+  return { openList, openOrigin, seenResult, wantsReply: key => replies.has(key),
     render(nextRows, state) {
       if (routeKey !== state.routeKey) closeContextMenu();
       if (routeKey !== state.routeKey || !state.flags.subagents) pendingFocus = null;
@@ -489,6 +527,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
     },
     dispose() {
       closeContextMenu();
+      sideReads.dispose();
       openedRun.clear();
       for (const key of expanded.keys()) fold(key);
       for (const entry of entries.values()) entry.host.remove();

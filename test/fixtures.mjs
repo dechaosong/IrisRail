@@ -20,7 +20,7 @@ export function sample(threadId = "thread:1", provider = "demo-primary") {
 }
 
 export const shell = (thread = sample(), sequence = 3) => ({ snapshotSequence: sequence, threads: [thread], archivedThreads: [] });
-export const bounded = (id = "thread:1") => ({ snapshotSequence: 7, projection: {
+export const bounded = (id = "thread:1") => ({ snapshotSequence: 7, hasMoreHistory: false, historyCursor: null, projection: {
   thread: sample(id), providerThreads: [], providerTurns: [], visibleTurnItems: []
 } });
 

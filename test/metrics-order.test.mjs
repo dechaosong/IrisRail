@@ -1,8 +1,40 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { accountOverview, projectionMetrics, createTpsMeter, createTextTpsMeter, textTokenEstimate, formatTps, quotaWindows, subscriptionView } from "../src/adapters/metrics.mjs";
+import { accountOverview, projectionMetrics, sessionOutput, quotaWindows, subscriptionView } from "../src/adapters/metrics.mjs";
+import { createTpsMeter, formatTps, textTokenEstimate } from "../src/adapters/throughput.mjs";
 import { orderKeyBetween, activeOrderKey, planMove, planReorder, folderVisualOrder, saveFolderOrder, validOrderKey, manualSection } from "../src/adapters/order.mjs";
 import { sample, bounded } from "./fixtures.mjs";
+
+test("session throughput weights fully measured runs and reports their share of finished runs", () => {
+  const thread = { id: "session", activeProviderThreadId: "new" };
+  const run = (id, providerThreadId, startedAt, completedAt) => ({
+    id, threadId: thread.id, providerThreadId, startedAt, completedAt, status: completedAt ? "completed" : "running"
+  });
+  const runs = [run("first", "old", 0, 8000), run("second", "new", 300000, 302000), run("still-live", "new", 310000, null)];
+  const turn = (id, runId, providerThreadId, outputTokens) => ({ id, runId, providerThreadId, status: "completed",
+    turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens } });
+  const providerTurns = [turn("one", undefined, "old", 160), turn("two", "second", "new", 20), turn("three", "second", "new", 50),
+    turn("nested", "second", "child", 1000), turn("unfinished", "still-live", "new", 5000)];
+  providerTurns[0].runAttemptId = "first-attempt";
+  const attempts = [{ id: "first-attempt", runId: "first", providerTurnId: "one", providerThreadId: "old" }];
+  const projection = { thread, runs, attempts, providerTurns };
+  assert.deepEqual(sessionOutput(projection), { tokens: 230, turns: 2, totalTurns: 2, durationMs: 10000, value: 23 });
+  const secondOnly = { tokens: 70, turns: 1, totalTurns: 2, durationMs: 2000, value: 35 };
+  for (const change of [{ usageStatus: "partial" }, { outputTokens: null }]) {
+    assert.deepEqual(sessionOutput({ ...projection, providerTurns: providerTurns.map((item, index) => index ? item :
+      { ...item, turnTokenUsage: { ...item.turnTokenUsage, ...change } }) }), secondOnly);
+  }
+  assert.deepEqual(sessionOutput({ ...projection, providerTurns: providerTurns.slice(1) }), secondOnly);
+  assert.deepEqual(sessionOutput({ ...projection, providerTurns: providerTurns.map(item => item.id === "three" ?
+    { ...item, turnTokenUsage: null } : item) }), { tokens: 160, turns: 1, totalTurns: 2, durationMs: 8000, value: 20 });
+  assert.deepEqual(sessionOutput({ ...projection, runs: [...runs,
+    { ...runs[1], id: "interrupted", status: "failed" }, { ...runs[1], id: "queued", status: "cancelled", startedAt: null }] }),
+    { tokens: 230, turns: 2, totalTurns: 3, durationMs: 10000, value: 23 });
+  assert.equal(sessionOutput({ ...projection, providerTurns: [] }), null);
+  assert.equal(sessionOutput({ ...projection, runs: runs.map(item => ({ ...item, status: "running" })) }), null);
+  assert.equal(sessionOutput({ ...projection, providerTurns: providerTurns.map(item => ({ ...item,
+    turnTokenUsage: { ...item.turnTokenUsage, outputTokens: 0 } })) }).value, 0);
+});
 
 test("overview keeps Antigravity pool boundaries when incomplete sources overlap", () => {
   const stamp = "2026-01-01T00:00:00Z", now = Date.parse(stamp);
@@ -94,36 +126,55 @@ test("context estimates active post-compaction categories and reconciles to the 
   assert.deepEqual(projectionMetrics(projection).context.segments, [{ kind: "context", tokens: 122400 }]);
 });
 
-test("TPS measures completed main-agent output per second and formats exact and estimated rates", () => {
+test("Codex reports individual responses and repeated reads do not double-count them", () => {
   const meter = createTpsMeter();
-  const turn = { id: "t", scope: "main_agent", usageStatus: "complete", status: "completed",
-    outputTokens: 2400, startedAt: "2026-11-01T00:00:00Z", completedAt: "2026-11-01T00:00:30Z" };
-  assert.deepEqual(meter.sample("environment:thread", turn), { value: 80, estimated: false });
-  assert.equal(formatTps({ value: 8.51, estimated: false }), "8.5 tok/s");
-  assert.equal(formatTps({ value: 57.6, estimated: true }), "≈58 tok/s");
-  for (const patch of [{ scope: "subagent" }, { usageStatus: "partial" }, { completedAt: turn.startedAt },
-    { completedAt: "?" }, { startedAt: null }, { outputTokens: null, usedTokens: 360, durationMs: 120 }]) {
-    assert.equal(meter.sample("env:thread", { ...turn, ...patch }), null);
+  for (const [at, tokens, speed] of [[10000, 100, 10], [20000, 140, 14], [30000, 60, 6]]) {
+    meter.response("turn", 0, at, tokens);
+    meter.response("turn", 0, at, tokens);
+    assert.deepEqual(meter.rate(at), { value: speed, estimated: true });
   }
-  assert.equal(meter.sample("env:thread", { ...turn, outputTokens: 0 }).value, 0);
+  meter.response("turn", 0, 10000, 100);
+  meter.complete("turn", 0, 30000, 300);
+  meter.complete("turn", 0, 30000, 300);
+  assert.equal(meter.chart(30000).average.value, 300 / 180);
+  assert.deepEqual(meter.rate(35000), { value: 0, estimated: false });
+  assert.equal(formatTps(meter.rate(35000)), "0 tok/s");
+  assert.equal(formatTps({ value: 8.51, estimated: false }), "8.5 tok/s");
+  assert.equal(formatTps({ value: 57.6, estimated: true }), "58 tok/s");
 });
 
-test("stream estimate resets on turn, environment, time or counter rollback", () => {
+test("a final receipt calibrates missed responses and replaces text estimates without replaying them", () => {
   const meter = createTpsMeter();
-  const turn = { id: "one", scope: "main_agent", usageStatus: "partial", status: "running" };
-  const sampleRate = (outputTokens, now, key = "a:one", id = "one") => meter.sample(key, { ...turn, id, outputTokens }, now);
-  assert.equal(sampleRate(4, 1000), null);
-  assert.equal(sampleRate(6, 1200), null);
-  assert.deepEqual(sampleRate(14, 2000), { value: 10, estimated: true });
-  assert.deepEqual(sampleRate(34, 3000), { value: 20, estimated: true });
-  assert.equal(sampleRate(2, 4000), null);
-  assert.equal(sampleRate(5, 5000).value, 3);
-  assert.equal(sampleRate(999, 6000, "a:one", "two"), null);
-  assert.equal(sampleRate(1000, 7000, "b:one", "two"), null);
-  assert.equal(sampleRate(1001, 6500, "b:one", "two"), null);
-  const stream = (streamTokens, sampleAt) => meter.sample("stream", { ...turn, outputTokens: 1, streamTokens, sampleAt });
-  assert.equal(stream(2, 1000), null);
-  assert.deepEqual(stream(31, 1500), { value: 58, estimated: true });
+  meter.response("partial", 0, 10000, 100);
+  meter.response("partial", 0, 30000, 60);
+  meter.complete("partial", 0, 30000, 300);
+  const sum = () => meter.chart(35000).points.reduce((total, point) => total + point.value * 5, 0);
+  assert.ok(Math.abs(sum() - 300) < 1e-9);
+  meter.complete("partial", 0, 30000, 310);
+  assert.ok(Math.abs(sum() - 310) < 1e-9);
+  assert.deepEqual(meter.rate(35000), { value: 0, estimated: false });
+  const separate = createTpsMeter();
+  separate.addText("run:one", 1000, 30, 4000);
+  assert.deepEqual(separate.rate(4000), { value: 6, estimated: true });
+  separate.identify("run:one", "provider-turn");
+  separate.complete("provider-turn", 1000, 5000, 50);
+  assert.equal(separate.rate(5000).value, 10);
+  assert.equal(separate.chart(5000).points.length, 36);
+  assert.equal(separate.chart(185000).average.value, 0);
+  assert.equal(meter.rate(35000).value, 0);
+  assert.ok(Math.abs(textTokenEstimate("中 あ 한 ABC ") - 2.58) < 1e-12);
+});
+
+test("calibration preserves estimated timing and a late final total cannot create a spike at completion", () => {
+  const meter = createTpsMeter();
+  meter.addText("turn", 0, 10, 1000);
+  meter.addText("turn", 0, 30, 7000);
+  meter.response("turn", 0, 8000, 200);
+  assert.deepEqual(meter.rate(8000), { value: 30, estimated: true });
+  meter.complete("turn", 0, 30000, 320);
+  assert.deepEqual(meter.rate(30000), { value: 4, estimated: true });
+  assert.deepEqual(meter.rate(35000), { value: 0, estimated: false });
+  assert.equal(meter.chart(30000).average.value, 320 / 180);
 });
 
 test("quota matches instance, model and bound accounts without mixing same-driver identities", () => {
@@ -221,26 +272,24 @@ test("native forks inherit only a matching run transfer until the new provider r
   assert.equal(projectionMetrics(projection).context.usedPercent, 9);
 });
 
-test("TPS history uses the latest twelve valid completed main-agent turns and text estimates decay", () => {
-  const { projection } = bounded();
-  const turn = ordinal => ({ ordinal, startedAt: ordinal * 2000, completedAt: ordinal * 2000 + 1000,
-    turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens: ordinal * 10 } });
-  projection.providerTurns = [...Array.from({ length: 15 }, (_, i) => turn(15 - i)), { ...turn(16), completedAt: 0 },
-    { ...turn(17), turnTokenUsage: { usageScope: "subagent", usageStatus: "complete", outputTokens: 1000 } }];
-  const { tpsHistory, peakTps, avgTps } = projectionMetrics(projection);
-  assert.deepEqual(tpsHistory.map(point => point.ordinal), Array.from({ length: 12 }, (_, i) => i + 4));
-  assert.deepEqual(tpsHistory.at(-1), { ordinal: 15, outputTokens: 150, value: 150, completedAt: 31000 });
-  assert.equal(peakTps, 150); assert.equal(avgTps, 95);
-  assert.ok(Math.abs(textTokenEstimate("中 あ 한 ABC ") - 2.58) < 1e-12);
-  const meter = createTextTpsMeter();
-  assert.equal(meter.sample(5, 1000), null);
-  assert.deepEqual(meter.sample(10, 1500), { value: 10, estimated: true });
-  assert.deepEqual(meter.sample(10, 2000), { value: 5, estimated: true });
-  assert.equal(meter.sample(10, 3500), null);
-  assert.deepEqual(meter.sample(15, 4000), { value: 10, estimated: true });
-  assert.equal(meter.sample(8, 4500), null);
-  assert.equal(meter.sample(20, 5000, true), null);
-  assert.deepEqual(meter.sample(25, 5500), { value: 10, estimated: true });
+test("projection emits only recent complete main-agent output and identifies Codex response receipts", () => {
+  const { projection } = bounded(), now = 500000;
+  projection.providerThreads = [{ id: "provider-thread", driver: "codex" }];
+  const turn = (id, startedAt, completedAt, ordinal) => ({ id, startedAt, completedAt, ordinal, providerThreadId: "provider-thread",
+    turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens: 60 } });
+  projection.providerTurns = [turn("old", 1, 1001, 1), turn("visible", 480000, 490000, 2),
+    { ...turn("partial", 481000, 482000, 3), turnTokenUsage: { usageScope: "main_agent", usageStatus: "partial", outputTokens: 999 } },
+    { ...turn("child", 491000, 492000, 4), turnTokenUsage: { usageScope: "subagent", usageStatus: "complete", outputTokens: 999 } },
+    { ...turn("dropped", 492000, 493000, 5), promptDropped: true },
+    { ...turn("other-provider", 493000, 494000, 6), providerThreadId: "elsewhere" },
+    { id: "live", ordinal: 7, providerThreadId: "provider-thread", status: "running", startedAt: 495000,
+      tokenUsage: { outputTokens: 140, updatedAt: 500000 } }];
+  const metrics = projectionMetrics(projection, now);
+  assert.deepEqual(metrics.recentOutput, [{ id: "visible", start: 480000, end: 490000, tokens: 60 }]);
+  assert.equal(metrics.turn.responseTokens, 140);
+  assert.equal(metrics.turn.responseAt, now);
+  projection.providerThreads[0].driver = "antigravity";
+  assert.equal(projectionMetrics(projection, now).turn.responseTokens, undefined);
 });
 
 test("a known gateway remains a proxy while managed quota is offline or failing", () => {

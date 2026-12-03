@@ -5,6 +5,24 @@ import { sameOriginConnection } from "../src/adapters/connections.mjs";
 import { bounded, shell, sample, next } from "./fixtures.mjs";
 
 const ref = { environmentId: "a", threadId: "thread:1" };
+test("a side reply is scoped to the local visible assistant revision and carries no message body", () => {
+  const snapshot = bounded("side"), p = snapshot.projection;
+  p.thread.lineage = { sideChat: true };
+  const msg = (id, updatedAt) => ({ id, threadId: "side", updatedAt, role: "assistant", text: "sample response" });
+  p.messages = [msg("first", 20), msg("aside", 42), { ...msg("user", 50), role: "user" }, { ...msg("foreign", 60), threadId: "parent" }];
+  const visible = (sourceThreadId, messageId, updatedAt, phase) => ({ sourceThreadId, item: {
+    type: "assistant_message", messageId, updatedAt, phase, text: "sample response" } });
+  p.visibleTurnItems = [visible("parent", "foreign-visible", 99), visible("side", "new", 40), visible("side", "aside", 42, "commentary")];
+  assert.deepEqual(threadData(snapshot, "side").sideReply, { id: "aside", updatedAt: 42 });
+  p.visibleTurnItems.push(visible("side", "final", 48, "final_answer"),
+    { sourceThreadId: "side", item: { type: "reasoning", text: "private sample", messageId: "thought", updatedAt: 51 } });
+  assert.deepEqual(threadData(snapshot, "side").sideReply, { id: "final", updatedAt: 48 });
+  assert.equal(threadData(snapshot, "parent"), null);
+  p.visibleTurnItems = [];
+  assert.deepEqual(threadData(snapshot, "side").sideReply, { id: "aside", updatedAt: 42 });
+  delete p.thread.lineage;
+  assert.equal(threadData(snapshot, "side").sideReply, undefined);
+});
 const records = {
   shell: { schemaVersion: 3, environmentId: "a", snapshot: shell() },
   thread: { schemaVersion: 5, ...ref, snapshot: bounded() },
