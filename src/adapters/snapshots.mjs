@@ -1,6 +1,6 @@
 import { retainQuotas, staleQuotas } from "./quota-cache.mjs";
 import { modelSlug, reasoningEffort } from "./selection.mjs";
-import { projectionMetrics } from "./metrics.mjs";
+import { projectionMetrics, sessionOutput, timeMs } from "./metrics.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
 export const databaseName = "t3code:connection-runtime";
@@ -18,6 +18,8 @@ function modelData(thread) {
 
 function rowData(thread) {
   const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
+  const relationship = lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
+    lineage?.relationshipToParent ?? thread.relationshipToParent;
   return {
     ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
     providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
@@ -26,8 +28,7 @@ function rowData(thread) {
     creationSource: thread.creationSource,
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
-    relationshipToParent: lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
-      lineage?.relationshipToParent ?? thread.relationshipToParent,
+    relationshipToParent: relationship,
     ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
       forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
     }),
@@ -87,12 +88,45 @@ function scheduledRuns({ thread, runs = [], messages = [] }) {
   });
 }
 
+function latestSideReply({ thread, messages = [], visibleTurnItems = [] }) {
+  // A fork can show its parent's timeline. Only a reply authored in this side chat counts.
+  let latest, stamp = -Infinity;
+  function consider(id, date, text) {
+    const at = timeMs(date);
+    if (id && text?.trim() && at >= stamp && Number.isFinite(at)) {
+      latest = { id, updatedAt: date };
+      stamp = at;
+    }
+  }
+  for (const { item, sourceThreadId } of visibleTurnItems) {
+    if (sourceThreadId !== thread.id || item?.type !== "assistant_message") continue;
+    consider(item.messageId, item.updatedAt ?? item.completedAt, item.text);
+  }
+  for (const message of messages) {
+    if (message.threadId === thread.id && message.role === "assistant") {
+      consider(message.id, message.updatedAt, message.text);
+    }
+  }
+  return latest;
+}
+
 export function threadData(snapshot, threadId) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
-  const thread = snapshot.projection.thread;
+  const projection = snapshot.projection, thread = projection.thread;
+  const side = thread.lineage?.sideChat || thread.relationshipToParent === "side_chat";
+  // Bounded snapshots trim older runs as well as timeline items. Only a completed
+  // run or a changed receipt should invalidate an open panel's full-history read.
+  const cropped = snapshot.hasMoreHistory !== false || (projection.runs?.length > 0 && projection.runs[0].ordinal > 1);
+  const historyKey = cropped && JSON.stringify([
+    (projection.runs ?? []).filter(run => run.completedAt).map(run => [run.id, run.startedAt, run.completedAt]),
+    (projection.providerTurns ?? []).filter(turn => turn.completedAt).map(turn =>
+      [turn.id, turn.turnTokenUsage?.usageStatus, turn.turnTokenUsage?.outputTokens])
+  ]);
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    ...modelData(thread), ...projectionMetrics(snapshot.projection), scheduledRuns: scheduledRuns(snapshot.projection)
+    ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
+    ...(side && { sideReply: latestSideReply(projection) }),
+    ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
   };
 }
 

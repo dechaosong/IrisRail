@@ -23,8 +23,8 @@ export function isUnread(thread) {
 
 export function canMarkUnread(thread, renderedState) {
   if (!isCompletedRun(thread)) return false;
-  if (renderedState && renderedState !== "idle") return false;
-  return renderedState === "idle" || !isUnread(thread);
+  if (renderedState) return renderedState === "idle" || renderedState === "draft";
+  return !isUnread(thread);
 }
 
 export function rowStatus(thread) {

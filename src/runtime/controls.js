@@ -32,6 +32,7 @@ export function shadowHost(document, kind) {
 }
 
 const paths = {
+  info: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6m0-10v.2",
   globe: "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M2 12h20M12 2c5 5 5 15 0 20-5-5-5-15 0-20Z",
   trash: "M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 6l1 14h10l1-14M10 10v6m4-6v6",
   branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
@@ -188,8 +189,10 @@ export function dragScrolling(start, place, { boundary, range } = {}) {
 
 export const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
-  status: "会话状态底色", rowStripe: "显示左侧亮条", actions: "更多会话操作 (⋯)",
-  subagents: "显示关联子任务", composerSubtasks: "在输入框上方显示子任务", notify: "后台待处理与完成提醒",
+  status: "会话状态底色", rowStripe: "显示左侧亮条",
+  subagents: "在侧栏显示子任务与关联聊天", subtaskStripe: "左侧状态亮条", subtaskTint: "状态渐变底色",
+  composerSubtasks: "在输入框上方显示子任务", sideChatUnread: "提示侧聊未读回复", sideUsage: "在侧聊与子任务中显示用量明细",
+  actions: "更多会话操作 (⋯)", notify: "后台待处理与完成提醒",
   hideLocalMachine: "隐藏本机设备名"
 };
 export const statusLabels = {

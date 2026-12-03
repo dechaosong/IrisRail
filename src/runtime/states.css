@@ -6,3 +6,12 @@
 :is([data-irisrail-state="failed"],[data-status="failed"]) { --ir-state: var(--color-red-500, #ef4444); }
 :is([data-irisrail-state="completed-unread"],[data-status="completed-unread"],[data-status="completed"]) { --ir-state: var(--color-emerald-500, #10b981); }
 :is([data-irisrail-state="idle"],[data-status="idle"]) { --ir-state: var(--muted-foreground); }
+[data-irisrail-state="draft"] { --ir-state: light-dark(#b78121, #e8b657); }
+
+:is([data-irisrail-state], .ir-rel-item[data-status]) {
+  --ir-row-opacity: 1;
+  --ir-wash: light-dark(
+    oklch(from var(--ir-state) .54 min(c, .14) h / calc(.10 / var(--ir-row-opacity))),
+    oklch(from var(--ir-state) .74 min(c, .14) h / calc(.105 / var(--ir-row-opacity))));
+  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);
+}

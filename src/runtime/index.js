@@ -2,7 +2,7 @@ import { slots, realRows, splitKey, nativeSettings, visibleSettings } from "../a
 import { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
 import { rightThreadEvents } from "../adapters/right-panel.mjs";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
-import { groupExecutionChildren, groupRelations, relationSource } from "../adapters/subagents.mjs";
+import { groupExecutionChildren, groupRelations, groupUsageChildren, relationSource } from "../adapters/subagents.mjs";
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
 import { scheduledTasksForThread } from "../adapters/scheduled-tasks.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
@@ -11,10 +11,12 @@ import { isRunning, actionClient, archiveThread, buildCommand } from "../adapter
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
-import { accountOverview, createTpsMeter, createTextTpsMeter, textTokenEstimate, timeMs } from "../adapters/metrics.mjs";
+import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
+import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
+import { createStreamTextSampler } from "./stream-text.js";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } from "./rows.js";
 import { commandNames, extensionChoices } from "./row-commands.js";
-import { createRelations } from "./relations.js";
+import { createRelations, selectedRelationHistory } from "./relations.js";
 import { element, control, icon, loadValue, shadowHost, boxOf } from "./controls.js";
 import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
@@ -75,14 +77,17 @@ export function install(page = window, desktop) {
   const connection = id => desktop?.connection(id);
   const connectionGeneration = id => { const link = connection(id); return link ? link.generation ?? true : null; };
   const desktopWindow = !!desktop || page.location.protocol === "t3code:";
-  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); }), meter = createTpsMeter();
-  const busy = new Set(), textMeter = createTextTpsMeter(), childDetails = new Map();
+  const sameOrigin = sameOriginConnection(page, page.fetch.bind(page), () => { if (!flags.powerSave) refresh(true); });
+  const busy = new Set(), childDetails = new Map();
+  const meters = new Map(), stream = createStreamTextSampler(document, timelineSelector, excludedChat);
+  const zeroMeter = createTpsMeter();
+  const idleRate = { value: 0, estimated: false };
   const recentQuotas = quotaCache(storage);
   let flags = settings.get();
   localizeShadow(document, flags.lang);
-  let threads = new Map(), related = new Map(), executionChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
+  let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
-  let tps, textTps, officialTurn, officialAt = -Infinity, sampledAt = -Infinity, wheelAt = -Infinity;
+  let meter, sampledSecond, measuredDetail, textTurn, textStart, tps, chart;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
@@ -93,11 +98,11 @@ export function install(page = window, desktop) {
   const clock = sharedClock(() => {
     render();
     const ref = current(), now = Date.now();
-    if (flags.hud && ref?.threadId && !childKeys.has(previousKey) && isRunning(threads.get(previousKey)) && now - detailRefreshAt >= 1500) {
+    if ((flags.hud || relations.wantsReply(previousKey)) && ref?.threadId && isRunning(threads.get(previousKey)) && now - detailRefreshAt >= 1500) {
       detailRefreshAt = now;
       void watches.get(ref.environmentId)?.tracker.refreshDetail(ref, connectionGeneration(ref.environmentId));
     }
-    if (flags.hud) refresh(false);
+    if (flags.hud && [...threads.values()].some(isRunning)) refresh(false);
   }, page);
   const notices = shadowHost(document, "notices");
   const notice = element(document, "div", "ir-notice");
@@ -155,8 +160,8 @@ export function install(page = window, desktop) {
     resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
-  function selection(route, detail, thread) {
-    const data = document.documentElement.dataset.irisrailSelection;
+  function selection(route, detail, thread, side = false) {
+    const data = document.documentElement.dataset[side ? "irisrailSideSelection" : "irisrailSelection"];
     if (data !== undefined) {
       try {
         const selected = JSON.parse(data), resolved = composerSelection(route, null, detail, thread);
@@ -320,14 +325,17 @@ export function install(page = window, desktop) {
           !account.refreshing && quotaFreshUntil(account) <= Date.now()) refresh(true);
     }, settings: (button, tab) => center.open(button, tab) });
   const ordering = sidebarOrdering(), optimistic = new Map();
+  const fullSession = selectedRelationHistory((ref, signal) => readHistory(ref, signal, true), render);
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
   let pendingSideAction;
-  const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, openSource, openRun, generationFor: connectionGeneration,
+  const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,
     canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
   function syncClock() {
-    clock(!disposed && !flags.powerSave && !document.hidden && flags.hud && [...threads.values()].some(isRunning));
+    const tail = flags.tps && meter && Date.now() < meter.lastOutputAt + (hud.isOpen() ? tpsHistoryMs + tpsWindowMs : tpsWindowMs + 1000);
+    clock(!disposed && !flags.powerSave && !document.hidden && ((flags.hud && tail) ||
+      [...threads].some(([key, thread]) => (flags.hud || key === sideView?.key || relations.wantsReply(key)) && isRunning(thread))));
   }
   const tools = rowTools(document, act, drag.start, refreshRowSchedules);
   const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
@@ -375,11 +383,15 @@ export function install(page = window, desktop) {
       disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || (paired && !unread),
         branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
   }
-  async function readHistory(ref, lifetime) {
+  async function readHistory(ref, lifetime, throughputOnly = false) {
     const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(15000)].filter(Boolean));
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
     if (!link?.history || link.environmentId !== ref.environmentId) throw new Error("无法读取此会话的消息");
-    return link.history(ref.threadId, signal);
+    if (throughputOnly && link.sessionOutput) return link.sessionOutput(ref.threadId, signal);
+    const snapshot = await link.history(ref.threadId, signal);
+    if (!throughputOnly) return snapshot;
+    return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId) &&
+      !snapshot.hasMoreHistory ? sessionOutput(snapshot.projection) : null;
   }
   async function openSource(ref) {
     try { await navigateChecked(`${ref.environmentId}:${ref.threadId}`, page, subscriptions.signal); return true; }
@@ -604,11 +616,11 @@ export function install(page = window, desktop) {
         (!["branch", "export"].includes(action) && (!row?.isConnected || row.dataset.threadItem !== key || row.closest("[inert]")))) return;
     const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
-    if (action === "customize") { center.open(anchor, "会话侧栏"); return; }
+    if (action === "customize") { center.open(anchor, "会话栏"); return; }
     if (action === "mute") {
       const tasks = schedulesFor(ref);
       if (tasks.length === 1) setTaskMuted(tasks[0], !taskMuted(tasks[0]));
-      else if (tasks.length) center.open(anchor, "会话侧栏", tasks);
+      else if (tasks.length) center.open(anchor, "会话栏", tasks);
       return;
     }
     if (flags.subagents && ["tasks", "chats"].includes(action)) { relations.openList(key, action === "tasks" ? "jobs" : "chats", anchor); return; }
@@ -936,11 +948,14 @@ export function install(page = window, desktop) {
     finally { followupBusy = false; }
   }
   const childQueue = [];
-  let childInFlight = 0;
+  let childInFlight = 0, sideView;
+  function wantsChild(key, ref) {
+    return relations.wantsReply(key) || (sameRef(current(), ref) && (hud.isOpen() || sideView?.key === key));
+  }
   function pumpChildren() {
     while (childInFlight < 4 && childQueue.length) {
-      const { childKey, entry, ref, threadId, generation } = childQueue.shift();
-      if (disposed || childDetails.get(childKey) !== entry || !hud.isOpen() || !sameRef(current(), ref) ||
+      const { childKey, entry, parent, ref, generation } = childQueue.shift();
+      if (disposed || document.hidden || childDetails.get(childKey) !== entry || !wantsChild(childKey, parent) ||
           connectionGeneration(ref.environmentId) !== generation) {
         if (childDetails.get(childKey) === entry) childDetails.delete(childKey);
         continue;
@@ -948,38 +963,55 @@ export function install(page = window, desktop) {
       childInFlight++;
       const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(10000)]);
       Promise.resolve(connection(ref.environmentId) ?? sameOrigin(ref.environmentId, signal)).then(link => {
-        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, { environmentId: ref.environmentId, threadId }, signal);
+        if (link?.environmentId === ref.environmentId) return readLiveDetail(link, ref, signal);
       }).then(detail => {
-        if (detail) { entry.breakdown = detail.breakdown; entry.complete = true; }
+        if (detail) {
+          if (!entry.detail || detail.sequence >= entry.detail.sequence) entry.detail = detail;
+          entry.loadedAt = Date.now();
+        }
         else entry.retryAt = Date.now() + 1500;
       }, () => { entry.retryAt = Date.now() + 1500; }).finally(() => {
         childInFlight--; entry.pending = false;
         pumpChildren();
-        if (!disposed && childDetails.get(childKey) === entry && hud.isOpen() && sameRef(current(), ref)) render();
+        if (!disposed && childDetails.get(childKey) === entry && wantsChild(childKey, parent)) render();
       });
     }
   }
+  function childReading(parent, childKey, thread, force = false) {
+    const ref = splitKey(childKey);
+    const generation = connectionGeneration(ref.environmentId), now = Date.now();
+    const running = isRunning(thread);
+    const signature = JSON.stringify([thread?.activeRunId, thread?.latestRunId, thread?.latestRunCompletedAt, thread?.model,
+      thread?.providerInstanceId, running]);
+    let entry = childDetails.get(childKey);
+    const sameConnection = entry && entry.generation === generation;
+    const changedReply = thread?.relationshipToParent === "side_chat" && entry?.updatedAt !== thread.updatedAt;
+    const due = running ? entry?.loadedAt + 5000 <= now &&
+      (sideView?.key === childKey || relations.wantsReply(childKey) || entry.updatedAt !== thread.updatedAt) : changedReply;
+    if (!sameConnection || (!entry.pending && (force || entry.signature !== signature || entry.retryAt <= now || due))) {
+      entry = { signature, generation, updatedAt: thread?.updatedAt, pending: true, detail: sameConnection ? entry.detail : null };
+      childDetails.set(childKey, entry);
+      childQueue.push({ childKey, entry, parent, ref, generation });
+    }
+    return entry;
+  }
+  function readSideReply(key, thread) {
+    const ref = splitKey(key);
+    if (sameRef(ref, current())) return visibleFrame(ref)?.detail?.sideReply;
+    const entry = childReading(ref, key, thread);
+    pumpChildren();
+    return entry.detail?.sideReply;
+  }
   function syncChildDetails(ref) {
     const key = ref?.threadId && ref.environmentId + ":" + ref.threadId;
-    if (!key || !hud.isOpen()) return null;
-    const children = executionChildren.get(key);
+    if (!key || !hud.isOpen() || document.hidden) return null;
+    const children = usageChildren.get(key);
     if (!children?.length) return null;
-    const generation = connectionGeneration(ref.environmentId), now = Date.now();
     let input = 0, cached = 0, total = 0, reported = 0, knownTotal = false, syncing = false;
     for (const { key: childKey, thread } of children) {
-      const running = isRunning(thread);
-      const signature = JSON.stringify([generation, thread.latestRunId, thread.latestRunCompletedAt, thread.updatedAt]);
-      let entry = childDetails.get(childKey);
-      if (!entry?.pending && (entry?.signature !== signature || entry.retryAt <= now) &&
-          !(entry?.complete && !running && !entry.running && entry.runId === thread.latestRunId &&
-            entry.completedAt === thread.latestRunCompletedAt)) {
-        entry = { signature, pending: true, running, runId: thread.latestRunId, completedAt: thread.latestRunCompletedAt,
-          breakdown: entry?.breakdown };
-        childDetails.set(childKey, entry);
-        childQueue.push({ childKey, entry, ref, threadId: thread.id, generation });
-      }
+      const entry = childReading(ref, childKey, thread);
       syncing ||= entry.pending;
-      const usage = entry.breakdown;
+      const usage = entry.detail?.breakdown;
       if (!usage) continue;
       reported++; input += usage.input; cached += usage.cached;
       if (usage.total != null) { total += usage.total; knownTotal = true; }
@@ -987,32 +1019,97 @@ export function install(page = window, desktop) {
     pumpChildren();
     return { count: children.length, reported, syncing, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
   }
-  function isCurrentTurn(thread) {
-    if (!officialTurn || !thread || !isRunning(thread)) return true;
-    const runId = thread.activeRunId ?? thread.latestRunId;
-    if (runId && officialTurn.runId) return runId === officialTurn.runId;
-    const newer = timeMs(thread.activityRunStartedAt ?? thread.latestRunStartedAt) > timeMs(officialTurn.completedAt);
-    return !newer;
+  function usageFrame(visible, env, selected) {
+    const sameConnection = visible?.connectionGeneration === connectionGeneration(env);
+    const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
+    const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
+    const failure = refreshFailures.get(refreshKey);
+    if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
+    return desktop ? { ...visible, custom: currentSources(visible), quotas: account && refreshFailures.has(refreshKey) ?
+      { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
+      quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
   }
-  function measureText(ref, key, thread, now) {
-    const liveTurn = isCurrentTurn(thread);
-    if (!flags.hud || !flags.tps || flags.powerSave || document.hidden || !ref?.threadId || childKeys.has(key) ||
-        !isRunning(thread) || (liveTurn && officialTurn?.status && officialTurn.status !== "running")) {
-      textMeter.reset(); textTps = null; sampledAt = -Infinity;
+  function syncSideUsage(parent) {
+    const key = flags.sideUsage && right.active(parent), ref = key && splitKey(key);
+    const pane = ref && sidePane(ref.threadId);
+    if (sideView && (!pane || key !== sideView.key || parent.threadId !== sideView.parentId)) {
+      sideView.hud.dispose(); sideView = null;
+    }
+    if (!pane || document.hidden) return;
+    const thread = threads.get(key);
+    if (!sideView) {
+      const childHud = createComposer(document, { notify, settings: (button, tab) => center.open(button, tab),
+        onOpen: render,
+        refreshQuota(instanceId) {
+          if (sideView?.key !== key || !sameRef(current(), parent)) return;
+          childReading(parent, key, threads.get(key), true); pumpChildren(); render();
+          if (!desktop) { refresh(true); return; }
+          const account = frames.get(ref.environmentId)?.quotas?.[instanceId];
+          if (connection(ref.environmentId) && account && !["proxy", "disabled", "unauthenticated", "externalUsage", "unverified", "interactionRequired"].includes(account.status)) {
+            return refreshQuota(instanceId, false, ref.environmentId);
+          }
+        }
+      }, true);
+      sideView = { key, parentId: parent.threadId, hud: childHud };
+    }
+    const entry = childReading(parent, key, thread); pumpChildren();
+    const model = selection(ref, entry.detail, thread, true);
+    const env = ref.environmentId, frame = usageFrame(frames.get(env), env, model);
+    const generation = connectionGeneration(env), account = frame?.quotas?.[model?.instanceId];
+    const accountKey = JSON.stringify([generation, model?.instanceId, account?.quotaScope, account?.checkedAt]);
+    if (generation && frame?.connectionGeneration === generation && account && !account.refreshing &&
+        (account.status === "idle" || (account.status === "ready" && quotaFreshUntil(account) <= Date.now())) &&
+        sideView.probed !== accountKey) {
+      sideView.probed = accountKey;
+      void refreshQuota(model.instanceId, true, env);
+    }
+    const childFrame = { ...frame, detail: entry.detail, detailSource: entry.retryAt ? "cached" : "live",
+      canRefreshDetail: !!generation || (!desktop && sameOrigin.verified(env)), detailPending: entry.pending };
+    sideView.hud.mount(pane);
+    sideView.hud.render(childFrame, model, null, { ...flags, hud: true, quota: true, cache: true, context: true, tps: false },
+      !!desktop, refreshing.has(JSON.stringify([env, model?.instanceId])), thread, null);
+  }
+  function measureOutput(ref, key, thread, detail, now) {
+    const enabled = flags.hud && flags.tps && !document.hidden && !!ref?.threadId;
+    if (!enabled) {
+      stream.select(null); meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
       return;
     }
-    if (now - sampledAt < 300) return;
-    sampledAt = now;
-    const timeline = mainTimelines()[0];
-    if (!timeline) { textMeter.reset(); textTps = null; return; }
-    const walker = document.createTreeWalker(timeline, page.NodeFilter.SHOW_ELEMENT | page.NodeFilter.SHOW_TEXT, node => {
-      if (node.nodeType === 3) return page.NodeFilter.FILTER_ACCEPT;
-      return node.matches(excludedChat + ", [hidden], [aria-hidden=true], style, script") ?
-        page.NodeFilter.FILTER_REJECT : page.NodeFilter.FILTER_SKIP;
-    });
-    let tokens = 0, node;
-    while ((node = walker.nextNode())) tokens += textTokenEstimate(node.data);
-    textTps = textMeter.sample(tokens, now, (liveTurn && now - officialAt < 2000) || now - wheelAt < 400);
+    if (!meter) {
+      for (const [other, entry] of meters) if (other !== key && entry.lastOutputAt + tpsHistoryMs + tpsWindowMs < now) meters.delete(other);
+      meter = meters.get(key) ?? createTpsMeter(); meters.set(key, meter);
+    }
+    const turn = detail?.turn, start = timeMs(turn?.startedAt);
+    const runStart = timeMs(thread?.activityRunStartedAt ?? thread?.latestRunStartedAt);
+    const runId = thread?.activeRunId ?? thread?.latestRunId;
+    const provisional = runId || Number.isFinite(runStart) ? "run:" + (runId ?? runStart) : null;
+    const currentTurn = turn?.id && Number.isFinite(start) && (!turn.runId || !runId || turn.runId === runId) &&
+      !(timeMs(turn.completedAt) < runStart);
+    const running = !flags.powerSave && isRunning(thread) && (!currentTurn || (turn.status === "running" && (!turn.scope || turn.scope === "main_agent")));
+    const nextTurn = running ? (currentTurn ? turn.id : provisional) : null;
+    const second = Math.floor(now / 1000), tick = second !== sampledSecond;
+    if (textTurn && (tick || textTurn !== nextTurn || measuredDetail !== detail)) {
+      stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
+    }
+    if (currentTurn && provisional) meter.identify(provisional, turn.id);
+    if (currentTurn) textStart = start;
+    else if (Number.isFinite(runStart)) textStart = runStart;
+    else if (nextTurn !== textTurn) textStart = now;
+    textTurn = nextTurn;
+    stream.select(nextTurn ? ref : null, nextTurn);
+    if (detail !== measuredDetail) {
+      measuredDetail = detail;
+      const responseAt = timeMs(turn?.responseAt);
+      if (turn?.id && (!turn.scope || turn.scope === "main_agent") && turn.responseTokens != null && responseAt > start &&
+          responseAt >= now - tpsHistoryMs - tpsWindowMs) meter.response(turn.id, start, responseAt, turn.responseTokens);
+      for (const point of detail?.recentOutput ?? []) meter.complete(point.id, point.start, point.end, point.tokens);
+    }
+    if (tick || !tps || running !== !!tps.running) {
+      sampledSecond = second;
+      if (tick) meter.prune(now, nextTurn);
+      tps = running ? { ...meter.rate(now), running: true } : idleRate;
+    }
+    chart = hud.isOpen() ? meter.chart(now) : null;
   }
   function render() {
     if (disposed) return;
@@ -1020,14 +1117,15 @@ export function install(page = window, desktop) {
     const thread = threads.get(key);
     if (key !== previousKey) {
       hideFollowup();
-      previousKey = key; meter.reset(); textMeter.reset();
-      tps = textTps = officialTurn = null;
-      sampledAt = detailRefreshAt = officialAt = -Infinity;
+      if (textTurn) stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
+      stream.select(null); previousKey = key;
+      meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
+      detailRefreshAt = -Infinity;
     }
     if (quote && (!sameRef(quote.ref, ref) || !quoteAllowed(ref))) hideFollowup();
     const visible = visibleFrame(ref), selected = selectedModel(ref, visible);
     const now = Date.now(), side = sidebar();
-    measureText(ref, key, thread, now);
+    measureOutput(ref, key, thread, visible?.detail, now);
     const local = localEnvironment(), waiting = attentionRows(threads, now, relations.seenResult);
     decorateRows(side, threads, flags, promptDurations, local, !!connection(local), rowFeedback, (key, thread, entry) => {
       const frame = frames.get(splitKey(key)?.environmentId);
@@ -1037,17 +1135,17 @@ export function install(page = window, desktop) {
     }, new Map(waiting.map(entry => [entry.key, entry])));
     groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders, pendingOrder);
     drag.validate();
-    const env = ref?.environmentId ?? accountEnvironment(), sameConnection = visible?.connectionGeneration === connectionGeneration(env);
-    const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
-    const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
-    const failure = refreshFailures.get(refreshKey);
-    if (failure && (!account || failure.quotaScope !== account.quotaScope || failure.checkedAt !== account.checkedAt)) refreshFailures.delete(refreshKey);
-    const hudFrame = desktop ? { ...visible, custom: currentSources(visible), quotas: account && refreshFailures.has(refreshKey) ?
-      { ...quotas, [selected.instanceId]: { ...account, refreshFailed: true, stale: true } } : quotas,
-      quotaState: quotaState(env, selected), canRefreshQuota: !!connection(env), canRetryQuota: !!desktop } : visible;
+    const hudFrame = usageFrame(visible, ref?.environmentId ?? accountEnvironment(), selected);
+    let session = visible?.detail?.sessionOutput;
+    if (ref?.threadId && flags.hud && flags.tps && hud.isOpen() && !document.hidden && visible?.detail?.sessionHistoryKey) {
+      const revision = JSON.stringify([connectionGeneration(ref.environmentId), visible.detail.sessionHistoryKey]);
+      session = fullSession.select(key, revision, value => value)?.value;
+    } else fullSession.clear();
     hud.render(hudFrame,
-      selected, isCurrentTurn(thread) && tps && (!tps.estimated || now - officialAt < 2000) ? tps : textTps, flags, !!desktop,
-      refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref));
+      selected, tps, flags, !!desktop,
+      refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
+      chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
+    syncSideUsage(ref);
     center.sync();
     syncMenu();
     const rows = realRows(side);
@@ -1069,8 +1167,9 @@ export function install(page = window, desktop) {
     related = groupRelations(complete);
     childKeys = new Set([...related.values()].flatMap(({ jobs, chats }) =>
       [...jobs, ...chats.filter(child => child.thread.relationshipToParent === "side_chat")].map(child => child.key)));
-    executionChildren = groupExecutionChildren(complete);
-    for (const child of childDetails.keys()) if (!threads.has(child)) childDetails.delete(child);
+    usageChildren = groupUsageChildren(complete);
+    const executionChildren = groupExecutionChildren(complete);
+    for (const child of childDetails.keys()) if (!threads.has(child) && child !== sideView?.key) childDetails.delete(child);
     promptDurations = new Map();
     for (const [key, thread] of complete) {
       const span = promptDuration(thread, executionChildren.get(key));
@@ -1100,18 +1199,6 @@ export function install(page = window, desktop) {
         if (link?.environmentId === ref.environmentId) return readLiveDetail(link, ref, signal);
       } });
     reconcileOrder(frame);
-    const ref = current();
-    if (ref && ref.environmentId === frame.ref.environmentId && ref.threadId === frame.ref.threadId) {
-      const key = `${ref.environmentId}:${ref.threadId}`;
-      const turn = frame.detail?.turn;
-      if (turn?.id !== officialTurn?.id || key !== previousKey) {
-        textMeter.reset(); textTps = null; sampledAt = officialAt = -Infinity;
-      }
-      if (turn?.streamTokens > (officialTurn?.streamTokens ?? 0) && turn.id === officialTurn?.id) officialAt = Date.now();
-      officialTurn = turn;
-      tps = meter.sample(key, turn);
-      if (key !== previousKey) { previousKey = key; detailRefreshAt = -Infinity; }
-    }
     render();
     refreshSelection();
   }
@@ -1184,6 +1271,7 @@ export function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
+    stream.observe(mutations, Date.now());
     if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&
       [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;
     pendingFrame = page.requestAnimationFrame(() => {
@@ -1211,11 +1299,10 @@ export function install(page = window, desktop) {
   localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["data-state", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["data-state", "data-streaming", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "scroll", hud.layout, true);
-  on(document, "wheel", () => { wheelAt = Date.now(); }, true);
   on(page, "pointerdown", event => {
     if (!event.isPrimary || event.button !== 0) return;
     if (event.composedPath().includes(followup.host)) {
@@ -1259,7 +1346,7 @@ export function install(page = window, desktop) {
     localizeShadow(document, flags.lang);
     rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
-    right.enable(flags.subagents || flags.composerSubtasks, render);
+    right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage, render);
     center.sync();
     render();
     if (!flags.powerSave) refresh(false);
@@ -1278,7 +1365,10 @@ export function install(page = window, desktop) {
   on(document, "irisrail:access-failed:v1", () => notify("未能打开 T3 的授权列表"));
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
-  on(document, "visibilitychange", () => { if (document.hidden) clock(false); else refresh(true); });
+  on(document, "visibilitychange", () => {
+    if (document.hidden) { stream.select(null); textTurn = sampledSecond = undefined; clock(false); }
+    else { render(); refresh(true); }
+  });
   function dispose(event) {
     if (activeRoot === root) activeRoot = null;
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
@@ -1289,7 +1379,7 @@ export function install(page = window, desktop) {
     sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); hud.dispose(); center.dispose(); root.remove();
+    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:mode-change", dispose);
@@ -1297,7 +1387,7 @@ export function install(page = window, desktop) {
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  right.enable(flags.subagents || flags.composerSubtasks, render);
+  right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage, render);
   mount(); render(); refresh(true); pluginUpdates.start();
   rememberAppearance();
   if (resumeUpdates) center.resumeUpdate(resumeUpdates);

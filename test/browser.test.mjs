@@ -27,7 +27,7 @@ async function clickRowAction(page, selector, id = "live") {
 async function sidebarSettings(page) {
   await page.click(hud, "hud");
   await page.click(gear, "hud");
-  await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
+  await page.click('[role="tab"][aria-label="会话栏"]', "modal");
 }
 async function closeSettings(page) {
   await page.press("Escape");
@@ -59,7 +59,7 @@ test("Edge defaults to one quota window and fits five inline metrics at 28px and
       insideGroup: controls.getBoundingClientRect().right <= host.getBoundingClientRect().left &&
         host.getBoundingClientRect().right <= host.nextElementSibling.getBoundingClientRect().left };
   });
-  assert.deepEqual(initial, { installed: 1, mounted: true, text: ["5h67%", "·", "周59%", "·", "缓存84.4%", "·", "58 tok/s", "·", "35%"],
+  assert.deepEqual(initial, { installed: 1, mounted: true, text: ["5h67%", "·", "周59%", "·", "缓存84.4%", "·", "0 tok/s", "·", "35%"],
     gaps: Array(8).fill(8), centered: true, height: 28, insideGroup: true });
   const steps = new Set();
   for (const width of [1000, 840, 800, 760, 720, 680, 650, 620, 590, 560, 530, 510, 470]) {
@@ -120,6 +120,8 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
   await page.click('[role="tab"][aria-label="输入框"]', "modal");
   await page.press("ArrowRight");
   await page.press("Tab");
+  assert.ok(await page.evaluate(() => ui("modal", "[data-setting=rowStripe]").matches(":focus")));
+  await page.press("Tab");
   const status = switchFor("会话状态底色");
   assert.ok(await page.evaluate(status => ui("modal", status).matches(":focus"), status));
   await page.press(" ");
@@ -133,7 +135,7 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
   await page.click("#go-settings");
   await page.waitFor("外观页末尾设置卡", () => location.pathname === "/settings/appearance" &&
     document.querySelector("[data-settings-page-scroll] #appearance-interface")?.parentElement.lastElementChild.dataset.irisrailHost === "settings");
-  await page.click('[role="tab"][aria-label="会话侧栏"]', "settings");
+  await page.click('[role="tab"][aria-label="会话栏"]', "settings");
   assert.equal(await page.evaluate(status => ui("settings", status).getAttribute("aria-checked"), status), "false");
   await page.click(status, "settings");
   assert.ok(await page.evaluate(status => ["settings", "modal"].every(kind => ui(kind, status).getAttribute("aria-checked") === "true") &&
@@ -413,7 +415,7 @@ test("the shortcut menu gives native snooze and settle buttons priority and filt
   await page.evaluate(() => chooseItem(null));
   await clickRowAction(page, moreAction);
   await page.evaluate(() => chooseItem("irisrail-customize"));
-  await page.waitFor("从宿主菜单打开自定义设置", () => ui("modal", "dialog").open && ui("modal", '[aria-label="会话侧栏"]').ariaSelected === "true");
+  await page.waitFor("从宿主菜单打开自定义设置", () => ui("modal", "dialog").open && ui("modal", '[aria-label="会话栏"]').ariaSelected === "true");
 }, { paired: true }));
 
 test("dragging settings orders both surfaces and offers the host delete only in the customizable menu", { timeout }, t => withChat(t, async page => {
@@ -663,7 +665,7 @@ test("the MV3 bridge preserves native menu choices and excludes multi-select, ca
   assert.deepEqual(await page.evaluate(() => lastMenu.items.map(item => item.id)), ["mark-unread", "delete"]);
   await page.evaluate(() => { chooseItem(null); window.hostItems = singleItems; });
   await page.click(hud, "hud"); await page.click(gear, "hud");
-  await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
+  await page.click('[role="tab"][aria-label="会话栏"]', "modal");
   await page.click(switchFor("追加 IrisRail 操作"), "modal");
   await page.press("Escape"); await page.press("Escape");
   await page.contextmenu(row);
@@ -882,7 +884,7 @@ test("sidebar gives native running timers room and hides only the local machine 
   }));
   const before = await machine(); assert.deepEqual(before[0].slice(0, 3), ["none", "none", "MacBook Pro"]);
   assert.notEqual(before[1][1], "none"); assert.equal(before[1][2], "Remote Linux");
-  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
+  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[role="tab"][aria-label="会话栏"]', "modal");
   await page.click(switchFor("隐藏本机设备名"), "modal");
   const after = await machine(); assert.notEqual(after[0][1], "none"); assert.deepEqual(after[0].slice(3), before[0].slice(3)); assert.deepEqual(after[1], before[1]);
   await page.press("Escape"); await page.press("Escape");
@@ -937,19 +939,19 @@ test("Edge tracks active instance demand and updates static context segments in 
     const window = ui("hud", ".ir-context-bar"), legend = ui("hud", ".ir-context-legend");
     globalThis.contextFill = window.querySelector('[data-tone="tools"]');
     return { total: [...window.querySelectorAll("i")].reduce((sum, node) => sum + parseFloat(node.style.width), 0),
-      percent: ui("hud", ".ir-context-percent").textContent, legend: legend.innerText, description: legend.querySelector("[data-tone=system]").getAttribute("aria-label"),
+      percent: ui("hud", ".ir-context-used").textContent, legend: legend.innerText, description: legend.querySelector("[data-tone=system]").getAttribute("aria-label"),
       threshold: window.querySelector(".ir-threshold[data-kind=auto]").getAttribute("aria-label"), compact: !ui("hud", '[aria-label="填入 /compact"]').hidden,
       model: ui("hud", ".ir-kv-list").textContent, spark: ui("hud", ".ir-spark-card").textContent,
       motion: [getComputedStyle(contextFill).animationName, getComputedStyle(contextFill).transitionDuration, getComputedStyle(window, "::after").animationName] };
   });
   assert.ok(Math.abs(panel.total - 487623 * 100 / 1048576) < 0.0001);
-  assert.equal(panel.percent, "46.5% 已用");
+  assert.equal(panel.percent, "已用 46.5%");
   assert.match(panel.legend, /系统与规则\s*≈32\.8k.*对话\s*≈.*工具输出\s*≈.*推理\s*≈/s);
   assert.equal(panel.description, "系统与规则 ≈32,768 tokens · 占总窗口 3.1% · 按可见会话结构估算");
   assert.equal(panel.threshold, "自动压缩阈值 45%");
   assert.ok(panel.compact); assert.deepEqual(panel.motion, ["none", "0s", "none"]);
   assert.match(panel.model, /GPT-6.2 Sol \(Extra High\).*缓存命中/);
-  assert.match(panel.spark, /吞吐速率.*峰值 58 tok\/s.*58 tok\/s/);
+  assert.match(panel.spark, /吞吐速率tok\/s近 5 秒速率0近 3 分钟均值0会话均值—.*近 3 分钟暂无输出记录/);
   const systemLegend = '.ir-legend-item[data-tone=system]';
   const gridTop = await page.evaluate(() => ui("hud", ".ir-token-grid").getBoundingClientRect().top);
   await page.hover(systemLegend, "hud");
@@ -1006,6 +1008,55 @@ test("Edge tracks active instance demand and updates static context segments in 
 const triggerRevision = () => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
 const weekText = () => ui("hud", '.ir-hud [data-part="week"]')?.textContent;
 
+test("usage details align wrapped rate labels in both languages and hide the whole percent readout without a limit", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.evaluate(() => choose("demo_secondary", "gemini-fast"));
+  await page.waitFor("载入双窗口额度", () => ui("hud", ".ir-hud [data-part=week]")?.textContent === "周43%");
+  await page.click(hud, "hud");
+  for (const [lang, used, labels, axis] of [
+    ["en", "Used", ["5-second rate", "3-minute average", "Session average"], ["3 min ago", "2 min ago", "1 min ago", "Now"]],
+    ["zh", "已用", ["近 5 秒速率", "近 3 分钟均值", "会话均值"], ["3 分钟前", "2 分钟前", "1 分钟前", "现在"]]
+  ]) {
+    await page.evaluate(lang => { document.documentElement.lang = lang; }, lang);
+    await page.waitFor("占用标签跟随宿主语言", used => ui("hud", ".ir-context-used").textContent === `${used} 35.0%`, used);
+    assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-spark-stats").querySelectorAll("dt")].map(n => n.textContent)), labels);
+    assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-spark-time").children].map(n => n.textContent)), axis);
+    for (const width of [440, 280]) {
+      const layout = await page.evaluate(width => {
+        const panel = ui("hud", ".ir-detail"), stats = panel.querySelector(".ir-spark-stats");
+        panel.style.width = `${width}px`;
+        const values = [...stats.querySelectorAll("dd")], tops = values.map(n => n.getBoundingClientRect().top);
+        const widths = [...stats.children].map(n => n.getBoundingClientRect().width);
+        const quotas = [...panel.querySelectorAll(".ir-quota-window")].map(n => n.getBoundingClientRect());
+        const range = document.createRange();
+        range.selectNodeContents(stats.querySelector(".ir-mean-rate dt"));
+        return {
+          aligned: Math.max(...tops) - Math.min(...tops) < 1 && Math.max(...widths) - Math.min(...widths) < 1,
+          font: [...values, panel.querySelector(".ir-context-percent")].map(n => getComputedStyle(n).fontSize),
+          smallerSign: parseFloat(getComputedStyle(panel.querySelector(".ir-percent-sign")).fontSize) < 16,
+          wrapped: range.getClientRects().length > 1, fits: panel.scrollWidth === panel.clientWidth,
+          quotaRows: quotas.map(rect => rect.top)
+        };
+      }, width);
+      assert.ok(layout.aligned && layout.fits && layout.smallerSign);
+      assert.deepEqual(layout.font, Array(4).fill("16px"));
+      assert.equal(layout.quotaRows.length, 2);
+      assert.equal(new Set(layout.quotaRows).size, width === 280 ? 2 : 1);
+      if (lang === "en") assert.equal(layout.wrapped, width === 280);
+    }
+  }
+  const usage = fixture.detail.projection.providerThreads[0].contextUsage;
+  delete usage.maxTokens;
+  fixture.detail.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  await page.waitFor("缺少上限时只显示实际 token 数", () => !ui("hud", ".ir-context-used").checkVisibility() &&
+    !ui("hud", ".ir-context-bar").checkVisibility() && ui("hud", ".ir-context-totals").innerText.trim() === "35 tokens");
+  Object.assign(usage, { usedTokens: 0, maxTokens: 100 });
+  fixture.detail.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  await page.waitFor("有上限的零占用保留完整读数", () => ui("hud", ".ir-context-used").checkVisibility() &&
+    ui("hud", ".ir-context-used").textContent === "已用 0.0%" && ui("hud", ".ir-metric-value").textContent === "0 / 100 tokens");
+}, { paired: true }));
+
 test("Edge displays one quota state while the first desktop view loads, resolves empty, fails or needs pairing", { timeout }, async t => {
   const gate = Promise.withResolvers(), started = Promise.withResolvers();
   t.after(() => gate.resolve());
@@ -1059,7 +1110,7 @@ test("Edge keeps the flat HUD and ready quotas through preload, through reconnec
     return [padding, borderRadius, backgroundColor, boxShadow];
   });
   assert.deepEqual(style, ["0px", "0px", "rgba(0, 0, 0, 0)", "none"]);
-  await page.waitFor("初始模型读取", () => ui("hud", ".ir-hud").textContent.includes("58 tok/s"));
+  await page.waitFor("初始模型读取", () => ui("hud", ".ir-hud").textContent.includes("0 tok/s"));
   const reads = fixture.views.length;
   await page.click(hud, "hud"); await page.press("Escape"); await page.click(hud, "hud");
   assert.equal(fixture.views.length, reads);
@@ -1127,18 +1178,18 @@ test("Edge separates pool tabs onto a fixed second row and resets manual pool ch
   await page.waitFor("新环境默认 Claude 池", () => ui("hud", '[role="tab"][aria-label="Claude/GPT"]').matches('[aria-selected="true"]'));
 }, { paired: true }));
 
-test("Edge shows missing live TPS and cache data without mistaking zero or drafts for placeholders", { timeout }, t => withChat(t, async (page, fixture) => {
+test("Edge shows the same HUD and zero output in fresh drafts across providers, with cache hits only when input was reported", { timeout }, t => withChat(t, async (page, fixture) => {
   const projection = fixture.detail.projection;
   projection.providerTurns = [];
   projection.providerThreads[0].contextUsage = { usedTokens: 35, maxTokens: 100 };
   fixture.data.threads[0].status = "running";
   await page.evaluate(triggerRevision);
-  await page.waitFor("会话占位", () => ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "— tok/s" &&
+  await page.waitFor("无输出的会话显示零速度", () => ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "0 tok/s" &&
     ui("hud", '.ir-hud [data-part="cache"]')?.textContent === "缓存—");
-  assert.match(await page.evaluate(() => ui("hud", ".ir-hud").getAttribute("aria-label")), /输出速度暂无数据.*缓存命中暂无数据/);
+  assert.match(await page.evaluate(() => ui("hud", ".ir-hud").getAttribute("aria-label")), /0 tok\/s.*缓存命中暂无数据/);
   await page.click(hud, "hud");
   assert.match(await page.evaluate(() => ui("hud", ".ir-kv-list").textContent), /缓存命中—/);
-  assert.match(await page.evaluate(() => ui("hud", ".ir-spark-card").textContent), /吞吐速率—/);
+  assert.equal(await page.evaluate(() => ui("hud", ".ir-current-rate").textContent), "近 5 秒速率0");
   await page.press("Escape");
   for (const width of [720, 620, 520, 470]) {
     await page.resize(width);
@@ -1149,12 +1200,37 @@ test("Edge shows missing live TPS and cache data without mistaking zero or draft
   await page.evaluate(triggerRevision);
   await page.waitFor("真实零命中", () => ui("hud", '.ir-hud [data-part="cache"]')?.textContent === "缓存0%");
   await page.click("#new-thread");
-  await page.waitFor("草稿页不展示占位", () => location.pathname === "/draft/new" &&
-    !ui("hud", '.ir-hud [data-part="cache"]') && !ui("hud", '.ir-hud [data-part="tps"]') &&
+  await page.waitFor("草稿复用常规仪表", () => location.pathname === "/draft/new" &&
+    ui("hud", '.ir-hud [data-part="cache"]')?.textContent === "缓存—" && ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "0 tok/s" &&
     ui("hud", '.ir-hud [data-part="context"]')?.textContent === "0%");
   await page.click(hud, "hud");
-  assert.ok(await page.evaluate(() => ui("hud", ".ir-spark-card").hidden && !ui("hud", ".ir-kv-list").textContent.includes("缓存命中")));
-}, { preferences: { context: true }, paired: true }));
+  for (const [id, model, quota] of [["demo_secondary", "gemini-fast", "周43%"], ["demo-primary", "m1", "周89%"], ["remote-gateway", "other", "自定义网关"]]) {
+    await page.evaluate((id, model) => choose(id, model, false), id, model);
+    await page.waitFor("切换提供方保留首屏明细", quota => ui("hud", ".ir-hud")?.textContent.includes(quota) &&
+      ui("hud", '.ir-hud [data-part="cache"]')?.textContent === "缓存—" && ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "0 tok/s" &&
+      ui("hud", ".ir-spark").querySelectorAll("[data-spark-point]").length === 36, quota);
+    assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-token-grid").querySelectorAll("dd")].map(el => el.textContent)), ["0", "0", "0", "0"]);
+  }
+  await page.press("Escape");
+  const firstReply = bounded("first-reply"), start = Date.now() - 1000;
+  Object.assign(firstReply.projection.thread, { status: "running", latestRunStartedAt: start, latestRunCompletedAt: null });
+  firstReply.projection.providerTurns = [{ id: "first-turn", providerThreadId: "provider-thread", status: "running", startedAt: start }];
+  fixture.details.set("first-reply", firstReply);
+  fixture.data.threads.push(firstReply.projection.thread); fixture.data.snapshotSequence++;
+  await page.evaluate(() => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "first-reply" } }));
+  await page.waitFor("首条回复使用新会话用量", () => location.pathname === "/a/first-reply" &&
+    ui("hud", ".ir-hud [data-part=week]")?.textContent === "周89%" && ui("hud", ".ir-hud [data-part=cache]")?.textContent === "缓存—");
+  await page.evaluate(() => {
+    const source = document.createElement("div");
+    Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: "first-reply", assistantCitationSource: "reply" });
+    source.innerHTML = '<div data-streaming><p></p></div>'; source.querySelector("p").textContent = "字".repeat(100);
+    document.getElementById("timeline-sentinel").append(source);
+  });
+  await page.waitFor("首条回复更新实时速度", () => ui("hud", ".ir-hud [data-part=tps]")?.textContent === "12 tok/s");
+  await page.click("#go-chat");
+  await page.waitFor("切回原会话不会带入新会话的速度", () => ui("hud", ".ir-hud [data-part=tps]")?.textContent === "0 tok/s" &&
+    ui("hud", ".ir-hud [data-part=cache]")?.textContent === "缓存0%");
+}, { preferences: { context: true }, paired: true, rightPanel: true }));
 
 function addSidebarRows(rows) {
   const list = document.createElement("ul");
@@ -1316,7 +1392,7 @@ test("Edge compacts only clean pinned cards, and hides only matching native time
       stamp.classList.add("inline-flex"); stamp.textContent = "now";
     }
   });
-  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
+  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[role="tab"][aria-label="会话栏"]', "modal");
   const toggle = '[role="radiogroup"][aria-label="静息会话时间"] [role="radio"][aria-label="隐藏"]';
   assert.equal(await page.evaluate(toggle => ui("modal", toggle).getAttribute("aria-checked"), toggle), "false");
   await page.click(toggle, "modal"); await page.press("Escape"); await page.press("Escape");
@@ -2022,7 +2098,7 @@ test("Edge main-world reminders use a silent baseline, receive hidden shell revi
       close() { this.closed = true; }
     };
   });
-  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[aria-label="会话侧栏"]', "modal");
+  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[aria-label="会话栏"]', "modal");
   assert.equal(await page.evaluate(enabled => ui("modal", enabled).getAttribute("aria-checked"), enabled), "false");
   await page.click(enabled, "modal");
   assert.equal(await page.evaluate(() => fixturePermissionRequests), 1);
@@ -2083,7 +2159,7 @@ test("Edge switches the quota fill and time marker together without duplicating 
   assert.equal(remaining[0], "周额度剩余 89%");
   assert.match(remaining[1], /本周期时间剩余 60%/);
   assert.equal(remaining[3], "本周期时间剩余 60%");
-  assert.match(remaining[4], /^重置于 \d+月\d+日 \d{2}:\d{2} · 按此速度，重置前预计余 73%$/);
+  assert.match(remaining[4], /^重置于 \d+月\d+日 \d{2}:\d{2} · 预计本周期用不完，重置时约余 73%$/);
   await page.click(gear, "hud"); await page.click('[aria-label="套餐配额"]', "modal");
   await page.click('[aria-label="已用百分比"]', "modal"); await page.press("Escape");
   const used = await page.evaluate(tick);
@@ -2120,7 +2196,7 @@ test("Edge Web without the bridge requests permission and delivers background re
       constructor(title, options) { super(); fixtureNotices.push({ title, options }); }
     };
   });
-  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[aria-label="会话侧栏"]', "modal");
+  await page.click(hud, "hud"); await page.click(gear, "hud"); await page.click('[aria-label="会话栏"]', "modal");
   await page.click(enabled, "modal");
   await page.waitFor("Web 直调通知权限并提示已关闭", () => fixturePermissionRequests === 1 &&
     ui("notices", ".ir-notice").textContent.includes("系统通知权限已关闭"));
@@ -2193,6 +2269,7 @@ async function checkSummaryBaselines(page, expectedCounts = [4, 4]) {
 
 async function enableTaskPreview(page) {
   await page.click(hud, "hud"); await page.click(gear, "hud");
+  await page.click('[role="tab"][aria-label="输入框"]', "modal");
   const toggle = switchFor("在输入框上方显示子任务");
   assert.equal(await page.evaluate(selector => ui("modal", selector).ariaChecked, toggle), "false");
   await page.click(toggle, "modal"); await closeSettings(page);
@@ -2296,9 +2373,9 @@ test("sidebar summaries survive navigation and only opening the target marks its
   const order = () => [...linksFor().querySelectorAll(".ir-rel-item")].map(node => node.dataset.focus);
   assert.deepEqual(await page.evaluate(order), ["a:review", "a:running", "a:done", "a:failure", "a:read-done", "a:read-failure"]);
   assert.deepEqual(await page.evaluate(() => [...linksFor().querySelectorAll(".ir-rel-status")].map(node =>
-    [node.textContent, node.firstElementChild.dataset.status])), [
-    ["待审批", "waiting-approval"], ["进行中", "running"], ["完成 · 未读", "completed"], ["失败 · 未读", "failed"],
-    ["完成 · 已读", "completed"], ["失败 · 已读", "failed"]
+    [node.firstElementChild.textContent, node.firstElementChild.dataset.status, node.querySelector(".ir-rel-sr")?.textContent ?? null])), [
+    ["待审批", "waiting-approval", null], ["运行中", "running", null], ["完成", "completed", "未读"], ["失败", "failed", "未读"],
+    ["完成", "completed", "已读"], ["失败", "failed", "已读"]
   ]);
   assert.ok(await page.evaluate(() => {
     const root = linksFor(), badge = root.querySelector(".ir-rel-badge"), count = root.querySelector(".ir-rel-count");
@@ -2342,7 +2419,8 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await page.click(hud, "hud"); await page.click(gear, "hud");
   await selectLanguage(page, "modal", "en");
   await page.waitFor("英文显示三种计数且明细保留已读状态", () => linksFor().querySelector('[data-related="jobs"]').textContent ===
-    "Subtasks 6 1 to approve 1 running 1 failed" && linksFor().querySelector('[data-focus="a:read-done"] small').textContent === "Completed · Read");
+    "Subtasks 6 1 to approve 1 running 1 failed" && linksFor().querySelector('[data-focus="a:read-done"] .ir-rel-outcome').textContent === "Completed" &&
+    linksFor().querySelector('[data-focus="a:read-done"] small').title === "Read");
   await closeSettings(page);
   await checkSummaryBaselines(page, [4, 2]);
   assert.ok(await page.evaluate(() => {
@@ -2685,17 +2763,21 @@ test("Edge MV3 bridges native right-panel navigation and activation without chan
     ui("hud", '.ir-hud [data-part="context"]')?.checkVisibility());
   await page.click(hud, "hud");
   await page.click(gear, "hud");
+  await page.click('[role="tab"][aria-label="输入框"]', "modal");
   const previewSwitch = switchFor("在输入框上方显示子任务");
   await page.waitFor("默认关闭输入框预览但保留侧栏和订阅", selector => ui("modal", selector)?.checkVisibility() &&
     ui("modal", selector).ariaChecked === "false" && !document.querySelector('[data-irisrail-host=task-preview]') &&
     linksFor()?.querySelector('[data-related="jobs"]') && fixturePanel.count === 2, previewSwitch);
   await page.click(previewSwitch, "modal");
   await page.waitFor("重新开启后恢复当前父会话预览", () => !!ui("task-preview", '[data-focus="preview"]'));
-  await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
-  await page.click(switchFor("显示关联子任务"), "modal");
+  await page.click('[role="tab"][aria-label="会话栏"]', "modal");
+  await page.click(switchFor("在侧栏显示子任务与关联聊天"), "modal");
   await page.waitFor("单独关闭侧栏清单仍可使用预览", () => !linksFor() && ui("task-preview", '[data-focus="preview"]') && fixturePanel.count === 2);
-  await page.click('[aria-label="输入框"]', "modal");
+  await page.click('[role="tab"][aria-label="输入框"]', "modal");
   await page.click(previewSwitch, "modal");
+  await page.waitFor("右栏用量单独保留订阅", () => !linksFor() && !document.querySelector('[data-irisrail-host=task-preview]') && fixturePanel.count === 2);
+  await page.click('[role="tab"][aria-label="输入框"]', "modal");
+  await page.click(switchFor("在侧聊与子任务中显示用量明细"), "modal");
   await page.waitFor("全部关闭后卸载面板订阅", () => !linksFor() && !document.querySelector('[data-irisrail-host=task-preview]') && fixturePanel.count === 1);
 }, { preferences: { context: true }, mv3: true, rightPanel: true, threads: base => [
   formalChild(base, "native-child", base.id, { createdAt: 2 }), formalChild(base, "native-child-older", base.id, { createdAt: 1 })
@@ -2927,7 +3009,7 @@ test("Edge quota reads unavailable and stale accounts in drafts, with gateway st
   await page.waitFor("离线仍识别自定义网关", () => ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent === "自定义网关");
 }, { preferences: { context: true }, paired: true }));
 
-test("Edge streams bounded detail and fallback TPS, plots official history and fetches child usage only on demand", { timeout }, t => withChat(t, async (page, fixture) => {
+test("Edge measures only new assistant output in the main timeline, calibrates it on completion and reads child usage on demand", { timeout }, t => withChat(t, async (page, fixture) => {
   const thread = fixture.data.threads[0], now = Date.now();
   const report = (ordinal, outputTokens, cachedInputTokens = 100, inputTokens = 200) => ({
     id: "turn-" + ordinal, ordinal, providerThreadId: "provider-thread", status: "completed", startedAt: ordinal * 2000,
@@ -2951,25 +3033,51 @@ test("Edge streams bounded detail and fallback TPS, plots official history and f
   await page.waitFor("有界子任务用量", () => /关联子任务（1）.*1.2k tokens.*缓存 94%/.test(ui("hud", ".ir-child-usage")?.textContent));
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId === "exec").length, 1);
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId === "quote").length, 0);
-  assert.match(await page.evaluate(() => ui("hud", ".ir-spark-card").textContent), /峰值 40 tok\/s · 均值 30 tok\/s/);
-  await page.hover('[data-spark-point="1"]', "hud");
-  await page.waitFor("悬停显示回合速度与输出量", () => /第 2 轮 · 40 tok\/s · 40 输出 tokens/.test(ui("hud", ".ir-spark-caption").textContent));
+  assert.equal(await page.evaluate(() => ui("hud", ".ir-spark").querySelectorAll("[data-spark-point]").length), 36);
+  assert.equal(await page.evaluate(() => ui("hud", ".ir-mean-rate").textContent), "近 3 分钟均值0");
+  await page.waitFor("运行中零读数说明最近五秒没有输出样本", () => {
+    const rate = ui("hud", ".ir-current-rate dd"), hint = "任务运行中，近 5 秒未收到新的输出样本";
+    return rate.title === hint && rate.getAttribute("aria-label") === `0 tok/s · ${hint}` &&
+      ui("hud", ".ir-hud [data-part=tps]").title === hint;
+  });
+  await page.hover('[data-spark-point="35"]', "hud");
+  await page.waitFor("悬停显示五秒区间速度", () => ui("hud", ".ir-spark-caption").textContent === "5–0 秒前 · 0 tok/s");
   const overviewCount = fixture.views.filter(view => !view.detailOnly).length;
   projection.providerThreads[0].contextUsage.usedTokens = 62;
   fixture.detail.snapshotSequence++;
-  await page.evaluate(async () => {
-    await new Promise(resolve => setTimeout(resolve, 350));
-    document.querySelector("#timeline-sentinel p").append(" 流式输出".repeat(30));
+  await page.evaluate(() => {
+    const timeline = document.getElementById("timeline-sentinel");
+    const source = document.createElement("div");
+    Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: "thread:1", assistantCitationSource: "live-body" });
+    source.innerHTML = '<div class="chat-markdown" data-streaming><p></p></div>';
+    timeline.append(source);
+    const history = source.cloneNode(true);
+    history.dataset.assistantCitationSource = "old-body";
+    history.firstChild.removeAttribute("data-streaming");
+    history.querySelector("p").textContent = "history".repeat(2000);
+    timeline.prepend(history);
+    const child = source.cloneNode(true);
+    child.dataset.assistantCitationThread = "exec";
+    child.querySelector("p").textContent = "side".repeat(2000);
+    document.querySelector("[data-side-chat-pane]").append(child);
+    source.querySelector("p").textContent = "流".repeat(100);
   });
-  await page.waitFor("主时间线文本产生估算点", () => ui("hud", '.ir-hud [data-part="tps"]')?.textContent.startsWith("≈") &&
-    ui("hud", ".ir-spark").querySelectorAll("[data-spark-point]").length === 3);
+  await page.waitFor("只计算本会话新输出的 100 个汉字", () => ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "12 tok/s" &&
+    ui("hud", ".ir-current-rate dd").hasAttribute("data-live") && !ui("hud", ".ir-current-rate dd").hasAttribute("title"));
+  await page.evaluate(() => {
+    const body = document.querySelector('[data-assistant-citation-source="live-body"] [data-streaming]');
+    body.replaceWith(body.cloneNode(true));
+  });
   await page.waitFor("轻量轮询刷新上下文", () => ui("hud", '.ir-hud [data-part="context"]')?.textContent === "62%");
+  assert.equal(await page.evaluate(() => ui("hud", '.ir-hud [data-part="tps"]').textContent), "12 tok/s");
   assert.equal(fixture.views.filter(view => !view.detailOnly).length, overviewCount);
-  Object.assign(running, report(3, 60), { startedAt: now, completedAt: now + 1000 });
+  Object.assign(running, report(3, 150), { id: "running", startedAt: now, completedAt: Date.now() });
   thread.status = "completed";
   fixture.detail.snapshotSequence++; fixture.data.snapshotSequence++;
   await page.evaluate(triggerRevision);
-  await page.waitFor("完结立即恢复精确吞吐", () => ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "60 tok/s");
+  await page.waitFor("停止时当前速率立即归零，已上报的 150 tokens 留在窗口均值", () =>
+    ui("hud", '.ir-hud [data-part="tps"]')?.textContent === "0 tok/s" && ui("hud", ".ir-current-rate dd").textContent === "0" &&
+    !ui("hud", ".ir-current-rate dd").hasAttribute("aria-label") && ui("hud", ".ir-mean-rate dd").textContent === "0.8");
   await page.press("Escape");
   await page.click(hud, "hud");
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId === "exec").length, 1);
@@ -3237,7 +3345,7 @@ test("Edge keeps the native row click and opens the overflow menu with keyboard 
   assert.ok(await page.evaluate(selector => ui("row", selector).matches(":focus"), moreAction));
   await clickRowAction(page, moreAction);
   await clickRowControl(page, '[role="menu"] [data-command="customize"]');
-  await page.waitFor("点击自定义进入侧栏设置", () => ui("modal", "dialog").open && ui("modal", '[aria-label="会话侧栏"][aria-selected=true]'));
+  await page.waitFor("点击自定义进入侧栏设置", () => ui("modal", "dialog").open && ui("modal", '[aria-label="会话栏"][aria-selected=true]'));
   assert.equal(await page.evaluate(() => nativeRowClicks), 1);
 }));
 
@@ -3281,7 +3389,7 @@ test("Edge aligns the credit reading time under its left label and preserves it 
   Object.assign(account, { pools: {}, checkedAt, creditsBalance: 0 });
   await page.evaluate(() => { fixtureShellRevision++; window.dispatchEvent(new Event("focus")); });
   await page.click(hud, "hud");
-  await page.waitFor("仅点数也显示更新时间", () => ui("hud", ".ir-credit-label small")?.textContent === "2分前更新" && !ui("hud", ".ir-quota-window"));
+  await page.waitFor("仅点数也显示更新时间", () => ui("hud", ".ir-credit-label small")?.textContent === "2 分钟前更新" && !ui("hud", ".ir-quota-window"));
   assert.deepEqual(await page.evaluate(() => {
     const balance = ui("hud", ".ir-credit-value"), stamp = ui("hud", ".ir-credit-label small");
     const rect = stamp.getBoundingClientRect();
@@ -3290,7 +3398,7 @@ test("Edge aligns the credit reading time under its left label and preserves it 
       ui("hud", ".ir-quota-card > .ir-note").hidden];
   }), ["0", checkedAt, true, true]);
   await page.click(gear, "hud"); await selectLanguage(page, "modal", "en"); await page.press("Escape");
-  await page.waitFor("英文点数时间", () => ui("hud", ".ir-credit-label small").textContent === "Updated 2m ago");
+  await page.waitFor("英文点数时间", () => ui("hud", ".ir-credit-label small").textContent === "Updated 2 minutes ago");
   await page.hover(".ir-legend-item[data-tone=system]", "hud");
   assert.match(await page.evaluate(() => ui("hud", ".ir-legend-item[data-tone=system]").getAttribute("aria-label")), /System and rules.*3\.1% of the context window.*Estimated from visible messages/);
   const refreshing = Promise.withResolvers();
@@ -3298,11 +3406,11 @@ test("Edge aligns the credit reading time under its left label and preserves it 
   fixture.control.refreshQuota = () => refreshing.promise;
   await page.click('[aria-label="Refresh quota"]', "hud");
   await page.waitFor("刷新期间保留原点数和时间", checkedAt => ui("hud", ".ir-quota-banner").innerText === "Refreshing quota" &&
-    ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2m ago" &&
+    ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2 minutes ago" &&
     ui("hud", ".ir-credit-label small").title === checkedAt && ui("hud", ".ir-credit-value").textContent === "0", checkedAt);
   Object.assign(account, { stale: true, refreshFailed: true });
   refreshing.resolve();
-  await page.waitFor("读取失败保留时间与重试", checkedAt => ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2m ago" &&
+  await page.waitFor("读取失败保留时间与重试", checkedAt => ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2 minutes ago" &&
     ui("hud", ".ir-credit-label small").title === checkedAt && ui("hud", ".ir-quota-banner").innerText.includes("Retry"), checkedAt);
 }, { preferences: { context: true }, paired: true, large: true, composition: true }));
 
@@ -3316,7 +3424,7 @@ test("opening usage details in an idle chat rechecks the selected instance witho
   Object.assign(account.pools.gemini.windows.find(item => item.id === "week"), { usedPercent: 17, remainingPercent: 83 });
   account.checkedAt = new Date().toISOString();
   await page.click(hud, "hud");
-  await page.waitFor("打开明细复核当前账号的读数", () => ui("hud", ".ir-quota-meta small")?.textContent === "刚刚" &&
+  await page.waitFor("打开明细复核当前账号的读数", () => ui("hud", ".ir-quota-meta small")?.textContent === "刚刚更新" &&
     ui("hud", '.ir-hud [data-part="week"]')?.textContent === "周83%");
   assert.ok(fixture.views.slice(beforeOpen).some(view => view.instanceId === "demo_secondary" && view.includeDetail === false));
   assert.equal(fixture.refreshes.length, 0);
@@ -3352,7 +3460,7 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
     const tabs = ui("hud", ".ir-pool-tabs").getBoundingClientRect(), stamp = ui("hud", ".ir-quota-meta small");
     const box = stamp.getBoundingClientRect();
     return [stamp.textContent, stamp.title, box.left >= tabs.right && box.top < tabs.bottom && box.bottom > tabs.top];
-  }), ["2分前", checkedAt, true]);
+  }), ["2 分钟前更新", checkedAt, true]);
   const measured = await page.evaluate(() => {
     const detail = ui("hud", ".ir-detail");
     const cards = [...detail.querySelectorAll(".ir-quota-window")].map(node => node.getBoundingClientRect());
@@ -3361,10 +3469,10 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
       spark: detail.querySelector(".ir-spark")?.getBoundingClientRect().height, stats: detail.querySelectorAll(".ir-token-grid > div").length, sections: [...detail.querySelectorAll(".ir-metric-section")].map(node => node.offsetHeight) };
   });
   assert.equal(measured.width, 440);
-  assert.ok(measured.noOverflow && measured.height <= 545, JSON.stringify(measured));
+  assert.ok(measured.noOverflow && measured.height <= 704, JSON.stringify(measured));
   assert.deepEqual(measured.heights, [measured.heights[0], measured.heights[0]]);
   assert.deepEqual(measured.widths, [measured.widths[0], measured.widths[0]]);
-  assert.equal(measured.spark, 40);
+  assert.equal(measured.spark, 96);
   assert.equal(measured.stats, 4);
   const refreshing = Promise.withResolvers();
   t.after(refreshing.resolve);
@@ -3376,7 +3484,7 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
   await page.waitFor("后台刷新保留原百分比", () => ui("hud", ".ir-quota-banner").innerText.includes("正在同步最新额度") && ui("hud", '.ir-hud [data-part=week]').textContent === "周43%");
   refreshing.resolve();
   await page.waitFor("读取失败显示上次可信读数和重试", () => ui("hud", ".ir-quota-banner").innerText.includes("本次额度读取失败") &&
-    ui("hud", ".ir-quota-meta small").textContent === "上次读数 · 2分前" && ui("hud", ".ir-quota-card .ir-source").hidden &&
+    ui("hud", ".ir-quota-meta small").textContent === "上次读数 · 2 分钟前更新" && ui("hud", ".ir-quota-card .ir-source").hidden &&
     ui("hud", ".ir-quota-banner button").innerText === "重试" && ui("hud", ".ir-hud .ir-stale-dot") && ui("hud", '.ir-hud [data-part=week]').textContent === "周43%");
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("irisrail.quotas.cache.v1")).a.demo_secondary.checkedAt), checkedAt);
   await page.evaluate(() => {
@@ -3459,7 +3567,7 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
   const parent = fixture.data.threads[0], children = fixture.data.threads.slice(1);
   const now = Date.now(), account = fixture.quotas.demo_secondary;
   account.checkedAt = new Date(now - 60000).toISOString();
-  for (const window of account.pools.gemini.windows) window.resetsAt = new Date(now + (window.kind === "week" ? 4 * 86400000 : 4 * 3600000)).toISOString();
+  for (const window of account.pools.gemini.windows) window.resetsAt = new Date(now + (window.kind === "weekly" ? 4 * 86400000 : 4 * 3600000)).toISOString();
   const turn = fixture.detail.projection.providerTurns[0];
   fixture.detail.projection.providerTurns.push({ ...turn, id: "turn-two", ordinal: 2, startedAt: 2500, completedAt: 3500 });
   let live = 0, peak = 0;
@@ -3494,7 +3602,7 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
     const panel = ui("hud", ".ir-detail"), rows = [...panel.querySelectorAll(".ir-kv-list > .ir-kv-row")];
     const sections = [...panel.querySelectorAll(".ir-metric-section > .ir-metric-title strong")];
     const values = rows.map(row => row.querySelector(".ir-kv-value"));
-    values.push(panel.querySelector(".ir-spark-card .ir-kv-value"));
+
     return { labels: rows.map(row => row.querySelector(".ir-kv-label").textContent),
       top: rows.map(row => row.getBoundingClientRect().top),
       right: values.map(value => value.getBoundingClientRect().right),
@@ -3509,8 +3617,8 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
   assert.ok(layout.sizes.every(([size, weight]) => size === "12.5px" && weight === "600"));
   assert.deepEqual(layout.actions, ["刷新配额", "打开设置"]);
   assert.equal(layout.quotaCards, 2);
-  assert.equal(layout.spark, 40);
-  assert.ok(layout.noOverflow && layout.height >= 540 && layout.height <= 565, JSON.stringify(layout));
+  assert.equal(layout.spark, 96);
+  assert.ok(layout.noOverflow && layout.height <= 704, JSON.stringify(layout));
   assert.equal(peak, 4);
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId.startsWith("usage-")).length, 23);
   await page.press("Escape"); await page.click(hud, "hud");

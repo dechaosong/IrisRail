@@ -85,22 +85,39 @@ test("quota pace predicts from unrounded use and aligns time with both fill dire
   const low = quotaPace(window, now, "used");
   assert.deepEqual(low, { text: "重置于 15:00 · 按此速度，预计 12:46 用完", tick: { position: 40, title: "本周期时间已过 40%" }, tone: "low" });
   const healthy = quotaPace({ ...window, usedPercent: 10 }, now);
-  assert.deepEqual(healthy, { text: "重置于 15:00 · 按此速度，重置前预计余 75%", tick: { position: 60, title: "本周期时间剩余 60%" } });
+  assert.deepEqual(healthy, { text: "重置于 15:00 · 预计本周期用不完，重置时约余 75%", tick: { position: 60, title: "本周期时间剩余 60%" } });
   assert.match(quotaPace({ ...window, usedPercent: 0 }, now).text, /节奏充裕$/);
-  assert.match(quotaPace({ ...window, usedPercent: 40 }, now).text, /预计余 0%$/);
+  assert.match(quotaPace({ ...window, usedPercent: 40 }, now).text, /预计 15:00 用完$/);
   assert.equal(quotaPace({ ...window, usedPercent: 40.01 }, now).tone, "low");
   assert.equal(quotaPace({ ...window, usedPercent: 96 }, now).tone, "critical");
   assert.match(quotaPace({ ...window, kind: "unknown", windowDurationMins: 420 }, now).text, /预计/);
 });
 
-test("quota pace shows reset only for stale, unopened, expired and unknown windows, with early depletion as a fact", () => {
+test("each quota window starts forecasting with a reading taken at or after its first five percent", () => {
+  const start = new Date(2026, 10, 29, 21).getTime(), minute = 60000;
+  for (const [kind, duration, wait, observation] of [
+    ["five", 300, 15, "观察至 21:15"],
+    ["week", 10080, 504, "观察至 11月30日 05:24"]
+  ]) {
+    const window = { kind, usedPercent: 10, resetsAt: start + duration * minute };
+    const threshold = start + wait * minute;
+    assert.ok(quotaPace(window, start).text.endsWith(observation));
+    assert.match(quotaPace(window, threshold - 1).text, /观察至/);
+    assert.match(quotaPace(window, threshold, "remaining", false, threshold - 1).text, /等待读数更新$/);
+    const firstForecast = quotaPace(window, threshold);
+    assert.match(firstForecast.text, /按此速度，预计 .* 用完$/);
+    assert.equal(quotaPace(window, threshold + minute, "remaining", false, threshold).text, firstForecast.text);
+  }
+});
+
+test("quota pace distinguishes confirmed exhaustion from stale, unopened, expired and unknown windows", () => {
   const now = new Date(2026, 10, 29, 22, 3).getTime();
   const hour = 3600000, resetAt = now + 5 * hour - 5 * 60000;
   const window = { kind: "five", resetsAt: resetAt, usedPercent: 75 };
   const reset = "重置于 11月30日 02:58";
-  assert.equal(quotaPace(window, now).text, reset);
   assert.equal(quotaPace(window, now - hour).text, reset);
   assert.equal(quotaPace(window, resetAt).text, "重置于 02:58");
+  assert.equal(quotaPace({ ...window, usedPercent: 100 }, resetAt).text, "重置于 02:58");
   assert.equal(quotaPace(window, now + hour, "remaining", true).text, reset);
   assert.equal(quotaPace({ ...window, kind: "custom" }, now + hour).text, reset);
   assert.equal(quotaPace({ ...window, usedPercent: 100 }, now).text, reset + " · 本周期额度已用尽");

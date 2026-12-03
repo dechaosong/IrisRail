@@ -1,3 +1,4 @@
+import { tpsHistoryMs, tpsWindowMs } from "./throughput.mjs";
 import { tokenBreakdown, windowKind } from "./usage.mjs";
 import { isAntigravity, quotaFreshUntil } from "./quota-cache.mjs";
 
@@ -5,6 +6,63 @@ const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 export function timeMs(value) {
   return typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : NaN;
+}
+
+const ended = new Set(["completed", "interrupted", "cancelled", "failed", "rolled_back"]);
+
+// A T3 run can span several provider turns or attempts. Count its running time once.
+export function sessionOutput(projection) {
+  if (!projection?.thread || !Array.isArray(projection.runs) || !Array.isArray(projection.providerTurns)) return null;
+  const runs = new Map();
+  for (const run of projection.runs) {
+    if (run.threadId !== projection.thread.id || !ended.has(run.status)) continue;
+    if (run.startedAt == null && ["cancelled", "failed"].includes(run.status)) continue;
+    runs.set(run.id, { providerThreadId: run.providerThreadId, durationMs: timeMs(run.completedAt) - timeMs(run.startedAt),
+      tokens: null, incomplete: false });
+  }
+  if (!runs.size) return null;
+  const attempts = new Map((projection.attempts ?? []).map(item => [item.id, item]));
+  const nodes = new Map((projection.nodes ?? []).map(item => [item.id, item.runId]));
+  const measuredTurns = new Set();
+  let itemRuns;
+  for (const turn of projection.providerTurns) {
+    if (turn.promptDropped) { measuredTurns.add(turn.id); continue; }
+    const attempt = attempts.get(turn.runAttemptId);
+    let runId = attempt?.runId ?? nodes.get(turn.nodeId) ?? turn.runId;
+    if (!runId) {
+      itemRuns ??= new Map((projection.turnItems ?? []).filter(item => item.providerTurnId && item.runId)
+        .map(item => [item.providerTurnId, item.runId]));
+      runId = itemRuns.get(turn.id);
+    }
+    const run = runs.get(runId);
+    if (!run) {
+      if (!runId && ended.has(turn.status)) return null;
+      continue;
+    }
+    const provider = attempt?.providerThreadId ?? run.providerThreadId;
+    if (provider && provider !== turn.providerThreadId) continue;
+    const report = turn.turnTokenUsage;
+    if (report?.usageScope && report.usageScope !== "main_agent") continue;
+    if (report?.usageScope !== "main_agent" || report.usageStatus !== "complete" || count(report.outputTokens) === null) {
+      run.incomplete = true;
+      continue;
+    }
+    run.tokens = (run.tokens ?? 0) + report.outputTokens;
+    measuredTurns.add(turn.id);
+  }
+  for (const attempt of attempts.values()) {
+    const run = runs.get(attempt.runId);
+    if (run && attempt.providerTurnId && !measuredTurns.has(attempt.providerTurnId)) run.incomplete = true;
+  }
+  // Omit both the tokens and time of a run if any of its main-agent receipts are missing.
+  let tokens = 0, durationMs = 0, turns = 0;
+  for (const run of runs.values()) {
+    if (run.incomplete || run.tokens === null || !(run.durationMs > 0)) continue;
+    tokens += run.tokens;
+    durationMs += run.durationMs;
+    turns++;
+  }
+  return turns ? { tokens, durationMs, turns, totalTurns: runs.size, value: tokens * 1000 / durationMs } : null;
 }
 
 const dialogueTypes = new Set(["user_message", "assistant_message", "plan", "todo_list", "handoff"]);
@@ -83,7 +141,7 @@ function compactThreshold(value, maxTokens) {
   return percent <= 100 ? percent : null;
 }
 
-export function projectionMetrics(projection) {
+export function projectionMetrics(projection, now = Date.now()) {
   const thread = projection?.thread;
   if (!thread) return { context: null, turn: null };
   const activeId = thread.activeProviderThreadId;
@@ -138,84 +196,18 @@ export function projectionMetrics(projection) {
     id: latestTurn.id, ...(latestTurn.runId && { runId: latestTurn.runId }), status: latestTurn.status, startedAt: latestTurn.startedAt, completedAt: latestTurn.completedAt,
     scope: latestTurn.turnTokenUsage?.usageScope, usageStatus: latestTurn.turnTokenUsage?.usageStatus,
     outputTokens: count(latestTurn.turnTokenUsage?.outputTokens),
-    streamTokens: count(latestTurn.tokenUsage?.outputTokens), sampleAt: latestTurn.tokenUsage?.updatedAt, reportAt: latestTurn.turnTokenUsage?.updatedAt
+    ...(provider?.driver === "codex" && { responseTokens: count(latestTurn.tokenUsage?.outputTokens), responseAt: latestTurn.tokenUsage?.updatedAt })
   };
   const reports = turns.filter(item => !item.promptDropped && item.turnTokenUsage?.usageScope === "main_agent" &&
     item.turnTokenUsage?.usageStatus === "complete").map(item => item.turnTokenUsage);
   const breakdown = tokenBreakdown(reports) ?? (!compacted && usage ? tokenBreakdown([usage]) : null);
-  const tpsHistory = (projection.providerTurns ?? []).flatMap(item => {
-    const report = item.turnTokenUsage, outputTokens = count(report?.outputTokens);
-    const seconds = (timeMs(item.completedAt) - timeMs(item.startedAt)) / 1000;
-    return !item.promptDropped && report?.usageScope === "main_agent" && report.usageStatus === "complete" &&
-      outputTokens > 0 && seconds > 0 ?
-      [{ ordinal: item.ordinal, value: outputTokens / seconds, outputTokens, completedAt: item.completedAt }] : [];
-  }).sort((a, b) => timeMs(a.completedAt) - timeMs(b.completedAt) || (a.ordinal ?? 0) - (b.ordinal ?? 0)).slice(-12);
-  const peakTps = tpsHistory.length ? Math.max(...tpsHistory.map(item => item.value)) : null;
-  const avgTps = tpsHistory.length ? tpsHistory.reduce((sum, item) => sum + item.value, 0) / tpsHistory.length : null;
-  return { context, turn, breakdown, tpsHistory, peakTps, avgTps };
-}
-
-export function createTpsMeter() {
-  let baseline = null, previous = null, estimate = null;
-  function reset() { baseline = previous = estimate = null; }
-  return {
-    reset,
-    sample(key, turn, now = Date.now()) {
-      if (!turn?.id) { reset(); return null; }
-      const identity = JSON.stringify([key, turn.id]);
-      if (previous?.identity !== identity) reset();
-      const seconds = (timeMs(turn.completedAt) - timeMs(turn.startedAt)) / 1000;
-      if (turn.scope === "main_agent" && turn.usageStatus === "complete" && count(turn.outputTokens) !== null && Number.isFinite(seconds) && seconds > 0) {
-        reset();
-        return { value: turn.outputTokens / seconds, estimated: false };
-      }
-      if (turn.status !== "running" || (turn.scope && turn.scope !== "main_agent")) { reset(); return null; }
-      const stream = count(turn.streamTokens), tokens = stream ?? count(turn.outputTokens);
-      const timestamp = timeMs(stream !== null ? turn.sampleAt : turn.reportAt);
-      const at = Number.isFinite(timestamp) ? timestamp : now;
-      if (tokens === null || !Number.isFinite(at)) { reset(); return null; }
-      const next = { identity, tokens, at };
-      if (!previous || tokens < previous.tokens || at < previous.at) {
-        baseline = previous = next;
-        estimate = null;
-      } else if (tokens > previous.tokens) {
-        previous = next;
-        if (at - baseline.at >= 250) {
-          estimate = { value: (tokens - baseline.tokens) * 1000 / (at - baseline.at), estimated: true };
-          baseline = next;
-        }
-      }
-      return estimate;
-    }
-  };
-}
-
-export function textTokenEstimate(text) {
-  let tokens = 0;
-  for (const char of text) {
-    if (/\s/u.test(char)) continue;
-    tokens += /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char) ? 0.6 : 0.26;
-  }
-  return tokens;
-}
-
-export function createTextTpsMeter() {
-  let previous, samples = [];
-  function reset() { previous = undefined; samples = []; }
-  return { reset, sample(tokens, at, official = false) {
-    const oldest = at - 2000;
-    samples = samples.filter(sample => sample.at > oldest);
-    if (official || (previous && tokens < previous.tokens)) reset();
-    if (previous && tokens > previous.tokens) samples.push({ at, from: previous.at, delta: tokens - previous.tokens });
-    previous = { at, tokens };
-    if (!samples.length) return null;
-    const seconds = (at - Math.max(oldest, samples[0].from)) / 1000;
-    return seconds > 0 ? { value: samples.reduce((sum, sample) => sum + sample.delta, 0) / seconds, estimated: true } : null;
-  } };
-}
-
-export function formatTps(sample) {
-  return `${sample.estimated ? "≈" : ""}${sample.value < 10 ? sample.value.toFixed(1) : Math.round(sample.value)} tok/s`;
+  const recentOutput = turns.flatMap(item => {
+    const report = item.turnTokenUsage, tokens = count(report?.outputTokens);
+    const start = timeMs(item.startedAt), end = timeMs(item.completedAt);
+    return item.id && !item.promptDropped && report?.usageScope === "main_agent" && report.usageStatus === "complete" &&
+      tokens !== null && end > start && end >= now - tpsHistoryMs - tpsWindowMs ? [{ id: item.id, start, end, tokens }] : [];
+  });
+  return { context, turn, breakdown, recentOutput };
 }
 
 function instanceWindows(config, providerInstanceId, custom, hostWindows) {

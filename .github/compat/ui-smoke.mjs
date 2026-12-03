@@ -67,11 +67,16 @@ export async function checkInterface({ bundle, origin, cookie, environmentId, th
     await page.goto(`${origin}/${environmentId}/${parent.id}`);
     await page.locator("[data-chat-composer-main-surface]").first().waitFor();
     await page.addScriptTag({ path: fileURLToPath(new URL("../../dist/irisrail.user.js", import.meta.url)) });
-    const hud = page.locator("button.ir-hud:visible").first();
+    const hud = page.locator('[data-irisrail-host="hud"] button.ir-hud:visible');
     const quota = remaining => hud.locator('[data-part="week"]').filter({ hasText: `${remaining}%` }).waitFor();
     await quota(81);
     await hud.click();
-    await page.locator(".ir-detail:visible").waitFor();
+    await page.locator(".ir-detail:visible").getByRole("button", { name: /^(Open settings|打开设置)$/i }).click();
+    const settings = page.locator("dialog.ir-modal[open]");
+    await settings.getByRole("tab", { name: /^(Sidebar|会话栏)$/ }).click();
+    await settings.getByRole("radio", { name: /^⋯ (menu|菜单)$/i }).click();
+    await settings.locator('[data-pick="export"][aria-pressed="false"]').click();
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
     const row = id => page.locator(`li[data-thread-item="${environmentId}:${id}"]:visible [data-sidebar-row]`).first();
     await row(second.id).click();
@@ -97,8 +102,28 @@ export async function checkInterface({ bundle, origin, cookie, environmentId, th
 
     await page.locator('[data-related="jobs"]:visible').first().click();
     await page.locator(`[data-focus="${environmentId}:${child.id}"]:visible`).click();
-    await page.locator(`[data-side-chat-pane="${child.id}"]:visible`).waitFor();
+    const sideHud = page.locator(`[data-side-chat-pane="${child.id}"]:visible [data-irisrail-host="side-hud"]`);
+    await sideHud.locator('button.ir-hud [data-part="week"]').filter({ hasText: "32%" }).waitFor();
+    assert.ok(await sideHud.evaluate(host => {
+      const controls = host.previousElementSibling, actions = host.parentElement;
+      const picker = controls?.querySelector("[data-chat-provider-model-picker], [data-chat-provider-unavailable]");
+      const next = host.nextElementSibling;
+      if (!controls?.matches("[data-chat-composer-footer-controls]") || !picker || !next ||
+          !actions.matches('[data-chat-composer-actions="right"]')) return false;
+      const hud = host.getBoundingClientRect(), model = picker.getBoundingClientRect(), trailing = next.getBoundingClientRect();
+      return model.width > 0 && hud.width > 0 && model.right <= hud.left + 1 && hud.right <= trailing.left + 1 &&
+        Math.min(model.bottom, hud.bottom, trailing.bottom) > Math.max(model.top, hud.top, trailing.top);
+    }), "child usage shares the native model/voice/send row without overlap");
+    await quota(81);
+    await sideHud.locator("button.ir-hud").click();
+    await sideHud.locator(".ir-detail:visible").getByRole("button", { name: /Refresh usage|刷新用量/ }).waitFor();
+    assert.equal(await sideHud.locator("[data-part=tps], .ir-spark-card").count(), 0);
+    await sideHud.locator(".ir-detail:visible").getByRole("button", { name: /^(Open settings|打开设置)$/ }).click();
+    const sideSetting = settings.locator('[role=tabpanel]:visible [data-setting="sideUsage"]');
+    assert.ok(await sideSetting.evaluate(toggle => toggle.matches(":focus") && toggle.checkVisibility()));
+    assert.equal(await sideSetting.evaluate(toggle => toggle.closest("[role=tabpanel]").id), "ir-modal-panel-0");
+    assert.equal(await settings.locator(".ir-related-settings [role=switch]").count(), 4);
     assert.equal(new URL(page.url()).pathname, `/${environmentId}/${parent.id}`);
-    console.log("Release UI: child thread opened in the native right panel with the parent still selected");
+    console.log("Release UI: child quota beside the native model picker, separate parent quota, child details and direct settings focus passed");
   } finally { await browser.close(); }
 }

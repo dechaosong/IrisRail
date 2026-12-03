@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { applyShellEvent, shellData } from "../src/adapters/snapshots.mjs";
-import { groupRelations, relationSource } from "../src/adapters/subagents.mjs";
+import { groupRelations, groupUsageChildren, relationSource } from "../src/adapters/subagents.mjs";
 import { attentionRows, resultToken, rowStatus, taskGroup } from "../src/runtime/attention.js";
 import { forkPoint, runProviderInstance, selectedRelationHistory, taskLabel } from "../src/runtime/relations.js";
 import { next, shell } from "./fixtures.mjs";
@@ -39,6 +39,7 @@ test("delegated jobs belong to the nearest independent conversation and ordinary
   const threads = new Map([...rows("local", { id: "parent" }, fork("branch", "parent"),
     job("child", "branch", { rootThreadId: "parent" }), job("nested", "child"), job("provider", "branch", { creationSource: "provider" }),
     fork("side", "branch", { relationshipToParent: "side_chat" }), fork("grandchild", "branch"),
+    job("step", "branch", { relationshipToParent: "workflow_step" }),
     job("deleted", "parent", { deletedAt: 8 }), job("foreign", "branch", { delegatedFrom: { environmentId: "remote", threadId: "branch" } }),
     job("orphan", "unknown"), job("root-only", undefined, { rootThreadId: "parent" }), job("loop1", "loop2"), job("loop2", "loop1")),
     ...rows("remote", { id: "branch" }, job("child", "branch"))]);
@@ -49,6 +50,11 @@ test("delegated jobs belong to the nearest independent conversation and ordinary
   assert.deepEqual(groups.get("local:branch").chats.map(entry => entry.key), ["local:grandchild", "local:side"]);
   assert.deepEqual(groups.get("remote:branch").jobs.map(entry => entry.key), ["local:foreign", "remote:child"]);
   assert.equal(groups.size, 3);
+  const usage = groupUsageChildren(threads);
+  assert.deepEqual(usage.get("local:branch").map(entry => entry.key).sort(), ["local:child", "local:nested", "local:provider", "local:step"]);
+  assert.deepEqual(usage.get("local:parent").map(entry => entry.key), ["local:root-only"]);
+  assert.deepEqual(usage.get("remote:branch").map(entry => entry.key), ["local:foreign", "remote:child"]);
+  assert.equal(usage.size, 3);
 });
 
 test("delegation-only MCP jobs resolve the exact local or linked owner even when parent and child IDs collide", () => {
@@ -62,6 +68,9 @@ test("delegation-only MCP jobs resolve the exact local or linked owner even when
   const groups = groupRelations(threads);
   assert.deepEqual(groups.get("local:main").jobs.map(item => item.key), ["local:local-job"]);
   assert.deepEqual(groups.get("remote:main").jobs.map(item => item.key), ["local:child"]);
+  const usage = groupUsageChildren(threads);
+  assert.deepEqual([...usage].map(([parent, items]) => [parent, items.map(item => item.key)]),
+    [["local:main", ["local:local-job"]], ["remote:main", ["local:child"]]]);
   assert.deepEqual(relationSource("local:child", threads).ref, { environmentId: "remote", threadId: "main" });
   assert.deepEqual(attentionRows(threads).map(item => [item.key, item.childKey]), [["remote:main", "local:child"]]);
   assert.equal(relationSource("local:corrupt", threads), null);

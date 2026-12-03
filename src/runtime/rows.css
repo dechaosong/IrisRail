@@ -3,15 +3,15 @@ li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inl
 li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }
 li[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],
 li[data-irisrail-tint]:not([inert], [inert] *) [data-testid="sidebar-row-card"] {
-  background-image: linear-gradient(90deg, color-mix(in srgb, var(--ir-state) var(--ir-row-tint, 8%), transparent), transparent 72%);
+  background-image: var(--ir-state-gradient);
 }
+/* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */
+li[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }
 li[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,
 li[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {
   content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;
   transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-state, var(--muted-foreground)); opacity: .85;
 }
-li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]) { --ir-row-tint: 16%; }
-li[data-irisrail-state="idle"] { --ir-row-tint: 6%; }
 li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]):not([inert], [inert] *) > [data-sidebar-row]::before {
   opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);
 }
@@ -46,7 +46,7 @@ ul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-di
 ul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }
 .ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }
 [data-testid="sidebar-row-folder"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }
-li[data-thread-item]:not([inert], [inert] *) > [data-sidebar-row] {
+li:is([data-thread-item], [data-irisrail-state="draft"]):not([inert], [inert] *) > [data-sidebar-row] {
   position: relative; --ir-stripe-height: calc(100% - 12px);
 }
 li[data-thread-item]:not([inert], [inert] *) [class~="group/sidebar-status-slot"] > .items-stretch:has(> button) { width: max-content; }

@@ -87,7 +87,16 @@ function domStatus(row, surface, time, status, feedback, authority) {
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 
+function setRowAppearance(row, flags, status) {
+  setRowAttribute(row, "data-irisrail-state", (flags.status || flags.rowStripe) && status);
+  setRowAttribute(row, "data-irisrail-tint", flags.status && status && "true");
+  setRowAttribute(row, "data-irisrail-stripe", flags.rowStripe && "true");
+}
+
 export function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment, paired = false, feedback, authorityFor, attention) {
+  for (const draft of sidebar?.querySelectorAll('li:not([inert], [inert] *) > [data-testid="sidebar-draft-row"]') ?? []) {
+    setRowAppearance(draft.parentElement, flags, "draft");
+  }
   for (const row of sidebar?.querySelectorAll('li:is([data-irisrail-duration], [data-irisrail-hide-timestamp]):is([inert], [inert] *)') ?? []) {
     row.removeAttribute("data-irisrail-duration");
     row.removeAttribute("data-irisrail-hide-timestamp");
@@ -109,9 +118,8 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
       const authority = authorityFor(key, thread, event);
       status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
     }
-    setRowAttribute(row, "data-irisrail-state", (flags.status || flags.rowStripe) && status);
-    setRowAttribute(row, "data-irisrail-tint", flags.status && status && "true");
-    setRowAttribute(row, "data-irisrail-stripe", flags.rowStripe && "true");
+    if ((!status || status === "idle") && button?.querySelector('[data-testid^="sidebar-draft-indicator-"]')) status = "draft";
+    setRowAppearance(row, flags, status);
     const card = button?.matches(cardKind), folder = button?.matches(folderKind);
     const hideMachine = flags.hideLocalMachine && localEnvironment && (card || folder || button?.matches(slimKind)) &&
       splitKey(row.dataset.threadItem)?.environmentId === localEnvironment;

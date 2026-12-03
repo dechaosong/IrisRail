@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { access } from "node:fs/promises";
 import { buildCommand } from "../adapters/native-actions.mjs";
+import { sessionOutput } from "../adapters/metrics.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
 import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
@@ -344,12 +345,15 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       if (epoch !== connectionGeneration) throw new Error("环境连接已更换");
       return tasks;
     },
-    async history({ environmentId, threadId }) {
+    async history({ environmentId, threadId, summary }) {
       ensure(environmentId);
       if (typeof threadId !== "string" || !threadId) throw new Error("invalid_thread");
       const epoch = connectionGeneration;
       const snapshot = await authorized(reader.history(threadId, AbortSignal.timeout(12000)));
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+      if (summary === "throughput") {
+        return snapshot?.projection?.thread?.id === threadId && !snapshot.hasMoreHistory ? sessionOutput(snapshot.projection) : null;
+      }
       return snapshot;
     },
     async refreshQuota({ environmentId, instanceId, ifStale }) {

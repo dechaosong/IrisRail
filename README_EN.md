@@ -68,9 +68,9 @@ T3 already shows reported quotas under **Usage → Limits**. Both views show the
 
 *Hand-drawn concept sketch (fictional example) showing the core metrics beside the composer.*
 
-- **Persistent HUD**: Mounts next to the model picker to display subscription quota, cumulative cache hit rate, live output speed (`tok/s`, with live estimates marked `≈`), and a context-window progress ring; secondary chips fold away gracefully as width narrows.
-- **Usage details popover**: Click the HUD to open the breakdown: context used/limit and composition bar (with a 65% compaction guide, an 80% or model-reported auto-compaction marker, and **`Insert /compact`** once reached—only when the composer is empty), active model and aggregated related-subtask usage, plus a throughput sparkline across recent completed turns.
-- **Account quotas.** See remaining quota, reset times, and the pace of consumption for the five-hour and weekly windows. On desktop, readings follow the selected Codex or Antigravity instance. Antigravity shows the **Gemini** or **Claude / GPT** pool for the selected model. You can also switch pools manually. API-key, custom-endpoint, and proxy connections carry a **Custom gateway** label.
+- **Persistent HUD**: Mounts next to the model picker to display subscription quota, cumulative cache hit rate, output speed over the last 5 seconds (`tok/s`, returning to zero when the run stops), and a context-window progress ring; secondary chips fold away gracefully as width narrows.
+- **Usage details popover**: Click the HUD to open the breakdown: context used/limit and composition bar (with a 65% compaction guide, an 80% or model-reported auto-compaction marker, and **`Insert /compact`** once reached—only when the composer is empty), active model and aggregated related-subtask usage, plus a 3-minute throughput chart with one point every 5 seconds. The window average includes idle time. The session average divides output tokens from fully measured, finished main-agent runs by their combined running time. When some runs lack data, the value includes a coverage count such as `3/4 runs`. A dash appears when history is unavailable or no run qualifies. New conversations start at `0 tok/s`. Cache hit rate appears once input usage is available.
+- **Account quotas.** See the remaining quota and reset time for each window. Early in a cycle, the card shows when the observation period ends. After 15 minutes of a five-hour window or 8 hours and 24 minutes of a weekly window, each fresh reading estimates when quota will run out or how much will remain at reset. On desktop, readings follow the selected Codex or Antigravity instance. Antigravity shows the **Gemini** or **Claude / GPT** pool for the selected model. You can also switch pools manually. API-key, custom-endpoint, and proxy connections carry a **Custom gateway** label.
 
 ### Sidebar Subtasks, Branches & Side Chats
 
@@ -81,10 +81,11 @@ T3 already shows reported quotas under **Usage → Limits**. Both views show the
 The sidebar and composer preview list only subtasks delegated through T3, whether they use the same harness or a different one. Temporary helpers that Codex starts with `spawn_agent` are excluded from both views.
 
 - **Follow progress from the parent thread.** **Subtasks N** shows counts for **to approve**, **running**, and **failed**. Each appears when its count is greater than zero. A successful run clears its running reminder. Opening a failed result clears its failure reminder. Expand the list to see successful results and read status. Side chats and branches appear under **Related chats**.
-- **Work through the subtask list.** Approval and plan review come first, followed by running tasks, requests for a reply or authentication, unread successes, and unread failures. Blocked, waiting, and unstarted tasks appear above read history, where successes precede failures.
+- **Work through the subtask list.** Amber marks approvals, blue marks running tasks, green marks unread completions and red marks unread failures. The left stripe and gradient background have separate switches. Unread result titles appear in bold until you open them. Hover over **Completed** or **Failed** to check the read status. Requests for a reply or authentication follow running tasks. Blocked and waiting tasks follow unread results. Below the divider, unstarted tasks come first, then read completions and read failures.
 - **Find the newest task in each state.** Approvals sort by request time, running tasks by start time, and results by finish time, newest first. Submission time breaks ties. Opening a result moves it to read history, where it keeps its place by finish time.
 - **Open subtasks and related chats.** Click an entry in the same environment to open it in T3's right pane. Right-click and choose **Open in main view**, or use `Cmd/Ctrl + click` or middle-click. For a branch, this opens the existing branch thread. Subtask rows show the provider icon, instance initials, and status. A cross-environment task opens in its own environment.
-- **Optional composer preview**: **Off by default** (enable in **Settings → Composer**); previews up to 2 pending or running subtasks above the main composer while folding the rest.
+- **Unread side chat replies.** A new progress message or final reply from the assistant makes the side chat title bold and adds a green dot. The dot clears when that message is visible in the active window’s right pane or main view. Branch rows show the branch icon. The parent lists the total number of related chats.
+- **Optional composer preview.** Enable it under **Settings → Composer → Above the composer** to show up to two pending or running subtasks above the main composer. Expand the preview to see the rest.
 - **Chat branches and side chats.** Fork an independent branch from `latest_stable` and jump back to the branch point via **View source conversation**. Select text in the main timeline and choose **Ask in side chat** to quote it in a side chat. After the first side chat message, right-click its row and choose **Add to chat** to attach a reference to the parent thread's next draft. **Delete side chat** in the same menu asks for confirmation.
 
 ### Thread Organization, 20-Action Grid & Export
@@ -204,9 +205,11 @@ Choose **Auto / 中文 / EN** in the header. The default, `Auto`, checks the T3 
 | Tab | Representative Setting | Default | Options & Notes |
 | --- | --- | --- | --- |
 | **Composer** | HUD metrics (quota / context / TPS / cache) | Quota, TPS and cache **on**, context **off** | Turning all off leaves a compact settings gear. |
-| **Composer** | Show subtasks above the composer (`composerSubtasks`) | **Off** | Off across all three presets; opt in here to show the composer preview. |
 | **Sidebar** | Row actions (`actions`) & action grid | **On** (`Icons + ⋯`) | The shortcuts are Archive, Mark unread and Create chat branch. The `⋯` menu offers Rename, Pin, View subtasks, View related chats, View source conversation and Delete, in that order when applicable. |
 | **Sidebar** | Idle conversation time (`idleTime`) | `Last run duration` | `Last run duration` / `Relative time` / `Hide` (T3 running timers and unread badges stay intact). |
+| **Sidebar → Subtasks and related chats** | Sidebar list, left status stripe, gradient background, unread side chat dots | **On** | Each has its own switch. The stripe and background can both be on. |
+| **Composer → Above the composer** | Show subtasks above the composer (`composerSubtasks`) | **Off** | Preview subtasks above the main composer. |
+| **Composer → Side-pane composer** | Usage in side chats and subtasks (`sideUsage`) | **On**, off in Power saver | Click the HUD beside the right pane's model picker to inspect the child conversation's usage, refresh it or jump to this switch. On narrow panes, context takes priority, followed by account quota and cache hit rate. |
 | **Sidebar** | Background alerts (`notify`) | **Off** | Fires only when backgrounded and not covered by T3's native notifications; mute successful completions per scheduled task. |
 | **Sidebar** | Show left status bar (`rowStripe`) | **On** | Fits each conversation header. Row tints and drag reordering have separate switches. |
 | **Sidebar** | Hide the local device name (`hideLocalMachine`) | **Off** | Enable to hide the device label on local rows. |
@@ -241,7 +244,7 @@ Choose **Auto / 中文 / EN** in the header. The default, `Auto`, checks the T3 
 <summary>Local storage keys & daemon files reference</summary>
 
 - **macOS Keychain**: service `io.github.dechaosong.irisrail.environment`, account `local-t3`.
-- **Browser `localStorage`**: `irisrail.settings.v1` (preferences), `irisrail.folderOrder.v1` (project folder order), `irisrail.relationRead.v1:*` (subtask read markers), `irisrail.quotas.cache.v1` (sanitized quota cache).
+- **Browser `localStorage`** holds `irisrail.settings.v1` (preferences), `irisrail.folderOrder.v1` (project folder order), `irisrail.relationRead.v1:*` (subtask read markers) and `irisrail.quotas.cache.v1` (sanitized quota cache). `irisrail.sideChatRead.v1:*` records the ID and update time of the last seen assistant reply for each environment and side chat.
 - **macOS daemon directory** (`~/Library/Application Support/IrisRail/`, `0700`): `control.sock`, `quota-cache.json` (7-day retention), `quota-source.json`, `host-privacy.json`, `activation.json` (activation state and prompt appearance), `Enable IrisRail.command`, `backups/` (`0600`, up to 2 recent `statev2.sqlite` backups).
 - **LaunchAgent plist**: `~/Library/LaunchAgents/io.github.dechaosong.irisrail.plist`.
 
