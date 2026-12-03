@@ -4,7 +4,7 @@
 
 IrisRail 是 **T3 Code** 的非官方插件。你可以在输入框旁查看上下文和剩余额度，在父会话下跟进子任务、打开侧聊或创建聊天分支。macOS 上的可选本机守护还支持多账号额度和宿主隐私设置。
 
-> `v0.8.0` · [MIT](LICENSE) · 零第三方 npm 依赖 · 最近验证通过的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable -->（编排协议 `v2`） · macOS（Node.js `22.13+`） / Edge MV3 / Userscript
+> `v0.9.0` · [MIT](LICENSE) · 零第三方 npm 依赖 · 最近验证通过的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable -->（编排协议 `v2`） · macOS（Node.js `22.13+`） / Edge MV3 / Userscript
 
 ## 安装前后
 
@@ -168,6 +168,14 @@ node bin/irisrail.mjs status
 | 本机多账号额度探测（Codex / Antigravity 双池）与自定义 HTTP 源 | 支持 | 仅展示 T3 同源已提供额度 |
 | 宿主隐私控制（遥测拦截、CLI 检查开关、配对审计、SQLite 清理） | 支持 | 不可用（需本机守护） |
 
+### IrisRail 自身更新
+
+从 v0.9.0 起，**用量明细 → 有新版本**会打开 **隐私与维护 → IrisRail 更新**。这里可以查看正式版说明、检查更新、跳过此版或关闭每日检查。检查只向公开 GitHub 仓库查询版本，桌面端也可以运行 `node bin/irisrail.mjs check-update`。GitHub PR、普通提交和预发布不会触发提醒。
+
+macOS 用户点击 **立即更新** 后，守护使用 Git 下载正式标签、验证 Git 对象和包版本，把新版放在 `~/Library/Application Support/IrisRail/releases/`，并在当前 T3 窗口热加载。当前窗口确认新版后保存切换结果；加载失败会恢复上一版。Edge 用户按设置中的步骤更新 `dist/edge-mv3/`、重新加载扩展并刷新页面。用户脚本通过原脚本管理器更新。
+
+首次从 v0.8.x 迁移时，请先将原安装目录更新到包含更新器的正式版。macOS 登录项用户再运行 `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"` 重载 IrisRail。T3 会话可以保持打开。
+
 ### T3 升级后的兼容性
 
 IrisRail 跟踪 T3 Code 的正式发布渠道。首页版本号表示已通过回归并由维护者合入的最高版本。Nightly 和其他预发布版本不保证兼容。[已验证版本](docs/t3-compatibility.json) · [检查记录](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml)
@@ -216,6 +224,7 @@ GitHub 每日检查上游新正式版。每个版本都校验官方安装包摘�
 | 路径 | 通信对象 | 触发条件与边界 |
 | --- | --- | --- |
 | **桌面配对与实时同步** | 本机回环 T3（`127.0.0.1` / `localhost` / `[::1]`） | 通过 `t3 pair` 申请最小权限（`orchestration:read`、`orchestration:operate`、`diagnostics:read`），仅限回环地址。 |
+| **IrisRail 插件更新** | 公开 GitHub 正式版元数据 | 启用每日检查或手动检查时查询。点击 **立即更新** 才下载桌面版。 |
 | **浏览器同源同步** | 当前打开的 T3 站点 | Edge / Userscript 复用页面既有登录态（`credentials: "same-origin"`）读写 `v2` 接口。 |
 | **本机多账号额度探测（仅 macOS 守护）** | 本机 `codex` / `antigravity` CLI 及其上游服务 | 仅针对非代理 / 非 API Key 实例；Antigravity 在无头防弹窗沙箱中运行，但 CLI 本身会向对应云端账号服务查额度。 |
 | **可选外部链接与自定义 HTTP 源** | 用户填写的 HTTP(S) URL / `chatgpt.com` 用量页 | 自定义配额源默认关闭（配置后无凭据 `GET`）；ChatGPT 用量链接仅在缺失 Codex 额度时渲染，点击才打开。 |
@@ -240,9 +249,7 @@ GitHub 每日检查上游新正式版。每个版本都校验官方安装包摘�
 
 ## 升级、卸载与开发
 
-- **升级**：仓库目录执行 `git pull --ff-only origin main`。
-  - macOS：`launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`，再运行 `node bin/irisrail.mjs status` 确认状态。
-  - Edge / Userscript：重新加载扩展或重新导入 [dist/irisrail.user.js](dist/irisrail.user.js)，刷新 T3 页面。
+- **升级**请从 **隐私与维护 → IrisRail 更新** 操作。首次迁移和各安装方式的步骤见上方「IrisRail 自身更新」。
 - **卸载**：
   - macOS 用户若曾开启「拦截 T3 遥测上报」，先在 **设置 → 隐私与维护** 关闭以还原 `launchctl` 环境变量。再运行 `node bin/irisrail.mjs disable`，并在 **T3 设置 → 共享与访问 → 已授权的客户端** 撤销 `IrisRail` 授权。如需彻底清理，可手动移除 `~/Library/Application Support/IrisRail` 与钥匙串条目。
   - Edge / Userscript：移除扩展或用户脚本并刷新页面。

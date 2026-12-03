@@ -1,3 +1,4 @@
+import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { installHostMenu, selectLanguage, withChat } from "./browser-fixture.mjs";
@@ -40,10 +41,10 @@ function visibleRowActions(id = "live") {
 const switchFor = name => `[role="switch"][aria-label="${name}"]`;
 
 test("Edge defaults to one quota window and fits five inline metrics at 28px and yields to the model, voice and send controls in order", { timeout }, t => withChat(t, async page => {
-  assert.equal(await page.evaluate(() => document.querySelector("#irisrail-root").dataset.version), "0.8.0");
+  assert.equal(await page.evaluate(() => document.querySelector("#irisrail-root").dataset.version), pluginVersion);
   assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-hud").querySelectorAll("[data-part]")].map(node => node.dataset.part)), ["week", "cache", "tps", "context"]);
   await page.click(hud, "hud"); await page.click(gear, "hud");
-  assert.equal(await page.evaluate(() => ui("modal", ".ir-version").textContent), "v0.8.0");
+  assert.equal(await page.evaluate(() => ui("modal", ".ir-version").textContent), `v${pluginVersion}`);
   await page.click('[role="tab"][aria-label="套餐配额"]', "modal");
   await page.click('[aria-label="5h + 周"]', "modal"); await page.press("Escape"); await page.press("Escape");
   const initial = await page.evaluate(() => {

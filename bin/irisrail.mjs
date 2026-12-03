@@ -3,7 +3,8 @@ import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import metadata from "../package.json" with { type: "json" };
-import { startDaemon, localRequest } from "../src/desktop/daemon.mjs";
+import { desktopReleaseTracker, startManagedDaemon } from "../src/desktop/plugin-updates.mjs";
+import { localRequest } from "../src/desktop/daemon.mjs";
 import { stateDir, launchAgent, renderPlist, processIdentity, launch } from "../src/desktop/macos.mjs";
 import { discovery, inspectWindow } from "../src/desktop/cdp.mjs";
 import { listenQuota } from "../src/quota/server.mjs";
@@ -12,6 +13,7 @@ const help = `IrisRail ${metadata.version}
   irisrail enable                         启用 macOS 登录项并连接本机 T3
   irisrail disable                        停止并移除登录项
   irisrail status                         查看守护与本机 T3 状态
+  irisrail check-update                   检查 GitHub 上的 IrisRail 正式版
   irisrail daemon [--port PORT]           前台运行守护，默认端口 47331
   irisrail daemon render-plist [--output FILE]  打印登录项配置或写入新文件
   irisrail launch                         用调试端口启动已退出的 T3
@@ -50,6 +52,19 @@ async function main() {
       catch (error) { if (!["ENOENT", "ECONNREFUSED"].includes(error.code)) throw error; print({ daemon: "offline", running: !!await processIdentity() }); }
       break;
     }
+    case "check-update": {
+      flags(args, []);
+      let result;
+      try { result = await localRequest(stateDir, "check-update"); }
+      catch (error) {
+        if (!["ENOENT", "ECONNREFUSED"].includes(error.code) && error.message !== "未知本机操作") throw error;
+        const tracker = await desktopReleaseTracker(stateDir);
+        result = await tracker.act({ action: "check" });
+      }
+      print(result);
+      if (result.error) process.exitCode = 1;
+      break;
+    }
     case "daemon": {
       if (args[0] === "render-plist") {
         const { output } = flags(args.slice(1), ["output"]), plist = await renderPlist();
@@ -57,7 +72,7 @@ async function main() {
         break;
       }
       const options = flags(args, ["port"]);
-      const daemon = await startDaemon({ port: portOf(options.port), managementKey: process.env.IRISRAIL_MANAGEMENT_KEY });
+      const daemon = await startManagedDaemon({ port: portOf(options.port), managementKey: process.env.IRISRAIL_MANAGEMENT_KEY });
       onExit(daemon.close); break;
     }
     case "launch":

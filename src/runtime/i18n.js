@@ -1,4 +1,5 @@
 const english = {
+  "有新版本": "Update available", "查看 IrisRail 更新": "View IrisRail updates",
   "IrisRail 设置": "IrisRail settings", "IrisRail 设置分类": "IrisRail settings categories", "展开或折叠 IrisRail 设置": "Toggle IrisRail settings",
   "关闭设置": "Close settings", "打开设置": "Open settings", "语言": "Language",
   "完整增强": "Full", "专注极简": "Focus", "静默省电": "Power saver", "自定义": "Custom", "场景预设": "Preset",

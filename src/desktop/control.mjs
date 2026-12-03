@@ -31,7 +31,7 @@ export function windowCredentials({ now = Date.now, ttl = 90000, graceMs = 15000
     if (!entry) return null;
     if (entry.expires <= now()) { remove(entry); return null; }
     const { signal } = entry.window.lifetime;
-    return { signal, valid: () => !signal.aborted && entry.expires > now() };
+    return { windowId: entry.windowId, signal, valid: () => !signal.aborted && entry.expires > now() };
   }
   return {
     issue(windowId) {
@@ -84,9 +84,9 @@ export function revisions() {
   };
 }
 
-export function controlApi({ keys, revision, status, session, sources, privacy }) {
+export function controlApi({ keys, revision, status, session, sources, privacy, updates }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/scheduled-tasks", "GET"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"]]);
+    ["/v1/view", "POST"], ["/v1/scheduled-tasks", "GET"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -178,6 +178,14 @@ export function controlApi({ keys, revision, status, session, sources, privacy }
           if (error.message === "invalid_privacy_action") return send(400, JSON.stringify({ error: error.message }));
           if (error.message === "host_settings_changed") return send(409, JSON.stringify({ error: error.message }));
           return send(503, '{"error":"host_unavailable"}');
+        }
+        break;
+      case "/v1/plugin-updates":
+        if (!updates) return send(503, '{"error":"updates_unavailable"}');
+        try { result = await updates.act(body, admission.windowId); }
+        catch (error) {
+          if (error.message === "invalid_update_action") return send(409, '{"error":"invalid_update_action"}');
+          throw error;
         }
         break;
       case "/v1/source":

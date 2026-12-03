@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { cp, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { temporary } from "./fixtures.mjs";
+import { withChat, selectLanguage } from "./browser-fixture.mjs";
+import { releaseApi } from "../src/adapters/plugin-releases.mjs";
+
+test("one usage reminder opens the update section with keyboard focus; skipping, manual updates and retries are scoped there", { timeout: 30000 }, t => withChat(t, async page => {
+  await page.evaluate(api => {
+    const request = window.fetch;
+    window.releaseCalls = 0;
+    window.fetch = (url, options) => {
+      if (url !== api) return request(url, options);
+      window.releaseCalls++;
+      if (window.releaseUnavailable) return Promise.resolve(new Response(null, { status: 503 }));
+      return Promise.resolve(Response.json({ tag_name: "v25.10.0", draft: false, prerelease: false, body: "Fixture release notes" }));
+    };
+  }, releaseApi);
+  await page.click(".ir-hud", "hud");
+  assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
+  await page.click('[aria-label="打开设置"]', "hud");
+  await selectLanguage(page, "modal", "en");
+  await page.click('[role="tab"]:last-child', "modal");
+  await page.click(".ir-update-head button", "modal");
+  await page.waitFor("release found", () => ui("modal", ".ir-update-title").textContent.includes("v25.10.0"));
+  await page.click(".ir-update-apply", "modal");
+  assert.ok(await page.evaluate(() => !ui("modal", ".ir-update-guide").hidden && ui("modal", ".ir-update-guide").textContent.includes("userscript manager")));
+  await page.click(".ir-update-links button", "modal");
+  assert.equal(await page.evaluate(() => ui("modal", ".ir-update-notes p").textContent), "Fixture release notes");
+  await page.press("Escape");
+  await page.waitFor("usage reminder visible", () => ui("hud", ".ir-update-chip")?.checkVisibility());
+  await page.evaluate(() => ui("hud", ".ir-update-chip").focus()); await page.press("Enter");
+  assert.ok(await page.evaluate(() => ui("modal", ".ir-updates h3").matches(":focus")));
+  assert.equal(await page.evaluate(() => ui("modal", '[role=tab][aria-selected=true]').textContent), "Privacy & maintenance");
+  await page.click(".ir-update-links button:last-child", "modal");
+  await page.waitFor("skipped", () => ui("modal", ".ir-update-title").textContent.includes("Skipped"));
+  await page.press("Escape");
+  assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
+  await page.waitFor("hidden shortcut returns focus to settings", () => ui("hud", ".ir-detail-head .ir-icon:last-child").matches(":focus"));
+  await page.press("Enter");
+  await page.click(".ir-update-links button:last-child", "modal");
+  await page.waitFor("reminder restored and daily control ready", () => ui("modal", ".ir-update-title").textContent.includes("is available") && !ui("modal", ".ir-updates [role=switch]").disabled);
+  await page.click(".ir-updates [role=switch]", "modal");
+  await page.waitFor("daily preference persisted", () => JSON.parse(localStorage.getItem("irisrail.pluginUpdates.v1")).daily === true && !ui("modal", ".ir-update-head button").disabled);
+  await page.evaluate(() => { window.releaseUnavailable = true; });
+  await page.click(".ir-update-head button", "modal");
+  await page.waitFor("HTTP failure visible", () => ui("modal", ".ir-update-summary").textContent.includes("HTTP 503"));
+  assert.ok(await page.evaluate(() => ui("modal", ".ir-update-apply").hidden));
+  await page.evaluate(() => { window.releaseUnavailable = false; });
+  await page.click(".ir-update-head button", "modal");
+  await page.waitFor("retry", () => ui("modal", ".ir-update-title").textContent.includes("v25.10.0"));
+  assert.equal(await page.evaluate(() => window.releaseCalls), 3);
+}));
+
+test("an unpacked Edge extension checks through its worker and shows its manual reload steps", { timeout: 30000 }, async t => {
+  const extension = join(await temporary(t), "extension");
+  await cp(new URL("../dist/edge-mv3", import.meta.url), extension, { recursive: true });
+  const path = join(extension, "update-worker.js"), worker = await readFile(path, "utf8");
+  await writeFile(path, `globalThis.fetch = async url => {
+    if (url !== ${JSON.stringify(releaseApi)}) throw new Error("Unexpected fixture request");
+    return Response.json({ tag_name: "v25.10.0", draft: false, prerelease: false, body: "Fixture notes" });
+  };\n` + worker);
+  await withChat(t, async page => {
+    await page.evaluate(() => ui("hud", ".ir-hud").focus()); await page.press("Enter");
+    await page.waitFor("usage details open", () => ui("hud", ".ir-detail").matches(":popover-open"));
+    await page.waitFor("extension release available", () => ui("hud", ".ir-update-chip")?.checkVisibility());
+    await page.click(".ir-update-chip", "hud");
+    await page.click(".ir-update-apply", "modal");
+    await page.waitFor("Edge-specific steps", () => !ui("modal", ".ir-update-guide").hidden && ui("modal", ".ir-update-guide").textContent.includes("edge://extensions"));
+    await page.evaluate(() => ui("modal", ".ir-update-links button:last-child").focus()); await page.press("Enter");
+    await page.waitFor("skip delivered through storage", () => ui("modal", ".ir-update-title").textContent.includes("已跳过"));
+    await page.press("Escape");
+    assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
+  }, { mv3: extension });
+});

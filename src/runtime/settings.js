@@ -2,6 +2,7 @@ import { element, control, icon, iconButton, shadowHost, featureLabels, loadValu
 import { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
 import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
+import { updateSettings } from "./update-settings.js";
 import { quotaSettings } from "./quota-settings.js";
 import { version } from "../version.mjs";
 
@@ -424,6 +425,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const privacyRow = el("div", "ir-setting-row"); privacyRow.append(privacyCopy, privacyAction); privacyState.append(privacyRow);
   const storageHeading = el("h3", "ir-section-title", "本机存储"), storagePanel = el("div", "ir-setting-section");
   panels[4].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
+  const updates = updateSettings(document, panels[4], prefix, actions.pluginUpdates, () => store.get().lang);
   const grants = el("span", "ir-grant-count");
   const access = control(document, "在 T3 查看授权", "在 T3 查看授权", async () => {
     const dialog = card.closest("dialog[open]");
@@ -534,6 +536,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     for (const callback of syncers) callback(flags);
     quota(flags, visible && !panels[2].hidden);
     if (!visible || (panels[3].hidden && panels[4].hidden)) { inspected = null; return; }
+    if (!panels[4].hidden) updates.sync();
     syncHostControls();
     const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
     const connecting = pairing || status.daemon === "waiting" || (online && status.connection === "connecting");
@@ -573,7 +576,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     }
   }
   select(0);
-  return { card, sync, select, cancelPick, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
+  return { card, sync, select, cancelPick, focusUpdates: updates.focus, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
     focusTask: () => taskList.focus() };
 }
 
@@ -586,7 +589,7 @@ export function createSettings(document, store, actions) {
   const modal = settingsCard(document, store, actions, "ir-modal", () => dialog.open);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);
-  let trigger;
+  let trigger, fallbackTrigger;
   dialog.addEventListener("click", event => {
     if (event.target !== dialog) return;
     const box = dialog.getBoundingClientRect();
@@ -595,7 +598,11 @@ export function createSettings(document, store, actions) {
   dialog.addEventListener("keydown", event => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dialog.close(); }
   });
-  dialog.addEventListener("close", () => { modal.cancelPick(); sync(); if (trigger?.isConnected) trigger.focus({ preventScroll: true }); });
+  dialog.addEventListener("close", () => {
+    modal.cancelPick(); sync();
+    const target = trigger?.isConnected ? trigger : fallbackTrigger;
+    if (target?.isConnected) target.focus({ preventScroll: true });
+  });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
     const route = page.location.hash.startsWith("#/") ? page.location.hash.slice(1).split(/[?#]/)[0] : page.location.pathname;
@@ -606,13 +613,16 @@ export function createSettings(document, store, actions) {
       inline.sync();
     }
     else if (!column && embed.host.isConnected) { inline.cancelPick(); embed.host.remove(); inline.sync(); }
+  }, resumeUpdate({ surface, target }) {
+    if (surface === "settings" && embed.host.isConnected) { inline.select(4); inline.focusUpdates(target); }
+    if (surface === "modal") { this.open(null, "updates"); modal.focusUpdates(target); }
   }, open(button, tab, tasks) {
-    trigger = button;
+    trigger = button; fallbackTrigger = button?.closest(".ir-detail-head")?.lastElementChild;
     modal.filterTasks(tasks);
-    if (tab) modal.select(tabs.indexOf(tab));
+    if (tab) modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
     if (!dialog.open) dialog.showModal();
     sync();
-    if (tasks) modal.focusTask(); else close.focus();
+    if (tab === "updates") modal.focusUpdates(); else if (tasks) modal.focusTask(); else close.focus();
   },
   dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }

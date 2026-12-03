@@ -4,7 +4,7 @@
 
 IrisRail is an unofficial add-on for **T3 Code**. Check context usage and remaining quota beside the composer, follow subtasks from their parent thread, or branch a conversation to explore a different question. An optional macOS daemon adds multi-account quota readings and host privacy controls.
 
-> `v0.8.0` · [MIT](LICENSE) · Zero third-party npm dependencies · Latest verified stable T3 Code release <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> (orchestration protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
+> `v0.9.0` · [MIT](LICENSE) · Zero third-party npm dependencies · Latest verified stable T3 Code release <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> (orchestration protocol `v2`) · macOS (Node.js `22.13+`) / Edge MV3 / Userscript
 
 ## Before and after
 
@@ -168,6 +168,14 @@ Open settings from the gear icon inside **Usage details**, the embedded card at 
 | Local multi-account quota probes (Codex / Antigravity dual pools) & custom HTTP source | Yes | Same-origin T3 quotas only |
 | Host privacy controls (telemetry block, CLI check toggle, pairing audit, SQLite cleanup) | Yes | Not available (requires local daemon) |
 
+### Updating IrisRail
+
+Starting with v0.9.0, **Usage details → Update available** opens **Privacy & maintenance → IrisRail updates**. Read release notes, check manually, skip a version, or turn off daily checks here. Checks query the public GitHub repository. On desktop you can also run `node bin/irisrail.mjs check-update`. Only stable releases trigger reminders.
+
+On macOS, **Update now** uses Git to download the published tag, verifies its Git objects and package version, and loads the release from `~/Library/Application Support/IrisRail/releases/` in the open T3 window. The switch is saved after that window reports the new version. A failed activation restores the previous version. For an unpacked Edge extension, follow the steps to update `dist/edge-mv3/`, reload the extension, then refresh T3. Userscript installations update through their script manager.
+
+For the first migration from v0.8.x, update the original installation directory to a stable release that includes the updater. On macOS with the login item enabled, run `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"` to reload IrisRail while keeping T3 open.
+
 ### Compatibility after a T3 update
 
 IrisRail tracks stable T3 Code releases. The version at the top is the highest release that passed regression testing and was accepted by a maintainer. Nightly and other prereleases have no compatibility guarantee. [Verified versions](docs/t3-compatibility.json) · [Check history](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml)
@@ -216,6 +224,7 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
 | Path | Destination | Trigger & Scope |
 | --- | --- | --- |
 | **Desktop pairing & sync** | Local loopback T3 (`127.0.0.1` / `localhost` / `[::1]`) | Loopback-only via official `t3 pair` with minimal scopes (`orchestration:read`, `orchestration:operate`, `diagnostics:read`). |
+| **IrisRail updates** | Public GitHub release metadata | Daily while IrisRail is active, or on manual check. Only **Update now** downloads a desktop release. |
 | **Browser same-origin sync** | Open T3 site | Edge / Userscript uses the page's existing session (`credentials: "same-origin"`) on verified `v2` origins. |
 | **Local quota probes (macOS daemon)** | Local `codex` / `antigravity` CLIs & their upstream APIs | Non-proxy / non-API-key instances only; Antigravity runs headless with browser-launch blockers, while the CLIs themselves query their provider services. |
 | **Optional custom URL & external link** | User-configured HTTP(S) URL / `chatgpt.com` usage page | Custom quota URL is off by default (credential-free `GET` when set); the ChatGPT usage link is rendered only when Codex limits are unavailable and opens only when clicked. |
@@ -240,9 +249,7 @@ The header offers live **Auto / 中文 / EN** language switching (default `Auto`
 
 ## Upgrade, Uninstall & Development
 
-- **Upgrade**: Run `git pull --ff-only origin main` inside the repository.
-  - macOS: `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`, then verify with `node bin/irisrail.mjs status`.
-  - Edge / Userscript: reload the unpacked extension or re-import [dist/irisrail.user.js](dist/irisrail.user.js), then refresh T3.
+- Open **Privacy & maintenance → IrisRail updates** to upgrade. See “Updating IrisRail” above for the first migration and instructions for your installation.
 - **Uninstall**:
   - On macOS, turn off **Block T3 telemetry** in **Settings → Privacy & maintenance** if you enabled it. This restores the `launchctl` environment variables. Run `node bin/irisrail.mjs disable`, then revoke `IrisRail` in **T3 Settings → Sharing & access → Authorized clients**. You can also remove `~/Library/Application Support/IrisRail` and the Keychain item.
   - Edge / Userscript: remove the extension or userscript and refresh T3.

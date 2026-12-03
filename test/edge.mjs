@@ -22,6 +22,7 @@ export async function withEdge(t, url, run, { extension } = {}) {
   await access(edge, constants.X_OK).catch(() => { throw new Error("需要 Microsoft Edge 可执行文件，可用 IRISRAIL_TEST_EDGE 指定路径"); });
   const extensions = extension ? [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] : ["--disable-extensions"];
   const child = spawn(edge, ["--headless=new", "--remote-debugging-pipe", "--disable-gpu", "--disable-background-networking",
+    "--host-resolver-rules=MAP api.github.com ~NOTFOUND, MAP github.com ~NOTFOUND",
     "--disable-sync", ...extensions, "--disable-component-update", "--no-first-run", "--no-default-browser-check",
     "--disable-breakpad", "--use-mock-keychain", `--user-data-dir=${join(dir, "profile")}`, "about:blank"],
   { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
