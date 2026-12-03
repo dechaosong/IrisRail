@@ -42,8 +42,9 @@ const switchFor = name => `[role="switch"][aria-label="${name}"]`;
 
 test("Edge defaults to one quota window and fits five inline metrics at 28px and yields to the model, voice and send controls in order", { timeout }, t => withChat(t, async page => {
   assert.equal(await page.evaluate(() => document.querySelector("#irisrail-root").dataset.version), pluginVersion);
-  assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-hud").querySelectorAll("[data-part]")].map(node => node.dataset.part)), ["week", "cache", "tps", "context"]);
+  assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-hud").querySelectorAll("[data-part]")].map(node => node.dataset.part)), ["week", "cache", "tps"]);
   await page.click(hud, "hud"); await page.click(gear, "hud");
+  await page.click(switchFor("显示上下文占用"), "modal");
   assert.equal(await page.evaluate(() => ui("modal", ".ir-version").textContent), `v${pluginVersion}`);
   await page.click('[role="tab"][aria-label="套餐配额"]', "modal");
   await page.click('[aria-label="5h + 周"]', "modal"); await page.press("Escape"); await page.press("Escape");
@@ -106,22 +107,24 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
     return dialog.matches(":modal") && dialog.querySelector('[aria-label="关闭设置"]').matches(":focus") &&
       Math.abs(rect.left + rect.width / 2 - innerWidth / 2) < 1 && Math.abs(rect.top + rect.height / 2 - innerHeight / 2) < 1;
   }));
-  await page.click('[role="radio"][aria-label="完整增强"]', "modal");
-  await page.press("ArrowRight");
+  await page.evaluate(() => {
+    const select = ui("modal", ".ir-preset select");
+    select.focus(); select.value = "专注极简";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
   assert.ok(await page.evaluate(() => {
-    const group = ui("modal", '[role="radiogroup"][aria-label="场景预设"]'), selected = group.querySelector('[aria-checked="true"]');
-    return selected.textContent === "专注极简" && selected.matches(":focus") && selected.tabIndex === 0 &&
-      [...group.querySelectorAll('[aria-checked="false"]')].every(node => node.tabIndex === -1) &&
-      parseFloat(getComputedStyle(selected).borderRadius) >= selected.offsetHeight / 2;
+    const select = ui("modal", ".ir-preset select");
+    return select.value === "专注极简" && select.matches(":focus") && select.selectedOptions[0].text.includes("保留额度") &&
+      ui("modal", ".ir-preset-field > span").textContent === select.value;
   }));
   await page.click('[role="tab"][aria-label="输入框"]', "modal");
   await page.press("ArrowRight");
   await page.press("Tab");
-  const status = switchFor("会话状态色条");
+  const status = switchFor("会话状态底色");
   assert.ok(await page.evaluate(status => ui("modal", status).matches(":focus"), status));
   await page.press(" ");
   assert.ok(await page.evaluate(status => ui("modal", status).getAttribute("aria-checked") === "false" &&
-    !document.querySelector("#live").hasAttribute("data-irisrail-state"), status));
+    !document.querySelector("#live").hasAttribute("data-irisrail-tint") && document.querySelector("#live").hasAttribute("data-irisrail-stripe"), status));
   await page.press("Escape");
   await page.waitFor("设置焦点归还齿轮", gear => !ui("modal", "dialog").open && ui("hud", gear).matches(":focus"), gear);
   await page.press("Escape");
@@ -135,6 +138,7 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
   await page.click(status, "settings");
   assert.ok(await page.evaluate(status => ["settings", "modal"].every(kind => ui(kind, status).getAttribute("aria-checked") === "true") &&
     document.querySelector("#live").dataset.irisrailState === "completed-unread", status));
+  assert.deepEqual(await page.evaluate(() => ["settings", "modal"].map(kind => ui(kind, ".ir-preset select").value)), ["专注极简", "专注极简"]);
   await page.click('[role="tab"][aria-label="套餐配额"]', "settings");
   await page.click('[role="radio"][aria-label="剩余百分比"]', "settings");
   await page.press("End");
@@ -206,8 +210,7 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
     assert.deepEqual(layout, [columns, true]);
   }
   await page.evaluate(() => ui("modal", ".ir-sub-settings").style.removeProperty("width"));
-  assert.deepEqual(await page.evaluate(selected), ["archive", "unread"]);
-  await page.click('[data-pick="branch"]', "modal");
+  assert.deepEqual(await page.evaluate(selected), ["archive", "unread", "branch"]);
   assert.ok(await page.evaluate(() => ui("modal", '[data-pick="pin"]').disabled));
   for (const id of ["branch", "unread", "archive"]) await page.click(`[data-pick="${id}"]`, "modal");
   assert.deepEqual(await page.evaluate(selected), []);
@@ -225,6 +228,7 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   }
   await sidebarSettings(page);
   await page.click('[role="radio"][aria-label="⋯ 菜单"]', "modal");
+  await page.click('[data-pick="copy"]', "modal");
   assert.ok(await page.evaluate(() => ui("modal", '[data-pick="rename"]').matches(':disabled:not([hidden])[aria-pressed=false]') &&
     ui("modal", '[data-pick="copy"]').getAttribute("aria-pressed") === "true"));
   await page.click('[data-pick="project-settings"]', "modal");
@@ -292,11 +296,10 @@ test("menu settings keep every action in its cell when a shortcut claims or rele
     assert.ok(await page.evaluate(() => ui("modal", "[data-pick=branch]").matches(':enabled[aria-pressed=true]')));
     assert.deepEqual(await page.evaluate(cells), positions);
   }
-}, { paired: true }));
+}, { preferences: { rowIcons: ["archive", "unread"], menuActions: ["branch", "rename", "delete"] }, paired: true }));
 
 test("the settings grid carries the label and icon across a disabled cell and a gap, with reversible previews", { timeout }, t => withChat(t, async page => {
   await sidebarSettings(page);
-  await page.click("[data-pick=branch]", "modal");
   await page.evaluate(() => {
     ui("modal", ".ir-sub-settings").style.width = "420px";
     ui("modal", ".ir-quick-picks").scrollIntoView({ block: "center" });
@@ -466,12 +469,9 @@ test("dragging settings orders both surfaces and offers the host delete only in 
   await page.waitFor("再次显示宿主确认", () => document.querySelector("#fixture-delete:modal"));
   await page.click('#fixture-delete [value="delete"]');
   await page.waitFor("确认后移除虚构会话", () => !document.querySelector("#live"));
-}, { paired: true }));
+}, { preferences: { rowIcons: ["archive", "unread"], menuActions: ["branch", "export", "copy"], menuLayout: ["archive", "unread", "branch", "export", "copy", "delete"] }, paired: true }));
 
 test("a read pinned card keeps clickable shortcuts through repeated native hover and keyboard transitions", { timeout }, t => withChat(t, async page => {
-  await sidebarSettings(page);
-  await page.click('[data-pick="branch"]', "modal");
-  await closeSettings(page);
   await page.evaluate(addSidebarRows, [["pinned-tools", "card", "pinned"]]);
   await page.evaluate(() => {
     document.querySelector("#root").style.gridTemplateColumns = "320px minmax(0, 1fr)";
@@ -489,7 +489,8 @@ test("a read pinned card keeps clickable shortcuts through repeated native hover
     document.head.append(css);
   });
   await page.waitFor("置顶已读行显示耗时", () => document.querySelector("#pinned-tools").dataset.irisrailDuration);
-  for (const [width, actions] of [[292, ["archive", "unread", "branch", "more"]], [248, ["archive", "unread", "more"]], [210, ["more"]]]) {
+  for (const [width, actions] of [[292, ["archive", "unread", "branch", "more"]], [261, ["archive", "unread", "branch", "more"]],
+    [248, ["archive", "unread", "more"]], [210, ["more"]]]) {
     await page.hover("textarea");
     await page.evaluate(width => { document.querySelector("#pinned-tools").style.width = `${width}px`; }, width);
     for (let cycle = 0; cycle < 2; cycle++) {
@@ -513,15 +514,16 @@ test("a read pinned card keeps clickable shortcuts through repeated native hover
     await page.evaluate(() => document.querySelector("#pinned-tools [data-sidebar-row]").focus());
     await page.press("Tab");
     assert.deepEqual(await page.evaluate(visibleRowActions, "pinned-tools"), actions, `${width}px, keyboard`);
+    await clickRowControl(page, moreAction, "pinned-tools");
+    assert.equal(await page.evaluate(() => document.querySelector('#pinned-tools [data-irisrail-host="row"]').shadowRoot
+      .querySelectorAll('[role=menu] [data-command="branch"]').length), Number(!actions.includes("branch")));
+    await page.press("Escape");
     await page.evaluate(() => document.querySelector("textarea").focus());
   }
 }, { paired: true, threads: base => [{ ...base, id: "pinned-tools", pinnedAt: 2, lastVisitedAt: "2026-11-02T00:00:00Z",
   latestRunStartedAt: "2026-11-01T00:00:00Z", latestRunCompletedAt: "2026-11-01T02:00:00Z" }] }));
 
 test("folder and slim rows keep all three shortcuts beside native timers and move the branch into overflow once", { timeout }, t => withChat(t, async page => {
-  await sidebarSettings(page);
-  await page.click('[data-pick="branch"]', "modal");
-  await closeSettings(page);
   const rows = [["timer", "folder", "folder:test", "contents"], ["short", "folder", "folder:test", "footer"], ["slim", "slim", "shelf:active"]];
   await page.evaluate(addSidebarRows, rows);
   await page.evaluate(() => {
@@ -602,7 +604,7 @@ test("Edge hides the row toolbar independently of ordering and native context-me
   const before = await page.evaluate(orderedRows);
   await page.press("ArrowDown", 1);
   assert.deepEqual(await page.evaluate(orderedRows), before);
-}, { paired: true }));
+}, { preferences: { menuActions: ["export"] }, paired: true }));
 
 test("desktop branches the right-clicked running thread in the main area and reports a missing checkpoint", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(addSidebarRows, [["branch-source", "folder", "folder:work"]]);
@@ -641,7 +643,7 @@ test("the MV3 bridge preserves native menu choices and excludes multi-select, ca
   await page.waitFor("返回 T3 原生子菜单操作", () => hostResult === "copy-thread-id");
   await sidebarSettings(page);
   await page.click('[role="radio"][aria-label="⋯ 菜单"]', "modal");
-  for (const id of ["settle", "regenerate-title", "project-settings"]) await page.click(`[data-pick="${id}"]`, "modal");
+  for (const id of ["copy", "delete", "settle", "regenerate-title", "project-settings"]) await page.click(`[data-pick="${id}"]`, "modal");
   await closeSettings(page);
   await clickRowAction(page, moreAction);
   assert.deepEqual(await page.evaluate(() => lastMenu.items.find(item => item.id === "copy")?.children), [{ id: "copy-thread-id", label: "Copy thread ID" }]);
@@ -738,7 +740,7 @@ test("drafts and unsent model switches change instance quotas and warning colors
   assert.equal((await choose("demo_secondary", "GPT-other")).quotas[1][0], "周5%");
   assert.equal((await choose("sample-proxy", "gpt")).quotas[0][0], "周79%");
   assert.deepEqual((await choose("remote-gateway", "gpt")).quotas, []);
-}, { paired: true }));
+}, { preferences: { context: true }, paired: true }));
 
 test("switching Antigravity accounts rechecks the destination for the same model and keeps late readings with their account", { timeout }, t => withChat(t, async (page, fixture) => {
   const ultra = fixture.quotas.antigravity, pro = fixture.quotas.demo_secondary;
@@ -871,7 +873,7 @@ test("compact token counts preserve exact titles and /compact only fills an empt
   await page.click(hud, "hud"); await page.click(fill, "hud");
   assert.deepEqual(await page.evaluate(() => [document.activeElement.textContent, edited, sent]), ["/compact", ["/compact", "/compact"], 0]);
   assert.deepEqual(fixture.commands, []);
-}, { paired: true, large: true }));
+}, { preferences: { context: true }, paired: true, large: true }));
 
 test("sidebar gives native running timers room and hides only the local machine without shifting badges", { timeout }, t => withChat(t, async (page, fixture) => {
   const machine = () => page.evaluate(() => [...document.querySelectorAll("#live, #remote")].map(row => {
@@ -913,7 +915,7 @@ test("sidebar gives native running timers room and hides only the local machine 
   });
   await page.waitFor("再次访问恢复已读并替换相对时间", () => document.querySelector("#live").dataset.irisrailState === "idle" &&
     document.querySelector("#live").dataset.irisrailDuration === "10m 40s");
-}, { paired: true }));
+}, { preferences: { hideLocalMachine: true }, paired: true }));
 
 test("Edge uses the unpaired host identity only for real card and folder conversation rows", { timeout }, t => withChat(t, async page => {
   await page.waitFor("宿主环境 ID", () => document.documentElement.dataset.irisrailHostEnv === "host");
@@ -927,7 +929,7 @@ test("Edge uses the unpaired host identity only for real card and folder convers
   await page.evaluate(() => choose("unavailable", "m1"));
   await page.click(hud, "hud");
   assert.match(await page.evaluate(() => ui("hud", ".ir-quota-card").innerText), /当前来源未提供额度/);
-}, { hostMode: "async" }));
+}, { preferences: { hideLocalMachine: true }, hostMode: "async" }));
 
 test("Edge tracks active instance demand and updates static context segments in place", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.click(hud, "hud");
@@ -999,7 +1001,7 @@ test("Edge tracks active instance demand and updates static context segments in 
   assert.ok(after[0]); assert.match(after[1], /Gemini 4 Carbon \(High\)/);
   assert.doesNotMatch(after[2], /fixture-secret|options/);
   assert.equal(after[3], "none");
-}, { paired: true, large: true, composition: true }));
+}, { preferences: { context: true }, paired: true, large: true, composition: true }));
 
 const triggerRevision = () => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
 const weekText = () => ui("hud", '.ir-hud [data-part="week"]')?.textContent;
@@ -1152,7 +1154,7 @@ test("Edge shows missing live TPS and cache data without mistaking zero or draft
     ui("hud", '.ir-hud [data-part="context"]')?.textContent === "0%");
   await page.click(hud, "hud");
   assert.ok(await page.evaluate(() => ui("hud", ".ir-spark-card").hidden && !ui("hud", ".ir-kv-list").textContent.includes("缓存命中")));
-}, { paired: true }));
+}, { preferences: { context: true }, paired: true }));
 
 function addSidebarRows(rows) {
   const list = document.createElement("ul");
@@ -1349,7 +1351,7 @@ test("Edge compacts only clean pinned cards, and hides only matching native time
   await page.press("Tab");
   assert.ok(await page.evaluate(() => document.querySelector("#compact").matches(":focus-within") &&
     document.querySelector("#compact .native-action").checkVisibility()));
-}, { paired: true }));
+}, { preferences: { hideLocalMachine: true }, paired: true }));
 
 test("Edge updates sidebar state during a blocked detail and coalesces high-frequency revisions without aborting it", { timeout }, t => withChat(t, async (page, fixture) => {
   const readAt = "2026-11-02T00:00:00Z";
@@ -1413,7 +1415,7 @@ test("Edge updates sidebar state during a blocked detail and coalesces high-freq
   await page.waitFor("高频更新期间详情落定", () => ui("hud", '.ir-hud [data-part="context"]')?.textContent === "82%");
   await page.evaluate(() => clearInterval(shellTimer));
   assert.equal(aborted, 0);
-}, { paired: true }));
+}, { preferences: { context: true }, paired: true }));
 
 async function dragMouse(page, type, x, y, modifiers = 1) {
   await page.send("Input.dispatchMouseEvent", { type, x, y, modifiers, button: "left",
@@ -1492,7 +1494,7 @@ test("the static stripe and drag target follow the conversation head through sin
         animation: style.animationName, cover: points.every(([x, y]) => document.elementFromPoint(x, y) === grip),
         points, inHead: hit.top >= head.top && hit.bottom <= head.bottom, outerHeight: target.parentElement.offsetHeight };
     }, height);
-    assert.ok(Math.abs(metrics.length - Math.min(46, Math.max(20, height * .62))) < .1, JSON.stringify(metrics));
+    assert.ok(Math.abs(metrics.length - (height - 12)) < .1, JSON.stringify(metrics));
     assert.equal(metrics.height, height);
     assert.equal(metrics.width, 16);
     assert.ok(metrics.cover && metrics.inHead && metrics.centerError < .1 && metrics.outerHeight > height);
@@ -1703,15 +1705,16 @@ test("Edge sends native pinned and active reorder commands and keeps the pending
   await page.evaluate(triggerRevision);
   await page.waitFor("原生分区标题可用键盘排序", () => document.querySelector("#p1[data-irisrail-sortable] [data-sidebar-row]")?.ariaKeyShortcuts.includes("Alt+ArrowDown"));
   assert.ok(await page.evaluate(() => ["p1", "a3"].every(id =>
-    document.getElementById(id).hasAttribute("data-irisrail-hide-machine") && document.getElementById(id).querySelector(".ir-row-grip").offsetWidth === 16)));
+    !document.getElementById(id).hasAttribute("data-irisrail-hide-machine") && document.getElementById(id).querySelector(".ir-row-grip").offsetWidth === 16)));
   await sidebarSettings(page);
-  await page.click(switchFor("会话状态色条"), "modal");
+  await page.click(switchFor("会话状态底色"), "modal");
   await closeSettings(page);
   await page.hover("#p1 [data-sidebar-row]");
   assert.ok(await page.evaluate(() => {
     const row = document.getElementById("p1"), head = row.querySelector("[data-sidebar-row]");
     const bar = parseFloat(getComputedStyle(head, "::before").height), hit = row.querySelector(".ir-row-grip").offsetHeight;
-    return !row.hasAttribute("data-irisrail-state") && Math.abs(bar - Math.min(46, Math.max(20, head.clientHeight * .62))) < .1 && hit + 1 >= bar;
+    return !row.hasAttribute("data-irisrail-tint") && Math.abs(bar - (head.clientHeight - 12)) < .1 &&
+      Math.abs(hit - (head.clientHeight - 6)) <= 1;
   }));
   const gate = Promise.withResolvers(), began = Promise.withResolvers();
   t.after(() => gate.resolve(true));
@@ -2158,7 +2161,7 @@ test("Edge only compacts an explicitly pinned, local card without a shell snapsh
     const row = document.getElementById(id);
     return [row.dataset.irisrailHideMachine, row.hasAttribute("data-irisrail-compact-card")];
   })), [["true", false], ["true", false]]);
-}, { hostMode: "sync" }));
+}, { preferences: { hideLocalMachine: true }, hostMode: "sync" }));
 
 function relationQueries() {
   window.linksFor = (id = "live") => document.querySelector(`#${id} > [data-irisrail-host="relation-links"]`)?.shadowRoot;
@@ -2432,16 +2435,16 @@ test("Edge distinguishes branch origins from side chats and jumps to the confirm
   await page.click('[data-focus="a:fork"]', "relation-links");
   await page.waitFor("关联分支直接在右栏打开", () => fixturePanel.calls.at(-1)?.threadId === "fork" &&
     location.pathname === "/a/thread%3A1" && !linksFor().querySelector(".ir-rel-detail"));
-  await page.click("#fork [data-sidebar-row]");
-  await page.waitFor("可从普通会话行进入独立分支", () => location.pathname === "/a/fork");
+  await chooseRelationAction(page, "fork", "main");
+  await page.waitFor("在主视图打开同一个分支", () => location.pathname === "/a/fork");
   await clickRowAction(page, moreAction, "fork");
   await clickRowControl(page, '[role="menu"] [data-command="origin"]', "fork");
   await page.evaluate(() => linksFor("fork").querySelector('[data-focus="source"]').click());
   await page.waitFor("从分支返回真正来源", () => location.pathname === "/a/thread%3A1");
   await page.click('[data-focus="a:side"]', "relation-links");
   await page.waitFor("侧聊在宿主分栏打开", () => fixturePanel.calls.at(-1)?.threadId === "side" && location.pathname === "/a/thread%3A1");
-  assert.ok(await page.evaluate(() => !linksFor().querySelector('.ir-rel-item[aria-expanded], .ir-rel-item small, [data-focus="delete:a:fork"]') &&
-    linksFor().querySelector('[data-focus="delete:a:side"]')));
+  assert.ok(await page.evaluate(() => !linksFor().querySelector('.ir-rel-item small, .ir-rel-delete') &&
+    linksFor().querySelector('[data-focus="a:side"]').getAttribute("aria-haspopup") === "menu"));
 }, { paired: true, rightPanel: true, threads: base => [
   { ...base, id: "side", parentThreadId: base.id, relationshipToParent: "side_chat" },
   { ...base, id: "fork", title: "Fixture fork", parentThreadId: base.id, relationshipToParent: "fork", forkedFrom: { type: "run", threadId: base.id, runId: "source-run" } }
@@ -2469,22 +2472,82 @@ test("Edge keeps sidebar relation lists keyboard accessible across history, nati
     ...(index === 0 && { status: "running", latestRunStartedAt: Date.now() - 13000 }) })) }));
 
 const deletionThreads = base => [
-  ...["side-a", "side-b"].map(id => ({ ...base, id, title: id, parentThreadId: base.id, relationshipToParent: "side_chat" })),
-  { ...base, id: "fork", parentThreadId: base.id, relationshipToParent: "fork" }, formalChild(base, "job", base.id)
+  ...["side-a", "side-b"].map(id => ({ ...base, id, title: id, parentThreadId: base.id, relationshipToParent: "side_chat",
+    latestUserMessageAt: id === "side-a" ? base.latestRunStartedAt : null })),
+  { ...base, id: "fork", parentThreadId: base.id, relationshipToParent: "fork" }, formalChild(base, "job", base.id, { latestRunId: "sample-run" })
 ];
 
-test("the related-chat trash button reuses the exact native confirmation and cancellation in MV3", { timeout }, t => withChat(t, async (page, fixture) => {
+async function chooseRelationAction(page, id, action) {
+  await page.contextmenu(`[data-focus="a:${id}"]`, "relation-links");
+  await page.click(`.ir-rel-menu [data-action="${action}"]`, "relation-links");
+}
+
+test("relation menus preserve unread tasks, restore keyboard focus and open the selected thread in main", { timeout }, t => withChat(t, async (page, fixture) => {
+  await installHostMenu(page, false);
+  await page.evaluate(relationQueries);
+  await page.click('[data-related="jobs"]', "relation-links");
+  const job = '[data-focus="a:job"]';
+  const before = await page.evaluate(job => ui("relation-links", job).textContent, job);
+  await page.contextmenu(job, "relation-links");
+  assert.deepEqual(await page.evaluate(() => [lastMenu.source, lastMenu.items.map(item => item.label), !!linksFor().querySelector("[role=menu]")]),
+    ["mouse", ["在主视图中打开"], false]);
+  await page.evaluate(() => chooseItem(null));
+  assert.deepEqual(await page.evaluate(job => [linksFor().activeElement.dataset.focus, ui("relation-links", job).textContent,
+    fixturePanel.calls.length, fixtureRoutes.calls.length, window.hostResult ?? null], job), ["a:job", before, 0, 0, null]);
+  assert.match(before, /未读/);
+  await page.press("F10", 8);
+  assert.equal(await page.evaluate(() => lastMenu.source), "keyboard");
+  await page.evaluate(() => chooseItem("main"));
+  await page.waitFor("从键盘菜单直接进入原子任务", () => location.pathname === "/a/job" && fixturePanel.calls.length === 0);
+  await page.click('[data-related="chats"]', "relation-links");
+  await page.click('[data-focus="a:fork"]', "relation-links");
+  await page.click('[data-focus="a:side-a"]', "relation-links");
+  await page.evaluate(addSidebarRows, [["side-a", "slim", ""]]);
+  await page.evaluate(() => document.querySelector("#side-a [data-sidebar-row]").addEventListener("click", () => {
+    throw Error("A sidebar click would reopen the parent panel");
+  }));
+  await page.contextmenu('[data-focus="a:side-a"]', "relation-links");
+  assert.deepEqual(await page.evaluate(() => lastMenu.items.map(({ id, disabled, destructive }) => [id, !!disabled, !!destructive])),
+    [["main", false, false], ["add", false, false], ["delete", false, true]]);
+  await page.evaluate(() => chooseItem("main"));
+  await page.waitFor("仅目标标签移入主视图", () => location.pathname === "/a/side-a" &&
+    fixturePanel.getState().byThreadKey["a:thread:1"].surfaces.map(tab => tab.threadId).join() === "fork");
+  assert.deepEqual(fixture.commands, []);
+}, { paired: true, rightPanel: true, threads: deletionThreads }));
+
+test("Add to chat uses the native side chat control and preserves the parent's unsent draft", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.evaluate(() => { document.querySelector('[aria-label="草稿"]').value = "Unsent note"; });
+  await page.click('[data-related="chats"]', "relation-links");
+  await page.contextmenu('[data-focus="a:side-b"]', "relation-links");
+  assert.ok(await page.evaluate(() => ui("relation-links", '.ir-rel-menu [data-action="add"]').disabled &&
+    fixturePanel.calls.length === 0));
+  await page.press("Escape");
+  await chooseRelationAction(page, "side-a", "add");
+  await page.waitFor("引用只加入对应父会话的草稿", () => document.querySelector('[data-thread-context="side-a"]') &&
+    location.pathname === "/a/thread%3A1" && document.querySelector('[aria-label="草稿"]').value === "Unsent note");
+  await page.evaluate(() => {
+    document.querySelector("[data-side-chat-pane] [data-add]").setAttribute("aria-disabled", "true");
+  });
+  await page.contextmenu('[data-focus="a:side-a"]', "relation-links");
+  assert.ok(await page.evaluate(() => ui("relation-links", '.ir-rel-menu [data-action="add"]').disabled));
+  await page.press("Escape");
+  assert.equal(await page.evaluate(() => document.querySelectorAll("[data-thread-context]").length), 1);
+  assert.deepEqual(fixture.commands, []);
+}, { mv3: true, rightPanel: true, threads: deletionThreads }));
+
+test("the related-chat menu reuses the exact native deletion confirmation and cancellation in MV3", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(async () => { await import("/assets/toast-fixture.js"); });
   await page.click('[data-related="chats"]', "relation-links");
-  const trash = '[data-focus="delete:a:side-a"]';
-  assert.ok(await page.evaluate(() => !ui("relation-links", '[data-focus="delete:a:fork"]')));
-  await page.click(trash, "relation-links");
+  await page.contextmenu('[data-focus="a:fork"]', "relation-links");
+  assert.deepEqual(await page.evaluate(() => [...ui("relation-links", ".ir-rel-menu").querySelectorAll("button")].map(node => node.dataset.action)), ["main"]);
+  await page.press("Escape");
+  await chooseRelationAction(page, "side-a", "delete");
   await page.waitFor("打开目标侧聊自己的删除确认", () => document.querySelector("main dialog[open]") &&
     document.querySelector("[data-side-chat-pane]").dataset.sideChatPane === "side-a");
   await page.click('main dialog [value=cancel]');
   assert.deepEqual(fixture.removedSideChats, []);
-  assert.ok(await page.evaluate(selector => ui("relation-links", selector).isConnected, trash));
-  await page.click(trash, "relation-links");
+  assert.ok(await page.evaluate(() => ui("relation-links", '[data-focus="a:side-a"]').isConnected));
+  await chooseRelationAction(page, "side-a", "delete");
   await page.waitFor("再次点击可确认", () => !!document.querySelector("main dialog[open]"));
   await page.click('main dialog [value=delete]');
   await page.waitFor("确认后清单与原生面板同步", () => !ui("relation-links", '[data-focus="a:side-a"]') &&
@@ -2495,7 +2558,6 @@ test("the related-chat trash button reuses the exact native confirmation and can
 
 test("side-chat deletion respects disabled controls, target switches and a host with confirmation disabled", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(async () => { await import("/assets/toast-fixture.js"); });
-  const trash = '[data-focus="delete:a:side-a"]';
   await page.click('[data-related="chats"]', "relation-links");
   await page.evaluate(() => {
     localStorage.setItem("t3code:client-settings:v1", '{"confirmThreadDelete":false}');
@@ -2503,10 +2565,10 @@ test("side-chat deletion respects disabled controls, target switches and a host 
     window.confirmCalls = [];
     window.confirm = message => { confirmCalls.push(message); return window.allowDelete === true; };
   });
-  await page.click(trash, "relation-links");
+  await chooseRelationAction(page, "side-a", "delete");
   await page.waitFor("宿主禁用的按钮不会被点击", () => document.querySelector('[data-side-chat-pane] button[aria-label="Delete side chat"]')?.disabled &&
     ui("notices", ".ir-notice")?.textContent.includes("原生删除按钮暂不可用"));
-  await page.click(trash, "relation-links");
+  await chooseRelationAction(page, "side-a", "delete");
   await page.click('[data-focus="a:side-b"]', "relation-links");
   await page.waitFor("切换到另一个右栏目标", () => document.querySelector('[data-side-chat-pane]').dataset.sideChatPane === "side-b");
   assert.deepEqual(await page.evaluate(() => confirmCalls), []);
@@ -2514,12 +2576,12 @@ test("side-chat deletion respects disabled controls, target switches and a host 
   await page.evaluate(() => { window.fixtureDeleteDisabled = false; });
   await page.click('[data-focus="a:side-a"]', "relation-links");
   await page.waitFor("回到具有权限的目标", () => document.querySelector('[data-side-chat-pane="side-a"] button[aria-label="Delete side chat"]')?.disabled === false);
-  await page.click(trash, "relation-links");
+  await chooseRelationAction(page, "side-a", "delete");
   await page.waitFor("关闭宿主确认后仍询问一次", () => confirmCalls.length === 1 && !document.querySelector("main dialog[open]"));
   assert.match(await page.evaluate(() => confirmCalls[0]), /side-a/);
   assert.deepEqual(fixture.removedSideChats, []);
   await page.evaluate(() => { window.allowDelete = true; });
-  await page.click(trash, "relation-links");
+  await chooseRelationAction(page, "side-a", "delete");
   await page.waitFor("确认一次只删除所选侧聊", () => !ui("relation-links", '[data-focus="a:side-a"]') &&
     ui("relation-links", '[data-focus="a:side-b"]') && confirmCalls.length === 2);
   assert.deepEqual(fixture.removedSideChats, ["side-a"]);
@@ -2635,7 +2697,7 @@ test("Edge MV3 bridges native right-panel navigation and activation without chan
   await page.click('[aria-label="输入框"]', "modal");
   await page.click(previewSwitch, "modal");
   await page.waitFor("全部关闭后卸载面板订阅", () => !linksFor() && !document.querySelector('[data-irisrail-host=task-preview]') && fixturePanel.count === 1);
-}, { mv3: true, rightPanel: true, threads: base => [
+}, { preferences: { context: true }, mv3: true, rightPanel: true, threads: base => [
   formalChild(base, "native-child", base.id, { createdAt: 2 }), formalChild(base, "native-child-older", base.id, { createdAt: 1 })
 ] }));
 
@@ -2863,7 +2925,7 @@ test("Edge quota reads unavailable and stale accounts in drafts, with gateway st
     document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state"));
   });
   await page.waitFor("离线仍识别自定义网关", () => ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent === "自定义网关");
-}, { paired: true }));
+}, { preferences: { context: true }, paired: true }));
 
 test("Edge streams bounded detail and fallback TPS, plots official history and fetches child usage only on demand", { timeout }, t => withChat(t, async (page, fixture) => {
   const thread = fixture.data.threads[0], now = Date.now();
@@ -2911,7 +2973,7 @@ test("Edge streams bounded detail and fallback TPS, plots official history and f
   await page.press("Escape");
   await page.click(hud, "hud");
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId === "exec").length, 1);
-}, { paired: true, rightPanel: true }));
+}, { preferences: { context: true, hud: true, tps: true, preset: "自定义", powerSave: true }, paired: true, rightPanel: true }));
 
 test("Edge preserves native controls across row layouts, returns idle space to titles and clamps tooltips", { timeout }, t => withChat(t, async (page, fixture) => {
   const base = fixture.data.threads[0], ids = ["layout-card", "layout-double", "layout-single", "layout-flat"];
@@ -3059,20 +3121,34 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
     const cite = document.createElement("button");
     cite.id = "native-cite"; cite.className = "fixed"; cite.setAttribute("aria-label", "Cite");
     cite.innerHTML = '<svg class="lucide-quote" width="12" height="12"></svg> 引用';
-    cite.style.cssText = "position:fixed;left:420px;top:280px;height:31px;border-radius:12px;z-index:1234;background:#fff9;backdrop-filter:blur(14px)";
+    cite.style.cssText = "position:fixed;display:inline-flex;align-items:center;left:420px;top:280px;height:31px;border-radius:12px;z-index:1234;background:#fff9;backdrop-filter:blur(14px);font:550 12px/16px system-ui;gap:4px;padding:2px 8px;box-shadow:0 2px 4px #0002";
     document.body.append(cite);
   });
   await select("#timeline-sentinel p", "第一段引文\nSecond selected line");
   const docked = (side, top) => {
     const native = document.querySelector("#native-cite"), follow = ui("followup", ".ir-followup");
     const a = native.getBoundingClientRect(), b = follow.getBoundingClientRect(), css = getComputedStyle(follow);
+    const ref = getComputedStyle(native);
     return follow.checkVisibility() && follow.textContent === "在侧边聊天中提问" && b.top === top && b.height === a.height &&
+      ["fontSize", "fontFamily", "fontWeight", "columnGap", "padding", "boxShadow", "border"].every(key => css[key] === ref[key]) &&
+      follow.querySelector("svg").getBoundingClientRect().width === native.querySelector("svg").getBoundingClientRect().width &&
       css.borderRadius === "12px" && css.zIndex === "1234" && css.backdropFilter === "blur(14px)" &&
       Math.abs(side === "right" ? b.left - a.right - 4 : a.left - b.right - 4) < 1;
   };
   await page.waitFor("与原生引用并排", docked, "right", 280);
   await page.evaluate(() => Object.assign(document.querySelector("#native-cite").style, { left: "916px", top: "330px" }));
   await page.waitFor("原生引用移动后自动反向停靠", docked, "left", 330);
+  for (const width of [320, 260]) {
+    await page.resize(width);
+    await page.evaluate(width => Object.assign(document.querySelector("#native-cite").style,
+      { left: `${(width - 112) / 2}px`, width: "112px", top: "180px" }), width);
+    await page.waitFor("窄窗口换到下一行且不越界", () => {
+      const a = document.querySelector("#native-cite").getBoundingClientRect(), b = ui("followup", ".ir-followup").getBoundingClientRect();
+      return b.top >= a.bottom + 3 && b.left >= 4 && b.right <= innerWidth - 4 && b.bottom <= innerHeight - 4;
+    });
+  }
+  await page.resize(1000);
+  await page.waitFor("恢复宽窗口后再点击侧聊", docked, "right", 180);
   await page.click(".ir-followup", "followup");
   await page.waitFor("原生右栏打开", () => fixturePanel.calls.length > 0);
   assert.equal(await page.evaluate(() => document.querySelector("[data-side-chat-pane]").dataset.sideChatPane), fixture.commands[0]?.targetThreadId);
@@ -3091,6 +3167,18 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
   assert.match(command.targetThreadId, /^[0-9a-f-]{36}$/);
   await page.waitFor("追问计入关联聊天", () => ui("relation-links", '[data-related="chats"]')?.textContent === "关联聊天 1" &&
     !ui("relation-links", '[data-related="jobs"]'));
+  await page.evaluate(() => {
+    const input = document.querySelector("[data-side-chat-pane] textarea");
+    const expand = document.createElement("button");
+    expand.dataset.chatComposerTransitionPrompt = "true";
+    expand.textContent = "Expand composer";
+    input.hidden = true;
+    input.before(expand);
+    expand.addEventListener("click", () => {
+      input.hidden = false;
+      expand.remove();
+    }, { once: true });
+  });
   await select("#timeline-sentinel p", "追加引文");
   await page.waitFor("新选区可追加到侧聊", () => ui("followup", ".ir-followup").checkVisibility());
   await page.click(".ir-followup", "followup");
@@ -3103,7 +3191,7 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
   await page.hover("#live [data-sidebar-row]");
   await page.click('[data-related="chats"]', "relation-links");
   await page.waitFor("关联聊天与已打开的侧聊一致", id => !ui("relation-links", `[data-focus="a:${id}"] small`) &&
-    ui("relation-links", `[data-focus="delete:a:${id}"]`) &&
+    ui("relation-links", `[data-focus="a:${id}"]`).getAttribute("aria-haspopup") === "menu" &&
     ui("relation-links", `[data-focus="a:${id}"]`)?.getAttribute("aria-current") === "true" &&
     document.querySelector("[data-side-chat-pane]").dataset.sideChatPane === id, command.targetThreadId);
   await page.press("Escape");
@@ -3216,7 +3304,7 @@ test("Edge aligns the credit reading time under its left label and preserves it 
   refreshing.resolve();
   await page.waitFor("读取失败保留时间与重试", checkedAt => ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2m ago" &&
     ui("hud", ".ir-credit-label small").title === checkedAt && ui("hud", ".ir-quota-banner").innerText.includes("Retry"), checkedAt);
-}, { paired: true, large: true, composition: true }));
+}, { preferences: { context: true }, paired: true, large: true, composition: true }));
 
 test("opening usage details in an idle chat rechecks the selected instance without forcing a probe", { timeout }, t => withChat(t, async (page, fixture) => {
   const account = fixture.quotas.demo_secondary;
@@ -3248,7 +3336,7 @@ test("Edge keeps token counts without a window capacity and credits without a re
   }, item);
   assert.match(reading[0], /\d/); assert.doesNotMatch(reading[0], /%/);
   assert.doesNotMatch(reading[1], /占总窗口/); assert.deepEqual(reading.slice(2), ["19,632", false]);
-}, { paired: true, large: true, composition: true }));
+}, { preferences: { context: true }, paired: true, large: true, composition: true }));
 
 test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload and fits usage cards in one view", { timeout }, t => withChat(t, async (page, fixture) => {
   const now = Date.now(), checkedAt = new Date(now - 125000).toISOString();
@@ -3509,7 +3597,7 @@ test("Edge exports visible unpaired messages with fenced code when full history 
   assert.match(markdown, /## Assistant · 2026-11-30T09:00:00.000Z\n\nVisible answer/);
   assert.ok(markdown.includes("```js\nconsole.log(42);\n```"));
   assert.doesNotMatch(markdown, /Copy code/);
-}, { rightPanel: true }));
+}, { preferences: { menuActions: ["export"] }, rightPanel: true }));
 
 test("desktop menu export handles a replaced row, cancellation, write failure and confirmed file contents", { timeout }, t => withChat(t, async (page, fixture) => {
   fixture.control.history = { projection: { thread: { id: "thread:1", title: "Demo: release" }, messages: [

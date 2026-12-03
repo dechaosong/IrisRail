@@ -10,7 +10,7 @@ export const telemetryEnvironment = Object.freeze({
   DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_OTEL_SDK_DISABLED: "true"
 });
 
-async function fileState(path) {
+export async function fileState(path) {
   try {
     const info = await lstat(path, { bigint: true });
     if (!info.isFile()) throw new Error("host_file_unavailable");
@@ -23,7 +23,7 @@ async function fileState(path) {
   }
 }
 
-async function atomicJson(path, value, mode, previous) {
+export async function atomicJson(path, value, mode, previous) {
   const temp = path + "." + randomUUID();
   try {
     await writeFile(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" });

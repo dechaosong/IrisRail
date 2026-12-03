@@ -119,7 +119,7 @@ export function createComposer(document, actions) {
     const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
     if (result) actions.notify(result); else open(false);
   });
-  contextSection.title.append(compactButton);
+  contextSection.badge.before(compactButton);
   const contextTotals = element(document, "div", "ir-context-totals");
   const contextPercent = element(document, "span", "ir-context-percent");
   const contextCounts = element(document, "span", "ir-metric-value");

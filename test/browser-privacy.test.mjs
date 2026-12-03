@@ -39,8 +39,8 @@ test("language and connection details fit narrow and wide modal and inline setti
             !panel.closest("details") && !panel.querySelector("summary") && list.children.length === 4 &&
             [...list.querySelectorAll("dt, dd")].every(node => bounds(node).left >= bounds(list).left && bounds(node).right <= bounds(list).right &&
               bounds(node).height > 0 && node.scrollWidth <= node.clientWidth + 1) &&
-            getComputedStyle(list.querySelector(".ir-audit-value")).textAlign ===
-              (panel.clientWidth <= 17 * parseFloat(getComputedStyle(document.documentElement).fontSize) ? "start" : "end");
+            getComputedStyle(list.querySelector(".ir-audit-value")).textAlign === "end" &&
+            Math.abs(bounds(list.querySelector("dt")).left - bounds(panel.previousElementSibling.querySelector(".ir-setting-copy")).left) < 1;
         }, host);
         assert.ok(layout, `${host}, ${width}px, ${language}`);
       }

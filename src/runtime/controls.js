@@ -188,7 +188,7 @@ export function dragScrolling(start, place, { boundary, range } = {}) {
 
 export const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
-  status: "会话状态色条", actions: "更多会话操作 (⋯)",
+  status: "会话状态底色", rowStripe: "显示左侧亮条", actions: "更多会话操作 (⋯)",
   subagents: "显示关联子任务", composerSubtasks: "在输入框上方显示子任务", notify: "后台待处理与完成提醒",
   hideLocalMachine: "隐藏本机设备名"
 };

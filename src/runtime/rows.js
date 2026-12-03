@@ -109,7 +109,9 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
       const authority = authorityFor(key, thread, event);
       status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
     }
-    setRowAttribute(row, "data-irisrail-state", flags.status && status);
+    setRowAttribute(row, "data-irisrail-state", (flags.status || flags.rowStripe) && status);
+    setRowAttribute(row, "data-irisrail-tint", flags.status && status && "true");
+    setRowAttribute(row, "data-irisrail-stripe", flags.rowStripe && "true");
     const card = button?.matches(cardKind), folder = button?.matches(folderKind);
     const hideMachine = flags.hideLocalMachine && localEnvironment && (card || folder || button?.matches(slimKind)) &&
       splitKey(row.dataset.threadItem)?.environmentId === localEnvironment;
@@ -373,7 +375,7 @@ export function rowTools(document, act, startDrag, onMenuOpen) {
     const bounds = slot?.getBoundingClientRect();
     const overhang = bounds ? Math.max(0, (nativeActions?.offsetWidth ?? 0) - bounds.width,
       ...controls.filter(node => slot.contains(node)).map(node => bounds.left - node.getBoundingClientRect().left)) : 0;
-    const peers = [...siblings.children].filter(node => node !== slot && node !== host && node.offsetWidth &&
+    const peers = [...siblings.children].filter(node => node !== slot && node !== host && node.getClientRects().length &&
       !["absolute", "fixed"].includes(page.getComputedStyle(node).position));
     const flexibleTitle = peers.find(node => node.matches(".truncate,.flex-1"));
     const title = flexibleTitle ?? peers.find(node => node.tagName === "SPAN" && !node.querySelector("svg"));
@@ -383,7 +385,12 @@ export function rowTools(document, act, startDrag, onMenuOpen) {
     const titleBelow = target.matches(cardKind) && siblings !== target && siblings.nextElementSibling?.querySelector(".truncate");
     const iconWidth = 21, preferredRowContent = 128;
     const fixedTitleWidth = !flexibleTitle && title ? title.getBoundingClientRect().width : 0;
-    const titleSpace = Math.max(fixedTitleWidth, px(style.fontSize) * (titleBelow ? 2 : 4));
+    // The card's first line carries the project name. Its conversation title has its own line.
+    const fontSize = px(style.fontSize);
+    const shortcutCount = [...buttons.keys()].filter(id => model.applicable(id) && !native.has(id)).length;
+    const allTools = iconWidth + shortcutCount * (iconWidth + 1);
+    const projectMinimum = space - allTools >= fontSize * 1.5 ? 1.5 : 2;
+    const titleSpace = Math.max(fixedTitleWidth, fontSize * (titleBelow ? projectMinimum : 4));
     const toolbarSpace = Math.min(entry.row.clientWidth - preferredRowContent, space - titleSpace);
     host.style.marginInlineEnd = overhang ? `${overhang}px` : "";
     more.hidden = space < iconWidth + fixedTitleWidth;

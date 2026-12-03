@@ -7,7 +7,7 @@ export const databaseName = "t3code:connection-runtime";
 export const protocolHeader = { "x-t3-orchestration-protocol": "2" };
 const versions = { shell: 3, thread: 5, "server-config": 1 };
 const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
-  "latestUserAuthoredMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
+  "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
   "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
   "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
 

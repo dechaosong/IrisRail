@@ -21,8 +21,9 @@
 .ir-rel-list { margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }
 .ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }
 .ir-rel-entry { display: flex; align-items: center; min-width: 0; }
-.ir-rel-delete { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 5px; color: var(--ir-dim); }
-.ir-rel-delete:is(:hover,:focus-visible) { color: var(--destructive, #c74943); background: var(--ir-soft); }
+.ir-rel-menu { border-radius: 10px; background: var(--ir-glass); backdrop-filter: blur(18px); }
+.ir-rel-menu hr { margin: 3px 5px; border: 0; border-top: 1px solid var(--ir-line); }
+.ir-rel-menu [data-action=delete] { color: var(--destructive, #c74943); }
 .ir-rel-item { display: flex; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;
   min-height: 26px; padding: 3px 4px; border-radius: 4px; }
 .ir-rel-item[aria-current=true], .ir-rel-item:is(:hover,:focus-visible) { background: var(--sidebar-row-hover, var(--ir-soft)); }

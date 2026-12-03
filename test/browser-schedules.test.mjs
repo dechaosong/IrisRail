@@ -36,4 +36,4 @@ test("Edge selects a never-run schedule, scopes muting to its environment and re
   await page.click('[data-command="mute"]', "row");
   await page.waitFor("只列出当前行绑定的两项任务", () => ui("modal", "dialog").open &&
     [...ui("modal", '[aria-label="自动任务"]').options].map(option => option.textContent).join(",") === "Daily review,New schedule");
-}, { paired: true }));
+}, { paired: true, preferences: { menuActions: ["mute"] } }));

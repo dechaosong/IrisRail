@@ -119,7 +119,7 @@ export async function startManagedDaemon({ dir = stateDir, prepare = stageReleas
     }
   };
   daemon = await startVersion(active);
-  const due = () => tracker.act({ action: "due" }).catch(error => console.error("IrisRail update check:", error.message));
+  const due = () => daemon.status().enabled !== false && tracker.act({ action: "due" }).catch(error => console.error("IrisRail update check:", error.message));
   void due();
   const dailyTimer = setInterval(due, 60 * 60 * 1000); dailyTimer.unref();
   return { status: () => daemon.status(), async close() { stopped = true; clearInterval(dailyTimer); try { await operation; } finally { await daemon.close(); } } };

@@ -6,6 +6,7 @@ import { quotaSource } from "../src/desktop/source.mjs";
 
 const quotaTab = '[role=tab][aria-label="套餐配额"]';
 async function openQuota(page) {
+  await page.waitFor("输入框仪表栏已挂载", () => ui("hud", ".ir-hud")?.checkVisibility());
   await page.click(".ir-hud", "hud");
   await page.click('[aria-label="打开设置"]', "hud");
   await page.click(quotaTab, "modal");
@@ -105,9 +106,24 @@ test("custom source is verified, masked, retried, matched and removed without ov
     return row?.innerText.includes("87.5%") && row.innerText.includes("89%") && row.querySelectorAll(".ir-supplement").length === 1 &&
       ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("已匹配 · meter.example");
   });
-  await page.click('[aria-label="重置时间"]', "modal");
-  assert.ok(await page.evaluate(() => ui("modal", '[data-account="demo-primary"] td small[title]')?.checkVisibility()));
+  const reset = '[data-account="demo-primary"] time.ir-account-reset';
+  const toggle = '.ir-reset-option [role=switch]';
+  assert.ok(await page.evaluate((reset, toggle) => ui("modal", reset)?.checkVisibility() &&
+    ui("modal", reset).dateTime === "2028-02-29T12:34:56.000Z" && ui("modal", toggle).ariaChecked === "true", reset, toggle));
+  assert.ok(await page.evaluate(reset => ui("modal", reset).title === new Date(ui("modal", reset).dateTime).toLocaleString("zh"), reset));
+  await page.click(".ir-reset-option", "modal");
+  assert.ok(await page.evaluate((reset, toggle) => !ui("modal", reset) && ui("modal", toggle).ariaChecked === "false" &&
+    ui("modal", '[data-account="demo-primary"]').innerText.includes("87.5%"), reset, toggle));
+  await page.press("Escape"); await page.press("Escape");
+  await openAppearanceQuota(page);
+  assert.equal(await page.evaluate(toggle => ui("settings", toggle).ariaChecked, toggle), "false");
+  await page.click(toggle, "settings");
+  await page.waitFor("总设置恢复重置时间", reset => ui("settings", reset)?.checkVisibility(), reset);
+  await page.click("#go-chat");
+  await openQuota(page);
+  await page.waitFor("弹层沿用显示选择", reset => ui("modal", reset)?.checkVisibility(), reset);
   await selectLanguage(page, "modal", "en");
+  assert.ok(await page.evaluate(reset => ui("modal", reset).title === new Date(ui("modal", reset).dateTime).toLocaleString("en"), reset));
   assert.equal(await page.evaluate(() => ui("modal", ".ir-source-body > .ir-setting-hint").textContent), "Codex · demo_secondary");
   await page.resize(320);
   assert.ok(await page.evaluate(() => {

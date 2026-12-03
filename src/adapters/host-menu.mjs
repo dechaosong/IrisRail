@@ -33,7 +33,7 @@ export function bindHostRowMenu(page, signal) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info", mute: "bell",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
-  let preparing, restore, pending, expiry, resources;
+  let preparing, restore, present, pending, expiry, resources;
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
     const asset = findHostAsset(page, hostApiAsset, candidates);
@@ -91,6 +91,7 @@ export function bindHostRowMenu(page, signal) {
         return selected ? null : result;
       }
       menu.show = show;
+      present = original.bind(menu);
       restore = () => { if (menu.show === show) menu.show = original; };
       resources?.disconnect();
     } catch {} finally { preparing = false; }
@@ -100,6 +101,24 @@ export function bindHostRowMenu(page, signal) {
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
     if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    if (request.relation) {
+      const { choices, position, source, requestId } = request;
+      if (!Array.isArray(choices) || !Number.isFinite(position?.x) || !Number.isFinite(position.y)) return;
+      const items = choices.filter(([id]) => ["main", "add", "delete"].includes(id)).map(([id, label, disabled]) => ({
+        id, label, disabled: !!disabled, ...(id === "add" && { icon: "message-square-plus" }),
+        ...(id === "delete" && { icon: "trash", separatorBefore: true, destructive: true })
+      }));
+      const reply = data => {
+        if (!signal.aborted) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          detail: JSON.stringify({ requestId, ...data })
+        }));
+      };
+      event.preventDefault();
+      Promise.resolve().then(() => present(items, position, source)).then(
+        id => reply({ action: items.find(item => item.id === id && !item.disabled)?.id }),
+        () => reply({ unavailable: true }));
+      return;
+    }
     event.preventDefault();
     pending = request;
     page.clearTimeout(expiry);

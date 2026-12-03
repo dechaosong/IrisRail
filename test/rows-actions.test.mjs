@@ -48,7 +48,7 @@ test("FLIP clones and their descendants are excluded; real rows receive only ide
   const spans = new Map([[key, "2m 00s"]]);
   decorateRows(sidebar, threads, { status: true, duration: true }, spans);
   decorateRows(sidebar, threads, { status: true, duration: true }, spans);
-  assert.deepEqual(changes, ["data-irisrail-state", "data-irisrail-duration", "data-irisrail-timestamp-slot", "data-irisrail-run-time"]);
+  assert.deepEqual(changes, ["data-irisrail-state", "data-irisrail-tint", "data-irisrail-duration", "data-irisrail-timestamp-slot", "data-irisrail-run-time"]);
   assert.equal(row.attributes.get("data-irisrail-duration"), "2m 00s");
   assert.equal(statusSlot.attributes.get("data-irisrail-run-time"), "2m 00s");
   assert.equal(stamp.textContent, "刚刚");
@@ -405,6 +405,32 @@ test("child visibility defaults and persistence match all three presets", () => 
   }
 });
 
+test("presets follow restored features and leave power saver when live sampling is enabled", () => {
+  const values = new Map(), storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const store = settingsStore(storage);
+  assert.equal(store.label(), "完整增强");
+  store.set({ lang: "en", rowIcons: ["branch", "pin"], showQuotaResetTimes: false });
+  for (const name of ["完整增强", "专注极简", "静默省电"]) {
+    store.preset(name);
+    store.set({ context: true });
+    assert.equal(store.label(), "自定义");
+    store.set({ context: false });
+    assert.equal(store.label(), name);
+    assert.deepEqual(store.get().rowIcons, ["branch", "pin"]);
+    assert.equal(store.get().lang, "en");
+    assert.equal(store.get().showQuotaResetTimes, false);
+  }
+  store.set({ hud: true, tps: true });
+  assert.equal(store.get().powerSave, false);
+  const older = { ...store.get(), preset: "自定义", powerSave: true };
+  storage.setItem("irisrail.settings.v1", JSON.stringify(older));
+  const restored = settingsStore(storage);
+  assert.equal(restored.get().powerSave, false);
+  restored.set({ hud: false, tps: false });
+  assert.equal(restored.label(), "静默省电");
+  assert.equal(restored.get().powerSave, true);
+});
+
 test("sidebar preferences migrate disabled features, cap personal icons and keep native extensions and dragging independent", () => {
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
@@ -413,7 +439,16 @@ test("sidebar preferences migrate disabled features, cap personal icons and keep
     return [actions, order, extendMenu];
   };
   assert.deepEqual(state(store), [true, true, true]);
-  assert.deepEqual(store.get().rowIcons, ["archive", "unread"]);
+  assert.deepEqual(store.get().rowIcons, ["archive", "unread", "branch"]);
+  assert.deepEqual(store.get().menuActions, ["rename", "pin", "tasks", "chats", "origin", "delete"]);
+  assert.deepEqual(store.get().menuLayout, ["archive", "unread", "branch", "rename", "pin", "tasks", "chats", "origin", "snooze", "copy", "settle", "delete",
+    "mute", "export", "regenerate-title", "context", "filter-by-project", "project-settings", "up", "down"]);
+  for (const key of ["hideLocalMachine", "context", "composerSubtasks", "notify"]) assert.equal(store.get()[key], false);
+  assert.equal(store.get().rowStripe, true);
+  for (const [saved, expected] of [[{ status: false }, false], [{ status: false, rowStripe: true }, true]]) {
+    storage.setItem("irisrail.settings.v1", JSON.stringify(saved));
+    assert.equal(settingsStore(storage).get().rowStripe, expected);
+  }
   assert.ok(!Object.hasOwn(store.get(), "relationPlacement") && !Object.hasOwn(store.get(), "exportMarkdown"));
   for (const [preset, enabled] of [["完整增强", true], ["专注极简", false], ["静默省电", false]]) {
     store.preset(preset);
@@ -509,7 +544,7 @@ test("right panel falls back once when unavailable and aborts missing or failed 
   assert.deepEqual(calls, [["c", false], ["p", true]]);
   assert.equal(await rightThreadRequests({ ...options, discover: () => assert.fail("full width must navigate immediately") })
     .open({ ...request, fullWidth: true }), "main");
-  assert.deepEqual(calls.at(-1), ["c", false]);
+  assert.deepEqual(calls.at(-1), ["c", true]);
 });
 
 test("legacy idle time options migrate with duration precedence and old patches map back", () => {

@@ -49,7 +49,7 @@ test("legacy settings migrate by preset and preserve explicit TPS and native arc
     const storage = { getItem: () => raw, setItem: (key, value) => { raw = value; } };
     const store = settingsStore(storage);
     assert.equal(store.get().tps, expected); assert.equal(store.get().context, false);
-    assert.equal(store.get().hideLocalMachine, preset !== "静默省电");
+    assert.equal(store.get().hideLocalMachine, false);
     assert.doesNotMatch(raw, /Budget|tpm/);
     store.set({ tps: !expected }); assert.equal(settingsStore(storage).get().tps, !expected);
   }

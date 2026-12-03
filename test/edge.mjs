@@ -119,11 +119,13 @@ export async function withEdge(t, url, run, { extension } = {}) {
         } while (Date.now() < until);
         throw new Error(`Waiting for the download ${name}`);
       },
-      async contextmenu(selector) {
-        const [x, y] = await evaluate(selector => {
-          const box = document.querySelector(selector).getBoundingClientRect();
+      async contextmenu(selector, host) {
+        const [x, y] = await evaluate((selector, host) => {
+          const node = host ? ui(host, selector) : document.querySelector(selector);
+          node.scrollIntoView({ block: "nearest", inline: "nearest" });
+          const box = node.getBoundingClientRect();
           return [box.left + box.width / 2, box.top + box.height / 2];
-        }, selector);
+        }, selector, host);
         for (const type of ["mousePressed", "mouseReleased"]) {
           await send("Input.dispatchMouseEvent", { type, x, y, button: "right", clickCount: 1 });
         }

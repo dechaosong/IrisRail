@@ -3,6 +3,8 @@ import { slots, splitKey } from "../adapters/selectors.js";
 import { timeMs } from "../adapters/metrics.mjs";
 import { resultToken, rowStatus, taskGroup } from "./attention.js";
 import { element, icon, shadowHost } from "./controls.js";
+import { showRelationMenu } from "../adapters/native-menu.mjs";
+import { t } from "./i18n.js";
 
 const kinds = { jobs: "子任务", chats: "关联聊天" };
 const priority = ["review", "running", "me", "results", "failure", "blocked", "other", "inactive", "history", "read-failure"];
@@ -96,11 +98,11 @@ function summaryCounts(jobs) {
   return counts;
 }
 
-export function createRelations(document, { rightOpen, deleteSideChat, readHistory, openSource, canLocateRun, openRun, onRead, generationFor }) {
+export function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, readHistory, openSource, canLocateRun, openRun, onRead, generationFor }) {
   const entries = new Map(), expanded = new Map(), readTokens = new Map(), runInstances = new Map();
   const preview = shadowHost(document, "task-preview");
   let threads = new Map(), groups = new Map(), rows = [], flags = {}, providers, routeKey, activeChild;
-  let previewIdentity, previewOpen, restOpen = false, previewSignature, pendingFocus;
+  let previewIdentity, previewOpen, restOpen = false, previewSignature, pendingFocus, contextMenu;
   const storeKey = key => `irisrail.relationRead.v1:${key}`;
   const epoch = key => generationFor?.(splitKey(key).environmentId);
   const openedRun = selectedRelationHistory(readHistory, refresh);
@@ -183,16 +185,112 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
     return kind === "jobs" && withBadges ? views.sort((left, right) => priority.indexOf(left.rank) - priority.indexOf(right.rank) ||
       right.at - left.at || right.submittedAt - left.submittedAt || left.key.localeCompare(right.key)) : views;
   }
-  function openOriginal(parentKey, childKey, event) {
-    event.preventDefault();
+  function openOriginal(parentKey, childKey, fullWidth) {
     const thread = threads.get(childKey), ref = splitKey(childKey), parent = splitKey(parentKey);
     if (!thread) return;
     if (ref.environmentId !== parent.environmentId) openSource(ref);
-    else rightOpen(ref.environmentId, parent.threadId, ref.threadId, event.ctrlKey || event.metaKey || event.button === 1);
+    else rightOpen(ref.environmentId, parent.threadId, ref.threadId, fullWidth);
+  }
+  function closeContextMenu(focus = false) {
+    if (!contextMenu) return;
+    const { menu, trigger, listeners } = contextMenu;
+    contextMenu = null;
+    listeners.abort();
+    menu?.remove();
+    trigger.setAttribute("aria-expanded", "false");
+    if (focus && trigger.isConnected) trigger.focus({ preventScroll: true });
+  }
+  function showContextMenu(event, trigger, parentKey, item) {
+    if (!event.isTrusted) return;
+    event.preventDefault(); event.stopPropagation();
+    closeContextMenu();
+    const page = document.defaultView, listeners = new AbortController();
+    const rect = trigger.getBoundingClientRect();
+    const pointing = event.type === "contextmenu" && event.button !== -1 && (event.clientX || event.clientY);
+    const x = pointing ? event.clientX : rect.left, y = pointing ? event.clientY : rect.bottom;
+    const choices = [["main", "在主视图中打开"]];
+    if (item.sideChat) choices.push(["add", "添加到对话", !canAddSideChat(parentKey, item.key)], ["delete", "删除侧聊"]);
+    const session = { trigger, root: trigger.getRootNode(), listeners };
+    contextMenu = session;
+    trigger.setAttribute("aria-expanded", "true");
+    function choose(id) {
+      if (contextMenu !== session || !session.trigger.isConnected) return;
+      closeContextMenu(true);
+      if (id === "main") openOriginal(parentKey, item.key, true);
+      else if (item.sideChat && (id === "delete" || (id === "add" && canAddSideChat(parentKey, item.key)))) {
+        void sideChatAction(parentKey, item.key, id);
+      }
+    }
+    const offered = choices.map(([id, label, disabled]) => [id, t(document, label), !!disabled]);
+    if (showRelationMenu(page, offered, { x: Math.round(x), y: Math.round(y) }, pointing ? "mouse" : "keyboard",
+      listeners.signal, result => {
+        if (result.unavailable) showFallback();
+        else choose(result.action);
+      })) return;
+    showFallback();
+
+    function showFallback() {
+      if (contextMenu !== session || !session.trigger.isConnected) return;
+      mountRelationMenu(session, choices, choose, x, y);
+    }
+  }
+  function mountRelationMenu(session, choices, choose, x, y) {
+    const { listeners, root } = session, page = document.defaultView;
+    const menu = element(document, "div", "ir-row-menu ir-rel-menu");
+    // On macOS contextmenu can precede pointerup. An auto popover then
+    // light-dismisses during the same click that opened it.
+    menu.popover = "manual"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "会话操作");
+    for (const [id, label, disabled] of choices) {
+      const option = element(document, "button", "", label);
+      option.type = "button"; option.dataset.action = id; option.setAttribute("role", "menuitem");
+      if (disabled) {
+        option.disabled = true; option.title = "发送首条侧聊消息后可用";
+      }
+      if (id === "delete") menu.append(element(document, "hr"));
+      menu.append(option);
+    }
+    menu.addEventListener("click", click => {
+      click.stopPropagation();
+      const choice = click.target.closest("button:enabled")?.dataset.action;
+      if (click.isTrusted && choice) choose(choice);
+    });
+    menu.addEventListener("keydown", key => {
+      key.stopPropagation();
+      if (key.key === "Tab") { closeContextMenu(true); return; }
+      if (key.key === "Escape") { key.preventDefault(); closeContextMenu(true); return; }
+      const items = [...menu.querySelectorAll("button:enabled")], index = items.indexOf(key.target);
+      const next = { Home: 0, End: items.length - 1, ArrowDown: (index + 1) % items.length,
+        ArrowUp: (index + items.length - 1) % items.length }[key.key];
+      if (next !== undefined) { key.preventDefault(); items[next].focus(); }
+    });
+    menu.addEventListener("toggle", toggle => {
+      if (toggle.newState === "closed" && contextMenu?.menu === menu) closeContextMenu();
+    });
+    session.menu = menu;
+    root.append(menu);
+    page.addEventListener("pointerdown", down => {
+      if (!down.composedPath().includes(menu)) closeContextMenu();
+    }, { capture: true, signal: listeners.signal });
+    page.addEventListener("blur", () => closeContextMenu(), { signal: listeners.signal });
+    menu.showPopover();
+    menu.style.left = `${Math.max(4, Math.min(x, page.innerWidth - menu.offsetWidth - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(y, page.innerHeight - menu.offsetHeight - 4))}px`;
+    menu.querySelector("button").focus({ preventScroll: true });
   }
   function relationItem(parentKey, item) {
-    const node = button(undefined, (_, event) => openOriginal(parentKey, item.key, event), item.key, "ir-rel-item");
-    node.addEventListener("auxclick", event => { if (event.button === 1) openOriginal(parentKey, item.key, event); });
+    const open = event => {
+      event.preventDefault();
+      openOriginal(parentKey, item.key, event.ctrlKey || event.metaKey || event.button === 1);
+    };
+    const node = button(undefined, (_, event) => open(event), item.key, "ir-rel-item");
+    const menu = event => showContextMenu(event, node, parentKey, item);
+    node.setAttribute("aria-haspopup", "menu"); node.setAttribute("aria-expanded", "false");
+    node.setAttribute("aria-keyshortcuts", "Shift+F10");
+    node.addEventListener("contextmenu", menu);
+    node.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) menu(event);
+    });
+    node.addEventListener("auxclick", event => { if (event.button === 1) open(event); });
     const mark = plain("span", undefined, "ir-rel-mark");
     mark.setAttribute("aria-hidden", "true");
     if (item.badge) {
@@ -333,15 +431,6 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
         const wrap = element(document, "div", "ir-rel-entry");
         if (item.group === "history") wrap.dataset.history = "";
         wrap.append(relationItem(key, item));
-        if (item.sideChat) {
-          const remove = button(undefined, (_, event) => {
-            if (event.isTrusted) void deleteSideChat(key, item.key);
-          }, `delete:${item.key}`, "ir-rel-delete");
-          remove.setAttribute("aria-label", "删除侧聊");
-          remove.title = "删除侧聊";
-          remove.append(icon(document, "trash"));
-          wrap.append(remove);
-        }
         content.append(wrap);
       }
       entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind ? [content] : []));
@@ -385,13 +474,21 @@ export function createRelations(document, { rightOpen, deleteSideChat, readHisto
   }
   return { openList, openOrigin, seenResult,
     render(nextRows, state) {
+      if (routeKey !== state.routeKey) closeContextMenu();
       if (routeKey !== state.routeKey || !state.flags.subagents) pendingFocus = null;
       ({ threads, groups, routeKey, flags, providers, activeChild } = state);
       rows = nextRows;
       for (const key of runInstances.keys()) if (!threads.has(key)) runInstances.delete(key);
       validate(); refresh();
+      if (contextMenu && !contextMenu.trigger.isConnected) {
+        const { root, trigger } = contextMenu;
+        const replacement = root.host.isConnected && [...root.querySelectorAll(".ir-rel-item")].find(node => node.dataset.focus === trigger.dataset.focus);
+        if (replacement) { contextMenu.trigger = replacement; replacement.setAttribute("aria-expanded", "true"); }
+        else closeContextMenu();
+      }
     },
     dispose() {
+      closeContextMenu();
       openedRun.clear();
       for (const key of expanded.keys()) fold(key);
       for (const entry of entries.values()) entry.host.remove();

@@ -191,10 +191,15 @@ function rightPanelAccess(page, load = url => import(url)) {
       if (published !== undefined && document.documentElement.dataset.irisrailRightThread === published) publish(undefined);
     };
   }
-  return { discover, observe };
+  function closeThreadSurface(parent, childThreadId) {
+    const state = store?.getState(), panel = state?.byThreadKey[`${parent.environmentId}:${parent.threadId}`];
+    const surface = panel?.surfaces.find(item => item.kind === "thread" && item.threadId === childThreadId);
+    if (surface) state.closeSurface(parent, surface.id);
+  }
+  return { discover, observe, closeThreadSurface };
 }
 
-function rightThreadRequests({ discover, navigate, current }) {
+function rightThreadRequests({ discover, navigate, current, closeThreadSurface }) {
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
@@ -205,14 +210,19 @@ function rightThreadRequests({ discover, navigate, current }) {
       tail = tail.then(async () => {
         if (stale()) return "superseded";
         try {
-          const store = fullWidth ? null : await discover();
+          const parent = { environmentId, threadId: parentThreadId }, child = { environmentId, threadId: childThreadId };
+          if (fullWidth) {
+            closeThreadSurface?.(parent, childThreadId);
+            await navigate(child, true);
+            return stale() ? "superseded" : "main";
+          }
+          const store = await discover();
           if (stale()) return "superseded";
           if (!store) {
             if (panelOnly) return "failed";
-            await navigate({ environmentId, threadId: childThreadId }, false);
-            return stale() ? "superseded" : fullWidth ? "main" : "fallback";
+            await navigate(child, false);
+            return stale() ? "superseded" : "fallback";
           }
-          const parent = { environmentId, threadId: parentThreadId };
           const atParent = () => {
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;
@@ -267,7 +277,7 @@ function bindHostRowMenu(page, signal) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info", mute: "bell",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
-  let preparing, restore, pending, expiry, resources;
+  let preparing, restore, present, pending, expiry, resources;
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
     const asset = findHostAsset(page, hostApiAsset, candidates);
@@ -325,6 +335,7 @@ function bindHostRowMenu(page, signal) {
         return selected ? null : result;
       }
       menu.show = show;
+      present = original.bind(menu);
       restore = () => { if (menu.show === show) menu.show = original; };
       resources?.disconnect();
     } catch {} finally { preparing = false; }
@@ -334,6 +345,24 @@ function bindHostRowMenu(page, signal) {
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
     if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    if (request.relation) {
+      const { choices, position, source, requestId } = request;
+      if (!Array.isArray(choices) || !Number.isFinite(position?.x) || !Number.isFinite(position.y)) return;
+      const items = choices.filter(([id]) => ["main", "add", "delete"].includes(id)).map(([id, label, disabled]) => ({
+        id, label, disabled: !!disabled, ...(id === "add" && { icon: "message-square-plus" }),
+        ...(id === "delete" && { icon: "trash", separatorBefore: true, destructive: true })
+      }));
+      const reply = data => {
+        if (!signal.aborted) document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          detail: JSON.stringify({ requestId, ...data })
+        }));
+      };
+      event.preventDefault();
+      Promise.resolve().then(() => present(items, position, source)).then(
+        id => reply({ action: items.find(item => item.id === id && !item.disabled)?.id }),
+        () => reply({ unavailable: true }));
+      return;
+    }
     event.preventDefault();
     pending = request;
     page.clearTimeout(expiry);
@@ -424,9 +453,9 @@ function navigateChecked(key, page, lifetime) {
   });
 }
 
-function navigateRightThread(ref, parent, page, signal) {
+function navigateRightThread(ref, direct, page, signal) {
   const key = `${ref.environmentId}:${ref.threadId}`;
-  if (!parent) return navigateThread(key, page);
+  if (!direct) return navigateThread(key, page);
   if (page.__TSR_ROUTER__?.navigate) return page.__TSR_ROUTER__.navigate({ to: "/$environmentId/$threadId", params: ref });
   return navigateChecked(key, page, signal);
 }
@@ -437,8 +466,8 @@ function subagentNavigation(page, notify) {
   const document = page.document, access = rightPanelAccess(page);
   let listeners, stopDirect, bridged, pending;
   const requests = rightThreadRequests({
-    discover: access.discover, current: () => routeRef(page.location.href),
-    navigate: (ref, parent) => navigateRightThread(ref, parent, page, listeners?.signal)
+    discover: access.discover, closeThreadSurface: access.closeThreadSurface, current: () => routeRef(page.location.href),
+    navigate: (ref, direct) => navigateRightThread(ref, direct, page, listeners?.signal)
   });
   function bridge(enabled) {
     return !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.observe, {
@@ -492,17 +521,18 @@ function subagentNavigation(page, notify) {
       } catch {}
       return null;
     },
-    async open(environmentId, parentThreadId, childThreadId, fullWidth, panelOnly = false) {
+    async open(environmentId, parentThreadId, childThreadId, fullWidth, sideAction) {
       if (!listeners) return { status: "superseded" };
       if (pending) complete(pending.id, "superseded");
-      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth, panelOnly };
+      const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth,
+        panelOnly: !!sideAction, confirmDelete: sideAction === "delete" };
       const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
         timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
       }))) return result;
       void requests.open(request).then(async status => {
-        const hostConfirms = panelOnly && status === "opened" && await hostConfirmsSideChatDelete(page);
+        const hostConfirms = request.confirmDelete && status === "opened" && await hostConfirmsSideChatDelete(page);
         complete(request.requestId, status, hostConfirms);
       });
       return result;
@@ -612,14 +642,29 @@ function startBridge() {
   if (self !== top || self.opener) return;
   const key = Symbol.for("irisrail.navigation.dispose");
   globalThis[key]?.();
+  let dispose;
+  const sync = () => {
+    const active = location.protocol !== "t3code:" || !!document.querySelector("body > #irisrail-root:not([data-paused])");
+    if (active && !dispose) dispose = bindBridge();
+    else if (!active && dispose) { dispose(); dispose = null; }
+  };
+  document.addEventListener("irisrail:activation:v1", sync);
+  globalThis[key] = () => {
+    document.removeEventListener("irisrail:activation:v1", sync);
+    dispose?.(); delete globalThis[key];
+  };
+  sync();
+}
+
+function bindBridge() {
   const listeners = new AbortController(), { signal } = listeners;
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
-    discover: rightPanel.discover, current: () => routeRef(location.href),
-    navigate: (ref, parent) => navigateRightThread(ref, parent, self, signal)
+    discover: rightPanel.discover, closeThreadSurface: rightPanel.closeThreadSurface, current: () => routeRef(location.href),
+    navigate: (ref, direct) => navigateRightThread(ref, direct, self, signal)
   });
   let stopRightPanel;
   const irisrailMounted = () => document.querySelector("body > #irisrail-root");
@@ -650,13 +695,13 @@ function startBridge() {
         ![environmentId, parentThreadId, childThreadId].every(id => typeof id === "string" && id.length)) return;
     event.preventDefault();
     void rightRequests.open(request).then(async status => {
-      const hostConfirms = request.panelOnly === true && status === "opened" && await hostConfirmsSideChatDelete(self);
+      const hostConfirms = request.panelOnly === true && request.confirmDelete !== false && status === "opened" && await hostConfirmsSideChatDelete(self);
       if (!signal.aborted) document.dispatchEvent(new CustomEvent(rightThreadEvents.result, {
         detail: JSON.stringify({ requestId, status, hostConfirms })
       }));
     });
   });
-  globalThis[key] = () => {
+  const dispose = () => {
     listeners.abort();
     clearTimeout(scheduled);
     cancelAnimationFrame(animation);
@@ -664,7 +709,6 @@ function startBridge() {
     rightRequests.cancel();
     stopRightPanel?.();
     for (const undo of restore.splice(0)) undo();
-    delete globalThis[key];
   };
   function publishHost() {
     if (readingHost || !document.documentElement || document.documentElement.dataset.irisrailHostEnv) return;
@@ -775,6 +819,7 @@ function startBridge() {
     });
   }, { capture: true });
   document.dispatchEvent(new Event(rightThreadEvents.ready));
+  return dispose;
 }
 
 return { startBridge };

@@ -8,14 +8,29 @@ export function startBridge() {
   if (self !== top || self.opener) return;
   const key = Symbol.for("irisrail.navigation.dispose");
   globalThis[key]?.();
+  let dispose;
+  const sync = () => {
+    const active = location.protocol !== "t3code:" || !!document.querySelector("body > #irisrail-root:not([data-paused])");
+    if (active && !dispose) dispose = bindBridge();
+    else if (!active && dispose) { dispose(); dispose = null; }
+  };
+  document.addEventListener("irisrail:activation:v1", sync);
+  globalThis[key] = () => {
+    document.removeEventListener("irisrail:activation:v1", sync);
+    dispose?.(); delete globalThis[key];
+  };
+  sync();
+}
+
+function bindBridge() {
   const listeners = new AbortController(), { signal } = listeners;
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
-    discover: rightPanel.discover, current: () => routeRef(location.href),
-    navigate: (ref, parent) => navigateRightThread(ref, parent, self, signal)
+    discover: rightPanel.discover, closeThreadSurface: rightPanel.closeThreadSurface, current: () => routeRef(location.href),
+    navigate: (ref, direct) => navigateRightThread(ref, direct, self, signal)
   });
   let stopRightPanel;
   const irisrailMounted = () => document.querySelector("body > #irisrail-root");
@@ -46,13 +61,13 @@ export function startBridge() {
         ![environmentId, parentThreadId, childThreadId].every(id => typeof id === "string" && id.length)) return;
     event.preventDefault();
     void rightRequests.open(request).then(async status => {
-      const hostConfirms = request.panelOnly === true && status === "opened" && await hostConfirmsSideChatDelete(self);
+      const hostConfirms = request.panelOnly === true && request.confirmDelete !== false && status === "opened" && await hostConfirmsSideChatDelete(self);
       if (!signal.aborted) document.dispatchEvent(new CustomEvent(rightThreadEvents.result, {
         detail: JSON.stringify({ requestId, status, hostConfirms })
       }));
     });
   });
-  globalThis[key] = () => {
+  const dispose = () => {
     listeners.abort();
     clearTimeout(scheduled);
     cancelAnimationFrame(animation);
@@ -60,7 +75,6 @@ export function startBridge() {
     rightRequests.cancel();
     stopRightPanel?.();
     for (const undo of restore.splice(0)) undo();
-    delete globalThis[key];
   };
   function publishHost() {
     if (readingHost || !document.documentElement || document.documentElement.dataset.irisrailHostEnv) return;
@@ -171,4 +185,5 @@ export function startBridge() {
     });
   }, { capture: true });
   document.dispatchEvent(new Event(rightThreadEvents.ready));
+  return dispose;
 }
