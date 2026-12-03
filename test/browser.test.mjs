@@ -2618,12 +2618,14 @@ test("Edge MV3 bridges native right-panel navigation and activation without chan
       openResults.at(-1)?.status === "main" && fixturePanel.calls.length === 2, id);
   }
   await page.click("#go-chat");
-  await page.waitFor("返回父会话的主输入框", () => location.pathname === "/a/thread%3A1" && ui("hud", ".ir-hud")?.checkVisibility());
+  await page.waitFor("父会话用量已在主输入框显示", () => location.pathname === "/a/thread%3A1" &&
+    ui("hud", '.ir-hud [data-part="context"]')?.checkVisibility());
   await page.click(hud, "hud");
   await page.click(gear, "hud");
   const previewSwitch = switchFor("在输入框上方显示子任务");
-  await page.waitFor("默认关闭输入框预览但保留侧栏和订阅", () => !document.querySelector('[data-irisrail-host=task-preview]') &&
-    linksFor()?.querySelector('[data-related="jobs"]') && fixturePanel.count === 2);
+  await page.waitFor("默认关闭输入框预览但保留侧栏和订阅", selector => ui("modal", selector)?.checkVisibility() &&
+    ui("modal", selector).ariaChecked === "false" && !document.querySelector('[data-irisrail-host=task-preview]') &&
+    linksFor()?.querySelector('[data-related="jobs"]') && fixturePanel.count === 2, previewSwitch);
   await page.click(previewSwitch, "modal");
   await page.waitFor("重新开启后恢复当前父会话预览", () => !!ui("task-preview", '[data-focus="preview"]'));
   await page.click('[role="tab"][aria-label="会话侧栏"]', "modal");
