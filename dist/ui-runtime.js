@@ -2435,6 +2435,8 @@ const english = {
   "已导出当前可见消息": "Exported the visible messages", "无法读取此会话的消息": "Could not read messages for this conversation",
   "关闭提示": "Dismiss", "撤销": "Undo", "撤销归档": "Undo archive", "已归档会话": "Conversation archived", "已恢复会话": "Conversation restored",
   "正在重连本机 T3，请稍候再试": "Reconnecting to local T3. Try again shortly.", "请先在 IrisRail 设置中连接本机 T3": "Connect to local T3 in IrisRail settings.",
+  "正在恢复本机连接，恢复后会继续操作": "Reconnecting to local T3. Your action will continue when connected.",
+  "已切换环境，已取消此次操作": "Environment changed. Action canceled.",
   "请在 T3 命令面板中选择归档会话": "Choose Archive thread in the T3 command palette.",
   "此窗口暂时无法发送系统通知": "System notifications are unavailable in this window.",
   "系统通知暂时无法投递": "Unable to deliver the system notification.",
@@ -5461,7 +5463,7 @@ return { createComposer };
 })();
 modules["src/runtime/desktop-client.js"] = (() => {
 function desktopClient(page, changed) {
-  let key, endpoint, polling, wakePoll, longPoll, probe, stopped = false;
+  let key, endpoint, polling, wakePoll, longPoll, probe, renewal, stopped = false;
   const waiting = { daemon: "waiting", desktop: "waiting", connection: "disconnected" };
   let state = waiting;
   const abort = new AbortController();
@@ -5476,6 +5478,12 @@ function desktopClient(page, changed) {
         headers: { "x-irisrail-window": credential, ...(body === undefined ? {} : { "content-type": "application/json" }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
       if (!reply.ok) {
+        if (reply.status === 401 && key === credential && address === endpoint && renewal?.rejected !== key) {
+          renewal = { rejected: key, ...Promise.withResolvers() };
+          page.irisrailRenewWindow?.("");
+          longPoll?.abort(); wakePoll?.();
+          changed();
+        }
         const code = ["host-privacy", "command", "source"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
@@ -5490,12 +5498,13 @@ function desktopClient(page, changed) {
       throw error;
     }
   }
-  function publish(next, currentRequest = false) {
-    if (!currentRequest && state.daemon === "ready" && next.revision < state.revision) return;
-    const update = ["daemon", "desktop", "revision", "connection", "environmentId", "connectionGeneration", "shellRevision"]
+  function publish(next, currentRequest = false, recovered = false) {
+    const sameSession = state.connectionGeneration && next.connectionGeneration === state.connectionGeneration;
+    const stale = state.daemon === "ready" && next.revision < state.revision && (!currentRequest || sameSession);
+    const update = !stale && ["daemon", "desktop", "revision", "connection", "environmentId", "connectionGeneration", "shellRevision"]
       .some(field => state[field] !== next[field]);
-    state = next;
-    if (update) changed();
+    if (!stale) state = next;
+    if (update || recovered) changed();
   }
   function waitForPoll() {
     return new Promise(resolve => {
@@ -5504,32 +5513,32 @@ function desktopClient(page, changed) {
     });
   }
   async function poll() {
-    let rejectedKey;
     while (!stopped) {
+      // A rejected key cannot recover. Resume on delivery, then verify that
+      // the new key can read the status before releasing pending commands.
+      if (renewal?.rejected === key) { await renewal.promise; continue; }
       const usedKey = key, address = endpoint, activeProbe = probe;
-      longPoll = !activeProbe && state.daemon === "ready" ? new AbortController() : null;
+      longPoll = !activeProbe && !renewal && state.daemon === "ready" ? new AbortController() : null;
       try {
         const next = await request(longPoll ? `changes?after=${state.revision}` : "status", undefined, longPoll?.signal);
-        rejectedKey = null;
-        if (!stopped && address === endpoint) publish(next, usedKey === key);
+        if (!stopped && address === endpoint) {
+          const recovered = !!renewal && usedKey === key && key !== renewal.rejected && !longPoll;
+          if (recovered) renewal = null;
+          publish(next, usedKey === key, recovered);
+        }
         if (activeProbe) { probe = null; activeProbe.resolve(address === endpoint ? next : null); }
       } catch (error) {
         if (stopped) return;
         if (longPoll?.signal.aborted || (key && key !== usedKey) || (probe && !activeProbe)) continue;
         if (activeProbe) { probe = null; activeProbe.resolve(null); }
-        if (error.status === 401 && state.daemon === "ready" && rejectedKey !== usedKey) {
-          // A rotation can invalidate admission just before CDP delivers the new key.
-          rejectedKey = usedKey;
-          await waitForPoll();
-          continue;
-        }
+        if (renewal?.rejected === key) continue;
         if (state.daemon !== "offline") { state = { ...state, daemon: "offline", connection: "disconnected" }; changed(); }
         await waitForPoll();
       }
     }
   }
   function wake() {
-    if (!key || stopped) return Promise.resolve(null);
+    if (!key || stopped || renewal?.rejected === key) return Promise.resolve(null);
     probe ??= Promise.withResolvers();
     longPoll?.abort(); wakePoll?.();
     return probe.promise;
@@ -5540,7 +5549,7 @@ function desktopClient(page, changed) {
     endpoint = address; key = credential;
     if (address !== previous) state = waiting;
     if (initialStatus?.daemon === "ready" && Number.isSafeInteger(initialStatus.revision)) publish(initialStatus);
-    if (rotated) wakePoll?.();
+    if (rotated) { renewal?.resolve(); longPoll?.abort(); wakePoll?.(); }
     polling ??= poll();
     return true;
   };
@@ -5549,13 +5558,13 @@ function desktopClient(page, changed) {
   return {
     status: () => state, request, wake,
     connection(environmentId) {
-      if (!key || state.connection !== "connected" || state.environmentId !== environmentId) return null;
+      if (!key || renewal || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
         listScheduledTasks: signal => request(`scheduled-tasks?environmentId=${encodeURIComponent(environmentId)}`, undefined, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
-    close() { stopped = true; key = null; probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }
+    close() { stopped = true; key = null; renewal?.resolve(); probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }
   };
 }
 
@@ -5821,10 +5830,11 @@ function install(page = window, desktop) {
   }
   for (const event of ["pointerenter", "focusin"]) notice.addEventListener(event, pauseNotice);
   for (const event of ["pointerleave", "focusout"]) notice.addEventListener(event, () => page.queueMicrotask(resumeNotice));
-  function notify(message, undo, dialog) {
+  function notify(message, undo, dialog, duration = undo ? 8000 : 4000) {
+    if (disposed) return;
     page.clearTimeout(noticeTimer); noticeTimer = undefined;
     undoAction = undo ?? null;
-    noticeRemaining = undoAction ? 8000 : 4000;
+    noticeRemaining = duration;
     notice.replaceChildren(document.createTextNode(message));
     if (undo) notice.append(control(document, "撤销", "撤销归档", async event => {
       event.currentTarget.disabled = true;
@@ -6215,50 +6225,65 @@ function install(page = window, desktop) {
       else arrived();
     });
   }
-  function waitConnection(environmentId, timeoutMs = 2000) {
+  function waitConnection(environmentId, pendingCommand = false) {
+    if (disposed) return Promise.resolve(null);
     const ready = connection(environmentId);
     if (ready || !desktop) return Promise.resolve(ready ?? null);
-    return new Promise(resolve => {
+    const timeoutMs = pendingCommand && desktop.status().environmentId === environmentId ? 60000 : 2000;
+    return new Promise((resolve, reject) => {
       const listeners = new AbortController(), { signal } = listeners;
-      const done = value => { listeners.abort(); page.clearTimeout(timer); resolve(value ?? null); };
+      let recoveryNotice;
+      const done = (value, error) => {
+        listeners.abort(); page.clearTimeout(timer);
+        if (recoveryNotice === pulse) clearNotice();
+        if (error) reject(error);
+        else resolve(value ?? null);
+      };
       const check = () => {
+        if (signal.aborted) return;
         const link = connection(environmentId);
         if (link) done(link);
+        else {
+          const status = desktop.status();
+          if (status.daemon === "ready" && ((status.environmentId && status.environmentId !== environmentId) ||
+              ["disconnected", "reconnect"].includes(status.connection))) done(null);
+        }
       };
       const timer = page.setTimeout(() => done(connection(environmentId)), timeoutMs);
       root.addEventListener("irisrail:state", check, { signal });
       subscriptions.signal.addEventListener("abort", () => done(null), { once: true, signal });
-      Promise.resolve(desktop.wake?.()).then(status => {
-        if (signal.aborted) return;
-        if (status?.connection === "disconnected" && status.daemon === "ready" && status.environmentId !== environmentId) done(null);
-        else check();
-      });
+      const routeEnvironment = pendingCommand && current()?.environmentId;
+      if (routeEnvironment) {
+        const routeChanged = () => {
+          const next = current()?.environmentId;
+          if (next && next !== routeEnvironment) done(null, new Error("已切换环境，已取消此次操作"));
+        };
+        for (const event of ["popstate", "hashchange"]) page.addEventListener(event, routeChanged, { signal });
+        page.navigation?.addEventListener("currententrychange", routeChanged, { signal });
+      }
+      check();
+      if (signal.aborted) return;
+      if (pendingCommand && !undoAction) {
+        notify("正在恢复本机连接，恢复后会继续操作", undefined, undefined, timeoutMs);
+        recoveryNotice = pulse;
+      }
+      Promise.resolve(desktop.wake?.()).then(check);
     });
   }
   async function dispatchReliable(ref, type, options) {
     const commandId = page.crypto.randomUUID();
     try { return await dispatch(ref, type, options, commandId); }
     catch (error) {
-      if (!desktop || (error?.status !== 401 && connection(ref.environmentId))) throw error;
-      if (error?.status === 401 && connection(ref.environmentId)) {
-        // Give a rotated credential time to arrive while probing the daemon.
-        void desktop.wake?.();
-        await new Promise(resolve => {
-          const listeners = new AbortController(), { signal } = listeners;
-          const done = () => { listeners.abort(); page.clearTimeout(timer); resolve(); };
-          const timer = page.setTimeout(done, 600);
-          root.addEventListener("irisrail:state", done, { once: true, signal });
-          subscriptions.signal.addEventListener("abort", done, { once: true, signal });
-        });
-      }
-      if (!await waitConnection(ref.environmentId)) throw error;
+      if (!desktop || (error?.status !== 401 && (error?.status || connection(ref.environmentId)))) throw error;
+      if (!await waitConnection(ref.environmentId, true)) throw new Error(desktopUnavailable(ref.environmentId));
       return dispatch(ref, type, options, commandId);
     }
   }
-  function notifyDesktopUnavailable() {
+  function desktopUnavailable(environmentId) {
     const status = desktop?.status();
-    notify(status?.daemon === "waiting" || status?.connection === "connecting" ?
-      "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3");
+    if (status?.environmentId && status.environmentId !== environmentId) return "请先在 IrisRail 中配对此环境";
+    return status && (status.daemon !== "ready" || ["connecting", "connected"].includes(status.connection)) ?
+      "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3";
   }
   async function forkChat(ref, options, stillWanted) {
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, subscriptions.signal);
@@ -6303,7 +6328,7 @@ function install(page = window, desktop) {
     try {
       if (action === "branch") {
         const revision = routeRevision, target = page.crypto.randomUUID();
-        if (desktopWindow && !await waitConnection(ref.environmentId)) { notifyDesktopUnavailable(); return; }
+        if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
         if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
         clearNotice();
         if (!disposed && revision === routeRevision) {
@@ -6313,7 +6338,7 @@ function install(page = window, desktop) {
         return;
       }
       if (action === "unread") {
-        if (await waitConnection(ref.environmentId)) {
+        if (await waitConnection(ref.environmentId, true)) {
           const latest = threads.get(key) ?? thread;
           if (!canMarkUnread(latest, row.dataset.irisrailState)) return;
           if (sameRef(ref, current())) await depart(ref, latest?.projectId, frames.get(ref.environmentId), false);
@@ -6328,11 +6353,11 @@ function install(page = window, desktop) {
             document.documentElement.dataset.irisrailMarkUnread = JSON.stringify({ key, completedAt: latest.latestRunCompletedAt });
             document.dispatchEvent(new page.Event("irisrail:mark-unread:v1"));
           }
-        } else if (desktopWindow) notifyDesktopUnavailable();
+        } else if (desktopWindow) notify(desktopUnavailable(ref.environmentId));
         else await nativeAction(row, unreadLabel, "标为未读");
       }
       if (action === "archive") {
-        if (desktopWindow && !(await waitConnection(ref.environmentId))) { notifyDesktopUnavailable(); return; }
+        if (desktopWindow && !(await waitConnection(ref.environmentId))) { notify(desktopUnavailable(ref.environmentId)); return; }
         const latest = threads.get(key) ?? thread;
         if (!latest || isRunning(latest)) return;
         const frame = frames.get(ref.environmentId);

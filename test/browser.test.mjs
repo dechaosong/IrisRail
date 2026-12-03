@@ -1914,20 +1914,35 @@ test("paired mark unread departs an open thread before dispatch, syncs modulepre
   t.after(() => releaseView.resolve());
   fixture.control.view = () => releaseView.promise;
   let attempts = 0;
+  const applied = new Set();
   fixture.control.command = async command => {
     if (command.type !== "thread.mark-unread") return false;
     attempts++;
+    if (!applied.has(command.commandId)) {
+      applied.add(command.commandId);
+      const routePath = await page.evaluate(() => location.pathname);
+      // An open ThreadRouteView immediately revisits the thread.
+      thread.lastVisitedAt = routePath === "/a/thread%3A1" ? "2026-11-03T00:00:00.000Z" : "2026-11-01T00:01:59.999Z";
+      fixture.data.snapshotSequence++;
+    }
     if (attempts === 1) {
-      await page.evaluate(() => setTimeout(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")), 20));
+      await page.evaluate(() => {
+        fixtureOffline = true;
+        document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+      });
       return 401;
     }
-    const routePath = await page.evaluate(() => location.pathname);
-    // Simulate T3 ThreadRouteView thread-visit-tracker: if still on /a/thread%3A1, immediately re-visit!
-    thread.lastVisitedAt = routePath === "/a/thread%3A1" ? "2026-11-03T00:00:00.000Z" : "2026-11-01T00:01:59.999Z";
-    fixture.data.snapshotSequence++;
     return true;
   };
   await page.hover("#live [data-sidebar-row]"); await clickRowAction(page, unread);
+  await page.waitFor("点击后等待授权续期", () => ui("notices", ".ir-notice").innerText.includes("正在恢复本机连接"));
+  await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await delay(2200);
+  assert.equal(attempts, 1);
+  await page.evaluate(() => {
+    fixtureOffline = false;
+    document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
   await page.waitFor("先离开当前会话并完成标未读与内存 uiStateStore 同步", async selector => {
     const uiMod = await import("/assets/uiStateStore-fixture.js");
     return location.pathname === "/draft/new" &&
@@ -1940,6 +1955,7 @@ test("paired mark unread departs an open thread before dispatch, syncs modulepre
   fixture.control.view = undefined;
   releaseView.resolve();
   assert.equal(attempts, 2);
+  assert.equal(applied.size, 1);
   assert.equal(fixture.commands[0].commandId, fixture.commands[1].commandId);
   assert.equal(thread.lastVisitedAt, "2026-11-01T00:01:59.999Z");
 }, { paired: true }));
@@ -2774,6 +2790,52 @@ test("Edge actively reconnects mark-unread after departing and exits after a con
   await page.waitFor("探测确认未配对后立即解除忙碌", () => !ui("notices", ".ir-notice").hidden &&
     ui("notices", ".ir-notice").textContent.includes("请先在 IrisRail 设置中连接"));
   assert.ok(Date.now() - unpairedAt < 1000);
+  assert.equal(fixture.commands.length, 1);
+}, { paired: true }));
+
+test("a single mark-unread click while offline waits for its environment and cancels on a pairing change", { timeout }, t => withChat(t, async (page, fixture) => {
+  const thread = fixture.data.threads[0], unread = '.ir-row-actions [data-action="unread"]';
+  thread.lastVisitedAt = "2026-11-28T18:00:00Z";
+  fixture.data.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  await page.waitFor("可标未读", selector => !ui("row", selector).disabled, unread);
+  const offline = () => page.evaluate(() => {
+    fixtureOffline = true;
+    document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  const waiting = () => page.waitFor("保留刚才的点击", () => ui("notices", ".ir-notice").innerText.includes("正在恢复本机连接"));
+  await offline();
+  await clickRowAction(page, unread);
+  await waiting();
+  await page.evaluate(() => {
+    fixtureOffline = false;
+    fixtureConnected = false;
+    fixtureStatusEnvironment = "b";
+    document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  await page.waitFor("切换配对后取消原操作", selector => !ui("row", selector).disabled && !ui("notices", ".ir-notice").innerText.includes("正在恢复"), unread);
+  assert.equal(fixture.commands.length, 0);
+  await page.evaluate(() => {
+    fixtureStatusEnvironment = "a";
+    fixtureConnected = true;
+    fixtureOffline = true;
+    document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  await clickRowAction(page, unread);
+  await waiting();
+  await delay(2200);
+  assert.equal(fixture.commands.length, 0);
+  fixture.control.command = command => {
+    if (command.type !== "thread.mark-unread") return false;
+    thread.lastVisitedAt = new Date(Date.parse(thread.latestRunCompletedAt) - 1).toISOString();
+    fixture.data.snapshotSequence++;
+    return true;
+  };
+  await page.evaluate(() => {
+    fixtureOffline = false;
+    document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  await page.waitFor("一次点击恢复后完成", () => document.querySelector("#live").dataset.irisrailState === "completed-unread" && ui("notices", ".ir-notice").hidden);
   assert.equal(fixture.commands.length, 1);
 }, { paired: true }));
 

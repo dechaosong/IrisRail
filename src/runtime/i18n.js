@@ -156,6 +156,8 @@ const english = {
   "已导出当前可见消息": "Exported the visible messages", "无法读取此会话的消息": "Could not read messages for this conversation",
   "关闭提示": "Dismiss", "撤销": "Undo", "撤销归档": "Undo archive", "已归档会话": "Conversation archived", "已恢复会话": "Conversation restored",
   "正在重连本机 T3，请稍候再试": "Reconnecting to local T3. Try again shortly.", "请先在 IrisRail 设置中连接本机 T3": "Connect to local T3 in IrisRail settings.",
+  "正在恢复本机连接，恢复后会继续操作": "Reconnecting to local T3. Your action will continue when connected.",
+  "已切换环境，已取消此次操作": "Environment changed. Action canceled.",
   "请在 T3 命令面板中选择归档会话": "Choose Archive thread in the T3 command palette.",
   "此窗口暂时无法发送系统通知": "System notifications are unavailable in this window.",
   "系统通知暂时无法投递": "Unable to deliver the system notification.",

@@ -99,7 +99,7 @@ const pageGuard = `window === window.top && !window.opener && !window.matchMedia
 export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, status, telemetry = false, Socket = WebSocket, closed = () => {} }) {
   const id = target.id;
   if (!mainTarget(target) || !localSocket(target.webSocketDebuggerUrl, port, `/devtools/page/${id}`)) throw new Error("窗口不符合主窗口策略");
-  let client, stopped = false, context = null, preloaded = false, epoch = 0, rotation, retry, scheduled;
+  let client, stopped = false, mainFrame, context = null, preloaded = false, pendingCredential, epoch = 0, rotation, retry, scheduled;
   const scripts = [];
   let telemetryScript, networkEnabled = false;
   async function setTelemetry(blocked) {
@@ -130,21 +130,37 @@ if (!globalThis[bundle]) {
   globalThis[Symbol.for("irisrail.isolated.v2")] = true;
   ${runtime}
 }`);
-  function invalidate() { epoch++; context = null; preloaded = false; keys.revoke(id); }
+  function invalidate() { epoch++; context = null; preloaded = false; pendingCredential = null; keys.revoke(id); }
+  function renew() {
+    clearTimeout(retry);
+    retry = null;
+    void authorize().catch(() => {
+      if (!stopped && !retry) {
+        retry = setTimeout(renew, 1500);
+        retry.unref?.();
+      }
+    });
+  }
   function schedule() {
     if (stopped || !client || scheduled) return;
-    scheduled = setTimeout(() => { scheduled = null; void authorize().catch(() => {}); }, 0);
+    scheduled = setTimeout(() => { scheduled = null; renew(); }, 0);
   }
   function event(method, params) {
-    if ((method === "Page.frameNavigated" && !params.frame.parentId) || method === "Runtime.executionContextsCleared" ||
+    if (method === "Runtime.bindingCalled" && params.name === "irisrailRenewWindow" && params.executionContextId === context) {
+      schedule();
+    } else if (method === "Page.frameNavigated" && !params.frame.parentId) {
+      mainFrame = params.frame.id;
+      invalidate(); schedule();
+    } else if (method === "Runtime.executionContextsCleared" ||
         (method === "Runtime.executionContextDestroyed" && params.executionContextId === context)) { invalidate(); schedule(); }
-    if (method === "Runtime.executionContextCreated" && params.context?.name === world && !params.context.auxData?.isDefault) {
-      context = params.context.id;
-      preloaded = true;
+    if (method === "Runtime.executionContextCreated" && mainFrame && params.context?.auxData?.frameId === mainFrame) {
+      if (params.context.name === world && !params.context.auxData.isDefault) {
+        context = params.context.id;
+        preloaded = true;
+      } else if (!params.context.auxData.isDefault) return;
       schedule();
     }
-    if (method === "Page.domContentEventFired" ||
-        (method === "Runtime.executionContextCreated" && params.context?.auxData?.isDefault)) schedule();
+    if (method === "Page.domContentEventFired") schedule();
   }
   async function verify(readFrame = false) {
     const { targetInfo } = await client.call("Target.getTargetInfo");
@@ -162,9 +178,10 @@ if (!globalThis[bundle]) {
     const run = async () => {
       const frame = await verify(true);
       if (version !== epoch || stopped) return;
-      if (frame === false) { keys.revoke(id); return; }
-      let initialized = context !== null, needsBootstrap = !initialized || preloaded;
-      if (!initialized) {
+      if (!frame) { pendingCredential = null; keys.revoke(id); return; }
+      mainFrame = frame.id;
+      const needsBootstrap = context === null || preloaded;
+      if (context === null) {
         const { executionContextId } = await client.call("Page.createIsolatedWorld", { frameId: frame.id, worldName: world });
         if (version !== epoch || stopped) return;
         context = executionContextId;
@@ -174,12 +191,17 @@ if (!globalThis[bundle]) {
       const evaluate = expression => client.call("Runtime.evaluate", { expression, contextId: context, returnByValue: true });
       if (needsBootstrap) await evaluate(bootstrap);
       if (version !== epoch || stopped) return;
-      const credential = keys.issue(id);
+      // A timed-out CDP call may still have reached the document. Resend the
+      // same valid credential until it acknowledges, or until it expires.
+      const credential = keys.valid(pendingCredential) ? pendingCredential : keys.issue(id);
+      pendingCredential = credential;
       const delivered = await evaluate(guarded(`return globalThis[Symbol.for("irisrail.desktop.v2")]?.(${JSON.stringify(endpoint)},${JSON.stringify(credential)},${JSON.stringify(status?.())}) === true;`));
-      if (delivered.result?.value !== true && version === epoch) {
+      if (version !== epoch || stopped) return;
+      if (delivered.result?.value !== true || !keys.confirm(credential)) {
         context = null;
         throw new Error("窗口授权未送达");
       }
+      pendingCredential = null;
     };
     authorizing = run().finally(() => { authorizing = null; if (version !== epoch) schedule(); });
     return authorizing;
@@ -198,16 +220,10 @@ if (!globalThis[bundle]) {
       scripts.push(identifier);
     }
     if (navigationBridge) await client.call("Runtime.evaluate", { expression: guarded(navigationBridge) });
+    await client.call("Runtime.addBinding", { name: "irisrailRenewWindow", executionContextName: world });
     await client.call("Runtime.enable");
     await authorize();
-    rotation = setInterval(() => {
-      void authorize().catch(() => {
-        if (!stopped && !retry) {
-          retry = setTimeout(() => { retry = null; if (!stopped) void authorize().catch(() => {}); }, 1500);
-          retry.unref?.();
-        }
-      });
-    }, 40000);
+    rotation = setInterval(renew, 40000);
     rotation.unref?.();
     return { setTelemetry, async close() {
       end();
