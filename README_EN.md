@@ -97,6 +97,8 @@ node bin/irisrail.mjs status
 
 `enable` starts a user LaunchAgent and pairs via the official `t3 pair` command. On first activation, save your work before accepting any prompt to reopen T3 so the plugin can attach. Once `status` shows `daemon: ready`, `desktop: connected` and `connection: connected`, open a thread to see the usage bar. If you already have the `0.9.0` desktop updater, you can update directly from settings.
 
+On builds with the startup prompt, open T3 as usual. If the window needs to reopen to use IrisRail, a prompt appears once when T3 launches in the foreground. Choose **Later** to keep working for the rest of that launch. When ready, search Spotlight for **IrisRail** or open `~/Applications/IrisRail.app`, then choose **Reopen T3**.
+
 <details>
 <summary>First upgrade from a 0.8.x desktop installation</summary>
 
@@ -130,7 +132,7 @@ Open the gear in Usage details, or go to **T3 Settings → Appearance → IrisRa
 - **Composer** controls the main usage bar, the subtask preview above it (off by default), and side-pane usage (on by default). **Sidebar → Subtasks and related chats** has independent switches for the list, task stripes, gradient backgrounds and unread side-chat dots.
 - **Row shortcuts** start with Archive, Mark unread and Create chat branch, in that order. Choose up to three. Overflow goes into `⋯` as the sidebar narrows. In **Sidebar**, reorder actions, add **Export Markdown** or configure context menu additions. Export uses full history when available and labels exports limited to visible messages.
 - **Thread organization** includes drag reordering. A paired desktop can reorder pinned and active threads. Project folder order is saved on the current client. Desktop archive has an eight-second undo. Device names are visible by default, and background alerts start off.
-- **Local connection** shows service, window, pairing and listener status. Choose **Turn off IrisRail** to pause and preserve preferences. Resume from T3’s Appearance settings, open `~/Library/Application Support/IrisRail/Enable IrisRail.command`, or run `node bin/irisrail.mjs resume`.
+- **Local connection** shows service, window, pairing and listener status. Choose **Turn off IrisRail** to pause the plugin and its startup prompt while keeping your preferences. Resume from T3’s Appearance settings or search Spotlight for **IrisRail**. On `v1.0.0`, open `~/Library/Application Support/IrisRail/Enable IrisRail.command` or run `node bin/irisrail.mjs resume`.
 
 ## Privacy and data
 

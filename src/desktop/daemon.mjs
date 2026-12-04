@@ -3,7 +3,7 @@ import net from "node:net";
 import { chmod, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { discovery, followWindow, watchTargets } from "./cdp.mjs";
-import { stateDir, dockIdentity, promptDock, relaunch, launch, writeResumeLauncher } from "./macos.mjs";
+import { stateDir, dockIdentity, foregroundLaunch, promptDock, relaunch, launch, writeResumeLauncher } from "./macos.mjs";
 import { createHostPrivacy, fileState, atomicJson } from "./host-privacy.mjs";
 import { t3StateDir } from "./quota-probes.mjs";
 import { createSession } from "./session.mjs";
@@ -60,12 +60,12 @@ async function openIpc(dir, handle) {
   return ipc;
 }
 
-export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity,
+export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity, foreground = foregroundLaunch,
   prompt = promptDock, reopen = relaunch, openApp = launch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates } = {}) {
   const revision = revisions(), keys = windowCredentials(), windows = new Map(), lifetime = new AbortController();
   const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
-  let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve();
+  let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
   const status = () => ({ service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
     ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => activation.enabled ? sources.read() : { version: 1, accounts: [] },
@@ -84,7 +84,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     if (stopped) return;
     stopped = true; lifetime.abort(); clearInterval(interval); unsubscribeUpdates?.();
     revision.change();
-    await Promise.allSettled([scanning, writing]);
+    await Promise.allSettled([scanning, writing, dialog?.result]);
     await session.close();
     await clearWindows();
     http.closeAllConnections();
@@ -97,6 +97,8 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     if ((info.mode & 0o077) !== 0) await chmod(dir, 0o700);
     const activationFile = join(dir, "activation.json");
     Object.assign(activation, (await fileState(activationFile)).value);
+    const promptFile = join(dir, "startup-prompt.json");
+    let prompted = (await fileState(promptFile)).value.identity;
     sources = await quotaSource(dir, http.address().port, revision.change, fetchSource);
     const privacy = await createHostPrivacy({ dir, stateDir: sessionOptions?.stateDir ?? t3StateDir, ...privacyOptions,
       origin: session.origin, telemetry: async blocked => {
@@ -112,6 +114,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         await atomicJson(activationFile, next, 0o600);
         activation = next;
         if (enabled !== previous) {
+          if (!enabled) dialog?.controller.abort();
           revision.change();
           if (enabled) await session.resume();
           else await session.close();
@@ -129,13 +132,38 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
       .map(name => readFile(new URL("../../dist/" + name, import.meta.url), "utf8")));
     const restored = activation.enabled && session.restore();
+    function confirmReopen(target, atStartup = false) {
+      if (dialog?.target === target) return dialog.result;
+      const previous = dialog;
+      previous?.controller.abort();
+      const controller = new AbortController();
+      const signal = AbortSignal.any([lifetime.signal, controller.signal]);
+      const current = { target, controller };
+      dialog = current;
+      current.result = (async () => {
+        if (previous) await Promise.allSettled([previous.result]);
+        if (signal.aborted) return false;
+        if (prompted !== target) {
+          // Record before displaying. An updater or a restarted login item must
+          // respect Later for the rest of this T3 process, including PID reuse.
+          prompted = target;
+          await atomicJson(promptFile, { identity: target }, 0o600);
+        }
+        const foregroundPid = atStartup ? target.split("|")[0] : undefined;
+        if (signal.aborted || !await prompt({ ...activation, foregroundPid, signal })) return false;
+        if (await identity() !== target || signal.aborted) return false;
+        if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
+        return true;
+      })().catch(error => { if (signal.aborted && error.name === "AbortError") return false; throw error; })
+        .finally(() => { if (dialog === current) dialog = null; });
+      return current.result;
+    }
     async function resume() {
       await tick(false);
       if (["dock", "waiting", "disabled"].includes(desktop)) {
         const target = await identity();
         if (target) {
-          if (!await prompt({ ...activation, signal: lifetime.signal }) || stopped) return { ...status(), cancelled: true };
-          if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
+          if (!await confirmReopen(target)) return { ...status(), cancelled: true };
         } else await openApp({ blockTelemetry: privacy.telemetry() });
       }
       if (!activation.enabled) await setActivation({ ...activation, enabled: true });
@@ -157,10 +185,20 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       catch (error) {
         if (error.code !== "ENOENT") { setDesktop("unavailable"); return; }
         await clearWindows();
-        if (!activation.enabled) setDesktop("disabled");
-        else setDesktop(await identity() ? "dock" : "waiting");
+        if (!activation.enabled) { setDesktop("disabled"); return; }
+        const target = await identity();
+        setDesktop(target ? "dock" : "waiting");
+        if (dialog && dialog.target !== target) dialog.controller.abort();
+        if (target && target !== prompted && !resuming && !stopped) {
+          try {
+            if (await foreground(target) && activation.enabled && !resuming && !stopped) {
+              void confirmReopen(target, true).catch(error => console.error("IrisRail startup prompt:", error.message));
+            }
+          } catch (error) { console.error("IrisRail foreground check:", error.message); }
+        }
         return;
       }
+      dialog?.controller.abort();
       if (found.browserSocket && browserAddress !== found.browserSocket) {
         browser?.close(); browser = null; browserAddress = found.browserSocket;
         try { browser = await observeTargets(found, tick); }

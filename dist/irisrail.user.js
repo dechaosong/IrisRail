@@ -2632,7 +2632,7 @@ const english = {
   "停用后可在 T3 设置 → 外观中重新启用。": "Turn it back on in T3 Settings → Appearance.",
   "启用后恢复侧栏、用量和原有设置。": "Restore sidebar features, usage details and your saved preferences.",
   "普通启动后如何启用？": "How do I enable it after a normal launch?",
-  "如果外观设置中没有 IrisRail，请在访达中打开此文件。": "If IrisRail is missing from Appearance, open this file in Finder.",
+  "在聚焦搜索中打开 IrisRail。如果 T3 提示重新打开，请先保存工作，也可以选「稍后」。": "Open IrisRail from Spotlight. If prompted, save your work before reopening T3, or choose Later.",
   "无法更改插件状态，请重试。": "Could not change the plugin state. Try again.",
   "静息会话时间": "Idle conversation time", "上次运行总耗时": "Last run duration", "默认相对时间": "Relative time", "隐藏": "Hide",
   "运行中计时与未读徽章始终由 T3 显示；子任务抽屉内始终显示各子任务耗时。": "T3 shows running timers and unread badges. The drawer shows subtask durations.",
@@ -4812,8 +4812,7 @@ function activationControl(document, enabled, change) {
   });
   const recovery = element(document, "details", "ir-recovery");
   recovery.append(element(document, "summary", "", "普通启动后如何启用？"),
-    element(document, "p", "ir-setting-hint", "如果外观设置中没有 IrisRail，请在访达中打开此文件。"),
-    element(document, "code", "", "~/Library/Application Support/IrisRail/Enable IrisRail.command"));
+    element(document, "p", "ir-setting-hint", "在聚焦搜索中打开 IrisRail。如果 T3 提示重新打开，请先保存工作，也可以选「稍后」。"));
   row.append(copy, button); box.append(row, recovery, feedback);
   return box;
 }

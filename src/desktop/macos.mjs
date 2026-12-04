@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,7 @@ const execute = promisify(execFile);
 const label = "io.github.dechaosong.irisrail";
 export const stateDir = join(homedir(), "Library/Application Support/IrisRail");
 const plistTemplate = new URL("../../packaging/macos/LaunchAgent.plist.in", import.meta.url);
+const launcherTemplate = new URL("../../packaging/macos/launcher/", import.meta.url);
 const cli = fileURLToPath(new URL("../../bin/irisrail.mjs", import.meta.url));
 const appBinary = `${appPath}/Contents/MacOS/T3 Code (Beta)`;
 const appContents = `${appPath}/Contents/`;
@@ -63,17 +64,45 @@ export async function dockIdentity(options) {
   return main && !main.debugging ? main.identity : null;
 }
 
-export async function promptDock({ language = "auto", appearance = "system", exec = execute, env = process.env, signal } = {}) {
-  const script = fileURLToPath(new URL("../../packaging/macos/enable-dialog.js", import.meta.url));
-  const result = await exec("/usr/bin/osascript", ["-l", "JavaScript", script, language, appearance], { env: guiEnv(env), signal });
+// A restored background app can reach the foreground hours later. Only consider
+// the launch itself, including when the login item starts just after T3.
+export async function foregroundLaunch(identity, { now = Date.now(), exec = execute } = {}) {
+  const [pid, started] = identity.split("|");
+  const age = now - Date.parse(started);
+  if (!(age >= 0 && age < 30000)) return false;
+  const script = 'ObjC.import("AppKit"); var app = $.NSWorkspace.sharedWorkspace.frontmostApplication; app.finishedLaunching ? app.processIdentifier : 0';
+  const { stdout } = await exec("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], { env: guiEnv(), timeout: 3000 });
+  return stdout.trim() === pid;
+}
+
+export async function promptDock({ language = "auto", appearance = "system", foregroundPid, exec = execute, env = process.env, signal } = {}) {
+  const resources = fileURLToPath(new URL("Contents/Resources/", launcherTemplate));
+  const args = ["-l", "JavaScript", join(resources, "dialog.js"), language, appearance, join(resources, "IrisRail.icns")];
+  if (foregroundPid) args.push(foregroundPid);
+  const result = await exec("/usr/bin/osascript", args, { env: guiEnv(env), signal });
   return result.stdout.trim() === "reopen";
 }
 
-export async function writeResumeLauncher(dir) {
+export async function writeResumeLauncher(dir, applications = dir === stateDir && process.platform === "darwin" ? join(homedir(), "Applications") : null) {
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   const path = join(dir, "Enable IrisRail.command");
   await writeFile(path + ".next", `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(cli)} resume\n`, { mode: 0o700 });
   await rename(path + ".next", path);
+  if (!applications) return;
+  // The app opens the stable .command above, including after a hot update or rollback.
+  // Leave an existing app of the same name alone.
+  const name = "IrisRail.app", destination = join(applications, name);
+  try {
+    try { await lstat(destination); return; }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    await mkdir(applications, { recursive: true });
+    const staging = await mkdtemp(join(applications, ".irisrail-"));
+    try {
+      await cp(launcherTemplate, join(staging, name), { recursive: true });
+      await symlink(path, join(staging, name, "Contents/MacOS/resume"));
+      await rename(join(staging, name), destination);
+    } finally { await rm(staging, { recursive: true, force: true }); }
+  } catch (error) { console.error("IrisRail could not install its Spotlight launcher:", error.message); }
 }
 
 export async function relaunch(identity, { exec = execute, wait = delay, discover = discovery, env = process.env, platform = process.platform, blockTelemetry = false } = {}) {

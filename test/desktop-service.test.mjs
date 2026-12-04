@@ -212,7 +212,7 @@ test("pair accepts loopback bootstrap URLs and checks identity, protocol, scopes
 
 function daemonOptions(dir, sessionOptions) {
   const unexpected = () => assert.fail("unexpected desktop operation");
-  return { dir, port: 0, pollMs: 60000, sessionOptions, discover: async () => ({ targets: [] }), identity: unexpected,
+  return { dir, port: 0, pollMs: 60000, sessionOptions, discover: async () => ({ targets: [] }), identity: unexpected, foreground: () => false,
     prompt: unexpected, reopen: unexpected, observeTargets: unexpected, follow: unexpected, fetchSource: unexpected };
 }
 
@@ -320,7 +320,7 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
 });
 
-test("only an explicit resume prompts for a Dock launch, including after a cancellation or a restart", async t => {
+test("manual resume remains available outside startup, including after a cancellation or a restart", async t => {
   const dir = await temporary(t), env = environment(t);
   let processId = "7|first";
   const prompt = t.mock.fn(async () => false), reopen = t.mock.fn(async () => true);
@@ -344,6 +344,81 @@ test("only an explicit resume prompts for a Dock launch, including after a cance
   assert.equal(prompt.mock.callCount(), 2);
   assert.deepEqual(reopen.mock.calls[0].arguments, [processId, { blockTelemetry: false }]);
   assert.equal(env.runPair.mock.callCount(), 0);
+});
+
+test("one optional foreground prompt per T3 launch survives Later, daemon restarts and PID reuse", { timeout: 6000 }, async t => {
+  const dir = await temporary(t), env = environment(t);
+  let target = "7|first", foreground = false;
+  let shown = Promise.withResolvers(), choice = Promise.withResolvers(), onIdentity;
+  const prompt = t.mock.fn(() => { shown.resolve(); return choice.promise; });
+  const reopen = t.mock.fn(async () => true), openApp = t.mock.fn();
+  const options = { ...daemonOptions(dir, env.options), foreground: () => foreground, prompt, reopen, openApp,
+    identity() { onIdentity?.(); return target; },
+    discover: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); } };
+  let daemon = await startDaemon(options);
+  t.after(() => { choice.resolve(false); return daemon.close(); });
+  assert.equal(prompt.mock.callCount(), 0);
+  foreground = true;
+  await daemon.tick(); await shown.promise;
+  assert.equal((await localRequest(dir, "status")).desktop, "dock");
+  await daemon.tick();
+  // The explicit launcher joins the unanswered dialog. An unattended prompt never reopens T3.
+  const joined = Promise.withResolvers();
+  let reads = 0;
+  onIdentity = () => { if (++reads === 2) joined.resolve(); };
+  const manual = localRequest(dir, "resume");
+  await joined.promise;
+  assert.equal(reopen.mock.callCount(), 0);
+  choice.resolve(false);
+  assert.equal((await manual).cancelled, true);
+  onIdentity = null;
+  await daemon.tick();
+  await daemon.close();
+  daemon = await startDaemon(options);
+  await daemon.tick();
+  assert.equal(prompt.mock.callCount(), 1);
+  assert.equal(reopen.mock.callCount(), 0);
+  // Later can be revisited explicitly while this T3 process stays open.
+  choice = Promise.withResolvers(); shown = Promise.withResolvers();
+  const again = localRequest(dir, "resume");
+  await shown.promise; choice.resolve(false); await again;
+  assert.equal(prompt.mock.callCount(), 2);
+  target = "7|second"; shown = Promise.withResolvers(); choice = Promise.withResolvers();
+  const reopened = Promise.withResolvers();
+  reopen.mock.mockImplementation(async () => { reopened.resolve(); return true; });
+  await daemon.tick(); await shown.promise; choice.resolve(true); await reopened.promise;
+  assert.equal(prompt.mock.callCount(), 3);
+  assert.deepEqual(reopen.mock.calls.map(call => call.arguments), [[target, { blockTelemetry: false }]]);
+  assert.equal(openApp.mock.callCount(), 0);
+});
+
+test("an unanswered startup prompt is withdrawn when T3 exits and cannot reopen a replacement", { timeout: 6000 }, async t => {
+  const dir = await temporary(t), env = environment(t), shown = Promise.withResolvers(), choice = Promise.withResolvers();
+  let target = "7|first";
+  const reopen = t.mock.fn(), openApp = t.mock.fn();
+  const daemon = await startDaemon({ ...daemonOptions(dir, env.options), identity: () => target, foreground: () => true, reopen, openApp,
+    discover: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); },
+    prompt: ({ signal }) => { shown.resolve(signal); return choice.promise; } });
+  t.after(() => { choice.resolve(false); return daemon.close(); });
+  const signal = await shown.promise;
+  target = null; await daemon.tick();
+  assert.equal(signal.aborted, true);
+  choice.resolve(true);
+  await next();
+  assert.equal(reopen.mock.callCount(), 0);
+  assert.equal(openApp.mock.callCount(), 0);
+});
+
+test("closed T3 stays closed until the user opens the recovery launcher", async t => {
+  const dir = await temporary(t), env = environment(t), openApp = t.mock.fn();
+  const daemon = await startDaemon({ ...daemonOptions(dir, env.options), identity: () => null, openApp,
+    discover: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); } });
+  t.after(daemon.close);
+  await daemon.tick();
+  assert.equal(daemon.status().desktop, "waiting");
+  assert.equal(openApp.mock.callCount(), 0);
+  await localRequest(dir, "resume");
+  assert.deepEqual(openApp.mock.calls.map(call => call.arguments), [[{ blockTelemetry: false }]]);
 });
 
 test("a paused daemon stays quiet across restarts and withdraws an unanswered enable prompt on exit", async t => {
