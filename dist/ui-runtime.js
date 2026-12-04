@@ -4654,7 +4654,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "0.9.0";
+const version = "1.0.0";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
