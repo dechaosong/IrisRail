@@ -764,10 +764,12 @@ test("switching Antigravity accounts rechecks the destination for the same model
   await page.click(hud, "hud");
   await shows(ultra.instanceId, "周42.6%");
 
+  const refreshReceived = Promise.withResolvers();
   const gate = Promise.withResolvers();
   t.after(gate.resolve);
   let weekly = 67.38;
   fixture.control.refreshQuota = async ({ instanceId }) => {
+    refreshReceived.resolve();
     if (instanceId !== pro.instanceId) return;
     await gate.promise;
     reading(pro, weekly, 34.75);
@@ -776,6 +778,7 @@ test("switching Antigravity accounts rechecks the destination for the same model
   await shows(pro.instanceId, "周18%");
   await page.waitFor("重新读取 Pro 时标记 Pro 自己的上次读数", () => ui("hud", ".ir-quota-banner").innerText.includes("正在同步") &&
     ui("hud", ".ir-quota-meta small").textContent.startsWith("上次读数"));
+  await refreshReceived.promise;
   assert.deepEqual(fixture.refreshes, [{ environmentId: "a", instanceId: pro.instanceId }]);
   await select(ultra.instanceId);
   await shows(ultra.instanceId, "周42.6%");
