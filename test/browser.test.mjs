@@ -3005,12 +3005,24 @@ test("Edge quota reads unavailable and stale accounts in drafts, with gateway st
   await page.evaluate(triggerRevision);
   await page.waitFor("探针超时仍保留额度和上下文", () => ui("hud", '.ir-hud [data-part="week"]')?.textContent === "周43%" &&
     ui("hud", '.ir-hud [data-part="context"]')?.textContent === "0%" && ui("hud", ".ir-stale-dot"));
+  const offlineShell = Promise.withResolvers();
+  fixture.control.shell = () => offlineShell.resolve();
   await page.evaluate(() => {
     choose("remote-gateway", "gateway");
     fixtureOffline = true;
     document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state"));
   });
+  // The same-origin fallback reads IndexedDB before requesting the shell.
+  await offlineShell.promise;
   await page.waitFor("离线仍识别自定义网关", () => ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent === "自定义网关");
+  fixture.config.providers.find(item => item.instanceId === "remote-gateway").driver = "codex";
+  fixture.quotas["remote-gateway"] = { ...fixture.quotas["demo-primary"], instanceId: "remote-gateway" };
+  await page.evaluate(() => {
+    fixtureOffline = false;
+    document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state"));
+  });
+  await page.waitFor("重连后显示同一实例的新套餐额度", () => ui("hud", '.ir-hud [data-part="week"]')?.textContent === "周89%" &&
+    !ui("hud", '.ir-hud [data-part="quota-status"]'));
 }, { preferences: { context: true }, paired: true }));
 
 test("Edge measures only new assistant output in the main timeline, calibrates it on completion and reads child usage on demand", { timeout }, t => withChat(t, async (page, fixture) => {
