@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { quotaCache, quotaCacheKey, retainQuotas } from "../src/adapters/quota-cache.mjs";
+import { quotaCache, quotaCacheKey, quotaFreshUntil, retainQuotas } from "../src/adapters/quota-cache.mjs";
 import { conversationMarkdown, historyMessages } from "../src/adapters/markdown.mjs";
 import { antigravityProbe } from "../src/desktop/quota-probes.mjs";
 
@@ -21,6 +21,19 @@ test("quota last-known-good storage keeps window data and evicts authoritative r
   assert.equal(cache.read("production").provider.stale, true);
   cache.save("production", {});
   assert.deepEqual(cache.read("production"), {});
+});
+
+test("cache preserves card-only zero and per-card dates without mixing accounts or environments", () => {
+  const data = new Map(), cache = quotaCache({ getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) });
+  const checkedAt = "2030-01-01T00:00:00.000Z", due = "2030-01-01T00:01:00.000Z";
+  const old = { status: "ready", driver: "codex", quotaScope: "first", checkedAt, resetCredits: 2, resetCreditExpiries: [due, null] };
+  cache.save("local", { codex: old });
+  assert.equal(quotaFreshUntil(old), Date.parse(due));
+  assert.deepEqual(cache.read("local").codex.resetCreditExpiries, [due, null]);
+  const next = { status: "loading", driver: "codex", quotaScope: "second" };
+  assert.equal(retainQuotas(cache.read("local"), { codex: next }).codex.resetCredits, undefined);
+  cache.save("local", { codex: { ...old, quotaScope: "second", resetCredits: 0, resetCreditExpiries: [] } });
+  assert.equal(cache.read("local").codex.resetCredits, 0); assert.deepEqual(cache.read("remote"), {});
 });
 
 test("legacy browser caches and older daemons cannot attribute Antigravity readings to a current account", () => {

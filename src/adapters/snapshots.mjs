@@ -1,5 +1,6 @@
-import { retainQuotas, staleQuotas } from "./quota-cache.mjs";
+import { hostResetCards, retainQuotas, staleQuotas } from "./quota-cache.mjs";
 import { modelSlug, reasoningEffort } from "./selection.mjs";
+import { replyUsageRevision } from "./reply-usage.mjs";
 import { projectionMetrics, sessionOutput, timeMs } from "./metrics.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
@@ -124,6 +125,7 @@ export function threadData(snapshot, threadId) {
   ]);
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
+    replyUsageRevision: replyUsageRevision(projection),
     ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
     ...(side && { sideReply: latestSideReply(projection) }),
     ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
@@ -151,6 +153,7 @@ export function configData(config) {
         }) }),
         ...(["apiKey", "customEndpoint"].includes(provider.auth?.type) && { proxy: true }),
         usageLimits: { windows: windows(provider.usageLimits?.windows),
+          ...(provider.driver === "codex" && hostResetCards(provider.usageLimits?.resetCredits)),
           ...(provider.usageLimits?.checkedAt && { checkedAt: provider.usageLimits.checkedAt }),
           ...(provider.usageLimits?.unavailable && { unavailable: { reason: "unsupported" } }) }
       };

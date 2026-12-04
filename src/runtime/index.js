@@ -13,6 +13,8 @@ import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
+import { replyUsage } from "../adapters/reply-usage.mjs";
+import { replyFooters } from "./reply-usage.js";
 import { createStreamTextSampler } from "./stream-text.js";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } from "./rows.js";
 import { commandNames, extensionChoices } from "./row-commands.js";
@@ -22,7 +24,7 @@ import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
 import { createComposer } from "./composer.js";
 import { createSettings, settingsStore } from "./settings.js";
-import { localizeShadow, stopTranslations, t } from "./i18n.js";
+import { locale, localizeShadow, stopTranslations, t } from "./i18n.js";
 import { desktopClient } from "./desktop-client.js";
 import { activationAppearance, changeActivation, mountPausedSettings } from "./activation.js";
 
@@ -325,11 +327,11 @@ export function install(page = window, desktop) {
           !account.refreshing && quotaFreshUntil(account) <= Date.now()) refresh(true);
     }, settings: (button, tab) => center.open(button, tab) });
   const ordering = sidebarOrdering(), optimistic = new Map();
-  const fullSession = selectedRelationHistory((ref, signal) => readHistory(ref, signal, true), render);
+  const fullSession = selectedRelationHistory((ref, signal) => readHistory(ref, signal, "throughput"), render);
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
   const drag = rowDrag(page, sidebar, sortableGroup, reorder);
   const right = subagentNavigation(page, notify);
-  let pendingSideAction;
+  let pendingSideAction, replyView;
   const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,
     canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
   function syncClock() {
@@ -383,13 +385,19 @@ export function install(page = window, desktop) {
       disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || (paired && !unread),
         branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
   }
-  async function readHistory(ref, lifetime, throughputOnly = false) {
+  async function readHistory(ref, lifetime, summary) {
     const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(15000)].filter(Boolean));
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
     if (!link?.history || link.environmentId !== ref.environmentId) throw new Error("无法读取此会话的消息");
-    if (throughputOnly && link.sessionOutput) return link.sessionOutput(ref.threadId, signal);
+    if (summary === "reply-usage" && link.replyUsage) {
+      const result = await link.replyUsage(ref.threadId, signal);
+      // Older daemons serve the original snapshot for an unrecognized summary.
+      return Array.isArray(result) ? result : replyUsage(result, ref);
+    }
+    if (summary === "throughput" && link.sessionOutput) return link.sessionOutput(ref.threadId, signal);
     const snapshot = await link.history(ref.threadId, signal);
-    if (!throughputOnly) return snapshot;
+    if (summary === "reply-usage") return replyUsage(snapshot, ref);
+    if (!summary) return snapshot;
     return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId) &&
       !snapshot.hasMoreHistory ? sessionOutput(snapshot.projection) : null;
   }
@@ -950,7 +958,7 @@ export function install(page = window, desktop) {
   const childQueue = [];
   let childInFlight = 0, sideView;
   function wantsChild(key, ref) {
-    return relations.wantsReply(key) || (sameRef(current(), ref) && (hud.isOpen() || sideView?.key === key));
+    return relations.wantsReply(key) || (sameRef(current(), ref) && (hud.isOpen() || sideView?.key === key || (flags.replyUsage && right.active(ref) === key)));
   }
   function pumpChildren() {
     while (childInFlight < 4 && childQueue.length) {
@@ -1111,6 +1119,29 @@ export function install(page = window, desktop) {
     }
     chart = hud.isOpen() ? meter.chart(now) : null;
   }
+  function syncReplyFooters(parent, detail) {
+    if (flags.replyUsage !== true || !parent?.threadId) {
+      replyView?.dispose(); replyView = null; return;
+    }
+    if (document.hidden) return;
+    replyView ??= replyFooters(page, root, (ref, signal) => readHistory(ref, signal, "reply-usage"), render);
+    const contexts = [];
+    function add(ref, pane, detail, refresh) {
+      if (!detail) return;
+      const key = `${ref.environmentId}:${ref.threadId}`;
+      contexts.push({ key, pane, ref, refresh, revision: JSON.stringify([connectionGeneration(ref.environmentId),
+        detail.replyUsageRevision ?? detail.sessionHistoryKey, threads.get(key)?.latestRunCompletedAt]) });
+    }
+    add(parent, null, detail, () => {
+      void watches.get(parent.environmentId)?.tracker.refreshDetail(parent, connectionGeneration(parent.environmentId));
+    });
+    const childKey = right.active(parent), child = childKey && splitKey(childKey), pane = child && sidePane(child.threadId);
+    if (pane && pane.querySelector(timelineSelector)) {
+      const entry = childReading(parent, childKey, threads.get(childKey)); pumpChildren();
+      add(child, pane, entry.detail, () => { childReading(parent, childKey, threads.get(childKey), true); pumpChildren(); });
+    }
+    replyView.sync(contexts, locale(document, flags.lang));
+  }
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
@@ -1146,6 +1177,7 @@ export function install(page = window, desktop) {
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
       chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
     syncSideUsage(ref);
+    syncReplyFooters(ref, visible?.detail);
     center.sync();
     syncMenu();
     const rows = realRows(side);
@@ -1294,12 +1326,13 @@ export function install(page = window, desktop) {
   const localeObserver = new page.MutationObserver(() => {
     localizeShadow(document, flags.lang);
     rememberAppearance();
+    if (flags.replyUsage) render();
     if (quote) page.queueMicrotask(positionQuote);
   });
   localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
   observer.observe(document.body, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["data-state", "data-streaming", "class", "inert", "data-thread-item", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
+    attributeFilter: ["data-state", "data-streaming", "class", "inert", "data-thread-item", "data-message-id", "data-timeline-row-kind", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "scroll", hud.layout, true);
@@ -1346,7 +1379,7 @@ export function install(page = window, desktop) {
     localizeShadow(document, flags.lang);
     rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
-    right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage, render);
+    right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
     center.sync();
     render();
     if (!flags.powerSave) refresh(false);
@@ -1374,6 +1407,7 @@ export function install(page = window, desktop) {
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
+    replyView?.dispose();
     pluginUpdates.close();
     if (event?.type !== "irisrail:mode-change") desktop?.close();
     sameOrigin.close?.();
@@ -1387,7 +1421,7 @@ export function install(page = window, desktop) {
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
   visibleSettings(document, observedPreferences);
-  right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage, render);
+  right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
   mount(); render(); refresh(true); pluginUpdates.start();
   rememberAppearance();
   if (resumeUpdates) center.resumeUpdate(resumeUpdates);

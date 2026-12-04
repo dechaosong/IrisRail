@@ -6,7 +6,7 @@ import { access, copyFile, mkdir, readFile, stat, writeFile } from "node:fs/prom
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { accountKey, antigravityProbe, codexProbe, instanceRoute, readRoutes } from "../src/desktop/quota-probes.mjs";
-import { antigravityQuota, createProviderQuotas } from "../src/desktop/provider-quotas.mjs";
+import { antigravityQuota, codexQuota, createProviderQuotas } from "../src/desktop/provider-quotas.mjs";
 import { subscriptionView } from "../src/adapters/metrics.mjs";
 import { next, temporary } from "./fixtures.mjs";
 
@@ -15,7 +15,8 @@ const codex = { instanceId: "codex", driver: "codex", auth: { status: "authentic
   usageLimits: { windows: [], unavailable: { reason: "unsupported" } } };
 const limits = { rateLimits: { secondary: { usedPercent: 99, windowDurationMins: 10080 } },
   rateLimitsByLimitId: { codex: { primary: { usedPercent: 37, windowDurationMins: 300 }, secondary: { usedPercent: 11, windowDurationMins: 10080, resetsAt: 1893456000 },
-    credits: { hasCredits: true, balance: "19632.08" }, rateLimitResetCredits: { availableCount: 2 } } } };
+    credits: { hasCredits: true, balance: "19632.08" } } },
+  rateLimitResetCredits: { availableCount: 2, credits: [{ status: "available", expiresAt: null }, { status: "available", expiresAt: 1893456000 }] } };
 const reply = { account: { key: accountKey(email.toLowerCase()), planType: "plus" }, limits };
 const agyGroups = remaining => [
   { name: "Gemini Models", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: remaining, reset_time: "1970-01-01T00:00:00Z" },
@@ -52,6 +53,7 @@ test("Codex single flight, success TTL, stale failure backoff and proxy invalida
   gate.resolve(reply);
   const [one, two] = await Promise.all(reads); assert.deepEqual(one, two);
   assert.equal(one.plan, "Pro 套餐"); assert.equal(one.creditsBalance, 19632.08); assert.equal(one.resetCredits, 2);
+  assert.deepEqual(one.resetCreditExpiries, ["2030-01-01T00:00:00.000Z", null]);
   assert.deepEqual(one.pools.default.windows.map(item => item.remainingPercent), [63, 89]);
   assert.equal(one.pools.default.windows[1].resetsAt, "2030-01-01T00:00:00.000Z");
   assert.doesNotMatch(JSON.stringify(one), /@|fixture\/shadow|account|email/i);
@@ -394,7 +396,7 @@ test("expired complete Codex readings refresh once and stay current until T3 sup
   function publish(used, balance) {
     service.update({ type: "snapshot", config: { providers: [{ ...codex, usageLimits: {
       checkedAt: new Date(time).toISOString(), windows: [{ id: "week", kind: "weekly", usedPercent: used }],
-      credits: { hasCredits: true, balance } } }] } });
+      credits: { hasCredits: true, balance }, resetCredits: { availableCount: 0 } } }] } });
   }
   publish(40, 0);
   const initial = await service.refresh("codex", true);
@@ -417,6 +419,59 @@ test("expired complete Codex readings refresh once and stay current until T3 sup
   time += 299500;
   assert.deepEqual(await service.refresh("codex", true), newer);
   assert.equal(probe.mock.callCount(), 1);
+});
+
+test("Codex reads only available card expiries from the account-level summary, even without windows or balance", () => {
+  const read = summary => codexQuota({ windows: [] }, { limits: { rateLimitResetCredits: summary } });
+  const partial = read({ availableCount: 4, credits: [{ status: "available", expiresAt: null },
+    { status: "redeemed", expiresAt: 1800000000 }, { status: "available", expiresAt: 1900000000 },
+    { status: "available", expiresAt: 1890000000 }, { status: "available" }] });
+  assert.equal(partial.status, "ready"); assert.equal(partial.resetCredits, 4);
+  assert.deepEqual(partial.resetCreditExpiries, [1890000000, 1900000000].map(s => new Date(s * 1000).toISOString()).concat(null));
+  for (const credits of [null, [], [null, {}]]) {
+    const one = read({ availableCount: 1, credits }); assert.equal(one.resetCredits, 1); assert.deepEqual(one.resetCreditExpiries, []);
+  }
+  assert.equal(read({ availableCount: 0, credits: [] }).resetCredits, 0);
+  assert.equal(read(null).resetCredits, undefined);
+  for (const key of ["rateLimitResetCredits", "resetCredits"]) {
+    const limits = { rateLimits: { [key]: { availableCount: 1 } } };
+    assert.equal(codexQuota({ windows: [] }, { limits }).resetCredits, 1);
+    assert.equal(codexQuota({ windows: [] }, { limits: { ...limits, rateLimitResetCredits: null } }).resetCredits, undefined);
+  }
+  const now = Date.now(), due = new Date(now + 120000).toISOString();
+  const host = { windows: [], checkedAt: new Date(now).toISOString(), credits: { resetCredits: 2, resetCreditExpiries: [due] } };
+  assert.deepEqual(codexQuota(host, { limits: { rateLimitResetCredits: { availableCount: 2, credits: null } } }, false, now).resetCreditExpiries, [due]);
+  assert.deepEqual(codexQuota(host, { limits: { rateLimitResetCredits: { availableCount: 0, credits: [] } } }, false, now).resetCreditExpiries, []);
+  const windowsOnly = { limits: { rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300 } } } };
+  assert.equal(codexQuota(host, windowsOnly, false, Date.parse(due)).resetCredits, undefined);
+});
+
+test("read per-card dates on demand behind fresh native totals and retain them across newer partial host summaries", async t => {
+  let time = Date.parse("2026-12-01T12:00:00Z"), result = reply;
+  const probe = t.mock.fn(async () => result);
+  const service = createProviderQuotas({ environmentId: "a", now: () => time, settingsReader: () => ({ codex: {} }), codexProbe: probe });
+  t.after(service.close);
+  function host(availableCount, nextExpiresAt, email = codex.auth.email) {
+    service.update({ type: "snapshot", config: { providers: [{ ...codex, auth: { ...codex.auth, email }, usageLimits: {
+      checkedAt: new Date(time).toISOString(), windows: [{ id: "week", kind: "weekly", usedPercent: 22 }],
+      credits: { hasCredits: true, balance: "42" }, resetCredits: { availableCount, nextExpiresAt } } }] } });
+  }
+  const due = "2030-01-01T00:00:00.000Z";
+  host(2, due); const first = (await service.view()).codex;
+  assert.equal(first.needsResetCardRead, true); assert.deepEqual(first.resetCreditExpiries, [due]); assert.equal(probe.mock.callCount(), 0);
+  await service.refresh("codex", true); assert.equal(probe.mock.callCount(), 1);
+  time += 1500; host(2, due);
+  const current = (await service.view("codex")).codex;
+  assert.deepEqual(current.resetCreditExpiries, [due, null]); assert.equal(current.creditsBalance, 42);
+  assert.equal(current.needsResetCardRead, undefined); assert.equal(probe.mock.callCount(), 1);
+  time += 7000; host(1, undefined); result = { ...reply, limits: { ...limits, rateLimitResetCredits: { availableCount: 1, credits: null } } };
+  assert.deepEqual((await service.view()).codex.resetCreditExpiries, []);
+  assert.deepEqual((await service.refresh("codex", true)).resetCreditExpiries, []);
+  assert.equal(probe.mock.callCount(), 2);
+  const fresh = await service.refresh("codex", true); assert.equal(probe.mock.callCount(), 2); assert.equal(fresh.resetCredits, 1);
+  time += 1000; host(0, undefined, "another@example.invalid");
+  const switched = (await service.view()).codex;
+  assert.notEqual(switched.quotaScope, current.quotaScope); assert.equal(switched.resetCredits, 0); assert.deepEqual(switched.resetCreditExpiries, []);
 });
 
 test("Antigravity returns as soon as a split JSON object appears after a log line", { timeout: 5000 }, async t => {
@@ -453,7 +508,7 @@ test("disk quota cache writes private sanitized data, restores immediately, and 
   writer.close();
   const raw = await readFile(quotaCacheFile, "utf8");
   const values = Object.values(JSON.parse(raw));
-  assert.deepEqual(Object.keys(values[0]).sort(), ["checkedAt", "creditsBalance", "plan", "pools", "resetCredits"]);
+  assert.deepEqual(Object.keys(values[0]).sort(), ["checkedAt", "creditsBalance", "plan", "pools", "quotaScope", "resetCreditExpiries", "resetCredits"]);
   assert.doesNotMatch(raw, /@|fixture|codex|private-home|SYNTHETIC/i);
   assert.equal((await stat(quotaCacheFile)).mode & 0o777, 0o600);
   now += 1000;

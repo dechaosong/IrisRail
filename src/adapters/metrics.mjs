@@ -281,7 +281,8 @@ export function accountOverview(frame, managed, now = Date.now()) {
   const quotas = frame?.quotas ?? {};
   const ids = managed ? Object.keys(quotas) : [...providers.keys()];
   return ids.map(instanceId => {
-    const account = managed ? quotas[instanceId] : null, provider = providers.get(instanceId);
+    const provider = providers.get(instanceId);
+    const account = managed ? quotas[instanceId] : provider?.usageLimits;
     const driver = account?.driver ?? provider?.driver, agy = isAntigravity(driver);
     const status = provider?.enabled === false ? "disabled" : account?.status ??
       (provider?.proxy || driver === "magpie" ? "proxy" : provider?.authStatus);
@@ -293,14 +294,16 @@ export function accountOverview(frame, managed, now = Date.now()) {
     const pools = overviewPools(account, windows, agy, now);
     const readings = pools.flatMap(pool => [pool.five, pool.week]).filter(Boolean);
     const refreshable = managed && supportsQuotaProbe(driver);
-    const checkedAt = (readings.length || Number.isFinite(account?.creditsBalance)) ?
+    const hasCredits = account?.creditsBalance != null || account?.resetCredits != null;
+    const checkedAt = (readings.length || hasCredits) ?
       account?.checkedAt ?? readings.find(item => item.checkedAt)?.checkedAt : undefined;
-    if (!readings.length && !refreshable && !Number.isFinite(account?.creditsBalance)) return { ...base, status: status ?? "noSource", other: true };
+    if (!readings.length && !refreshable && !hasCredits) return { ...base, status: status ?? "noSource", other: true };
     return { ...base, pools, checkedAt, plan: account?.plan, creditsBalance: account?.creditsBalance,
+      resetCredits: account?.resetCredits, resetCreditExpiries: account?.resetCreditExpiries,
       status: status ?? "ready", refreshable, quotaScope: account?.quotaScope,
       stale: !!account?.stale || readings.some(item => item.stale), refreshFailed: quotaReadFailed(account, driver),
       refreshing: !!account?.refreshing || status === "loading",
-      needsRefresh: refreshable && (status !== "ready" || account.stale || !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
+      needsRefresh: refreshable && (status !== "ready" || account.stale || account.needsResetCardRead || !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
   });
 }
 
@@ -339,6 +342,6 @@ export function subscriptionView(frame, selection, managed = false, selectedPool
     if (kind) kinds.add(kind);
     windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
   }
-  return { account, label, status: needsReading && !windows.length ? "pendingVerification" : status, pool, poolKey, otherPool, windows,
+  return { account: account ?? (!managed && provider?.usageLimits?.resetCredits != null ? provider.usageLimits : undefined), label, status: needsReading && !windows.length ? "pendingVerification" : status, pool, poolKey, otherPool, windows,
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }

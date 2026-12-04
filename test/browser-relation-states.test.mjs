@@ -196,10 +196,14 @@ test("independent subtask appearances, group order and bilingual settings follow
         ["subtaskStripe", true, false], ["subtaskTint", true, true]]) {
         if (flip) await page.click(`[data-setting=${flip}]`, "modal");
         const rows = await page.evaluate(inspect);
-        assert.deepEqual(rows.map(row => row[0]), ["waiting-approval", "running", "completed", "failed", null, null, null]);
+        assert.deepEqual(rows.map(row => row[0]), ["waiting-approval", "running", "completed", "failed", null, "idle", null]);
         assert.ok(rows.every(([tone, line, gradient]) => line === (!!tone && stripe) && gradient === (!!tone && tint)));
         assert.equal(new Set(rows.map(row => row[3])).size, 1);
-        if (stripe) assert.equal(new Set(rows.slice(0, 4).map(row => row[4])).size, 4);
+        if (stripe) {
+          const light = (theme === "auto" ? system : theme) === "light";
+          const alphas = rows.filter(row => row[0]).map(row => Number(row[4].match(/\/ ([\d.]+)\)$/)?.[1]));
+          assert.deepEqual(alphas, light ? [.745, .875, .74, .76, .65] : [.49, .75, .48, .52, .30]);
+        }
         assert.deepEqual(rows.map(row => row[5] === "600"), [false, false, true, true, false, false, false]);
         assert.deepEqual(rows.map(row => row[6]), lang === "zh" ? ["", "", "未读", "未读", "", "", "已读"] :
           ["", "", "Unread", "Unread", "", "", "Read"]);

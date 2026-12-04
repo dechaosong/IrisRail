@@ -1,3 +1,6 @@
+export const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
+  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
+
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
 export function tokenBreakdown(values) {

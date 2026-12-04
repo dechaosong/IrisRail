@@ -128,6 +128,36 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     if (reading.supplemental) { const tag = el("small", "ir-supplement", "补充来源"); tag.title = origin ?? ""; cell.append(tag); }
     return cell;
   }
+  function appendResetCards(body, account) {
+    const line = el("tr"), label = el("th", "", "额度重置卡"), count = el("td", "ir-reset-cards", `${account.resetCredits} 张`);
+    label.scope = "row"; count.colSpan = 2; line.append(label, count); body.append(line);
+    if (account.resetCredits === 0) return;
+
+    const detail = el("tr"), cell = el("td"), block = el("div", "ir-card-expiries");
+    cell.colSpan = 3;
+    const expiries = account.resetCreditExpiries ?? [];
+    if (expiries.length) {
+      const dates = el("ul"); dates.setAttribute("aria-label", "重置卡到期时间");
+      const lang = locale(document, settings.lang);
+      const dateFormat = new Intl.DateTimeFormat(lang, { year: "numeric", month: "short", day: "numeric" });
+      const timeFormat = new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
+      for (const expires of expiries) {
+        const item = el("li");
+        if (expires === null) item.textContent = "永不过期";
+        else {
+          const date = new Date(expires), time = plain("time");
+          time.dateTime = expires;
+          time.append(el("span", "", dateFormat.format(date)), document.createTextNode(" "), el("span", "", timeFormat.format(date)));
+          item.append(time);
+        }
+        dates.append(item);
+      }
+      block.append(el("span", "ir-expiry-heading", "到期时间"), dates);
+    }
+    const missing = account.resetCredits - expiries.length;
+    if (missing > 0) block.append(el("small", "", `有 ${missing} 张未提供到期时间`));
+    cell.append(block); detail.append(cell); body.append(detail);
+  }
   function syncArticle(account, index, mode, current, origin, canRefresh) {
     const id = account.instanceId;
     let view = articles.get(id);
@@ -168,6 +198,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
       const th = el("th", "", name); th.scope = "row"; line.append(th, cell(pool.five, mode, origin), cell(pool.week, mode, origin));
       return line;
     }));
+    if (account.resetCredits != null) appendResetCards(view.body, account);
     if (account.creditsBalance != null) {
       const line = el("tr"), th = el("th", "", "可用点数"), td = el("td", "", String(account.creditsBalance));
       th.scope = "row"; td.colSpan = 2; line.append(th, td); view.body.append(line);
