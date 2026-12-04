@@ -1,6 +1,12 @@
 export const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
   value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
 
+export function compactDuration(milliseconds) {
+  if (milliseconds < 60000) return `${milliseconds / 1000} s`;
+  const minutes = Number((milliseconds / 60000).toFixed(1));
+  return minutes < 60 ? `${minutes} min` : `${Number((milliseconds / 3600000).toFixed(1))} h`;
+}
+
 const count = value => Number.isSafeInteger(value) && value >= 0;
 
 export function tokenBreakdown(values) {

@@ -105,18 +105,16 @@ svg { display: block; flex: none; }
 .ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
 .ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }
 .ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }
+.ir-quota-heading { display: flex; flex-wrap: wrap; align-items: baseline; min-width: 0; gap: 1px 7px; }
 .ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }
-.ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
-.ir-quota-meta .ir-note { text-align: end; }
-.ir-credit-label { display: grid; justify-items: start; gap: 1px; }
-.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }
+.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; margin-top: 6px; }
 .ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }
 .ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }
 .ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }
 .ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }
-.ir-quota-body > .ir-note, .ir-quota-card > .ir-note { display: block; margin-top: 4px; }
-.ir-note, .ir-feedback { color: var(--ir-dim); font-size: 11px; }
+.ir-quota-body > .ir-note { display: block; margin-top: 4px; }
+.ir-note, .ir-feedback, .ir-quota-stamp { color: var(--ir-dim); font-size: 11px; }
 .ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px 5px; margin: 8px 0 0; }
 .ir-token-grid > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; background: var(--ir-soft); padding: 5px 8px; border-radius: 6px; }
 .ir-token-grid dt { color: var(--ir-dim); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }

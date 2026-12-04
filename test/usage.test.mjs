@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { quotaPace, tokenBreakdown } from "../src/adapters/usage.mjs";
+import { compact, compactDuration, quotaPace, tokenBreakdown } from "../src/adapters/usage.mjs";
 import { subscriptionView } from "../src/adapters/metrics.mjs";
 import { composerRoute, composerSelection, composerState, modelDisplay, reasoningEffort } from "../src/adapters/selection.mjs";
 import { nativeSettings } from "../src/adapters/selectors.js";
@@ -124,4 +124,14 @@ test("quota pace distinguishes confirmed exhaustion from stale, unopened, expire
   assert.equal(quotaPace({ ...window, usedPercent: 100 }, now, "used", true).text, reset);
   assert.equal(quotaPace({ kind: "week", resetsAt: now + hour, usedPercent: 0 }, now).text, "重置于 11月29日 23:03 · 节奏充裕");
   assert.equal(quotaPace({ kind: "five", resetsAt: "invalid", usedPercent: 100 }, now).text, "");
+});
+
+test("reply readings use compact token counts and readable units up through hours", () => {
+  for (const [count, text] of [[0, "0"], [999, "999"], [1000, "1k"], [54321, "54.3k"], [1e6, "1M"], [2345678, "2.3M"]]) {
+    assert.equal(compact(count), text);
+  }
+  for (const [ms, text] of [[0, "0 s"], [125, "0.125 s"], [59999, "59.999 s"], [60000, "1 min"],
+    [139000, "2.3 min"], [3540000, "59 min"], [3600000, "1 h"], [5400000, "1.5 h"]]) {
+    assert.equal(compactDuration(ms), text);
+  }
 });

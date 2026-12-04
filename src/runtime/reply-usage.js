@@ -1,4 +1,4 @@
-import { compact } from "../adapters/usage.mjs";
+import { compact, compactDuration } from "../adapters/usage.mjs";
 import { element } from "./controls.js";
 
 // AssistantMessageMeta in T3 0.1.13 renders this paragraph in either the message
@@ -44,12 +44,19 @@ export function replyFooters(page, root, read, changed) {
     if (u.status === "partial") panel.append(element(document, "p", "", en ?
       `Incomplete receipts for ${u.missing} of ${u.calls} main-model turns. Reported counts only.` :
       `${u.calls} 次主模型调用中有 ${u.missing} 次回执不完整。以下仅列已回报的用量。`));
-    for (const [name, value] of [[en ? "Input" : "输入", u.input], [en ? "Of which cached" : "其中缓存读取", u.cached],
-      [en ? "Output" : "输出", u.output], [en ? "Run time" : "耗时", u.durationMs]]) {
-      const duration = name === "Run time" || name === "耗时";
-      const text = value == null ? (en ? "Unavailable" : "未提供") : duration ?
-        `${format.format(value / 1000)} ${en ? "s" : "秒"}` : format.format(value);
-      dl.append(element(document, "dt", "", name), element(document, "dd", "", text));
+    for (const [name, key] of [[en ? "Input" : "输入", "input"], [en ? "Of which cached" : "其中缓存读取", "cached"],
+      [en ? "Output" : "输出", "output"], [en ? "Run time" : "耗时", "durationMs"]]) {
+      const value = u[key], reading = element(document, "dd");
+      if (value == null) {
+        reading.textContent = en ? "Unavailable" : "未提供";
+      } else if (key === "durationMs") {
+        reading.textContent = compactDuration(value);
+        reading.title = `${format.format(value / 1000)} s`;
+      } else {
+        reading.textContent = compact(value);
+        reading.title = `${format.format(value)} tokens`;
+      }
+      dl.append(element(document, "dt", "", name), reading);
     }
     panel.append(dl);
   }

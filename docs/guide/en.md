@@ -45,7 +45,7 @@ In the main composer, **Week 64%** is the account’s remaining weekly allowance
 
 ### Inspect a single reply
 
-Per-reply usage is off by default. In **IrisRail Settings → Composer → Below replies**, enable **Show token usage per reply** to display a finished reply’s main-model input and output token total to the left of its timestamp. Click the count to see input, the portion served from cache, output and run time. With partial receipts, click **Usage incomplete** to inspect the available readings.
+Per-reply usage is off by default. In **IrisRail Settings → Composer → Below replies**, enable **Show token usage per reply** to display a finished reply’s main-model input and output token total to the left of its timestamp. Click the count to see input, the portion served from cache, output and run time. Counts use k for thousands and M for millions. Run time uses seconds (s), minutes (min) or hours (h). Hover over a reading for its exact value. With partial receipts, click **Usage incomplete** to inspect the available readings.
 
 
 <a href="../images/guide/en/reply-usage.png"><img src="../images/guide/en/reply-usage.png" alt="The token count next to the timestamp opens usage for this reply" width="320"></a>
@@ -71,7 +71,7 @@ On a paired Mac, open **IrisRail Settings → Subscription quota** from any loca
 
 </details>
 
-**Codex rate limit reset cards.** Usage details shows the current account’s card count above available credits, including zero. With **Show reset times** on, the account overview lists each known expiry in local time, soonest first, with its date, hour, minute and time zone. Turn it off to hide both window countdowns and card expiry details. Card counts and available credits stay visible. A card explicitly reported as having no expiry reads “No expiry.” If the provider supplies only a count or a partial list, the account shows how many cards have unknown dates. The browser can use T3’s count and earliest expiry. A paired Mac can ask Codex for individual dates.
+**Codex rate limit reset cards.** Usage details shows the reading’s update time next to the plan name and the current account’s card count above available credits, including zero. With **Show reset times** on, the account overview lists each known expiry in local time, soonest first, with its date, hour, minute and time zone. Turn it off to hide both window countdowns and card expiry details. Card counts and available credits stay visible. A card explicitly reported as having no expiry reads “No expiry.” If the provider supplies only a count or a partial list, the account shows how many cards have unknown dates. The browser can use T3’s count and earliest expiry. A paired Mac can ask Codex for individual dates.
 
 <a href="../images/guide/en/reset-cards.png"><img src="../images/guide/en/reset-cards.png" alt="The reset-card count appears above available credits" width="380"></a>
 
