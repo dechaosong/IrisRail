@@ -108,7 +108,11 @@ test("native side chat and subtask usage stays scoped through tab changes, refre
   await openPanel(notes.id);
   await page.waitFor("恢复已保存的关闭选项", () => document.querySelector("[data-side-chat-pane=notes]")?.checkVisibility() &&
     !document.querySelector("[data-irisrail-host=side-hud]"));
-  await page.click(overview, "hud"); await page.click('[aria-label="打开设置"]', "hud");
+  await page.click(overview, "hud");
+  await page.waitFor("重载后的主会话明细显示缓存和额度", () => ui("hud", ".ir-kv-list").innerText.includes("84.4%") &&
+    ui("hud", ".ir-quota-window")?.checkVisibility());
+  await page.click('[aria-label="打开设置"]', "hud");
+  assert.ok(await page.evaluate(() => ui("modal", "dialog").matches(":modal")));
   await page.click('[role="tab"][aria-label="输入框"]', "modal");
   assert.ok(await page.evaluate(toggle => ui("modal", toggle).checkVisibility() &&
     ui("modal", toggle).closest("[role=tabpanel]").id === "ir-modal-panel-0", toggle));

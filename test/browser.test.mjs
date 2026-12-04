@@ -3419,7 +3419,7 @@ test("Edge clamps captured drags beyond the first and last rows and scrolls near
 
 test("Edge puts the quota reading time after the plan and preserves it during refresh in both languages", { timeout }, t => withChat(t, async (page, fixture) => {
   const account = fixture.quotas["demo-primary"], checkedAt = new Date(Date.now() - 125000).toISOString();
-  Object.assign(account, { pools: {}, checkedAt, creditsBalance: 0 });
+  Object.assign(account, { pools: {}, checkedAt, creditsBalance: 0, plan: "Professional workspace plan" });
   await page.evaluate(() => { fixtureShellRevision++; window.dispatchEvent(new Event("focus")); });
   await page.click(hud, "hud");
   await page.waitFor("仅点数也显示更新时间", () => ui("hud", ".ir-quota-stamp")?.textContent === "2 分钟前更新" && !ui("hud", ".ir-quota-window"));
@@ -3445,13 +3445,26 @@ test("Edge puts the quota reading time after the plan and preserves it during re
   await page.waitFor("读取失败保留时间与重试", checkedAt => ui("hud", ".ir-quota-stamp").textContent === "Last reading · Updated 2 minutes ago" &&
     ui("hud", ".ir-quota-stamp").title === checkedAt && ui("hud", ".ir-quota-banner").innerText.includes("Retry"), checkedAt);
   await page.resize(320);
-  assert.equal(await page.evaluate(() => {
-    const heading = ui("hud", ".ir-quota-heading"), stamp = ui("hud", ".ir-quota-stamp");
-    const box = stamp.getBoundingClientRect(), panel = ui("hud", ".ir-detail").getBoundingClientRect();
-    return stamp.checkVisibility() && stamp.previousElementSibling === heading.querySelector("strong") &&
-      box.left >= panel.left && box.right <= panel.right && heading.scrollWidth <= heading.clientWidth + 1;
-  }), true);
-}, { preferences: { context: true }, paired: true, large: true, composition: true }));
+  await page.waitFor("窄屏主输入框收起用量入口和明细", () => ui("hud", ".ir-hud").hidden && !ui("hud", ".ir-detail").matches(":popover-open"));
+  fixture.details.set("quota-child", bounded("quota-child"));
+  await page.evaluate(() => {
+    document.querySelector("[data-side-chat-pane]").style.width = "100%";
+    fixturePanel.getState().openThread({ environmentId: "a", threadId: "thread:1" }, "quota-child");
+  });
+  await page.waitFor("窄屏右栏用量入口可见", () => ui("side-hud", ".ir-hud")?.checkVisibility());
+  await page.click(hud, "side-hud");
+  await page.waitFor("窄屏右栏显示同一条额度读数", checkedAt => {
+    const stamp = ui("side-hud", ".ir-quota-stamp");
+    return stamp?.checkVisibility() && stamp.textContent === "Last reading · Updated 2 minutes ago" && stamp.title === checkedAt;
+  }, checkedAt);
+  assert.ok(await page.evaluate(() => {
+    const heading = ui("side-hud", ".ir-quota-heading"), plan = heading.querySelector("strong"), stamp = heading.querySelector(".ir-quota-stamp");
+    const box = stamp.getBoundingClientRect(), panel = ui("side-hud", ".ir-detail").getBoundingClientRect();
+    return plan.nextElementSibling === stamp && box.top >= plan.getBoundingClientRect().bottom &&
+      panel.left >= 0 && panel.right <= innerWidth && box.left >= panel.left && box.right <= panel.right && heading.scrollWidth <= heading.clientWidth + 1;
+  }));
+}, { preferences: { context: true }, paired: true, large: true, composition: true, rightPanel: true,
+  threads: base => [formalChild(base, "quota-child", base.id)] }));
 
 test("opening usage details in an idle chat rechecks the selected instance without forcing a probe", { timeout }, t => withChat(t, async (page, fixture) => {
   const account = fixture.quotas.demo_secondary;
