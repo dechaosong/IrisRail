@@ -68,7 +68,7 @@ test("the native dialog uses the saved language and appearance and reserves reop
   assert.match(failure, /IrisRail couldn’t open/);
   assert.match(failureTheme, /DarkAqua$/);
   // The real presenter must decline before activation if foreground changed.
-  assert.equal(await promptDock({ foregroundPid: "-1" }), false);
+  assert.equal(await promptDock({ foregroundPid: "-1" }), null);
   assert.equal(rows.length, 9);
   for (const row of rows) {
     const zh = row.language === "zh" || (row.language === "auto" && row.autoZh);

@@ -80,7 +80,8 @@ export async function promptDock({ language = "auto", appearance = "system", for
   const args = ["-l", "JavaScript", join(resources, "dialog.js"), language, appearance, join(resources, "IrisRail.icns")];
   if (foregroundPid) args.push(foregroundPid);
   const result = await exec("/usr/bin/osascript", args, { env: guiEnv(env), signal });
-  return result.stdout.trim() === "reopen";
+  const choice = result.stdout.trim();
+  return choice === "background" ? null : choice === "reopen";
 }
 
 export async function writeResumeLauncher(dir, applications = dir === stateDir && process.platform === "darwin" ? join(homedir(), "Applications") : null) {

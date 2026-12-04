@@ -132,8 +132,13 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
       .map(name => readFile(new URL("../../dist/" + name, import.meta.url), "utf8")));
     const restored = activation.enabled && session.restore();
-    function confirmReopen(target, atStartup = false) {
-      if (dialog?.target === target) return dialog.result;
+    async function confirmReopen(target, atStartup = false) {
+      if (dialog?.target === target) {
+        const choice = await dialog.result;
+        // Opening Spotlight can move focus before the automatic alert appears.
+        // Only an explicit launcher request may proceed after that missed prompt.
+        if (choice !== null || atStartup || stopped || await identity() !== target) return choice === true;
+      }
       const previous = dialog;
       previous?.controller.abort();
       const controller = new AbortController();
@@ -150,7 +155,9 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
           await atomicJson(promptFile, { identity: target }, 0o600);
         }
         const foregroundPid = atStartup ? target.split("|")[0] : undefined;
-        if (signal.aborted || !await prompt({ ...activation, foregroundPid, signal })) return false;
+        if (signal.aborted) return false;
+        const choice = await prompt({ ...activation, foregroundPid, signal });
+        if (choice !== true) return choice;
         if (await identity() !== target || signal.aborted) return false;
         if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
         return true;

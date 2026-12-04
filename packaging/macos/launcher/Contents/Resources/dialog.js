@@ -40,7 +40,7 @@ function unavailableDialog(settingsFile) {
 function run(args) {
   const alert = args[0] === "unavailable" ? unavailableDialog(args[1]) : enableDialog(args[0], args[1]);
   alert.icon = $.NSImage.alloc.initWithContentsOfFile(args[2]);
-  if (args[3] && $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== Number(args[3])) return "cancel";
+  if (args[3] && $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier !== Number(args[3])) return "background";
   $.NSApplication.sharedApplication.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
   $.NSApplication.sharedApplication.activateIgnoringOtherApps(true);
   return alert.runModal === $.NSAlertSecondButtonReturn ? "reopen" : "cancel";
