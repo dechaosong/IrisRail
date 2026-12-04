@@ -5,17 +5,17 @@ li[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],
 li[data-irisrail-tint]:not([inert], [inert] *) [data-testid="sidebar-row-card"] {
   background-image: var(--ir-state-gradient);
 }
+li[data-irisrail-tint]:has(> [data-sidebar-row]:is([aria-current="page"], .bg-sidebar-row-active, .bg-sidebar-row-selected)) { --ir-wash-weight: .55; }
 /* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */
 li[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }
 li[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,
 li[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {
   content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;
-  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-state, var(--muted-foreground)); opacity: .85;
+  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) 85%, transparent));
 }
-li:is([data-irisrail-state="waiting-approval"], [data-irisrail-state="waiting-input"]):not([inert], [inert] *) > [data-sidebar-row]::before {
-  opacity: 1; box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);
+li[data-irisrail-stripe][data-irisrail-state="waiting-input"]:not([inert], [inert] *) > [data-sidebar-row]::before {
+  background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);
 }
-li[data-irisrail-state="idle"]:not([inert], [inert] *) > [data-sidebar-row]::before { opacity: .25; }
 /* T3 gives standalone drafts the height of a card with a device footer. */
 [data-testid="sidebar-draft-row"]:not([inert], [inert] *) > div:first-child { height: auto; }
 li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }

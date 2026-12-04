@@ -5,19 +5,39 @@
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="docs/guide/en.md">Illustrated guide</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/overview/en-dark-sidebar.webp">
-  <source media="(max-width: 600px)" srcset="docs/images/overview/en-light-sidebar.webp">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview/en-dark.webp">
-  <img src="docs/images/overview/en-light.webp" alt="The Tide Atlas parent thread shows the map legend waiting for approval, the shore trail in progress and the tide table completed.">
+  <source media="(max-width: 600px)" srcset="docs/images/overview/en-dark-sidebar.webp">
+  <img src="docs/images/overview/en-dark.webp" alt="The Tide Atlas parent thread shows the map legend waiting for approval, the shore trail in progress and the tide table completed.">
 </picture>
 
-[Stable release v1.1.1](https://github.com/dechaosong/IrisRail/releases/tag/v1.1.1) · Tested with stable T3 Code <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v1.2.0](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT license](LICENSE)
 
-## Working in T3
+## Features
 
-- **Find the task waiting for you.** The parent row counts pending approvals, running tasks and unread failures. Expand **Subtasks** and click the one that needs approval to handle it in T3’s native right pane. [Compare the native and enhanced sidebar](docs/guide/en.md#subtasks)
-- **Follow a question without losing your place.** Select a passage in the main conversation to start a side chat. **Add to chat** puts a reference in the parent’s next draft. To try a different approach, create a branch from the thread row. [Side chats and branches](docs/guide/en.md#side-chats-and-branches)
-- **See where the tokens went.** Click the numbers by the model to inspect context usage, cache hits, output speed over time and tokens used by related subtasks. On a paired Mac, compare remaining quota and reset times across Codex accounts and Antigravity model pools. [Reading usage](docs/guide/en.md#usage-and-speed) · [Comparing accounts](docs/guide/en.md#account-quotas)
+### Handle subtasks from the parent thread
+
+The parent row shows pending approvals, running tasks and unread failures. Expand it and choose a task to approve a command, read its result or continue the conversation in T3’s native right pane. Both parent and subtask rows use a subtle status tint. Completed results stay bold until you read them.
+
+### Take a question aside and bring the answer back
+
+Select a passage to ask a follow-up in a side chat. **Add to chat** places a reference in the parent’s draft. When two approaches need room to develop, branch the thread and use the sidebar to return to its source.
+
+<a href="docs/images/guide/en/related.png"><img src="docs/images/guide/en/related.png" width="410" alt="Tide Atlas lists a side chat and a rainy-day branch together. The side-chat menu offers Add to chat."></a>
+
+### See how fast a reply is streaming and where the tokens went
+
+The model picker shows remaining quota, the input cache hit rate and output speed over the last five seconds. Open Usage details for context usage, a three-minute speed chart and the combined token usage of related subtasks. To inspect a single reply, enable per-reply usage in Settings and click the token count to the left of its timestamp. A side chat or subtask shows its own readings in the right pane. [How usage and speed are calculated](docs/guide/en.md#usage-and-speed)
+
+<a href="docs/images/guide/en/composer.png"><img src="docs/images/guide/en/composer.png" width="660" alt="Weekly quota, input cache hit rate and output speed appear beside the model picker."></a>
+
+### Compare account quotas in one place
+
+On a paired Mac, open the account overview from any thread. Check when each Codex account’s five-hour and weekly limits reset, or compare the Gemini and Claude / GPT pools on Antigravity. Usage details shows the Codex reset-card count above available credits. The account overview lists each known expiry in local time. Refresh a single account when that’s all you need. [Quota sources and forecasts](docs/guide/en.md#account-quotas)
+
+<a href="docs/images/guide/en/accounts.png"><img src="docs/images/guide/en/accounts.png" width="620" alt="The account view shows five-hour and weekly quota readings and reset times for each account and model pool."></a>
+
+### Put frequent actions on the thread row
+
+Pick up to three shortcuts, including archive, mark unread, branch and export to Markdown. Drag threads into order, adjust the state tint and left stripe separately, or undo a recent archive on desktop. [Thread actions and presets](docs/guide/en.md#settings-and-thread-actions)
 
 ## Installation
 
@@ -28,7 +48,7 @@ All three installs share the sidebar and composer. Choose the macOS integration 
 You’ll need Git, **Node.js 22.13 or later**, and the T3 app at `/Applications/T3 Code (Beta).app`. Run these commands from a directory where you plan to keep the checkout. [Download T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.1.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v1.2.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -37,11 +57,11 @@ Open a T3 thread and click the usage reading next to its model. After restarting
 
 ### Edge extension
 
-Download and unzip the [Edge extension](https://github.com/dechaosong/IrisRail/releases/download/v1.1.1/irisrail-edge-v1.1.1.zip). Open `edge://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. Refresh T3.
+Download and unzip the [Edge extension](https://github.com/dechaosong/IrisRail/releases/download/v1.2.0/irisrail-edge-v1.2.0.zip). Open `edge://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.1.1/irisrail.user.js) into Tampermonkey or Violentmonkey, then refresh T3. Both browser installs cover `https://app.t3.codes` and local HTTP pages on `localhost` and `127.0.0.1` by default. [Self-hosted sites](docs/guide/en.md#browser-and-self-hosted-sites)
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.0/irisrail.user.js) into Tampermonkey or Violentmonkey, then refresh T3. Both browser installs cover `https://app.t3.codes` and local HTTP pages on `localhost` and `127.0.0.1` by default. [Self-hosted sites](docs/guide/en.md#browser-and-self-hosted-sites)
 
 ## Settings and privacy
 

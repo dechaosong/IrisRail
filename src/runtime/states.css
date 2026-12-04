@@ -8,10 +8,42 @@
 :is([data-irisrail-state="idle"],[data-status="idle"]) { --ir-state: var(--muted-foreground); }
 [data-irisrail-state="draft"] { --ir-state: light-dark(#b78121, #e8b657); }
 
+li[data-irisrail-state="waiting-approval"],
+:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="waiting-approval"] {
+  --ir-wash-light: .078; --ir-wash-dark: .047;
+  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
+  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
+}
+li[data-irisrail-state="running"],
+:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="running"] {
+  --ir-wash-light: .088; --ir-wash-dark: .085;
+  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));
+  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));
+}
+li[data-irisrail-state="failed"],
+:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="failed"] {
+  --ir-wash-light: .082; --ir-wash-dark: .055;
+  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));
+  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));
+}
+li[data-irisrail-state="completed-unread"],
+:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status="completed-unread"],[data-status="completed"]) {
+  --ir-wash-light: .080; --ir-wash-dark: .052;
+  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));
+  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));
+}
+li[data-irisrail-state="idle"],
+:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="idle"] {
+  --ir-wash-light: .074; --ir-wash-dark: .035;
+  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));
+  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));
+}
+
 :is([data-irisrail-state], .ir-rel-item[data-status]) {
+  --ir-wash-weight: 1;
   --ir-row-opacity: 1;
   --ir-wash: light-dark(
-    oklch(from var(--ir-state) .54 min(c, .14) h / calc(.10 / var(--ir-row-opacity))),
-    oklch(from var(--ir-state) .74 min(c, .14) h / calc(.105 / var(--ir-row-opacity))));
+    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) / var(--ir-row-opacity))),
+    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) / var(--ir-row-opacity))));
   --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);
 }

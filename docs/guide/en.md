@@ -12,7 +12,7 @@ T3 already puts an approval badge on the parent thread. IrisRail adds a list und
 | --- | --- |
 | [![The native sidebar marks Weekend tide guide as needing approval](../images/guide/en/sidebar-native.png)](../images/guide/en/sidebar-native.png) | [![The same thread lists three subtasks with provider icons and individual states](../images/guide/en/sidebar.png)](../images/guide/en/sidebar.png) |
 
-The collapsed row shows nonzero counts for pending approvals, running tasks and unread failures. Expand it to see unread results in bold. This list follows the delegations T3 records, including those that use the same harness as the parent. A provider’s internal helpers stay in its own execution history.
+The parent and its indented subtasks use a subtle status tint and stripe. The collapsed row shows nonzero counts for pending approvals, running tasks and unread failures. Expand it to see unread results in bold. This list follows the delegations T3 records, including those that use the same harness as the parent. A provider’s internal helpers stay in its own execution history.
 
 ## Side chats and branches
 
@@ -43,6 +43,13 @@ In the main composer, **Week 64%** is the account’s remaining weekly allowance
 - The **three-minute average** includes idle time. The **session average** divides output tokens by total run time across finished main-thread runs with complete receipts. Partial data shows how many runs were counted. A dash means there are no eligible runs.
 - **Context usage** is available in the details panel. Turn on the context ring to see it in the composer. At the 65% reference line or the model’s reported auto-compaction threshold, **Insert /compact** puts the command in an empty draft for you to send.
 
+### Inspect a single reply
+
+Per-reply usage is off by default. In **IrisRail Settings → Composer → Below replies**, enable **Show token usage per reply** to display a finished reply’s main-model input and output token total to the left of its timestamp. Click the count to see input, the portion served from cache, output and run time. With partial receipts, click **Usage incomplete** to inspect the available readings.
+
+
+<a href="../images/guide/en/reply-usage.png"><img src="../images/guide/en/reply-usage.png" alt="The token count next to the timestamp opens usage for this reply" width="320"></a>
+
 ### Whose usage is in the right pane?
 
 A side chat or subtask has its own context and cache readings. Quota follows the selected account, so a parent and side chat can both show **Week 64%** while using different amounts of context. As the pane narrows, it prioritizes context, then quota, then cache. Output speed is available in the main composer.
@@ -63,6 +70,11 @@ On a paired Mac, open **IrisRail Settings → Subscription quota** from any loca
 <a href="../images/guide/en/quota-native.png"><img src="../images/guide/en/quota-native.png" alt="Native T3 groups the two Codex accounts into five-hour and weekly limits" width="650"></a>
 
 </details>
+
+**Codex rate limit reset cards.** Usage details shows the current account’s card count above available credits, including zero. In the account overview, each known expiry shows the local date, hour, minute and time zone, soonest first. A card explicitly reported as having no expiry reads “No expiry.” If the provider supplies only a count or a partial list, the account shows how many cards have unknown dates. The browser can use T3’s count and earliest expiry. A paired Mac can ask Codex for individual dates.
+
+<a href="../images/guide/en/reset-cards.png"><img src="../images/guide/en/reset-cards.png" alt="The reset-card count appears above available credits" width="380"></a>
+
 
 Usage details estimates when a quota will run out or how much will remain at reset. Each window has its own observation period of 5%, or 15 minutes for a five-hour window and 8 hours 24 minutes for a weekly one. API-key instances, proxies and custom endpoints appear as **Custom gateway**. An optional HTTP source can supply missing quota windows by account instance once configured.
 
@@ -86,9 +98,9 @@ For a self-hosted T3, add its origin in the Edge extension options, or add a mat
 
 ## Updates, recovery and removal
 
-In an attached macOS window, click **Update available** in Usage details, or open **IrisRail Settings → Privacy & maintenance → IrisRail updates**. Read the release notes, check manually, skip a version or turn off daily checks. This screenshot uses `0.9.0` and sample notes to show the update flow.
+In an attached macOS window, click **Update available** in Usage details, or open **IrisRail Settings → Privacy & maintenance → IrisRail updates**. Read the release notes, check manually, skip a version or turn off daily checks. The screenshot uses a fictional `v1.2.1` update notice to demonstrate the controls.
 
-<a href="../images/guide/en/update.png"><img src="../images/guide/en/update.png" alt="An earlier release showing release notes, Update now and the daily check switch" width="620"></a>
+<a href="../images/guide/en/update.png"><img src="../images/guide/en/update.png" alt="The sample update notice shows release notes, Update now and the daily check switch" width="620"></a>
 
 Desktop versions from `0.9.0` support **Update now**. The service fetches the stable tag, verifies its Git objects and package version, and saves the change once the open window confirms the new version. It rolls back if activation fails. **Local connection** shows the service, window, pairing and listener states. Run `node bin/irisrail.mjs status` in the installation directory to check for `daemon: ready`, `desktop: connected` and `connection: connected`.
 

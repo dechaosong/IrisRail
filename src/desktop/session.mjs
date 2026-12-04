@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { access } from "node:fs/promises";
 import { buildCommand } from "../adapters/native-actions.mjs";
+import { replyUsage } from "../adapters/reply-usage.mjs";
 import { sessionOutput } from "../adapters/metrics.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
 import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
@@ -351,6 +352,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       const epoch = connectionGeneration;
       const snapshot = await authorized(reader.history(threadId, AbortSignal.timeout(12000)));
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+      if (summary === "reply-usage") return replyUsage(snapshot, { environmentId, threadId });
       if (summary === "throughput") {
         return snapshot?.projection?.thread?.id === threadId && !snapshot.hasMoreHistory ? sessionOutput(snapshot.projection) : null;
       }

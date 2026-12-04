@@ -7,6 +7,7 @@ import { localRequest, startDaemon } from "../src/desktop/daemon.mjs";
 import { dockIdentity, guiEnv, launch, launchAgent, parseAppProcesses, processIdentity, relaunch } from "../src/desktop/macos.mjs";
 import { windowHeader } from "../src/desktop/control.mjs";
 import { createSession, parseLocalPair, scopes } from "../src/desktop/session.mjs";
+import { replySnapshot } from "./reply-usage-fixture.mjs";
 import { bounded, next, quota, sample, shell, temporary } from "./fixtures.mjs";
 
 const origin = "http://127.0.0.1:31234";
@@ -129,6 +130,24 @@ test("concurrent session pair calls share one official exchange and keep command
   await restarted.restore();
   assert.deepEqual(restarted.status(), { connection: "reconnect", environmentId: null });
   assert.equal(env.requests.length, count);
+});
+
+test("desktop reply history returns only the selected environment’s compact receipt", async t => {
+  const env = environment(t), snapshot = replySnapshot();
+  let reads = 0;
+  const session = createSession({ ...env.options, fetcher(url, options) {
+    if (url.pathname !== "/api/orchestration/threads/main") return env.options.fetcher(url, options);
+    reads++;
+    return Response.json(snapshot);
+  } });
+  t.after(session.close);
+  await session.pair("a");
+  const request = { environmentId: "a", threadId: "main", summary: "reply-usage" };
+  await assert.rejects(session.history({ ...request, environmentId: "other" }), /所属/);
+  assert.equal(reads, 0);
+  assert.deepEqual(await session.history(request), [{ messageId: "answer", runId: "run-main", status: "complete", calls: 1,
+    missing: 0, input: 10000, cached: 6400, output: 4200, total: 14200, durationMs: 52000 }]);
+  assert.equal(reads, 1);
 });
 
 test("turning off the plugin cancels a pairing queued behind restoration or the pairing helper", async t => {

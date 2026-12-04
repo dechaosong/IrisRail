@@ -5,15 +5,13 @@ import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
 import { quotaReadFailed, subscriptionView } from "../adapters/metrics.mjs";
 import { throughputCard } from "./throughput-card.js";
 import { formatTps } from "../adapters/throughput.mjs";
-import { observed, quotaPace, resetTime, windowKind } from "../adapters/usage.mjs";
+import { compact, observed, quotaPace, resetTime, windowKind } from "../adapters/usage.mjs";
 import { quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
 const zeroRate = { value: 0, estimated: false };
 const draftBreakdown = { input: 0, uncached: 0, cached: 0, written: 0, output: 0, cacheRate: null };
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
-const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
-  value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
 const warning = value => value <= 5 ? "critical" : value <= 20 ? "low" : "";
 const percentOf = (window, flags) => flags.quotaMode === "used" ? window.usedPercent : window.remainingPercent;
@@ -315,7 +313,7 @@ export function createComposer(document, actions, side = false) {
     quotaSection.name.title = quotaSection.name.textContent;
     const checkedAt = account?.checkedAt ?? windows[0]?.checkedAt;
     const hasCredits = account?.creditsBalance != null;
-    const hasReading = hasCredits || windows.length > 0;
+    const hasReading = hasCredits || account?.resetCredits != null || windows.length > 0;
     const pending = refreshing || account?.refreshing;
     const needsPairing = ["pairingRequired", "reconnect"].includes(frame?.quotaState);
     const reconnecting = frame?.quotaState === "reconnecting";
@@ -374,6 +372,11 @@ export function createComposer(document, actions, side = false) {
       const note = [item.account, item.source].filter(Boolean).join(" · ");
       if (note) card.append(element(document, "small", "ir-note", note));
     }
+    if (account?.resetCredits != null) {
+      const line = element(document, "div", "ir-quota-line ir-credit-line");
+      line.append(element(document, "span", "ir-credit-label", "额度重置卡"), element(document, "b", "", `${account.resetCredits} 张`));
+      quotaBody.append(line);
+    }
     if (hasCredits) {
       const line = element(document, "div", "ir-quota-line ir-credit-line");
       const label = element(document, "div", "ir-credit-label", "可用点数");
@@ -386,7 +389,6 @@ export function createComposer(document, actions, side = false) {
       }
       line.append(label, amount); quotaBody.append(line);
     }
-    if (account?.resetCredits != null) quotaBody.append(element(document, "small", "ir-note", `可重置 ${account.resetCredits} 次`));
     if (status === "proxy") {
       quotaSection.badge.textContent = quotaStatusText(status);
       quotaSection.badge.dataset.tone = "";

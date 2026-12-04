@@ -1,10 +1,21 @@
 export const quotaCacheKey = "irisrail.quotas.cache.v1";
 
-export const hasQuota = account => Number.isFinite(account?.creditsBalance) || Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
+// T3 exposes the total and at most the earliest expiry. Keep only display fields.
+export function hostResetCards(summary) {
+  if (!Number.isSafeInteger(summary?.availableCount) || summary.availableCount < 0) return {};
+  const expires = Date.parse(summary.nextExpiresAt);
+  return { resetCredits: summary.availableCount, resetCreditExpiries: summary.availableCount && Number.isFinite(expires) ? [new Date(expires).toISOString()] : [] };
+}
+
+export const hasQuota = account => Number.isFinite(account?.resetCredits) || Number.isFinite(account?.creditsBalance) || Object.values(account?.pools ?? {}).some(pool => pool.windows?.length);
 export const isAntigravity = driver => driver === "antigravity" || driver === "antigravity-acp";
 export function quotaFreshUntil(account) {
   const checked = Date.parse(account.checkedAt);
   let expires = checked + 300000;
+  for (const expiry of account.resetCreditExpiries ?? []) {
+    const at = Date.parse(expiry);
+    if (at > checked) expires = Math.min(expires, at);
+  }
   if (isAntigravity(account.driver)) {
     for (const pool of Object.values(account.pools ?? {})) for (const window of pool.windows) {
       const reset = Date.parse(window.resetsAt);
@@ -53,7 +64,7 @@ export function quotaCache(storage) {
     save(environmentId, quotas) {
       const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => verifiedReading(account)).map(([id, account]) => [
         id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver }),
-          plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits,
+          plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits, resetCreditExpiries: account.resetCreditExpiries,
           pools: Object.fromEntries(Object.entries(account.pools ?? {}).map(([key, pool]) => [key, {
             label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
               windowDurationMins, modelIds }) => ({ id, kind, label: safe(label), usedPercent, remainingPercent, checkedAt, resetsAt,

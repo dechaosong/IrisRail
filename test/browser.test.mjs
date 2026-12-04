@@ -8,6 +8,17 @@ import { setTimeout as delay } from "node:timers/promises";
 const timeout = 30000;
 const hud = 'button[aria-haspopup="dialog"]', gear = '[aria-label="打开设置"]';
 const moreAction = '[role="toolbar"] [data-action="more"]';
+// Let Edge serialize the reference color without pinning a browser's OKLCH rounding.
+function referenceStripe(page, color, alpha) {
+  return page.evaluate((color, alpha) => {
+    const swatch = document.createElement("span");
+    swatch.style.color = `oklch(from ${color} l c h / ${alpha})`;
+    document.head.append(swatch);
+    const result = getComputedStyle(swatch).color;
+    swatch.remove();
+    return result;
+  }, color, alpha);
+}
 async function clickRowControl(page, selector, id = "live") {
   const point = await page.evaluate((id, selector) => {
     const root = document.querySelector(`#${id} [data-irisrail-host=row]`).shadowRoot;
@@ -165,7 +176,7 @@ test("Edge limits named row actions to real conversations and invokes the native
         !clone.hasAttribute("data-irisrail-duration") && !clone.querySelector("[data-irisrail-host]") && getComputedStyle(clone.querySelector("[data-sidebar-row]"), "::before").content === "none") };
   });
   assert.ok(initial.noInbox && initial.resting && initial.clonesClean);
-  assert.deepEqual(initial.stripe, ["3px", "rgb(16, 185, 129)"]);
+  assert.deepEqual(initial.stripe, ["3px", await referenceStripe(page, "#10b981", .665)]);
   assert.deepEqual(await page.evaluate(() => {
     const row = document.querySelector("#live"), clone = row.cloneNode(true);
     clone.removeAttribute("id"); clone.inert = true; row.after(clone);
@@ -908,11 +919,11 @@ test("sidebar gives native running timers room and hides only the local machine 
     document.querySelector('#live [class~="group/sidebar-status-slot"]').innerHTML = '<span>✓ 完成</span>';
     window.dispatchEvent(new Event("focus"));
   });
-  await page.waitFor("标为未读后显示绿色", () => {
+  await page.waitFor("标为未读后显示绿色", expected => {
     const row = document.querySelector("#live");
     return row.dataset.irisrailState === "completed-unread" && !row.hasAttribute("data-irisrail-duration") &&
-      getComputedStyle(row.querySelector("[data-sidebar-row]"), "::before").backgroundColor === "rgb(16, 185, 129)";
-  });
+      getComputedStyle(row.querySelector("[data-sidebar-row]"), "::before").backgroundColor === expected;
+  }, await referenceStripe(page, "#10b981", .665));
   thread.lastVisitedAt = thread.latestRunCompletedAt + 1;
   await page.evaluate(() => {
     document.querySelector('#live [class~="group/sidebar-status-slot"] > span').textContent = "刚刚";
@@ -1938,7 +1949,7 @@ test("Edge shows pending colors and progress across card, folder and slotless sl
     const row = document.getElementById(id), style = getComputedStyle(row.querySelector("[data-sidebar-row]"), "::before");
     return [row.dataset.irisrailState, style.backgroundColor, style.width, Boolean(row.querySelector("[data-irisrail-host=row]").shadowRoot.querySelector(".ir-elapsed"))];
   })), [
-    ["waiting-approval", "rgb(245, 158, 11)", "3px", false],
+    ["waiting-approval", await referenceStripe(page, "#f59e0b", .745), "3px", false],
     ["waiting-input", "rgb(168, 85, 247)", "3px", false],
     ["waiting-input", "rgb(168, 85, 247)", "3px", false]
   ]);
@@ -2084,7 +2095,7 @@ test("Edge bubbles child approval and question colors onto parent sidebar rows w
     document.querySelector('[data-irisrail-host="inbox"]'),
     getComputedStyle(document.querySelector("#approval-parent [data-sidebar-row]"), "::before").backgroundColor,
     getComputedStyle(document.querySelector("#input-parent [data-sidebar-row]"), "::before").backgroundColor
-  ]), [null, "rgb(245, 158, 11)", "rgb(168, 85, 247)"]);
+  ]), [null, await referenceStripe(page, "#f59e0b", .745), "rgb(168, 85, 247)"]);
 }, { paired: true }));
 
 test("Edge main-world reminders use a silent baseline, receive hidden shell revisions and avoid duplicate native notifications", { timeout }, t => withChat(t, async (page, fixture) => {

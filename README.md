@@ -5,19 +5,39 @@
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="docs/guide/zh-CN.md">图解指南</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/images/overview/zh-dark-sidebar.webp">
-  <source media="(max-width: 600px)" srcset="docs/images/overview/zh-light-sidebar.webp">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview/zh-dark.webp">
-  <img src="docs/images/overview/zh-light.webp" alt="潮汐图鉴的父会话列出三个子任务：地图图例在等审批，海岸步道正在绘制，潮时表已经完成。">
+  <source media="(max-width: 600px)" srcset="docs/images/overview/zh-dark-sidebar.webp">
+  <img src="docs/images/overview/zh-dark.webp" alt="潮汐图鉴的父会话列出三个子任务：地图图例在等审批，海岸步道正在绘制，潮时表已经完成。">
 </picture>
 
-[正式版 v1.1.1](https://github.com/dechaosong/IrisRail/releases/tag/v1.1.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v1.2.0](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
-## 在 T3 里怎么用
+## 主要功能
 
-- **找到谁在等你。** 父会话会标出待审批、运行中和未读失败的数量。展开「子任务」，点正在等审批的那一项，就能在 T3 原生右栏处理它。[原生侧栏与启用后的对照](docs/guide/zh-CN.md#子任务)
-- **单独问一句，再把答案带回来。** 选中主对话里的一段话发起侧聊。讨论完后点「添加到对话」，引用会出现在父会话的下一条草稿里。想试另一种方案时，也可以从会话行创建分支。[侧聊与分支](docs/guide/zh-CN.md#侧聊与分支)
-- **看懂当前会话的用量。** 点输入框旁的数字，查看上下文占用、缓存命中率、输出速度曲线，以及关联子任务合计消耗的 token。在已配对的 Mac 上，还能同时比较多个 Codex 账号与 Antigravity 模型池的剩余额度和重置时间。[用量读数](docs/guide/zh-CN.md#用量与速度) · [跨账号额度](docs/guide/zh-CN.md#跨账号额度)
+### 在父会话处理子任务
+
+同时开着几条任务时，看父会话就知道哪一条需要你。折叠时显示待审批、运行中和未读失败数。展开后，点一个任务就能在 T3 原生右栏批准操作、读结果或继续对话。主会话和子任务都用淡色标记状态，已完成但还没读的结果会加粗。
+
+### 从一句话开侧聊，带着答案回来
+
+选中回复里的一段文字，在右栏问一个追问。点「添加到对话」，答案引用就进入主会话的草稿。想让两种方案各自往下走，可以创建分支，再从侧栏回到来源会话。
+
+<a href="docs/images/guide/zh/related.png"><img src="docs/images/guide/zh/related.png" width="410" alt="潮汐图鉴的关联聊天同时列出侧聊和雨天备选分支，右键菜单可以把侧聊引用添加到对话。"></a>
+
+### 看这一轮跑得多快，整个会话花了多少
+
+模型旁显示额度、输入缓存命中率和最近 5 秒的输出速度。点开明细可以看上下文还剩多少、近 3 分钟的速度走势，以及父会话关联的子任务合计用了多少 token。如果想看单条回答，可以在设置里开启回答用量，点回答时间左边的 token 数查看本轮明细。打开子任务或侧聊，右栏显示那个会话自己的读数。[读懂用量和速度](docs/guide/zh-CN.md#用量与速度)
+
+<a href="docs/images/guide/zh/composer.png"><img src="docs/images/guide/zh/composer.png" width="660" alt="模型选择器旁显示每周剩余额度、输入缓存命中率和输出速度。"></a>
+
+### 在一个地方查看多个账号的额度
+
+在配对的 Mac 上，任意会话都能打开账号总览。分别看 Codex 的 5 小时与每周额度何时重置，也能比较 Antigravity 的 Gemini 和 Claude / GPT 模型池。用量明细在可用点数上方显示 Codex 重置卡数量，账号总览列出每张卡已知的本地到期时间。只想查一个账号时，可单独刷新它。[额度来源与预测口径](docs/guide/zh-CN.md#跨账号额度)
+
+<a href="docs/images/guide/zh/accounts.png"><img src="docs/images/guide/zh/accounts.png" width="620" alt="设置页按账号和模型池列出 5 小时与每周额度，以及各自的重置时间。"></a>
+
+### 把常用操作放在会话行尾
+
+把归档、标为未读、创建分支或导出 Markdown 中最常用的操作放到行尾，最多三个。可以拖动会话调整顺序，分别开关状态底色和左侧亮条。桌面版还支持撤销刚才的归档。[会话操作与预设](docs/guide/zh-CN.md#设置与会话操作)
 
 ## 安装
 
@@ -28,7 +48,7 @@
 准备 Git、Node.js **22.13 或更高版本**，并确认 T3 已安装到 `/Applications/T3 Code (Beta).app`。在准备长期保留插件的目录执行以下命令。[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.1.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v1.2.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -37,11 +57,11 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.1.1/irisrail-edge-v1.1.1.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
+下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.0/irisrail-edge-v1.2.0.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.1.1/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.0/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
 
 ## 设置与隐私
 

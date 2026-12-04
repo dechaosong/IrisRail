@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { accountKey, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir } from "./quota-probes.mjs";
 import { windowKind } from "../adapters/usage.mjs";
-import { isAntigravity, quotaFreshUntil } from "../adapters/quota-cache.mjs";
+import { hostResetCards, isAntigravity, quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
 const failureTtl = 60000, probeTtl = 5000;
 const clamp = value => Math.min(100, Math.max(0, value));
@@ -32,9 +32,23 @@ function planLabel(value) {
 function creditsOf(limits) {
   const credits = limits?.credits;
   const balance = credits?.hasCredits ? number(credits.balance) : null;
-  const resets = (limits?.rateLimitResetCredits ?? limits?.resetCredits)?.availableCount;
-  return { ...(balance != null && { creditsBalance: Math.round(balance * 100) / 100 }),
-    ...(Number.isSafeInteger(resets) && resets >= 0 && { resetCredits: resets }) };
+  return balance == null ? {} : { creditsBalance: Math.round(balance * 100) / 100 };
+}
+
+function codexResetCards(summary) {
+  if (!Number.isSafeInteger(summary?.availableCount) || summary.availableCount < 0) return {};
+  const cards = Array.isArray(summary.credits) ? summary.credits : [];
+  const dates = cards.flatMap(credit => {
+    if (credit?.status !== "available") return [];
+    if (credit.expiresAt === null) return [null];
+    const expiry = typeof credit.expiresAt === "number" && resetAt(credit.expiresAt);
+    return expiry ? [expiry] : [];
+  }).sort((a, b) => {
+    if (a === b) return 0;
+    if (a === null) return 1;
+    return b === null ? -1 : a.localeCompare(b);
+  });
+  return { resetCredits: summary.availableCount, resetCreditExpiries: dates.slice(0, summary.availableCount) };
 }
 
 export function codexQuota(provider, response, loopbackBridge = false, now = Date.now()) {
@@ -44,16 +58,22 @@ export function codexQuota(provider, response, loopbackBridge = false, now = Dat
   if (provider.account && response?.account?.key && provider.account !== response.account.key) {
     return { status: "externalUsage", externalUsage };
   }
-  const limits = response?.limits?.rateLimitsByLimitId?.codex ?? response?.limits?.rateLimits;
+  const result = response?.limits;
+  const limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits;
   const probed = [limits?.primary, limits?.secondary].flatMap(item => {
     const key = item && windowKind(item);
     return key && number(item.usedPercent) != null ? [quotaWindow(key, Number(item.usedPercent), item.resetsAt)] : [];
   });
-  const nativeFresh = !loopbackBridge && quotaFreshUntil(provider) > now;
+  const nativeFresh = !loopbackBridge && quotaFreshUntil({ checkedAt: provider.checkedAt, ...provider.credits }) > now;
   const windows = nativeFresh && provider.windows.length ? provider.windows : probed;
   const plan = planLabel(provider.plan === "ChatGPT" ? "" : provider.plan) || planLabel(limits?.planType ?? response?.account?.planType);
-  const credits = { ...creditsOf(limits), ...(nativeFresh && provider.credits) };
-  if (windows.length || credits.creditsBalance != null) return { status: "ready", plan, pools: { default: { windows } }, ...credits };
+  const summary = result && Object.hasOwn(result, "rateLimitResetCredits")
+    ? result.rateLimitResetCredits : limits?.rateLimitResetCredits ?? limits?.resetCredits;
+  const cards = codexResetCards(summary);
+  if (nativeFresh && cards.resetCredits === provider.credits?.resetCredits && cards.resetCreditExpiries?.length === 0 &&
+      provider.credits?.resetCreditExpiries?.length) cards.resetCreditExpiries = provider.credits.resetCreditExpiries;
+  const credits = { ...creditsOf(limits), ...(nativeFresh && provider.credits), ...cards };
+  if (windows.length || credits.creditsBalance != null || credits.resetCredits != null) return { status: "ready", plan, pools: { default: { windows } }, ...credits };
   return !loopbackBridge && provider.windows.length ? { status: "unavailable" } : { status: "externalUsage", externalUsage };
 }
 
@@ -87,7 +107,8 @@ function providerInfo(raw) {
   return { instanceId: raw.instanceId, driver, label: safeLabel(raw.displayName ?? raw.name) || (raw.instanceId === "codex" ? "Codex" : raw.instanceId),
     account: accountKey(raw.auth?.email), plan: safeLabel(raw.auth?.label), auth: raw.auth?.status, type: raw.auth?.type,
     enabled: raw.enabled !== false, home: raw.runtimePaths?.homePath, shadowHome: raw.runtimePaths?.shadowHomePath,
-    windows, credits: creditsOf(raw.usageLimits), checkedAt: raw.usageLimits?.checkedAt };
+    windows, credits: { ...creditsOf(raw.usageLimits), ...hostResetCards(raw.usageLimits?.resetCredits ?? raw.usageLimits?.rateLimitResetCredits) },
+    checkedAt: raw.usageLimits?.checkedAt };
 }
 
 const blocked = status => status === "unauthenticated" || status === "interactionRequired";
@@ -121,18 +142,21 @@ function quotaDisk(file, now) {
     }).catch(report).finally(() => { if (diskWrites.get(file) === task) diskWrites.delete(file); });
     diskWrites.set(file, task);
   }
-  return { ready, get(key, scope) {
+  return { ready, get(key, scope, driver) {
     const cached = records[key];
-    return recent(cached) && cached.quotaScope === scope ? cached : undefined;
+    if (!recent(cached)) return;
+    if (cached.quotaScope === scope) return cached;
+    // Older Codex entries already used the account and route in their on-disk key.
+    if (driver === "codex" && !cached.quotaScope) return { ...cached, quotaScope: scope };
   }, forget(key) {
     if (records[key]) persist(key, null);
   }, save(key, result) {
-    const { pools, plan, creditsBalance, resetCredits, checkedAt, quotaScope } = result;
+    const { pools, plan, creditsBalance, resetCredits, resetCreditExpiries, checkedAt, quotaScope } = result;
     const safePools = Object.fromEntries(Object.entries(pools).map(([id, { label, windows }]) => [id, {
       label, windows: windows.map(({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }) =>
         ({ id, kind, label, usedPercent, remainingPercent, resetsAt, windowDurationMins, modelIds }))
     }]));
-    persist(key, { pools: safePools, plan, creditsBalance, resetCredits, checkedAt, quotaScope });
+    persist(key, { pools: safePools, plan, creditsBalance, resetCredits, resetCreditExpiries, checkedAt, quotaScope });
   }, flush: () => diskWrites.get(file) };
 }
 
@@ -210,8 +234,9 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
   function prepare(provider, route, demand, force = false) {
     const { instanceId, driver, label } = provider;
     const agy = isAntigravity(driver);
-    const diskKey = (disk || agy) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
-    const base = { instanceId, driver, label, ...(agy && { quotaScope: diskKey }) };
+    const scoped = agy || driver === "codex";
+    const diskKey = (disk || scoped) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
+    const base = { instanceId, driver, label, ...(scoped && { quotaScope: diskKey }) };
     const codex = driver === "codex" && provider.enabled && provider.auth === "authenticated" && provider.type === "chatgpt";
     let entry = entries.get(instanceId);
     const signature = JSON.stringify(route);
@@ -221,11 +246,12 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       provider.auth === "interactionRequired" ? "interactionRequired" :
       driver === "codex" && (!route || !codex || (route.loopbackBridge && !provider.account)) ? "unverified" : null;
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
-    const native = !route?.loopbackBridge && provider.windows.length ? { ...base, status: "ready", plan: planLabel(provider.plan),
+    const native = !route?.loopbackBridge && (provider.windows.length || provider.credits.resetCredits != null) ? { ...base, status: "ready", plan: planLabel(provider.plan),
       checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
-    const nativeUntil = codex && native?.creditsBalance != null ? quotaFreshUntil(native) : 0;
+    const nativeCardsComplete = native?.resetCredits != null && native.resetCreditExpiries.length === native.resetCredits;
+    const nativeUntil = codex && provider.windows.length && native?.creditsBalance != null && nativeCardsComplete ? quotaFreshUntil(native) : 0;
     const nativeFresh = nativeUntil > now();
-    const currentNative = native && (!entry?.value.checkedAt || Date.parse(native.checkedAt) >= Date.parse(entry.value.checkedAt));
+    const currentNative = native && (!entry?.value.checkedAt || Date.parse(native.checkedAt) > Date.parse(entry.value.checkedAt));
     const load = agy ? signal => antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal, validate: antigravityQuota }, probeAntigravity) :
       codex && (!nativeFresh || entry?.pending || force) ?
         async signal => {
@@ -236,7 +262,7 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const fallback = loggedOut ? { ...base, status: "unauthenticated" } :
       native ?? { ...base, status: load ? "idle" : "unavailable" };
     if (!entry) {
-      const cached = !loggedOut && load && disk?.get(diskKey, base.quotaScope);
+      const cached = !loggedOut && load && disk?.get(diskKey, base.quotaScope, driver);
       entry = { signature, value: cached ? { ...base, ...cached, status: "ready", stale: true } : fallback, expires: 0 };
       entries.set(instanceId, entry);
     } else if (!entry.pending && (!entry.expires || !load) &&
@@ -245,7 +271,15 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     } else if (native && ["idle", "loading"].includes(entry.value.status)) {
       entry.value = { ...native, ...(entry.pending && { stale: true }) };
     } else if (codex && currentNative && entry.value.status === "ready") {
-      entry.value = { ...entry.value, ...base, ...(native.checkedAt && { checkedAt: native.checkedAt }), pools: native.pools, ...provider.credits };
+      const next = { ...entry.value, ...base, ...(native.checkedAt && { checkedAt: native.checkedAt }) };
+      if (provider.windows.length) next.pools = native.pools;
+      if (native.creditsBalance != null) next.creditsBalance = native.creditsBalance;
+      if (native.resetCredits != null && (native.resetCredits !== next.resetCredits ||
+          (native.resetCreditExpiries.length && native.resetCreditExpiries[0] !== next.resetCreditExpiries?.[0]))) {
+        Object.assign(next, { resetCredits: native.resetCredits, resetCreditExpiries: native.resetCreditExpiries });
+        entry.expires = 0;
+      }
+      entry.value = next;
     } else if (entry.value.label !== label) {
       entry.value = { ...entry.value, label };
     }
@@ -290,9 +324,13 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
   }
   function snapshot(activeInstanceId, stale = false) {
     return closed ? {} : Object.fromEntries([...providers.values()].map(provider => {
-      const { value, pending } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
-      return [provider.instanceId, value.status === "ready" && (stale || pending) ?
-        { ...value, stale: true, ...(pending && { refreshing: true }) } : value];
+      const { value, pending, expires } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
+      if (value.status !== "ready") return [provider.instanceId, value];
+      const needsResetCardRead = provider.driver === "codex" && !pending && expires <= now() &&
+        (value.resetCredits == null || (value.resetCreditExpiries?.length ?? 0) < value.resetCredits);
+      if (!stale && !pending && !needsResetCardRead) return [provider.instanceId, value];
+      return [provider.instanceId, { ...value, ...(stale || pending ? { stale: true } : {}),
+        ...(pending && { refreshing: true }), ...(needsResetCardRead && { needsResetCardRead: true }) }];
     }));
   }
   return { update, snapshot, readRouting, cacheReady: () => disk?.ready, flushCache: () => disk?.flush(), async view(activeInstanceId) {

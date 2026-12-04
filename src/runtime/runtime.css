@@ -192,6 +192,14 @@ svg { display: block; flex: none; }
 .ir-account-meter[data-tone=critical] i { background: #d36a62; }
 .ir-account-meter[data-tone=stale] { color: var(--ir-dim); }
 .ir-account td small { display: block; }
+.ir-account .ir-reset-cards { font-weight: 550; font-variant-numeric: tabular-nums; }
+.ir-account:has(.ir-card-expiries) .ir-account-identity { align-self: start; }
+.ir-card-expiries { display: grid; gap: 3px; margin-block: -2px 2px; padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--ir-line); font-size: 11px; line-height: 1.45; color: var(--ir-dim); }
+.ir-expiry-heading { font-size: 10px; }
+.ir-card-expiries ul { display: grid; gap: 2px; list-style: none; margin: 0; padding: 0; }
+.ir-card-expiries time { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 6px; font-variant-numeric: tabular-nums; }
+.ir-card-expiries time > :first-child { color: var(--foreground); }
 .ir-account-reset { display: flex; align-items: baseline; gap: 3px; margin-top: 2px; color: var(--ir-dim);
   font-size: 10px; line-height: 1.35; font-variant-numeric: tabular-nums; }
 .ir-account-reset svg { align-self: center; width: 10px; height: 10px; }

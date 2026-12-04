@@ -450,7 +450,9 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
       else for (const item of items) {
         const wrap = element(document, "div", "ir-rel-entry");
         if (item.group === "history" || item.group === "inactive") wrap.dataset.history = "";
-        wrap.append(relationItem(key, item));
+        const node = relationItem(key, item);
+        if (item.group === "inactive") node.dataset.status = "idle";
+        wrap.append(node);
         content.append(wrap);
       }
       entry.shadow.replaceChildren(...(links.childElementCount ? [links] : []), ...(kind === "origin" ? [content] : []));

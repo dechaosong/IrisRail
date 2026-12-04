@@ -44,7 +44,7 @@ export function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", showQuotaResetTimes: true, lang: "auto",
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", showQuotaResetTimes: true, replyUsage: false, lang: "auto",
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null, mutedSchedules: [] };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -206,6 +206,7 @@ function bindPickOrdering(grid, move) {
 const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
+  replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
   sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
   subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
   subtaskStripe: "标出待审批、运行中和有未读结果的子任务。",
@@ -307,6 +308,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   }
   const mainInput = section(panels[0], "主输入框");
   for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
+  feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
   const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
   function focusSideUsage() {

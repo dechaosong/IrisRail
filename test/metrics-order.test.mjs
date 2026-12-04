@@ -298,3 +298,17 @@ test("a known gateway remains a proxy while managed quota is offline or failing"
     assert.equal(subscriptionView({ config, quotaState: "failed" }, { instanceId: "gateway" }, true).status, "proxy");
   }
 });
+
+
+test("site Codex totals and earliest expiry are visible without a paired Mac, scoped to the selected account", async () => {
+  const { configData } = await import("../src/adapters/snapshots.mjs");
+  const next = "2031-01-02T00:00:00.000Z";
+  const config = configData({ providers: [{ instanceId: "a", driver: "codex", usageLimits: {
+    resetCredits: { availableCount: 2, nextExpiresAt: next, nextCreditId: "fixture-private-id" } } },
+    { instanceId: "b", driver: "codex", usageLimits: { resetCredits: { availableCount: 0 } } }] });
+  assert.ok(!JSON.stringify(config).includes("fixture-private-id"));
+  const [a, b] = accountOverview({ config }, false); assert.equal(a.resetCredits, 2); assert.deepEqual(a.resetCreditExpiries, [next]);
+  assert.equal(b.resetCredits, 0); assert.deepEqual(b.resetCreditExpiries, []);
+  assert.equal(subscriptionView({ config }, { instanceId: "a" }).account.resetCredits, 2);
+  assert.equal(subscriptionView({ config }, { instanceId: "b" }).account.resetCredits, 0);
+});
