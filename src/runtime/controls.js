@@ -46,7 +46,7 @@ const paths = {
   origin: "m10 5-7 6 7 6 M4 11h8a7 7 0 0 1 7 7", copy: "M8 8h12v13H8z M5 16H3V3h12v2",
   snooze: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20 M12 6v6l4 2", settle: "m4 12 5 5 11-11",
   "regenerate-title": "M4 10a8 8 0 1 1 1 8 M4 4v6h6", "filter-by-project": "M3 5h18l-7 8v5l-4 2v-7z",
-  "project-settings": "M3 6h7l2 3h9v10H3z", mute: "M19 14V9a7 7 0 0 0-7-7 M5 9v5l-2 3h13 M10 20h4 M3 3l18 18",
+  "project-settings": "M3 6h7l2 3h9v10H3z",
   up: "m5 14 7-7 7 7", down: "m5 10 7 7 7-7", context: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20 M12 2v10l7 6",
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",

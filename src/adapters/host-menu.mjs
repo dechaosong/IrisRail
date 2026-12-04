@@ -31,7 +31,7 @@ export async function hostConfirmsSideChatDelete(page) {
 
 export function bindHostRowMenu(page, signal) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
-    tasks: "list", chats: "message-square", origin: "git-branch", context: "info", mute: "bell",
+    tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
   async function connect(candidates) {

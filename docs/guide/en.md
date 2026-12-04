@@ -71,7 +71,7 @@ On a paired Mac, open **IrisRail Settings → Subscription quota** from any loca
 
 </details>
 
-**Codex rate limit reset cards.** Usage details shows the current account’s card count above available credits, including zero. In the account overview, each known expiry shows the local date, hour, minute and time zone, soonest first. A card explicitly reported as having no expiry reads “No expiry.” If the provider supplies only a count or a partial list, the account shows how many cards have unknown dates. The browser can use T3’s count and earliest expiry. A paired Mac can ask Codex for individual dates.
+**Codex rate limit reset cards.** Usage details shows the current account’s card count above available credits, including zero. With **Show reset times** on, the account overview lists each known expiry in local time, soonest first, with its date, hour, minute and time zone. Turn it off to hide both window countdowns and card expiry details. Card counts and available credits stay visible. A card explicitly reported as having no expiry reads “No expiry.” If the provider supplies only a count or a partial list, the account shows how many cards have unknown dates. The browser can use T3’s count and earliest expiry. A paired Mac can ask Codex for individual dates.
 
 <a href="../images/guide/en/reset-cards.png"><img src="../images/guide/en/reset-cards.png" alt="The reset-card count appears above available credits" width="380"></a>
 
@@ -89,7 +89,7 @@ Open **T3 Settings → Appearance → IrisRail** or use the gear in Usage detail
 | Power saver | Hides the enhancements and pauses live sampling. Settings remain accessible. |
 
 - In **Sidebar**, adjust row tints, the left status stripe, unread side-chat dots and device names independently. Row shortcuts start with Archive, Mark unread and Create chat branch. Choose up to three and reorder them. As space narrows, extra actions move to `⋯`. **Export Markdown** uses full thread history when available. If only visible messages can be exported, the file says so.
-- **Thread organization** includes drag reordering. Paired desktops can reorder pinned and active threads. Project folder order stays on the current client. Desktop archiving gives you eight seconds to undo. Background alerts are off by default.
+- **Thread organization** includes drag reordering. Paired desktops can reorder pinned and active threads. Project folder order stays on the current client. Desktop archiving gives you eight seconds to undo. Background alerts are off by default. When enabled, IrisRail keeps successful scheduled runs quiet and still alerts you to approvals, questions and failures.
 - **Composer** controls the subtask preview above the main input (off by default) and usage in the right pane (on by default).
 
 ## Browser and self-hosted sites

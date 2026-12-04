@@ -4,7 +4,6 @@ import { rightThreadEvents } from "../adapters/right-panel.mjs";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
 import { groupExecutionChildren, groupRelations, groupUsageChildren, relationSource } from "../adapters/subagents.mjs";
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
-import { scheduledTasksForThread } from "../adapters/scheduled-tasks.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
@@ -201,45 +200,10 @@ export function install(page = window, desktop) {
     }, subscriptions.signal);
   }
   const refreshing = new Set(), refreshFailures = new Map();
-  const scheduleCatalogs = new Map();
   function accountEnvironment() {
     const route = page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
     const machine = route.pathname.startsWith("/settings/") && new URLSearchParams(route.search).get("machine");
     return current()?.environmentId ?? (machine || (desktop ? localEnvironment() : sameOrigin.environmentId()));
-  }
-  const mutedTasks = id => flags.mutedSchedules.filter(item => item.environmentId === id).map(item => item.taskId);
-  const taskMuted = task => mutedTasks(task.environmentId).includes(task.taskId);
-  function setTaskMuted(task, mute) {
-    const tasks = flags.mutedSchedules.filter(item => item.environmentId !== task.environmentId || item.taskId !== task.taskId);
-    if (mute) tasks.push({ environmentId: task.environmentId, taskId: task.taskId });
-    settings.set({ mutedSchedules: tasks });
-  }
-  function schedulesFor(ref) {
-    if (!ref) return [];
-    const catalog = scheduleCatalogs.get(ref.environmentId);
-    return catalog?.generation === connectionGeneration(ref.environmentId) ?
-      scheduledTasksForThread(catalog.list, ref, frames.get(ref.environmentId)) : [];
-  }
-  function refreshRowSchedules(row) {
-    void fetchSchedules(splitKey(row.dataset.threadItem)?.environmentId, true);
-  }
-  async function fetchSchedules(id, force = false) {
-    if (!id || disposed) return;
-    const generation = connectionGeneration(id), previous = scheduleCatalogs.get(id);
-    if (previous?.generation === generation && !force) return;
-    previous?.controller.abort();
-    const controller = new AbortController(), entry = { generation, controller, pending: true, list: previous?.generation === generation ? previous.list : [] };
-    scheduleCatalogs.set(id, entry);
-    const signal = AbortSignal.any([subscriptions.signal, controller.signal, AbortSignal.timeout(8000)]);
-    try {
-      const link = connection(id) ?? await sameOrigin(id, signal);
-      if (link?.environmentId === id && link.listScheduledTasks) entry.list = await link.listScheduledTasks(signal);
-      else entry.failed = true;
-    } catch { entry.failed = true; }
-    finally {
-      entry.pending = false;
-      if (!disposed && scheduleCatalogs.get(id) === entry && generation === connectionGeneration(id)) render();
-    }
   }
   function quotaState(id, selected = selectedModel(current())) {
     if (!desktop) return;
@@ -301,9 +265,7 @@ export function install(page = window, desktop) {
       if (watch?.dirty) await watch.pending;
       await watch?.pending;
     },
-    schedules: () => [...scheduleCatalogs].filter(([id, entry]) => entry.generation === connectionGeneration(id)).map(([, entry]) => entry),
-    refreshSchedules: () => { for (const id of watches.keys()) void fetchSchedules(id, true); },
-    taskMuted, setTaskMuted, refreshQuota, enableNotifications, notify,
+    refreshQuota, enableNotifications, notify,
     pluginUpdates,
     setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
@@ -339,14 +301,14 @@ export function install(page = window, desktop) {
     clock(!disposed && !flags.powerSave && !document.hidden && ((flags.hud && tail) ||
       [...threads].some(([key, thread]) => (flags.hud || key === sideView?.key || relations.wantsReply(key)) && isRunning(thread))));
   }
-  const tools = rowTools(document, act, drag.start, refreshRowSchedules);
+  const tools = rowTools(document, act, drag.start);
   const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
     if (!flags.extendMenu) return [];
     const model = rowModel(row);
     const ids = [...model.extras];
     if (model.allowUnread) ids.push("unread");
     return ids.map(id => [id, model.labels[id] ?? commandNames[id]]);
-  }, act, value => t(document, value), subscriptions.signal, refreshRowSchedules);
+  }, act, value => t(document, value), subscriptions.signal);
 
   function rowModel(row) {
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
@@ -366,11 +328,6 @@ export function install(page = window, desktop) {
       if (relationSource(key, threads)) extras.push("origin");
     }
     if (flags.context && flags.hud && sameRef(ref, current()) && visibleFrame(ref)?.detail?.context) extras.push("context");
-    const schedules = schedulesFor(ref);
-    if (schedules.length) {
-      extras.push("mute");
-      labels.mute = schedules.length > 1 ? "自动任务的完成提醒…" : taskMuted(schedules[0]) ? "恢复完成提醒" : "静音完成提醒";
-    }
     extras.push("export");
     const busyRow = busy.has(key), canConnect = desktopWindow && !paired;
     const group = sortableGroup(row), index = group?.rows.indexOf(row);
@@ -625,12 +582,6 @@ export function install(page = window, desktop) {
     const ref = splitKey(key), thread = threads.get(key);
     if (!ref || busy.has(key)) return;
     if (action === "customize") { center.open(anchor, "会话栏"); return; }
-    if (action === "mute") {
-      const tasks = schedulesFor(ref);
-      if (tasks.length === 1) setTaskMuted(tasks[0], !taskMuted(tasks[0]));
-      else if (tasks.length) center.open(anchor, "会话栏", tasks);
-      return;
-    }
     if (flags.subagents && ["tasks", "chats"].includes(action)) { relations.openList(key, action === "tasks" ? "jobs" : "chats", anchor); return; }
     if (flags.subagents && action === "origin") { relations.openOrigin(key, anchor); return; }
     if (action === "context") { if (flags.hud && flags.context && sameRef(ref, current())) hud.show(); return; }
@@ -1219,10 +1170,8 @@ export function install(page = window, desktop) {
       recentQuotas.save(environmentId, frame.quotas);
     }
     collectThreads();
-    if (frame.shellSource === "live") void fetchSchedules(environmentId);
     const background = () => document.hidden || !document.hasFocus();
     notifications.accept(frame, { enabled: flags.notify, background: background(), nativeMode: preferences().notificationMode,
-      get mutedScheduledTaskIds() { return mutedTasks(environmentId); },
       canDeliver: () => !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
         !["notifications", "notifications-and-sound"].includes(preferences().notificationMode),
       readDetail: async ref => {
@@ -1255,7 +1204,6 @@ export function install(page = window, desktop) {
     for (const [id, watch] of watches) {
       if (!environments.has(id)) {
         watch.tracker.stop(); watches.delete(id); notifications.forget(id);
-        scheduleCatalogs.get(id)?.controller.abort(); scheduleCatalogs.delete(id);
         removed = frames.delete(id) || removed;
       }
     }

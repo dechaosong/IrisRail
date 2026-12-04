@@ -10,7 +10,6 @@ import { sessionOutput } from "../adapters/metrics.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
 import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
-import { readScheduledTasks } from "../adapters/scheduled-tasks.mjs";
 
 const execute = promisify(execFile);
 export const scopes = ["orchestration:read", "orchestration:operate", "diagnostics:read"];
@@ -338,13 +337,6 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       const publicConfig = config && { ...config, providers: config.providers.map(({ usageLimits, ...provider }) => provider),
         usageLimitSources: sources(config.usageLimitSources) };
       return { shell, ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
-    },
-    async listScheduledTasks(environmentId, signal) {
-      ensure(environmentId);
-      const epoch = connectionGeneration;
-      const tasks = await authorized(readScheduledTasks(rpc, environmentId, signal));
-      if (epoch !== connectionGeneration) throw new Error("环境连接已更换");
-      return tasks;
     },
     async history({ environmentId, threadId, summary }) {
       ensure(environmentId);

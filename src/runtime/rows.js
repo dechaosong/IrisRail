@@ -351,7 +351,7 @@ export function sharedClock(tick, timers = globalThis) {
   };
 }
 
-export function rowTools(document, act, startDrag, onMenuOpen) {
+export function rowTools(document, act, startDrag) {
   const entries = new Map();
   const page = document.defaultView;
   let openEntry, pendingFocus;
@@ -445,7 +445,6 @@ export function rowTools(document, act, startDrag, onMenuOpen) {
       const anchor = more.getBoundingClientRect();
       entry.openDirect = new Set(entry.direct);
       openEntry = entry; host.dataset.open = ""; more.setAttribute("aria-expanded", "true");
-      onMenuOpen(row);
       entry.menuEvents = new AbortController();
       const choices = menuChoices(entry).map(([id, label, disabled]) => [id, t(document, label), disabled]);
       if (showRowShortcuts(page, target, anchor, choices, entry.menuEvents.signal, id => {

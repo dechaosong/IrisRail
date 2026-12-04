@@ -372,22 +372,27 @@ export function createComposer(document, actions, side = false) {
       const note = [item.account, item.source].filter(Boolean).join(" · ");
       if (note) card.append(element(document, "small", "ir-note", note));
     }
-    if (account?.resetCredits != null) {
-      const line = element(document, "div", "ir-quota-line ir-credit-line");
-      line.append(element(document, "span", "ir-credit-label", "额度重置卡"), element(document, "b", "", `${account.resetCredits} 张`));
-      quotaBody.append(line);
-    }
-    if (hasCredits) {
-      const line = element(document, "div", "ir-quota-line ir-credit-line");
-      const label = element(document, "div", "ir-credit-label", "可用点数");
-      const amount = element(document, "b", "ir-credit-value", tokens(Math.round(account.creditsBalance))); amount.title = tokens(account.creditsBalance);
-      const stamp = !otherPool && observed(checkedAt, stale);
-      if (stamp) {
-        const note = element(document, "small", "ir-note", stamp);
-        note.title = checkedAt ?? "";
-        label.append(note);
+    if (account?.resetCredits != null || hasCredits) {
+      const balances = element(document, "dl", "ir-kv-list");
+      function addBalance(name, text) {
+        const row = element(document, "div", "ir-kv-row ir-credit-line");
+        const label = element(document, "dt", "ir-reading-label ir-credit-label", name);
+        const value = element(document, "dd", "", text);
+        row.append(label, value); balances.append(row);
+        return { label, value };
       }
-      line.append(label, amount); quotaBody.append(line);
+      if (account.resetCredits != null) addBalance("额度重置卡", `${account.resetCredits} 张`);
+      if (hasCredits) {
+        const { label, value } = addBalance("可用点数", tokens(Math.round(account.creditsBalance)));
+        value.className = "ir-credit-value"; value.title = tokens(account.creditsBalance);
+        const stamp = !otherPool && observed(checkedAt, stale);
+        if (stamp) {
+          const note = element(document, "small", "ir-note", stamp);
+          note.title = checkedAt ?? "";
+          label.append(note);
+        }
+      }
+      quotaBody.append(balances);
     }
     if (status === "proxy") {
       quotaSection.badge.textContent = quotaStatusText(status);

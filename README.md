@@ -9,7 +9,7 @@
   <img src="docs/images/overview/zh-dark.webp" alt="潮汐图鉴的父会话列出三个子任务：地图图例在等审批，海岸步道正在绘制，潮时表已经完成。">
 </picture>
 
-[正式版 v1.2.0](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v1.2.1](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 主要功能
 
@@ -31,7 +31,7 @@
 
 ### 在一个地方查看多个账号的额度
 
-在配对的 Mac 上，任意会话都能打开账号总览。分别看 Codex 的 5 小时与每周额度何时重置，也能比较 Antigravity 的 Gemini 和 Claude / GPT 模型池。用量明细在可用点数上方显示 Codex 重置卡数量，账号总览列出每张卡已知的本地到期时间。只想查一个账号时，可单独刷新它。[额度来源与预测口径](docs/guide/zh-CN.md#跨账号额度)
+在配对的 Mac 上，任意会话都能打开账号总览。分别看 Codex 的 5 小时与每周额度何时重置，也能比较 Antigravity 的 Gemini 和 Claude / GPT 模型池。用量明细在可用点数上方显示 Codex 重置卡数量，开启「显示重置时间」后，账号总览还会列出每张卡已知的本地到期时间。只想查一个账号时，可单独刷新它。[额度来源与预测口径](docs/guide/zh-CN.md#跨账号额度)
 
 <a href="docs/images/guide/zh/accounts.png"><img src="docs/images/guide/zh/accounts.png" width="620" alt="设置页按账号和模型池列出 5 小时与每周额度，以及各自的重置时间。"></a>
 
@@ -48,7 +48,7 @@
 准备 Git、Node.js **22.13 或更高版本**，并确认 T3 已安装到 `/Applications/T3 Code (Beta).app`。在准备长期保留插件的目录执行以下命令。[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.2.0 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v1.2.1 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -57,11 +57,11 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.0/irisrail-edge-v1.2.0.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
+下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.1/irisrail-edge-v1.2.1.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.0/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.1/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
 
 ## 设置与隐私
 
