@@ -28,35 +28,28 @@ function eventToken({ thread, status, request, childKey }) {
   return thread.latestRunId ?? thread.latestRunCompletedAt ?? status;
 }
 
-function taskForRun(detail, runId) {
-  return detail?.scheduledRuns?.find(run => run.runId === runId)?.scheduledTaskId;
-}
-
-function hasMutedTask(ids, taskId) {
-  return ids instanceof Set ? ids.has(taskId) : ids?.includes(taskId);
+function isScheduled(detail, runId) {
+  return detail?.scheduledRuns?.some(run => run.runId === runId && run.scheduledTaskId);
 }
 
 export function notificationTracker(deliver) {
   const environments = new Map();
   async function complete(frame, state, thread, value, event) {
-    const { mutedScheduledTaskIds: muted, readDetail } = state.options;
+    const { readDetail } = state.options;
     const runId = thread.latestRunId, environmentId = frame.ref.environmentId;
-    if (!runId || !(muted?.size || muted?.length)) {
+    const detail = frame.ref.threadId === thread.id ? frame.detail : null;
+    if (runId && isScheduled(detail, runId)) return;
+    if (!runId || !readDetail || (Array.isArray(detail?.scheduledRuns) && detail.sequence >= frame.shell.sequence)) {
       deliver(value);
       return;
     }
-    const knownTask = frame.ref.threadId === thread.id ? taskForRun(frame.detail, runId) : undefined;
-    if (knownTask || !readDetail) {
-      if (!hasMutedTask(muted, knownTask)) deliver(value);
-      return;
-    }
-    let taskId;
-    try { taskId = taskForRun(await readDetail({ environmentId, threadId: thread.id }), runId); }
-    catch { taskId = undefined; }
+    try {
+      if (isScheduled(await readDetail({ environmentId, threadId: thread.id }), runId)) return;
+    } catch { /* Keep ordinary completion alerts available when the bounded detail cannot be read. */ }
     const policy = state.options;
     if (environments.get(environmentId) === state && state.completions.get(value.key) === event &&
         policy.enabled && policy.background && !nativeModes.has(policy.nativeMode) &&
-        (policy.canDeliver?.() ?? true) && !hasMutedTask(policy.mutedScheduledTaskIds, taskId)) deliver(value);
+        (policy.canDeliver?.() ?? true)) deliver(value);
   }
   return {
     forget: id => environments.delete(id),

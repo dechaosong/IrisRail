@@ -86,7 +86,7 @@ export function revisions() {
 
 export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/scheduled-tasks", "GET"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -159,19 +159,6 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
       case "/v1/refresh-quota":
         result = await session.refreshQuota(body);
         break;
-      case "/v1/scheduled-tasks": {
-        const disconnected = new AbortController();
-        const close = () => disconnected.abort();
-        response.once("close", close);
-        try {
-          result = await session.listScheduledTasks(url.searchParams.get("environmentId"), AbortSignal.any([signal, disconnected.signal]));
-        } catch (error) {
-          if (response.destroyed) return;
-          if (!valid()) return unauthorized();
-          throw error;
-        } finally { response.off("close", close); }
-        break;
-      }
       case "/v1/thread-history":
         result = await session.history(body);
         break;

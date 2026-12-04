@@ -36,8 +36,6 @@ function normalizeChoices(settings) {
   let nextIcon = 0, nextMenu = 0;
   settings.menuLayout = layout.map(id => icons.includes(id) ? icons[nextIcon++] : menu.includes(id) ? menu[nextMenu++] : id);
   settings.menuActions = settings.menuLayout.filter(id => settings.menuActions.includes(id));
-  settings.mutedSchedules = Array.isArray(settings.mutedSchedules) ? settings.mutedSchedules.filter(item =>
-    typeof item?.environmentId === "string" && typeof item.taskId === "string") : [];
   return settings;
 }
 export function settingsStore(storage) {
@@ -45,7 +43,7 @@ export function settingsStore(storage) {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null, mutedSchedules: [] };
+      rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
     if (Object.hasOwn(presets, saved.preset)) result.composerSubtasks = preset.composerSubtasks;
@@ -57,10 +55,11 @@ export function settingsStore(storage) {
       result.rowIcons = defaultIcons.filter(id => (id !== "archive" || saved.rowArchive !== false) && (id !== "unread" || saved.rowUnread !== false));
       if (saved.actions === false && !Object.hasOwn(saved, "extendMenu")) { result.extendMenu = false; result.order = false; }
     }
-    if (["relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
+    normalizeChoices(result);
+    if (["mutedSchedules", "relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
     }
-    return withIdleFlags(normalizeChoices(result));
+    return withIdleFlags(result);
   };
   let value = read();
   const listeners = new Set();
@@ -217,7 +216,7 @@ const hints = {
   rowStripe: "沿会话行左侧显示状态色条。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
-  notify: "窗口在后台时，会话需要审批、提问回复或刚完成时发送系统通知。",
+  notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。",
   hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
@@ -277,7 +276,6 @@ function settingsCard(document, store, actions, prefix, foreground) {
   function select(index) {
     if (index !== 1) cancelPick?.();
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
-    if (index === 1) actions.refreshSchedules();
     sync();
   }
   const syncers = [];
@@ -394,44 +392,6 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const display = element(document, "div", "ir-setting-section");
   settingRow(display, "百分比显示方式", "用于账号总览、输入框底栏和用量明细。", mode.group);
   syncers.push(flags => mode.sync(flags.quotaMode));
-  const taskControls = element(document, "div", "ir-schedule-controls");
-  const taskList = element(document, "select"), muteLabel = element(document, "label"), mute = element(document, "input");
-  taskList.setAttribute("aria-label", "自动任务"); mute.type = "checkbox";
-  muteLabel.append(mute, document.createTextNode("静音这项任务的成功完成提醒"));
-  taskControls.append(taskList, muteLabel);
-  settingRow(notifications, "自动任务的完成提醒", "仅调整 IrisRail 的成功提醒。审批、提问和失败仍按原设置提醒。", taskControls);
-  let taskFilter, scheduleSignature, availableTasks = [];
-  const taskKey = task => JSON.stringify([task.environmentId, task.taskId]);
-  const selectedTask = () => availableTasks.find(task => taskKey(task) === taskList.value);
-  function syncMute() {
-    const selected = selectedTask();
-    muteLabel.hidden = !selected;
-    mute.checked = !!selected && actions.taskMuted(selected);
-  }
-  taskList.addEventListener("change", syncMute);
-  mute.addEventListener("change", () => { const task = selectedTask(); if (task) actions.setTaskMuted(task, mute.checked); });
-  function syncSchedules() {
-    const entries = actions.schedules();
-    availableTasks = entries.flatMap(entry => entry.list).filter(task => !taskFilter || taskFilter.has(taskKey(task)));
-    const placeholder = entries.some(entry => entry.pending) ? "正在读取…" :
-      entries.some(entry => entry.failed) ? "暂时无法读取自动任务" : "暂无自动任务";
-    const signature = JSON.stringify([availableTasks, availableTasks.length ? null : placeholder]);
-    if (signature !== scheduleSignature) {
-      scheduleSignature = signature;
-      const previous = taskList.value;
-      taskList.replaceChildren();
-      taskList.disabled = !availableTasks.length;
-      if (!availableTasks.length) taskList.append(element(document, "option", "", placeholder));
-      const multiEnvironment = new Set(availableTasks.map(task => task.environmentId)).size > 1;
-      for (const task of availableTasks) {
-        const option = element(document, "option", "", multiEnvironment ? `${task.label} · ${task.environmentId}` : task.label);
-        option.value = taskKey(task); option.translate = false; taskList.append(option);
-      }
-      if (availableTasks.some(task => taskKey(task) === previous)) taskList.value = previous;
-    }
-    syncMute();
-  }
-  syncers.push(syncSchedules);
   const windows = choiceGroup(document, "底栏限额周期", [["both", "5h + 周"], ["primary", "仅周限额"],
     ["urgent", "自动预警"]], value => use("quotaWindow", value));
   settingRow(display, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
@@ -633,8 +593,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     }
   }
   select(0);
-  return { card, sync, select, cancelPick, focusSideUsage, focusUpdates: updates.focus, filterTasks(tasks) { taskFilter = tasks ? new Set(tasks.map(taskKey)) : null; syncSchedules(); },
-    focusTask: () => taskList.focus() };
+  return { card, sync, select, cancelPick, focusSideUsage, focusUpdates: updates.focus };
 }
 
 export function createSettings(document, store, actions) {
@@ -675,14 +634,13 @@ export function createSettings(document, store, actions) {
   }, resumeUpdate({ surface, target }) {
     if (surface === "settings" && embed.host.isConnected) { inline.select(4); inline.focusUpdates(target); }
     if (surface === "modal") { this.open(null, "updates"); modal.focusUpdates(target); }
-  }, open(button, tab, tasks) {
+  }, open(button, tab) {
     trigger = button; fallbackTrigger = button?.closest(".ir-detail-head")?.lastElementChild;
-    modal.filterTasks(tasks);
     if (tab && tab !== "sideUsage") modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
     if (!dialog.open) dialog.showModal();
     sync();
     if (tab === "sideUsage") modal.focusSideUsage();
-    else if (tab === "updates") modal.focusUpdates(); else if (tasks) modal.focusTask(); else close.focus();
+    else if (tab === "updates") modal.focusUpdates(); else close.focus();
   },
   dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }

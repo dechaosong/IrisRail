@@ -14,7 +14,7 @@ function detailFor(runs, messages) {
 
 function harness(options = {}) {
   const events = [], tracker = notificationTracker(value => events.push(value));
-  const policy = { enabled: true, background: true, mutedScheduledTaskIds: new Set([scheduledTaskId]), ...options };
+  const policy = { enabled: true, background: true, ...options };
   let sequence = 0;
   const send = (threads, frame = {}, settings = {}) => tracker.accept({
     ref, connectionGeneration: "first", shellSource: "live", shell: { sequence: ++sequence, threads }, ...frame
@@ -47,7 +47,7 @@ test("bounded detail exposes only schedule IDs joined through this thread's init
   assert.deepEqual(threadData(detailFor([], []), threadId).scheduledRuns, []);
 });
 
-test("repeat runs and new threads share one schedule preference while manual runs in a reused thread still notify", async () => {
+test("successful scheduled runs stay quiet across tasks, threads and environments while manual runs still notify", async () => {
   const reads = [];
   const detail = threadData(detailFor(["first", "second", "manual", "other", "resumed"].map(run),
     [message("first", scheduledTaskId), message("second", scheduledTaskId), message("manual"), message("other", "weekly"),
@@ -63,11 +63,11 @@ test("repeat runs and new threads share one schedule preference while manual run
     detail: { scheduledRuns: [{ runId: "manual", scheduledTaskId }] } });
   send([completed("other", 500)], { detail });
   send([completed("other", 500)], { detail });
-  send([completed("resumed", 600)], { detail }, { mutedScheduledTaskIds: [] });
+  send([completed("resumed", 600)], { detail });
   send([], { ref: { ...ref, environmentId: "another" } });
-  send([completed("first", 700)], { ref: { ...ref, environmentId: "another" }, detail }, { mutedScheduledTaskIds: [] });
+  send([completed("first", 700)], { ref: { ...ref, environmentId: "another" }, detail });
   assert.deepEqual(reads, [ref, { ...ref, threadId: "new-thread" }, ref]);
-  assert.deepEqual(events.map(item => item.key), ["env:shared", "env:shared", "env:shared", "another:shared"]);
+  assert.deepEqual(events.map(item => item.key), ["env:shared"]);
 });
 
 test("attention requests and failures retain their own delivery rules, including native coverage and stops", async () => {
@@ -93,7 +93,7 @@ test("unknown origins fail open once, and stale reads cannot deliver after a new
   for (const reason of ["unavailable", "missing", "next-run", "read", "stopped", "native", "focus", "generation", "cached-generation", "forget"]) {
     const lookup = Promise.withResolvers();
     let reads = 0, allowed = true;
-    const { send, events, tracker } = harness({ mutedScheduledTaskIds: [scheduledTaskId],
+    const { send, events, tracker } = harness({
       readDetail: () => { reads++; return lookup.promise; }, canDeliver: () => allowed });
     const row = completed("manual", 200);
     const pending = send([row]);
@@ -114,11 +114,13 @@ test("unknown origins fail open once, and stale reads cannot deliver after a new
   }
 });
 
-test("a muted and a manual run with identical completion timestamps remain separate events", async () => {
+test("a scheduled and a manual run with identical completion timestamps remain separate events", async () => {
   const detail = threadData(detailFor(["auto", "manual"].map(run), [message("auto", scheduledTaskId), message("manual")]), threadId);
-  const { send, events } = harness({ readDetail: () => detail });
-  send([completed("auto", 100)], { detail });
+  let reads = 0;
+  const { send, events } = harness({ readDetail: () => { reads++; return detail; } });
+  await send([completed("auto", 100)], { detail: { sequence: 0, scheduledRuns: [] } });
   await send([completed("manual", 100)], { detail });
   send([completed("manual", 100)], { detail });
   assert.equal(events.length, 1);
+  assert.equal(reads, 1);
 });

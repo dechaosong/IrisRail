@@ -284,7 +284,7 @@ test("menu settings keep every action in its cell when a shortcut claims or rele
   for (const width of [500, 420, 305, 210]) {
     await page.evaluate(width => { ui("modal", ".ir-sub-settings").style.width = `${width}px`; }, width);
     const positions = await page.evaluate(cells);
-    assert.equal(new Set(positions.map(([id]) => id)).size, 20);
+    assert.equal(new Set(positions.map(([id]) => id)).size, 19);
     assert.ok(positions.every(cell => cell[3] > 0 && cell[4] > 0));
     const count = await page.evaluate(() => Number(ui("modal", ".ir-pick-bar output").value));
     await page.click(iconTab, "modal");
@@ -392,7 +392,7 @@ test("a one-column settings grid scrolls while a selected action stays under a s
   }, before, end);
   await page.waitFor("滚动停在网格末尾", end => {
     const grid = ui("modal", ".ir-quick-picks"), gap = grid.getBoundingClientRect().bottom - end[1];
-    return gap >= 0 && gap < 2 && Number(ui("modal", "[data-pick=archive]").parentElement.style.order) === 19;
+    return gap >= 0 && gap < 2 && Number(ui("modal", "[data-pick=archive]").parentElement.style.order) === grid.children.length - 1;
   }, end);
   const atEnd = await page.evaluate(() => ui("modal", "dialog").scrollTop);
   await page.mouse("mouseReleased", ...end);

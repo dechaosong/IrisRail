@@ -50,8 +50,7 @@ svg { display: block; flex: none; }
 .ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }
 @keyframes ir-refresh { to { transform: rotate(360deg); } }
 .ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }
-.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; margin-top: 10px; font-variant-numeric: tabular-nums; }
-.ir-quota-body > .ir-quota-line:first-child { margin-top: 8px; }
+.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
 .ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }
 .ir-detail-head + div { margin-top: 6px; }
 .ir-metric-section:last-child { padding-bottom: 0; }
@@ -110,7 +109,6 @@ svg { display: block; flex: none; }
 .ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }
 .ir-quota-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
 .ir-quota-meta .ir-note { text-align: end; }
-.ir-credit-line { align-items: baseline; }
 .ir-credit-label { display: grid; justify-items: start; gap: 1px; }
 .ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; }
 .ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }
@@ -122,7 +120,7 @@ svg { display: block; flex: none; }
 .ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px 5px; margin: 8px 0 0; }
 .ir-token-grid > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; background: var(--ir-soft); padding: 5px 8px; border-radius: 6px; }
 .ir-token-grid dt { color: var(--ir-dim); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }
-.ir-token-grid dd { margin: 0; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.ir-token-grid dd, .ir-credit-line dd { margin: 0; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
 :host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }
 :host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }
 .ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;
@@ -283,10 +281,6 @@ svg { display: block; flex: none; }
   border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }
 .ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);
   background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }
-.ir-schedule-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; max-width: 100%; }
-.ir-schedule-controls select { max-width: 100%; font: inherit; color: var(--foreground); background-color: var(--popover);
-  border: 1px solid var(--ir-line); padding: 3px 6px; border-radius: 5px; }
-.ir-schedule-controls label { display: inline-flex; align-items: center; gap: 4px; }
 .ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;
   max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);
   backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }
@@ -361,7 +355,6 @@ svg { display: block; flex: none; }
 .ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }
 .ir-quota-windows[data-dual=true] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }
 .ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }
-.ir-quota-window .ir-quota-line { margin-top: 0; }
 .ir-quota-window .ir-note { display: block; }
 .ir-quota-window .ir-bar { margin-block: 4px; }
 .ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;

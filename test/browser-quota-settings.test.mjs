@@ -64,6 +64,16 @@ test("reset cards follow their own account in the HUD and list partial expiries 
     return points?.previousElementSibling?.textContent === "额度重置卡4 张" &&
       points.querySelector(".ir-credit-label small")?.textContent === "2 分钟前更新";
   });
+  assert.ok(await page.evaluate(() => {
+    const labelStyle = getComputedStyle(ui("hud", ".ir-context-used .ir-reading-label"));
+    const valueStyle = getComputedStyle(ui("hud", ".ir-token-grid dd"));
+    const rows = ui("hud", ".ir-quota-body").querySelectorAll("dl .ir-credit-line");
+    return rows.length === 2 && [...rows].every(row => {
+      const name = getComputedStyle(row.querySelector("dt")), value = getComputedStyle(row.querySelector("dd"));
+      return name.fontSize === labelStyle.fontSize && name.color === labelStyle.color &&
+        value.fontSize === valueStyle.fontSize && value.fontWeight === valueStyle.fontWeight;
+    });
+  }));
   const balance = primary.creditsBalance;
   delete primary.creditsBalance;
   await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
@@ -79,6 +89,15 @@ test("reset cards follow their own account in the HUD and list partial expiries 
   await page.resize(320);
   for (const language of ["zh", "en"]) {
     await selectLanguage(page, "modal", language);
+    await page.click(".ir-reset-option button", "modal");
+    await page.waitFor("关闭时收起窗口和卡片时间，保留卡数、点数与账号更新时间", selector => {
+      const root = ui("modal", selector);
+      return ui("modal", ".ir-reset-option button").getAttribute("aria-checked") === "false" &&
+        !root.querySelector(".ir-card-expiries, .ir-account-reset") &&
+        root.querySelector(".ir-reset-cards")?.checkVisibility() && root.querySelector(".ir-account-stamp")?.checkVisibility() &&
+        root.querySelector("tbody tr:last-child")?.textContent.match(/可用点数|Available credits/);
+    }, account);
+    await page.click(".ir-reset-option button", "modal");
     await page.waitFor("窄屏下两种语言均可扫读日期、时间和不完整明细", (selector, dates, lang) => {
       const root = ui("modal", selector), block = root?.querySelector(".ir-card-expiries");
       if (!block || !block.checkVisibility()) return false;
@@ -102,14 +121,26 @@ test("reset cards follow their own account in the HUD and list partial expiries 
     const block = ui("modal", `${selector} .ir-card-expiries`);
     return block?.textContent === "Expiry unavailable for 4 cards" && !block.querySelector("ul");
   }, account);
+  await page.click(".ir-reset-option button", "modal");
+  await page.press("Escape"); await page.press("Escape");
+  await page.resize(1000);
+  await page.click("#go-settings");
+  await page.waitFor("外观设置使用上次选择的语言", () => ui("settings", '[role="tab"][aria-label="Subscription quota"]')?.checkVisibility());
+  await page.click('[role="tab"][aria-label="Subscription quota"]', "settings");
+  await page.waitFor("从外观页重开，关闭的开关仍收起未知日期提示", selector => {
+    const root = ui("settings", selector);
+    return ui("settings", ".ir-reset-option button")?.getAttribute("aria-checked") === "false" &&
+      root?.querySelector(".ir-reset-cards")?.textContent === "4 cards" && !root.querySelector(".ir-card-expiries");
+  }, account);
+  await page.click(".ir-reset-option button", "settings");
   primary.resetCredits = 0;
   await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
-  await page.waitFor("零张清空旧日期", selector => ui("modal", `${selector} .ir-reset-cards`)?.textContent === "0 cards" &&
-    !ui("modal", `${selector} .ir-card-expiries`), account);
+  await page.waitFor("零张清空旧日期", selector => ui("settings", `${selector} .ir-reset-cards`)?.textContent === "0 cards" &&
+    !ui("settings", `${selector} .ir-card-expiries`), account);
   delete primary.resetCredits; delete primary.resetCreditExpiries;
   await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
-  await page.waitFor("没有卡数时保留点数并收起卡行", selector => !ui("modal", `${selector} .ir-reset-cards`) &&
-    ui("modal", selector).textContent.includes("Available credits"), account);
+  await page.waitFor("没有卡数时保留点数并收起卡行", selector => !ui("settings", `${selector} .ir-reset-cards`) &&
+    ui("settings", selector).textContent.includes("Available credits"), account);
 }, { paired: true }));
 
 test("the quota tab reads inactive instances on demand, filters pools and keeps refreshes in their environment", t => withChat(t, async (page, fixture) => {

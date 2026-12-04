@@ -442,7 +442,7 @@ test("sidebar preferences migrate disabled features, cap personal icons and keep
   assert.deepEqual(store.get().rowIcons, ["archive", "unread", "branch"]);
   assert.deepEqual(store.get().menuActions, ["rename", "pin", "tasks", "chats", "origin", "delete"]);
   assert.deepEqual(store.get().menuLayout, ["archive", "unread", "branch", "rename", "pin", "tasks", "chats", "origin", "snooze", "copy", "settle", "delete",
-    "mute", "export", "regenerate-title", "context", "filter-by-project", "project-settings", "up", "down"]);
+    "export", "regenerate-title", "context", "filter-by-project", "project-settings", "up", "down"]);
   for (const key of ["hideLocalMachine", "context", "composerSubtasks", "notify"]) assert.equal(store.get()[key], false);
   assert.equal(store.get().rowStripe, true);
   for (const [saved, expected] of [[{ status: false }, false], [{ status: false, rowStripe: true }, true]]) {
@@ -481,7 +481,7 @@ test("the shared action grid preserves both visible orders from legacy settings,
   let json = JSON.stringify({ rowIcons, menuActions, menuLayout });
   const storage = { getItem: () => json, setItem: (_, value) => { json = value; } };
   const store = settingsStore(storage), saved = store.get(), layout = saved.menuLayout;
-  assert.equal(new Set(layout).size, 20);
+  assert.equal(new Set(layout).size, 19);
   assert.deepEqual(layout.filter(id => rowIcons.includes(id)), rowIcons);
   assert.deepEqual(saved.rowIcons, rowIcons);
   assert.deepEqual(saved.menuActions.filter(id => !rowIcons.includes(id)), ["tasks", "chats", "rename", "delete"]);

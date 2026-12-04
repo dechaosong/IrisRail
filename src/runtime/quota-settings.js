@@ -131,7 +131,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
   function appendResetCards(body, account) {
     const line = el("tr"), label = el("th", "", "额度重置卡"), count = el("td", "ir-reset-cards", `${account.resetCredits} 张`);
     label.scope = "row"; count.colSpan = 2; line.append(label, count); body.append(line);
-    if (account.resetCredits === 0) return;
+    if (!settings.showQuotaResetTimes || account.resetCredits === 0) return;
 
     const detail = el("tr"), cell = el("td"), block = el("div", "ir-card-expiries");
     cell.colSpan = 3;

@@ -1,6 +1,5 @@
 import { httpReader } from "./snapshots.mjs";
 import { applyConfig, createRpc } from "./rpc.mjs";
-import { readScheduledTasks } from "./scheduled-tasks.mjs";
 
 export function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
@@ -26,7 +25,7 @@ export function sameOriginConnection(page, fetcher = page.fetch.bind(page), chan
     await siteEnvironment(signal);
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...httpReader(page.location.origin, fetcher), environmentId, listScheduledTasks: signal => readScheduledTasks(transport(), environmentId, signal),
+    return { ...httpReader(page.location.origin, fetcher), environmentId,
       fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.verified = environmentId => identity === environmentId && !closed;

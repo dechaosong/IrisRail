@@ -153,7 +153,7 @@ export async function archiveInPalette(page, binding, stillCurrent) {
   return "chosen";
 }
 
-export function extendRowMenus(page, sidebar, realRow, options, act, translate, signal, onMenuOpen) {
+export function extendRowMenus(page, sidebar, realRow, options, act, translate, signal) {
   const document = page.document, menuSelector = '[role="menu"]:not([hidden], [data-state="closed"])';
   let pending, extension, hostRequest;
   function clear() { extension?.group.remove(); extension = null; }
@@ -195,7 +195,6 @@ export function extendRowMenus(page, sidebar, realRow, options, act, translate, 
     if (!row || !realRow(sidebar(), row)) return;
     const choices = options(row).map(([name, label]) => [name, translate(label)]);
     if (!choices.length) return;
-    onMenuOpen(row);
     const requestId = page.crypto.randomUUID();
     if (!document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
       detail: JSON.stringify({ requestId, choices }), cancelable: true
