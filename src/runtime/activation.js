@@ -23,8 +23,7 @@ export function activationControl(document, enabled, change) {
   });
   const recovery = element(document, "details", "ir-recovery");
   recovery.append(element(document, "summary", "", "普通启动后如何启用？"),
-    element(document, "p", "ir-setting-hint", "如果外观设置中没有 IrisRail，请在访达中打开此文件。"),
-    element(document, "code", "", "~/Library/Application Support/IrisRail/Enable IrisRail.command"));
+    element(document, "p", "ir-setting-hint", "在聚焦搜索中打开 IrisRail。如果 T3 提示重新打开，请先保存工作，也可以选「稍后」。"));
   row.append(copy, button); box.append(row, recovery, feedback);
   return box;
 }

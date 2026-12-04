@@ -1,0 +1,9 @@
+#!/bin/sh
+launcher="${0%/*}/resume"
+if "$launcher" >/dev/null; then
+  exit 0
+fi
+target=$(/usr/bin/readlink "$launcher")
+resources="${0%/*}/../Resources"
+/usr/bin/osascript -l JavaScript "$resources/dialog.js" unavailable "${target%/*}/activation.json" "$resources/IrisRail.icns" >/dev/null
+exit 1

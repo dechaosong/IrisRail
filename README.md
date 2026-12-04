@@ -97,6 +97,8 @@ node bin/irisrail.mjs status
 
 `enable` 启动用户登录项并通过官方 `t3 pair` 配对。首次启用时，如果已打开的 T3 需要重新打开以接入插件，请先保存工作，再确认提示。`status` 显示 `daemon: ready`、`desktop: connected` 和 `connection: connected` 后，打开会话即可看到仪表栏。已有 `0.9.0` 桌面更新器的用户可以直接从设置更新。
 
+在包含启动提醒的版本中，照常打开 T3 即可。如果当前窗口需要重新打开才能接入 IrisRail，插件会在 T3 启动并进入前台时提示一次。选 **稍后** 可以继续工作，本次启动期间保持安静。准备好后，在聚焦搜索中输入 **IrisRail**，或打开 `~/Applications/IrisRail.app`，再选 **重新打开 T3**。
+
 <details>
 <summary>从 0.8.x 桌面版首次迁移</summary>
 
@@ -130,7 +132,7 @@ launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"
 - **输入框**控制主仪表栏、上方子任务预览（默认关）和右栏用量（默认开）。**会话栏 → 子任务与关联聊天** 单独控制条目、左侧亮条、渐变底色与侧聊未读点。
 - **会话行尾**默认依次是归档、标为未读和创建聊天分支，最多放三个快捷图标；空间不足时收进 `⋯`。在 **会话栏** 可调整顺序、添加 **导出 Markdown** 或改变右键附加操作。导出优先读取完整历史，降级时会明确标出仅导出可见消息。
 - **会话整理**支持拖动排序。配对桌面端可调整置顶区和活跃区，项目文件夹顺序保存在当前客户端。桌面归档可在 8 秒内撤销。设备名默认可见，后台待处理与完成通知默认关闭。
-- **本机连接**列出服务、窗口、配对和监听状态。点 **停用 IrisRail** 可暂停插件并保留配置。重新启用可从 T3 外观页进入，也可打开 `~/Library/Application Support/IrisRail/Enable IrisRail.command` 或执行 `node bin/irisrail.mjs resume`。
+- **本机连接**列出服务、窗口、配对和监听状态。点 **停用 IrisRail** 可暂停插件并保留配置，暂停期间不会提示。重新启用可从 T3 外观页进入，也可搜索 **IrisRail**。`v1.0.0` 用户可打开 `~/Library/Application Support/IrisRail/Enable IrisRail.command` 或执行 `node bin/irisrail.mjs resume`。
 
 ## 隐私与数据
 
