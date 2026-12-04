@@ -85,6 +85,30 @@ export async function checkInterface({ bundle, origin, cookie, environmentId, th
     await quota(81);
     console.log("Release UI: composer details and quota isolation across two sample instances passed");
 
+    const draftText = "Check the tide tables, trail markers and opening times along the coastal route.";
+    await page.getByRole("button", { name: /^(New thread|新建会话)$/i }).click({ modifiers: ["Shift"] });
+    await page.waitForURL("**/draft/**");
+    const editor = page.getByRole("textbox", { name: /New thread|新建会话|新会话/i });
+    await editor.fill(draftText);
+    await row(parent.id).click();
+    const draft = page.getByTestId("sidebar-draft-row").filter({ hasText: draftText });
+    const preview = draft.getByText(draftText, { exact: true });
+    await preview.waitFor();
+    const layout = await preview.evaluate(line => ({
+      bottomGap: line.closest("[data-sidebar-row]").getBoundingClientRect().bottom - line.getBoundingClientRect().bottom,
+      padding: parseFloat(getComputedStyle(line.parentElement).paddingBottom),
+      truncated: line.scrollWidth > line.clientWidth && getComputedStyle(line).textOverflow === "ellipsis",
+    }));
+    assert.equal(Math.round(layout.bottomGap), Math.round(layout.padding), "only the native padding follows the draft preview");
+    assert.ok(layout.truncated, "a long draft preview fits within the sidebar");
+    await draft.press("Enter");
+    await page.waitForURL("**/draft/**");
+    await editor.filter({ hasText: draftText }).waitFor();
+    assert.equal(await editor.innerText(), draftText);
+    await row(parent.id).click();
+    await quota(81);
+    console.log("Release UI: standalone draft height, long preview and keyboard reopening passed");
+
     const parentRow = row(parent.id);
     await parentRow.hover();
     await parentRow.locator('[data-action="more"]').click();
