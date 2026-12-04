@@ -162,6 +162,10 @@ export function createComposer(document, actions, side = false) {
   let overviewSignature;
   const quotaSection = section("");
   quotaSection.node.classList.add("ir-quota-card");
+  const planHeading = element(document, "div", "ir-quota-heading");
+  const quotaStamp = element(document, "small", "ir-quota-stamp");
+  quotaSection.name.replaceWith(planHeading);
+  planHeading.append(quotaSection.name, quotaStamp);
   const poolChoices = [["gemini", "Gemini"], ["claude-gpt", "Claude/GPT"]];
   const poolTabs = choiceGroup(document, "模型额度池", poolChoices, key => {
     manualPool = key;
@@ -174,15 +178,13 @@ export function createComposer(document, actions, side = false) {
   const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
   const viewConnection = control(document, "查看连接", "查看连接", event => actions.settings(event.currentTarget, "本机连接"));
   quotaBanner.append(quotaNotice, retry, viewConnection);
-  const quotaBody = element(document, "div", "ir-quota-body"), quotaStamp = element(document, "small", "ir-note");
-  const quotaMeta = element(document, "div", "ir-quota-meta");
+  const quotaBody = element(document, "div", "ir-quota-body");
   quotaBody.id = "ir-quota-pools";
   poolTabs.buttons.forEach((button, index) => {
     button.id = `ir-quota-pool-${index}`;
     button.setAttribute("aria-controls", quotaBody.id);
   });
-  quotaMeta.append(poolTabs.group);
-  quotaSection.node.append(quotaBanner, quotaMeta, quotaBody, quotaStamp);
+  quotaSection.node.append(quotaBanner, poolTabs.group, quotaBody);
   const watched = new Set();
   const resize = new page.ResizeObserver(() => layout());
   resize.observe(panel);
@@ -297,10 +299,7 @@ export function createComposer(document, actions, side = false) {
     const { frame, selection, flags = {}, managed, refreshing } = model;
     const { account, label, status, windows, pool, poolKey, otherPool } = subscriptionView(frame, selection, managed, manualPool);
     quotaBody.replaceChildren();
-    quotaStamp.textContent = "";
-    quotaMeta.hidden = !otherPool;
-    const stampParent = otherPool ? quotaMeta : quotaSection.node;
-    if (quotaStamp.parentNode !== stampParent) stampParent.append(quotaStamp);
+    poolTabs.group.hidden = !otherPool;
     if (otherPool) {
       poolTabs.sync(poolKey);
       quotaBody.setAttribute("role", "tabpanel");
@@ -331,10 +330,9 @@ export function createComposer(document, actions, side = false) {
     if (reconnecting || needsPairing) quotaNotice.textContent = quotaStatusText(frame.quotaState);
     else if (failed) quotaNotice.textContent = "本次额度读取失败";
     else if (pending) quotaNotice.textContent = "正在同步最新额度";
-    if (hasReading && (otherPool || !hasCredits)) {
-      quotaStamp.textContent = observed(checkedAt, stale);
-      quotaStamp.title = checkedAt ?? "";
-    }
+    quotaStamp.textContent = hasReading ? observed(checkedAt, stale) : "";
+    quotaStamp.title = checkedAt ?? "";
+    quotaStamp.hidden = !quotaStamp.textContent;
     const mode = flags.quotaMode === "used" ? "已用" : "剩余";
     const ordered = [...windows].sort((a, b) => Number(windowKind(b) === "five") - Number(windowKind(a) === "five"));
     const now = Date.now(), cards = element(document, "div", "ir-quota-windows");
@@ -376,21 +374,15 @@ export function createComposer(document, actions, side = false) {
       const balances = element(document, "dl", "ir-kv-list");
       function addBalance(name, text) {
         const row = element(document, "div", "ir-kv-row ir-credit-line");
-        const label = element(document, "dt", "ir-reading-label ir-credit-label", name);
+        const label = element(document, "dt", "ir-reading-label", name);
         const value = element(document, "dd", "", text);
         row.append(label, value); balances.append(row);
-        return { label, value };
+        return value;
       }
       if (account.resetCredits != null) addBalance("额度重置卡", `${account.resetCredits} 张`);
       if (hasCredits) {
-        const { label, value } = addBalance("可用点数", tokens(Math.round(account.creditsBalance)));
+        const value = addBalance("可用点数", tokens(Math.round(account.creditsBalance)));
         value.className = "ir-credit-value"; value.title = tokens(account.creditsBalance);
-        const stamp = !otherPool && observed(checkedAt, stale);
-        if (stamp) {
-          const note = element(document, "small", "ir-note", stamp);
-          note.title = checkedAt ?? "";
-          label.append(note);
-        }
       }
       quotaBody.append(balances);
     }
@@ -405,7 +397,6 @@ export function createComposer(document, actions, side = false) {
       quotaBody.append(element(document, "small", "ir-note", quotaStatusText(status)));
     }
     quotaSection.badge.hidden = !quotaSection.badge.textContent;
-    quotaStamp.hidden = !quotaStamp.textContent;
   }
   function detail() {
     if (!side && actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }

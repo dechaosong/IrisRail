@@ -9,6 +9,8 @@ const button = 'main .ir-reply-usage';
 const built = process.env.IRISRAIL_TEST_REPLY_SOURCE !== "1";
 test(`${built ? "built" : "source"} runtime mounts at both native timestamps, isolates panes and reuses the restored history`, async t => {
   const main = replySnapshot(), child = replySnapshot("child", 2400000), histories = [], details = [];
+  const childRun = child.projection.runs[0];
+  childRun.completedAt = new Date(Date.parse(childRun.startedAt) + 5400000).toISOString();
   const origin = await servePage(t, async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname;
     if (/^\/src\/(?:[\w-]+\/)*[\w-]+\.m?js$/.test(path)) {
@@ -54,9 +56,13 @@ test(`${built ? "built" : "source"} runtime mounts at both native timestamps, is
       document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
     });
     await page.waitFor("side pane’s own reading", () => document.querySelector("aside .ir-reply-usage")?.textContent === "本轮 2.4M tokens");
+    await page.click("aside .ir-reply-usage");
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#ir-reply-detail dd")].map(n => [n.textContent, n.title])),
+      [["2.4M", "2,400,000 tokens"], ["6.4k", "6,400 tokens"], ["4.2k", "4,200 tokens"], ["1.5 h", "5,400 s"]]);
+    await page.press("Escape");
     await page.resize(320);
     await page.evaluate(() => document.querySelector("main .ir-reply-usage").focus()); await page.press("Enter");
-    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#ir-reply-detail dd")].map(n => n.textContent)), ["10,000", "6,400", "4,200", "52 秒"]);
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#ir-reply-detail dd")].map(n => n.textContent)), ["10k", "6.4k", "4.2k", "52 s"]);
     assert.equal(await page.evaluate(() => {
       const panel = document.querySelector("#ir-reply-detail:popover-open").getBoundingClientRect();
       return panel.left >= 0 && panel.right <= innerWidth && document.documentElement.scrollWidth === innerWidth;

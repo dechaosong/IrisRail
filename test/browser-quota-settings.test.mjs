@@ -17,12 +17,12 @@ test("Codex and Antigravity show each window's observation period, forecast and 
   await page.click("button.ir-hud", "hud");
   await page.waitFor("Codex 周额度在早期显示观察截止时间和最近读数", () => ui("hud", ".ir-quota-pace")?.innerText.includes("观察至") &&
     ui("hud", ".ir-quota-line b")?.innerText.includes("91%") &&
-    ui("hud", ".ir-credit-label small")?.innerText === "2 分钟前更新");
+    ui("hud", ".ir-quota-heading .ir-quota-stamp")?.innerText === "2 分钟前更新");
   await page.evaluate(() => choose("demo_secondary", "gemini-fast"));
   await page.waitFor("Antigravity 五小时额度已有预测，周额度仍在观察", () => {
     const forecasts = [...ui("hud", ".ir-quota-body").querySelectorAll(".ir-quota-pace")].map(node => node.innerText);
     return forecasts.length === 2 && /预计 .* 用完/.test(forecasts[0]) && forecasts[1].includes("观察至") &&
-      ui("hud", ".ir-quota-meta small")?.innerText === "2 分钟前更新";
+      ui("hud", ".ir-quota-heading .ir-quota-stamp")?.innerText === "2 分钟前更新";
   });
   await page.click('[aria-label="打开设置"]', "hud");
   await selectLanguage(page, "modal", "en");
@@ -30,7 +30,7 @@ test("Codex and Antigravity show each window's observation period, forecast and 
   await page.waitFor("英文展示预计耗尽和观察截止时间", () => {
     const body = ui("hud", ".ir-quota-body")?.textContent;
     return body?.includes("Runs out around") && body.includes("Observing until") &&
-      ui("hud", ".ir-quota-meta small")?.textContent === "Updated 2 minutes ago";
+      ui("hud", ".ir-quota-heading .ir-quota-stamp")?.textContent === "Updated 2 minutes ago";
   });
   primary.pools.default.windows[0].resetsAt = reset(10080, 12 * 60);
   await page.evaluate(() => choose("demo-primary", "m1"));
@@ -59,10 +59,10 @@ test("reset cards follow their own account in the HUD and list partial expiries 
   primary.resetCredits = 4; primary.resetCreditExpiries = [...dates, null];
   await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
   await page.click(".ir-hud", "hud");
-  await page.waitFor("卡数在上，更新时间仍跟随可用点数", () => {
+  await page.waitFor("套餐名后显示更新时间，卡数排在点数上方", () => {
     const points = ui("hud", ".ir-credit-value")?.closest(".ir-credit-line");
     return points?.previousElementSibling?.textContent === "额度重置卡4 张" &&
-      points.querySelector(".ir-credit-label small")?.textContent === "2 分钟前更新";
+      ui("hud", ".ir-quota-heading strong + .ir-quota-stamp")?.textContent === "2 分钟前更新";
   });
   assert.ok(await page.evaluate(() => {
     const labelStyle = getComputedStyle(ui("hud", ".ir-context-used .ir-reading-label"));
@@ -77,13 +77,13 @@ test("reset cards follow their own account in the HUD and list partial expiries 
   const balance = primary.creditsBalance;
   delete primary.creditsBalance;
   await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
-  await page.waitFor("没有点数时更新时间仍在配额区底部", () => !ui("hud", ".ir-credit-value") &&
+  await page.waitFor("没有点数时套餐名后仍显示更新时间", () => !ui("hud", ".ir-credit-value") &&
     ui("hud", ".ir-credit-line")?.textContent === "额度重置卡4 张" &&
-    ui("hud", ".ir-quota-card > small.ir-note")?.innerText === "2 分钟前更新");
+    ui("hud", ".ir-quota-heading strong + .ir-quota-stamp")?.innerText === "2 分钟前更新");
   primary.creditsBalance = balance;
   await page.evaluate(() => document.getElementById("irisrail-root").dispatchEvent(new Event("irisrail:state")));
-  await page.waitFor("点数恢复后时间回到点数下方", () => ui("hud", ".ir-credit-value")?.checkVisibility() &&
-    ui("hud", ".ir-credit-label small")?.innerText === "2 分钟前更新");
+  await page.waitFor("恢复点数后套餐名旁仍显示更新时间", () => ui("hud", ".ir-credit-value")?.checkVisibility() &&
+    ui("hud", ".ir-quota-heading .ir-quota-stamp")?.innerText === "2 分钟前更新");
   await page.click('[aria-label="打开设置"]', "hud"); await page.click(quotaTab, "modal");
   const account = '[data-account="demo-primary"]';
   await page.resize(320);

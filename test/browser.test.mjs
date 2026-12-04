@@ -788,7 +788,7 @@ test("switching Antigravity accounts rechecks the destination for the same model
   await select(pro.instanceId);
   await shows(pro.instanceId, "周18%");
   await page.waitFor("重新读取 Pro 时标记 Pro 自己的上次读数", () => ui("hud", ".ir-quota-banner").innerText.includes("正在同步") &&
-    ui("hud", ".ir-quota-meta small").textContent.startsWith("上次读数"));
+    ui("hud", ".ir-quota-stamp").textContent.startsWith("上次读数"));
   await refreshReceived.promise;
   assert.deepEqual(fixture.refreshes, [{ environmentId: "a", instanceId: pro.instanceId }]);
   await select(ultra.instanceId);
@@ -1170,19 +1170,22 @@ test("Edge keeps the flat HUD and ready quotas through preload, through reconnec
 test("Edge separates pool tabs onto a fixed second row and resets manual pool choice across environments", { timeout }, t => withChat(t, async (page, fixture) => {
   const label = "Atlas Preview ".repeat(10).trim();
   fixture.quotas.demo_secondary.label = label;
+  fixture.quotas.demo_secondary.checkedAt = new Date(Date.now() - 120000).toISOString();
   fixture.detail.projection.thread.modelSelection = { instanceId: "demo_secondary", model: "Claude-opus" };
   await page.evaluate(() => { choose("demo_secondary", "Claude-opus"); window.dispatchEvent(new Event("focus")); });
   await page.click(hud, "hud");
   await page.waitFor("长标题", label => ui("hud", ".ir-quota-card strong").title.startsWith(label), label);
   const layout = await page.evaluate(() => {
-    const title = ui("hud", ".ir-quota-card .ir-metric-title"), name = title.querySelector("strong"), badge = title.querySelector("small");
+    const title = ui("hud", ".ir-quota-card .ir-metric-title"), name = title.querySelector("strong"), badge = title.querySelector(".ir-source");
+    const stamp = title.querySelector(".ir-quota-stamp"), time = stamp.getBoundingClientRect();
     const tabs = ui("hud", ".ir-quota-card .ir-pool-tabs");
     return { title: name.title, rows: tabs.getBoundingClientRect().top > title.getBoundingClientRect().bottom &&
       Math.abs(tabs.getBoundingClientRect().left - title.getBoundingClientRect().left) < 1,
       titleWrap: getComputedStyle(title).flexWrap, ellipsis: getComputedStyle(name).textOverflow,
-      clipped: name.scrollWidth > name.clientWidth, badge: badge.getBoundingClientRect().left >= name.getBoundingClientRect().right };
+      clipped: name.scrollWidth > name.clientWidth, badge: badge.getBoundingClientRect().left >= name.getBoundingClientRect().right,
+      wrappedTime: stamp.checkVisibility() && time.top >= name.getBoundingClientRect().bottom - 1 && time.right <= badge.getBoundingClientRect().left };
   });
-  assert.deepEqual(layout, { title: label + " · Claude / GPT 模型", rows: true, titleWrap: "nowrap", ellipsis: "ellipsis", clipped: true, badge: true });
+  assert.deepEqual(layout, { title: label + " · Claude / GPT 模型", rows: true, titleWrap: "nowrap", ellipsis: "ellipsis", clipped: true, badge: true, wrappedTime: true });
   await page.click('[role="tab"][aria-label="Gemini"]', "hud");
   assert.ok(await page.evaluate(() => ui("hud", '[role="tab"][aria-label="Gemini"]').matches('[aria-selected="true"]')));
   await page.evaluate(() => window.__TSR_ROUTER__.navigate({ params: { environmentId: "b", threadId: "thread:1" } }));
@@ -3414,21 +3417,20 @@ test("Edge clamps captured drags beyond the first and last rows and scrolls near
   await page.press("Escape"); await dragMouse(page, "mouseReleased", ...endpoint);
 }, { paired: true }));
 
-test("Edge aligns the credit reading time under its left label and preserves it during refresh in both languages", { timeout }, t => withChat(t, async (page, fixture) => {
+test("Edge puts the quota reading time after the plan and preserves it during refresh in both languages", { timeout }, t => withChat(t, async (page, fixture) => {
   const account = fixture.quotas["demo-primary"], checkedAt = new Date(Date.now() - 125000).toISOString();
   Object.assign(account, { pools: {}, checkedAt, creditsBalance: 0 });
   await page.evaluate(() => { fixtureShellRevision++; window.dispatchEvent(new Event("focus")); });
   await page.click(hud, "hud");
-  await page.waitFor("仅点数也显示更新时间", () => ui("hud", ".ir-credit-label small")?.textContent === "2 分钟前更新" && !ui("hud", ".ir-quota-window"));
+  await page.waitFor("仅点数也显示更新时间", () => ui("hud", ".ir-quota-stamp")?.textContent === "2 分钟前更新" && !ui("hud", ".ir-quota-window"));
   assert.deepEqual(await page.evaluate(() => {
-    const balance = ui("hud", ".ir-credit-value"), stamp = ui("hud", ".ir-credit-label small");
-    const rect = stamp.getBoundingClientRect();
-    return [balance.textContent, stamp.title, rect.left === stamp.parentElement.getBoundingClientRect().left &&
-      rect.left < balance.getBoundingClientRect().left && rect.top >= balance.getBoundingClientRect().bottom - 1,
-      ui("hud", ".ir-quota-card > .ir-note").hidden];
+    const balance = ui("hud", ".ir-credit-value"), stamp = ui("hud", ".ir-quota-stamp");
+    const plan = ui("hud", ".ir-quota-heading strong"), name = plan.getBoundingClientRect(), time = stamp.getBoundingClientRect();
+    return [balance.textContent, stamp.title, plan.nextElementSibling === stamp,
+      time.left >= name.right && time.top < name.bottom && time.bottom > name.top];
   }), ["0", checkedAt, true, true]);
   await page.click(gear, "hud"); await selectLanguage(page, "modal", "en"); await page.press("Escape");
-  await page.waitFor("英文点数时间", () => ui("hud", ".ir-credit-label small").textContent === "Updated 2 minutes ago");
+  await page.waitFor("英文点数时间", () => ui("hud", ".ir-quota-stamp").textContent === "Updated 2 minutes ago");
   await page.hover(".ir-legend-item[data-tone=system]", "hud");
   assert.match(await page.evaluate(() => ui("hud", ".ir-legend-item[data-tone=system]").getAttribute("aria-label")), /System and rules.*3\.1% of the context window.*Estimated from visible messages/);
   const refreshing = Promise.withResolvers();
@@ -3436,12 +3438,19 @@ test("Edge aligns the credit reading time under its left label and preserves it 
   fixture.control.refreshQuota = () => refreshing.promise;
   await page.click('[aria-label="Refresh quota"]', "hud");
   await page.waitFor("刷新期间保留原点数和时间", checkedAt => ui("hud", ".ir-quota-banner").innerText === "Refreshing quota" &&
-    ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2 minutes ago" &&
-    ui("hud", ".ir-credit-label small").title === checkedAt && ui("hud", ".ir-credit-value").textContent === "0", checkedAt);
+    ui("hud", ".ir-quota-stamp").textContent === "Last reading · Updated 2 minutes ago" &&
+    ui("hud", ".ir-quota-stamp").title === checkedAt && ui("hud", ".ir-credit-value").textContent === "0", checkedAt);
   Object.assign(account, { stale: true, refreshFailed: true });
   refreshing.resolve();
-  await page.waitFor("读取失败保留时间与重试", checkedAt => ui("hud", ".ir-credit-label small").textContent === "Last reading · Updated 2 minutes ago" &&
-    ui("hud", ".ir-credit-label small").title === checkedAt && ui("hud", ".ir-quota-banner").innerText.includes("Retry"), checkedAt);
+  await page.waitFor("读取失败保留时间与重试", checkedAt => ui("hud", ".ir-quota-stamp").textContent === "Last reading · Updated 2 minutes ago" &&
+    ui("hud", ".ir-quota-stamp").title === checkedAt && ui("hud", ".ir-quota-banner").innerText.includes("Retry"), checkedAt);
+  await page.resize(320);
+  assert.equal(await page.evaluate(() => {
+    const heading = ui("hud", ".ir-quota-heading"), stamp = ui("hud", ".ir-quota-stamp");
+    const box = stamp.getBoundingClientRect(), panel = ui("hud", ".ir-detail").getBoundingClientRect();
+    return stamp.checkVisibility() && stamp.previousElementSibling === heading.querySelector("strong") &&
+      box.left >= panel.left && box.right <= panel.right && heading.scrollWidth <= heading.clientWidth + 1;
+  }), true);
 }, { preferences: { context: true }, paired: true, large: true, composition: true }));
 
 test("opening usage details in an idle chat rechecks the selected instance without forcing a probe", { timeout }, t => withChat(t, async (page, fixture) => {
@@ -3454,7 +3463,7 @@ test("opening usage details in an idle chat rechecks the selected instance witho
   Object.assign(account.pools.gemini.windows.find(item => item.id === "week"), { usedPercent: 17, remainingPercent: 83 });
   account.checkedAt = new Date().toISOString();
   await page.click(hud, "hud");
-  await page.waitFor("打开明细复核当前账号的读数", () => ui("hud", ".ir-quota-meta small")?.textContent === "刚刚更新" &&
+  await page.waitFor("打开明细复核当前账号的读数", () => ui("hud", ".ir-quota-stamp")?.textContent === "刚刚更新" &&
     ui("hud", '.ir-hud [data-part="week"]')?.textContent === "周83%");
   assert.ok(fixture.views.slice(beforeOpen).some(view => view.instanceId === "demo_secondary" && view.includeDetail === false));
   assert.equal(fixture.refreshes.length, 0);
@@ -3470,7 +3479,7 @@ test("Edge keeps token counts without a window capacity and credits without a re
   const reading = await page.evaluate(selector => {
     const item = ui("hud", selector);
     return [item.innerText, item.getAttribute("aria-label"), ui("hud", ".ir-credit-value").innerText,
-      !!ui("hud", ".ir-credit-label small")];
+      ui("hud", ".ir-quota-stamp").checkVisibility()];
   }, item);
   assert.match(reading[0], /\d/); assert.doesNotMatch(reading[0], /%/);
   assert.doesNotMatch(reading[1], /占总窗口/); assert.deepEqual(reading.slice(2), ["19,632", false]);
@@ -3487,9 +3496,9 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
   await page.waitFor("AGY 有效读数", () => ui("hud", '.ir-hud [data-part=week]')?.textContent === "周43%");
   await page.click(hud, "hud");
   assert.deepEqual(await page.evaluate(() => {
-    const tabs = ui("hud", ".ir-pool-tabs").getBoundingClientRect(), stamp = ui("hud", ".ir-quota-meta small");
-    const box = stamp.getBoundingClientRect();
-    return [stamp.textContent, stamp.title, box.left >= tabs.right && box.top < tabs.bottom && box.bottom > tabs.top];
+    const tabs = ui("hud", ".ir-pool-tabs").getBoundingClientRect(), stamp = ui("hud", ".ir-quota-stamp");
+    const box = stamp.getBoundingClientRect(), plan = ui("hud", ".ir-quota-heading strong").getBoundingClientRect();
+    return [stamp.textContent, stamp.title, box.left >= plan.right && box.top < plan.bottom && box.bottom <= tabs.top];
   }), ["2 分钟前更新", checkedAt, true]);
   const measured = await page.evaluate(() => {
     const detail = ui("hud", ".ir-detail");
@@ -3514,7 +3523,7 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
   await page.waitFor("后台刷新保留原百分比", () => ui("hud", ".ir-quota-banner").innerText.includes("正在同步最新额度") && ui("hud", '.ir-hud [data-part=week]').textContent === "周43%");
   refreshing.resolve();
   await page.waitFor("读取失败显示上次可信读数和重试", () => ui("hud", ".ir-quota-banner").innerText.includes("本次额度读取失败") &&
-    ui("hud", ".ir-quota-meta small").textContent === "上次读数 · 2 分钟前更新" && ui("hud", ".ir-quota-card .ir-source").hidden &&
+    ui("hud", ".ir-quota-stamp").textContent === "上次读数 · 2 分钟前更新" && ui("hud", ".ir-quota-card .ir-source").hidden &&
     ui("hud", ".ir-quota-banner button").innerText === "重试" && ui("hud", ".ir-hud .ir-stale-dot") && ui("hud", '.ir-hud [data-part=week]').textContent === "周43%");
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("irisrail.quotas.cache.v1")).a.demo_secondary.checkedAt), checkedAt);
   await page.evaluate(() => {
