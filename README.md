@@ -4,7 +4,7 @@
 
 IrisRail 是 T3 Code 的非官方插件。它把委派任务和侧聊放回所属会话，把额度、缓存和输出速度放到模型选择器旁。macOS 桌面版还可以跨账号查额度，在当前窗口热更新插件。
 
-[**v1.0.0**](https://github.com/dechaosong/IrisRail/releases/tag/v1.0.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [安装](#安装) · [MIT](LICENSE)
+[**v1.1.0**](https://github.com/dechaosong/IrisRail/releases/tag/v1.1.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [安装](#安装) · [MIT](LICENSE)
 
 ## 功能实拍
 
@@ -89,15 +89,15 @@ macOS 点击 **立即更新** 后，本机守护下载正式标签、校验 Git 
 需要 Git、Node.js **22.13 或以上**，以及安装在 `/Applications/T3 Code (Beta).app` 的 T3 Code 桌面端。把仓库放在准备长期保留的位置。
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/dechaosong/IrisRail.git
+git clone --branch v1.1.0 --depth 1 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 node bin/irisrail.mjs status
 ```
 
-`enable` 启动用户登录项并通过官方 `t3 pair` 配对。首次启用时，如果已打开的 T3 需要重新打开以接入插件，请先保存工作，再确认提示。`status` 显示 `daemon: ready`、`desktop: connected` 和 `connection: connected` 后，打开会话即可看到仪表栏。已有 `0.9.0` 桌面更新器的用户可以直接从设置更新。
+`enable` 启动用户登录项并通过官方 `t3 pair` 配对。首次启用时，如果已打开的 T3 需要重新打开以接入插件，请先保存工作，再确认提示。`status` 显示 `daemon: ready`、`desktop: connected` 和 `connection: connected` 后，打开会话即可看到仪表栏。使用 `0.9.0` 或更高版本的桌面更新器，可以直接从设置更新。
 
-在包含启动提醒的版本中，照常打开 T3 即可。如果当前窗口需要重新打开才能接入 IrisRail，插件会在 T3 启动并进入前台时提示一次。选 **稍后** 可以继续工作，本次启动期间保持安静。准备好后，在聚焦搜索中输入 **IrisRail**，或打开 `~/Applications/IrisRail.app`，再选 **重新打开 T3**。
+从 `v1.1.0` 起，照常打开 T3 即可。如果当前窗口需要重新打开才能接入 IrisRail，插件会在 T3 启动并进入前台时提示一次。选 **稍后** 可以继续工作，本次启动期间保持安静。准备好后，在聚焦搜索中输入 **IrisRail**，或打开 `~/Applications/IrisRail.app`，再选 **重新打开 T3**。
 
 <details>
 <summary>从 0.8.x 桌面版首次迁移</summary>
@@ -114,8 +114,8 @@ launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"
 
 | 安装方式 | 操作 |
 | --- | --- |
-| **Edge 扩展** | 下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.0.0/irisrail-edge-v1.0.0.zip)。在 `edge://extensions` 开启开发人员模式，点 **加载解压缩的扩展**，选择包含 `manifest.json` 的目录，刷新 T3。已克隆仓库也可直接加载 [dist/edge-mv3](dist/edge-mv3/)。 |
-| **用户脚本** | 下载 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.0.0/irisrail.user.js)，在 Tampermonkey 或 Violentmonkey 中导入，刷新 T3。仓库也包含[同一份脚本](dist/irisrail.user.js)。 |
+| **Edge 扩展** | 下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.1.0/irisrail-edge-v1.1.0.zip)。在 `edge://extensions` 开启开发人员模式，点 **加载解压缩的扩展**，选择包含 `manifest.json` 的目录，刷新 T3。已克隆仓库也可直接加载 [dist/edge-mv3](dist/edge-mv3/)。 |
+| **用户脚本** | 下载 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.1.0/irisrail.user.js)，在 Tampermonkey 或 Violentmonkey 中导入，刷新 T3。仓库也包含[同一份脚本](dist/irisrail.user.js)。 |
 
 浏览器版默认适用 `https://app.t3.codes` 和本机 `localhost`、`127.0.0.1` 的 HTTP 页面。自托管 T3 可在 Edge 扩展选项添加站点源，或为用户脚本补上对应的 `@match`。升级 Edge 扩展时，用新版替换原来加载的文件夹内容，在扩展页点 **重新加载** 并刷新 T3；用户脚本通过原管理器更新。
 
