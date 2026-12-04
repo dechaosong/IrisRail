@@ -409,6 +409,26 @@ test("an unanswered startup prompt is withdrawn when T3 exits and cannot reopen 
   assert.equal(openApp.mock.callCount(), 0);
 });
 
+test("opening the launcher while the automatic presenter loses focus still offers a manual choice", { timeout: 6000 }, async t => {
+  const dir = await temporary(t), env = environment(t);
+  const checking = Promise.withResolvers(), lostFocus = Promise.withResolvers(), joined = Promise.withResolvers();
+  let manualReads = 0, openingLauncher = false;
+  const prompt = t.mock.fn(({ foregroundPid }) => {
+    if (!foregroundPid) return false;
+    checking.resolve(); return lostFocus.promise;
+  });
+  const daemon = await startDaemon({ ...daemonOptions(dir, env.options), foreground: () => true, prompt,
+    identity() { if (openingLauncher && ++manualReads === 2) joined.resolve(); return "7|first"; },
+    discover: async () => { throw Object.assign(new Error("fixture"), { code: "ENOENT" }); } });
+  t.after(() => { lostFocus.resolve(null); return daemon.close(); });
+  await checking.promise;
+  openingLauncher = true;
+  const manual = localRequest(dir, "resume");
+  await joined.promise; lostFocus.resolve(null);
+  assert.equal((await manual).cancelled, true);
+  assert.deepEqual(prompt.mock.calls.map(call => call.arguments[0].foregroundPid), ["7", undefined]);
+});
+
 test("closed T3 stays closed until the user opens the recovery launcher", async t => {
   const dir = await temporary(t), env = environment(t), openApp = t.mock.fn();
   const daemon = await startDaemon({ ...daemonOptions(dir, env.options), identity: () => null, openApp,
