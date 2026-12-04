@@ -827,7 +827,8 @@ const unconfirmed = (id, account) => ({ instanceId: id, driver: account.driver ?
 function staleQuotas(quotas, refreshFailed = false) {
   const result = [];
   for (const [id, account] of Object.entries(quotas ?? {})) {
-    if (verifiedReading(account)) result.push([id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]);
+    if (refreshFailed && account?.status === "proxy") result.push([id, { instanceId: id, label: account.label, status: "proxy" }]);
+    else if (verifiedReading(account)) result.push([id, { ...account, status: "ready", stale: true, refreshFailed: refreshFailed || account.refreshFailed }]);
     else if (hasQuota(account) || account?.status === "pendingVerification") result.push([id, unconfirmed(id, account)]);
   }
   return Object.fromEntries(result);

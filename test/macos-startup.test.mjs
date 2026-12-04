@@ -47,6 +47,9 @@ test("the native dialog uses the saved language and appearance and reserves reop
   const inspect = `
     function run(args) {
       const rows = [], app = $.NSApplication.sharedApplication;
+      const themeOf = view => ObjC.unwrap(view.effectiveAppearance.bestMatchFromAppearancesWithNames(
+        ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"]));
+      const systemTheme = themeOf(app);
       const standard = $.NSAlert.alloc.init, standardButton = standard.addButtonWithTitle("OK");
       standard.layout;
       const autoZh = /^zh/i.test(ObjC.unwrap($.NSLocale.preferredLanguages.firstObject));
@@ -58,15 +61,16 @@ test("the native dialog uses the saved language and appearance and reserves reop
           reopen: ObjC.unwrap(reopen.title), laterKey: ObjC.unwrap(later.keyEquivalent), reopenKey: ObjC.unwrap(reopen.keyEquivalent),
           defaultReopen: !alert.window.defaultButtonCell.isNil() && alert.window.defaultButtonCell.isEqual(reopen.cell),
           nativeFont: later.font.isEqual(standardButton.font) && reopen.font.isEqual(standardButton.font),
-          theme: ObjC.unwrap(alert.window.effectiveAppearance.name), system: app.appearance.isNil() });
+          theme: themeOf(alert.window), system: app.appearance.isNil() });
       }
       const failure = unavailableDialog(args[0]);
-      return JSON.stringify({ rows, failure: ObjC.unwrap(failure.messageText), failureTheme: ObjC.unwrap(failure.window.effectiveAppearance.name) });
+      return JSON.stringify({ rows, systemTheme, failure: ObjC.unwrap(failure.messageText), failureTheme: themeOf(failure.window) });
     }`;
   const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", source + "\n" + inspect, settings]);
-  const { rows, failure, failureTheme } = JSON.parse(stdout);
+  const { rows, systemTheme, failure, failureTheme } = JSON.parse(stdout);
+  const themes = { light: "NSAppearanceNameAqua", dark: "NSAppearanceNameDarkAqua", system: systemTheme };
   assert.match(failure, /IrisRail couldn’t open/);
-  assert.match(failureTheme, /DarkAqua$/);
+  assert.equal(failureTheme, themes.dark);
   // The real presenter must decline before activation if foreground changed.
   assert.equal(await promptDock({ foregroundPid: "-1" }), null);
   assert.equal(rows.length, 9);
@@ -77,6 +81,6 @@ test("the native dialog uses the saved language and appearance and reserves reop
     assert.deepEqual([row.laterKey, row.reopenKey, row.defaultReopen], ["\u001b", "", false]);
     assert.equal(row.nativeFont, true);
     assert.equal(row.system, row.appearance === "system");
-    if (!row.system) assert.match(row.theme, row.appearance === "dark" ? /DarkAqua$/ : /NameAqua$/);
+    assert.equal(row.theme, themes[row.appearance]);
   }
 });
