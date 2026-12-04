@@ -4,7 +4,7 @@
 
 IrisRail is an unofficial add-on for T3 Code. Follow delegated tasks and side chats from their parent thread, and see quota, cache hits and output speed beside the model picker. The optional macOS service adds cross-account quota readings and can update IrisRail in an open T3 window.
 
-[**v1.0.0**](https://github.com/dechaosong/IrisRail/releases/tag/v1.0.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [Installation](#installation) · [MIT](LICENSE)
+[**v1.1.0**](https://github.com/dechaosong/IrisRail/releases/tag/v1.1.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [Installation](#installation) · [MIT](LICENSE)
 
 ## Feature tour
 
@@ -89,15 +89,15 @@ On macOS, **Update now** downloads the release tag, verifies the Git objects and
 Install Git, Node.js **22.13 or later** and the T3 desktop app at `/Applications/T3 Code (Beta).app`. Keep the checkout in the location where you intend to use it.
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/dechaosong/IrisRail.git
+git clone --branch v1.1.0 --depth 1 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 node bin/irisrail.mjs status
 ```
 
-`enable` starts a user LaunchAgent and pairs via the official `t3 pair` command. On first activation, save your work before accepting any prompt to reopen T3 so the plugin can attach. Once `status` shows `daemon: ready`, `desktop: connected` and `connection: connected`, open a thread to see the usage bar. If you already have the `0.9.0` desktop updater, you can update directly from settings.
+`enable` starts a user LaunchAgent and pairs via the official `t3 pair` command. On first activation, save your work before accepting any prompt to reopen T3 so the plugin can attach. Once `status` shows `daemon: ready`, `desktop: connected` and `connection: connected`, open a thread to see the usage bar. Desktop users on `0.9.0` or later can update directly from settings.
 
-On builds with the startup prompt, open T3 as usual. If the window needs to reopen to use IrisRail, a prompt appears once when T3 launches in the foreground. Choose **Later** to keep working for the rest of that launch. When ready, search Spotlight for **IrisRail** or open `~/Applications/IrisRail.app`, then choose **Reopen T3**.
+Starting with `v1.1.0`, open T3 as usual. If the window needs to reopen to use IrisRail, a prompt appears once when T3 launches in the foreground. Choose **Later** to keep working for the rest of that launch. When ready, search Spotlight for **IrisRail** or open `~/Applications/IrisRail.app`, then choose **Reopen T3**.
 
 <details>
 <summary>First upgrade from a 0.8.x desktop installation</summary>
@@ -114,8 +114,8 @@ launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"
 
 | Installation | Steps |
 | --- | --- |
-| **Edge extension** | Download and unzip the [Edge extension](https://github.com/dechaosong/IrisRail/releases/download/v1.0.0/irisrail-edge-v1.0.0.zip). At `edge://extensions`, enable Developer mode, choose **Load unpacked** and select the folder containing `manifest.json`. Refresh T3. If you cloned the repository, you can load [dist/edge-mv3](dist/edge-mv3/) directly. |
-| **Userscript** | Download [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.0.0/irisrail.user.js), import it in Tampermonkey or Violentmonkey and refresh T3. The [same script](dist/irisrail.user.js) is included in the repository. |
+| **Edge extension** | Download and unzip the [Edge extension](https://github.com/dechaosong/IrisRail/releases/download/v1.1.0/irisrail-edge-v1.1.0.zip). At `edge://extensions`, enable Developer mode, choose **Load unpacked** and select the folder containing `manifest.json`. Refresh T3. If you cloned the repository, you can load [dist/edge-mv3](dist/edge-mv3/) directly. |
+| **Userscript** | Download [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.1.0/irisrail.user.js), import it in Tampermonkey or Violentmonkey and refresh T3. The [same script](dist/irisrail.user.js) is included in the repository. |
 
 Browser installs cover `https://app.t3.codes` and HTTP pages on `localhost` and `127.0.0.1` by default. For self-hosted T3, add the site’s origin in the Edge extension options, or add a matching `@match` in your userscript manager. To update Edge, replace the contents of the loaded folder, select **Reload** on the extensions page and refresh T3. Update the userscript through its manager.
 
