@@ -2703,6 +2703,9 @@ test("Edge expanded drawers preserve the row-head drag midpoint and the last out
 ]) }));
 
 test("Edge MV3 bridges native right-panel navigation and activation without changing the main composer or timeline", { timeout }, t => withChat(t, async (page, fixture) => {
+  const child = bounded("native-child");
+  child.projection.providerThreads = [{ id: child.projection.thread.activeProviderThreadId, contextUsage: { usedTokens: 24, maxTokens: 100 } }];
+  fixture.details.set("native-child", child);
   await page.evaluate(relationQueries);
   await page.waitFor("跨世界 store 订阅与子任务入口", () => linksFor()?.querySelector('[data-related="jobs"]') && fixturePanel.count === 2);
   await page.evaluate(() => {
@@ -2723,6 +2726,7 @@ test("Edge MV3 bridges native right-panel navigation and activation without chan
       document.getElementById("timeline-sentinel") === timeline && timeline.outerHTML === timelineHTML &&
       document.querySelectorAll("[data-irisrail-host=hud]").length === 1;
   }));
+  await page.waitFor("首次子会话读取完成后再检查切换标签的请求数", () => ui("side-hud", ".ir-hud [data-part=context]")?.textContent === "24%");
   const callsBeforeTabChanges = fixture.requests.length;
   await page.evaluate(() => fixturePanel.tab("a:thread:1", "diff"));
   await page.waitFor("切 Diff 清理高亮", () => !document.documentElement.dataset.irisrailRightThread);
