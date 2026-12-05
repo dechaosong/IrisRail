@@ -10,31 +10,31 @@
 
 li[data-irisrail-state="waiting-approval"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="waiting-approval"] {
-  --ir-wash-light: .078; --ir-wash-dark: .047;
+  --ir-wash-light: .086; --ir-wash-dark: .066;
   --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
   --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
 }
 li[data-irisrail-state="running"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="running"] {
-  --ir-wash-light: .088; --ir-wash-dark: .085;
+  --ir-wash-light: .095; --ir-wash-dark: .100;
   --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));
   --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));
 }
 li[data-irisrail-state="failed"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="failed"] {
-  --ir-wash-light: .082; --ir-wash-dark: .055;
+  --ir-wash-light: .090; --ir-wash-dark: .078;
   --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));
   --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));
 }
 li[data-irisrail-state="completed-unread"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status="completed-unread"],[data-status="completed"]) {
-  --ir-wash-light: .080; --ir-wash-dark: .052;
+  --ir-wash-light: .088; --ir-wash-dark: .072;
   --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));
   --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));
 }
 li[data-irisrail-state="idle"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="idle"] {
-  --ir-wash-light: .074; --ir-wash-dark: .035;
+  --ir-wash-light: .085; --ir-wash-dark: .055;
   --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));
   --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));
 }
