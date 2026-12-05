@@ -28,7 +28,11 @@ test("one usage reminder opens the update section with keyboard focus; skipping,
   assert.ok(await page.evaluate(() => !ui("modal", ".ir-update-guide").hidden && ui("modal", ".ir-update-guide").textContent.includes("userscript manager")));
   await page.click(".ir-update-links button", "modal");
   assert.equal(await page.evaluate(() => ui("modal", ".ir-update-notes p").textContent), "Fixture release notes");
+  const closed = page.evaluate(() => new Promise(resolve => {
+    ui("modal", "dialog").addEventListener("close", () => resolve(true), { once: true });
+  }));
   await page.press("Escape");
+  await closed;
   await page.waitFor("usage reminder visible", () => ui("hud", ".ir-update-chip")?.checkVisibility());
   await page.evaluate(() => ui("hud", ".ir-update-chip").focus()); await page.press("Enter");
   assert.ok(await page.evaluate(() => ui("modal", ".ir-updates h3").matches(":focus")));
