@@ -54,7 +54,9 @@ const switchFor = name => `[role="switch"][aria-label="${name}"]`;
 test("Edge defaults to one quota window and fits five inline metrics at 28px and yields to the model, voice and send controls in order", { timeout }, t => withChat(t, async page => {
   assert.equal(await page.evaluate(() => document.querySelector("#irisrail-root").dataset.version), pluginVersion);
   assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-hud").querySelectorAll("[data-part]")].map(node => node.dataset.part)), ["week", "cache", "tps"]);
-  await page.click(hud, "hud"); await page.click(gear, "hud");
+  await page.waitFor("主会话用量已载入", () => ui("hud", '.ir-hud [data-part="cache"]')?.textContent === "缓存84.4%");
+  await page.click(hud, "hud");
+  await page.click(gear, "hud");
   await page.click(switchFor("显示上下文占用"), "modal");
   assert.equal(await page.evaluate(() => ui("modal", ".ir-version").textContent), `v${pluginVersion}`);
   await page.click('[role="tab"][aria-label="套餐配额"]', "modal");
