@@ -103,14 +103,18 @@ test("native side chat and subtask usage stays scoped through tab changes, refre
   await page.waitFor("关闭右栏用量", () => !document.querySelector("[data-irisrail-host=side-hud]"));
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("irisrail.settings.v1")).sideUsage), false);
   const beforeReload = await page.evaluate(() => performance.timeOrigin);
+  Object.assign(fixture.quotas["demo-primary"].pools.default.windows[0], { usedPercent: 12, remainingPercent: 88 });
   await page.send("Page.reload");
   await page.waitFor("新文档重新加载插件", before => performance.timeOrigin !== before && window.ui?.("hud", ".ir-hud")?.checkVisibility(), beforeReload);
   await openPanel(notes.id);
   await page.waitFor("恢复已保存的关闭选项", () => document.querySelector("[data-side-chat-pane=notes]")?.checkVisibility() &&
     !document.querySelector("[data-irisrail-host=side-hud]"));
   await page.click(overview, "hud");
-  await page.waitFor("重载后的主会话明细显示缓存和额度", () => ui("hud", ".ir-kv-list").innerText.includes("84.4%") &&
-    ui("hud", ".ir-quota-window")?.checkVisibility());
+  await page.waitFor("重载后的主会话明细显示缓存命中和新的周额度", () => {
+    const quota = ui("hud", ".ir-quota-window");
+    return quota?.checkVisibility() && quota.innerText.includes("剩余 88%") &&
+      ui("hud", ".ir-kv-list").innerText.includes("84.4%");
+  });
   await page.click('[aria-label="打开设置"]', "hud");
   assert.ok(await page.evaluate(() => ui("modal", "dialog").matches(":modal")));
   await page.click('[role="tab"][aria-label="输入框"]', "modal");
