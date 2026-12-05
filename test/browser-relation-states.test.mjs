@@ -176,7 +176,7 @@ test("independent subtask appearances, group order and bilingual settings follow
   ]]);
   const inspect = () => [...ui("relation-links", ".ir-rel-list").querySelectorAll(".ir-rel-item")].map(n => {
     const s = getComputedStyle(n, "::before");
-    return [n.dataset.status ?? null, s.content !== "none", getComputedStyle(n).backgroundImage.includes("linear-gradient"),
+    return [n.dataset.status ?? null, s.content !== "none", getComputedStyle(n).backgroundImage,
       n.querySelector(".ir-rel-title").getBoundingClientRect().left, s.backgroundColor,
       getComputedStyle(n.querySelector(".ir-rel-title")).fontWeight, n.querySelector(".ir-rel-status").title];
   });
@@ -192,15 +192,19 @@ test("independent subtask appearances, group order and bilingual settings follow
     for (const [theme, system] of [["light", "dark"], ["dark", "light"], ["auto", "light"], ["auto", "dark"]]) {
       await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: system }] });
       await page.evaluate(theme => { document.documentElement.style.colorScheme = theme === "auto" ? "light dark" : theme; }, theme);
+      const light = (theme === "auto" ? system : theme) === "light";
       for (const [flip, stripe, tint] of [[null, true, true], ["subtaskStripe", false, true], ["subtaskTint", false, false],
         ["subtaskStripe", true, false], ["subtaskTint", true, true]]) {
         if (flip) await page.click(`[data-setting=${flip}]`, "modal");
         const rows = await page.evaluate(inspect);
         assert.deepEqual(rows.map(row => row[0]), ["waiting-approval", "running", "completed", "failed", null, "idle", null]);
-        assert.ok(rows.every(([tone, line, gradient]) => line === (!!tone && stripe) && gradient === (!!tone && tint)));
+        assert.ok(rows.every(([tone, line, gradient]) => line === (!!tone && stripe) && gradient.includes("linear-gradient") === (!!tone && tint)));
         assert.equal(new Set(rows.map(row => row[3])).size, 1);
+        if (tint) {
+          const alphas = rows.filter(row => row[0]).map(row => Number(row[2].match(/\/ ([\d.]+)\)/)?.[1]));
+          assert.deepEqual(alphas, light ? [.086, .095, .088, .090, .085] : [.066, .100, .072, .078, .055]);
+        }
         if (stripe) {
-          const light = (theme === "auto" ? system : theme) === "light";
           const alphas = rows.filter(row => row[0]).map(row => Number(row[4].match(/\/ ([\d.]+)\)$/)?.[1]));
           assert.deepEqual(alphas, light ? [.745, .875, .74, .76, .65] : [.49, .75, .48, .52, .30]);
         }

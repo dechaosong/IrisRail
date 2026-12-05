@@ -9,7 +9,7 @@
   <img src="docs/images/overview/zh-dark.webp" alt="潮汐图鉴的父会话列出三个子任务：地图图例在等审批，海岸步道正在绘制，潮时表已经完成。">
 </picture>
 
-[正式版 v1.2.2](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.2) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v1.2.3](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.3) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 主要功能
 
@@ -48,7 +48,7 @@
 准备 Git、Node.js **22.13 或更高版本**，并确认 T3 已安装到 `/Applications/T3 Code (Beta).app`。在准备长期保留插件的目录执行以下命令。[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.2.2 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v1.2.3 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -57,11 +57,11 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.2/irisrail-edge-v1.2.2.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
+下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.3/irisrail-edge-v1.2.3.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.2/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.3/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
 
 ## 设置与隐私
 
