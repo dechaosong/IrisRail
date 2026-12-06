@@ -3776,7 +3776,29 @@ function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment
 }
 
 function sidebarOrdering() {
-  const applied = new Map(), marked = new Set();
+  const applied = new Map(), marked = new Set(), previewedMoves = new Map();
+  function settleMoves(mutations) {
+    if (!previewedMoves.size) return;
+    const changedLists = new Set(mutations.filter(record => record.type === "childList" && record.target.tagName === "UL" &&
+      [...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1 && !node.inert)).map(record => record.target));
+    for (const [row, slot] of previewedMoves) {
+      if (!row.isConnected) { previewedMoves.delete(row); continue; }
+      if (!changedLists.has(row.parentElement)) continue;
+      previewedMoves.delete(row);
+      const top = row.offsetTop;
+      for (const animation of row.getAnimations()) {
+        const frames = animation.effect?.getKeyframes();
+        if (frames?.length !== 2 || frames[0].opacity !== undefined || frames[1].opacity !== undefined ||
+            frames[0].transform !== `translateY(${slot.from - top}px)` || frames[1].transform !== "translateY(0px)") continue;
+        // T3 animates the list from its last layout pass. Subtract only the distance
+        // IrisRail already moved this row, leaving any subsequent host layout shift.
+        const remaining = slot.to - top;
+        if (remaining) animation.effect.setKeyframes([{ transform: `translateY(${remaining}px)` }, { transform: "translateY(0px)" }]);
+        else animation.finish();
+        break;
+      }
+    }
+  }
   function sync(styles) {
     for (const [item, original] of applied) if (!styles.has(item)) {
       if (item.style.order === original.applied) item.style.setProperty("order", original.value, original.priority);
@@ -3795,7 +3817,18 @@ function sidebarOrdering() {
     for (const list of lists) if (!marked.has(list)) { list.dataset.irisrailOrdered = "true"; marked.add(list); }
   }
   return {
+    recordMove(rows, render) {
+      const before = rows.map(row => row.offsetTop);
+      render();
+      rows.forEach((row, index) => {
+        const from = previewedMoves.get(row)?.from ?? before[index], to = row.offsetTop;
+        if (from === to) previewedMoves.delete(row);
+        else previewedMoves.set(row, { from, to });
+      });
+    },
+    settleMoves,
     render(sidebar, threads, prefs, saved, optimistic) {
+      if (!sidebar) previewedMoves.clear();
       const groups = new Map(), lists = new Map(), styles = new Map();
       for (const row of realRows(sidebar)) {
         if (!row.parentElement.matches("ul")) continue;
@@ -3835,7 +3868,7 @@ function sidebarOrdering() {
       sync(styles);
       return groups;
     },
-    dispose() { sync(new Map()); }
+    dispose() { previewedMoves.clear(); sync(new Map()); }
   };
 }
 
@@ -5014,7 +5047,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "1.2.4";
+const version = "1.2.5";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -7356,8 +7389,11 @@ function install(page = window, desktop) {
     }, subscriptions.signal);
   }
   const refreshing = new Set(), refreshFailures = new Map();
+  function appLocation() {
+    return page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
+  }
   function accountEnvironment() {
-    const route = page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
+    const route = appLocation();
     const machine = route.pathname.startsWith("/settings/") && new URLSearchParams(route.search).get("machine");
     return current()?.environmentId ?? (machine || (desktop ? localEnvironment() : sameOrigin.environmentId()));
   }
@@ -7562,6 +7598,7 @@ function install(page = window, desktop) {
     const ids = group.rows.map(item => item.dataset.threadItem), from = group.rows.indexOf(row);
     const ordered = reorderItems(ids, from, to);
     if (ordered === ids) return;
+    const showOrder = () => ordering.recordMove(group.rows.slice(Math.min(from, to), Math.max(from, to) + 1), render);
     const name = group.name;
     if (name.startsWith("folder:")) {
       try {
@@ -7570,7 +7607,7 @@ function install(page = window, desktop) {
         storage.setItem(folderOrderKey, JSON.stringify(next));
         folderOrders = next;
         clearNotice();
-        render();
+        showOrder();
       } catch (error) { notify(error.message); }
       return;
     }
@@ -7584,7 +7621,7 @@ function install(page = window, desktop) {
     const job = { ids: ordered, list: group.list, expected, environments, running: !confirmed, confirmed };
     tools.rememberReorderFocus(row);
     optimistic.set(name, job);
-    render();
+    showOrder();
     if (confirmed) return;
     try {
       const type = pinned ? "thread.pin.reorder" : "thread.active.reorder";
@@ -8273,7 +8310,9 @@ function install(page = window, desktop) {
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders, pendingOrder);
+    // T3 passes through the home route with the same sidebar while moving to a new draft.
+    const orderSidebar = flags.order && (composerRoute(page.location.href) || appLocation().pathname === "/");
+    groups = ordering.render(orderSidebar ? side : null, threads, layout(), folderOrders, pendingOrder);
     drag.validate();
     const hudFrame = usageFrame(visible, ref?.environmentId ?? accountEnvironment(), selected);
     let session = visible?.detail?.sessionOutput;
@@ -8409,6 +8448,7 @@ function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
+    ordering.settleMoves(mutations);
     stream.observe(mutations, Date.now());
     if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&
       [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;

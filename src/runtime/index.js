@@ -206,8 +206,11 @@ export function install(page = window, desktop) {
     }, subscriptions.signal);
   }
   const refreshing = new Set(), refreshFailures = new Map();
+  function appLocation() {
+    return page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
+  }
   function accountEnvironment() {
-    const route = page.location.hash.startsWith("#/") ? new URL(page.location.hash.slice(1), page.location.href) : page.location;
+    const route = appLocation();
     const machine = route.pathname.startsWith("/settings/") && new URLSearchParams(route.search).get("machine");
     return current()?.environmentId ?? (machine || (desktop ? localEnvironment() : sameOrigin.environmentId()));
   }
@@ -412,6 +415,7 @@ export function install(page = window, desktop) {
     const ids = group.rows.map(item => item.dataset.threadItem), from = group.rows.indexOf(row);
     const ordered = reorderItems(ids, from, to);
     if (ordered === ids) return;
+    const showOrder = () => ordering.recordMove(group.rows.slice(Math.min(from, to), Math.max(from, to) + 1), render);
     const name = group.name;
     if (name.startsWith("folder:")) {
       try {
@@ -420,7 +424,7 @@ export function install(page = window, desktop) {
         storage.setItem(folderOrderKey, JSON.stringify(next));
         folderOrders = next;
         clearNotice();
-        render();
+        showOrder();
       } catch (error) { notify(error.message); }
       return;
     }
@@ -434,7 +438,7 @@ export function install(page = window, desktop) {
     const job = { ids: ordered, list: group.list, expected, environments, running: !confirmed, confirmed };
     tools.rememberReorderFocus(row);
     optimistic.set(name, job);
-    render();
+    showOrder();
     if (confirmed) return;
     try {
       const type = pinned ? "thread.pin.reorder" : "thread.active.reorder";
@@ -1123,7 +1127,9 @@ export function install(page = window, desktop) {
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    groups = ordering.render(flags.order && composerRoute(page.location.href) ? side : null, threads, layout(), folderOrders, pendingOrder);
+    // T3 passes through the home route with the same sidebar while moving to a new draft.
+    const orderSidebar = flags.order && (composerRoute(page.location.href) || appLocation().pathname === "/");
+    groups = ordering.render(orderSidebar ? side : null, threads, layout(), folderOrders, pendingOrder);
     drag.validate();
     const hudFrame = usageFrame(visible, ref?.environmentId ?? accountEnvironment(), selected);
     let session = visible?.detail?.sessionOutput;
@@ -1259,6 +1265,7 @@ export function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
+    ordering.settleMoves(mutations);
     stream.observe(mutations, Date.now());
     if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&
       [...record.addedNodes, ...record.removedNodes].every(node => node.dataset?.irisrailHost)))) return;

@@ -158,7 +158,29 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
 }
 
 export function sidebarOrdering() {
-  const applied = new Map(), marked = new Set();
+  const applied = new Map(), marked = new Set(), previewedMoves = new Map();
+  function settleMoves(mutations) {
+    if (!previewedMoves.size) return;
+    const changedLists = new Set(mutations.filter(record => record.type === "childList" && record.target.tagName === "UL" &&
+      [...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1 && !node.inert)).map(record => record.target));
+    for (const [row, slot] of previewedMoves) {
+      if (!row.isConnected) { previewedMoves.delete(row); continue; }
+      if (!changedLists.has(row.parentElement)) continue;
+      previewedMoves.delete(row);
+      const top = row.offsetTop;
+      for (const animation of row.getAnimations()) {
+        const frames = animation.effect?.getKeyframes();
+        if (frames?.length !== 2 || frames[0].opacity !== undefined || frames[1].opacity !== undefined ||
+            frames[0].transform !== `translateY(${slot.from - top}px)` || frames[1].transform !== "translateY(0px)") continue;
+        // T3 animates the list from its last layout pass. Subtract only the distance
+        // IrisRail already moved this row, leaving any subsequent host layout shift.
+        const remaining = slot.to - top;
+        if (remaining) animation.effect.setKeyframes([{ transform: `translateY(${remaining}px)` }, { transform: "translateY(0px)" }]);
+        else animation.finish();
+        break;
+      }
+    }
+  }
   function sync(styles) {
     for (const [item, original] of applied) if (!styles.has(item)) {
       if (item.style.order === original.applied) item.style.setProperty("order", original.value, original.priority);
@@ -177,7 +199,18 @@ export function sidebarOrdering() {
     for (const list of lists) if (!marked.has(list)) { list.dataset.irisrailOrdered = "true"; marked.add(list); }
   }
   return {
+    recordMove(rows, render) {
+      const before = rows.map(row => row.offsetTop);
+      render();
+      rows.forEach((row, index) => {
+        const from = previewedMoves.get(row)?.from ?? before[index], to = row.offsetTop;
+        if (from === to) previewedMoves.delete(row);
+        else previewedMoves.set(row, { from, to });
+      });
+    },
+    settleMoves,
     render(sidebar, threads, prefs, saved, optimistic) {
+      if (!sidebar) previewedMoves.clear();
       const groups = new Map(), lists = new Map(), styles = new Map();
       for (const row of realRows(sidebar)) {
         if (!row.parentElement.matches("ul")) continue;
@@ -217,7 +250,7 @@ export function sidebarOrdering() {
       sync(styles);
       return groups;
     },
-    dispose() { sync(new Map()); }
+    dispose() { previewedMoves.clear(); sync(new Map()); }
   };
 }
 
