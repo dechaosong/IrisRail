@@ -1730,6 +1730,15 @@ test("Edge orders visible folder conversations by CSS, shares keyboard and drag 
   });
   await page.waitFor("新增会话排文件夹顶部", () => document.querySelector("#fresh").getBoundingClientRect().top <
     document.querySelector("#f2").getBoundingClientRect().top);
+  const savedOrder = await page.evaluate(orderedRows);
+  for (const location of ["/", "/#/"]) {
+    await page.evaluate(async path => {
+      history.pushState(null, "", path);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    }, location);
+    assert.deepEqual(await page.evaluate(orderedRows), savedOrder);
+  }
   await page.click("#go-settings");
   await page.waitFor("切换视图清除顺序", () => [...document.querySelector("#test-thread-list").children].every(row => !row.style.order));
   await page.click("#go-chat");
@@ -1777,7 +1786,24 @@ test("Edge reverses mixed-height drags and holds the drop when the native keys a
   await moveTo("p4", true, ["p2", "p3", "p4", "p1"]);
   const target = await moveTo("p3", false, ["p2", "p1", "p3", "p4"]);
   const boxes = await dropWithoutJump(page, target);
-  await page.evaluate(() => document.querySelector("#p2").after(document.querySelector("#p1")));
+  const painted = await page.evaluate(async initial => {
+    const nodes = ["p1", "p2"].map(id => document.getElementById(id));
+    const nextFrame = () => new Promise(requestAnimationFrame);
+    await nextFrame();
+    nodes[1].after(nodes[0]);
+    // T3's sidebar layout effect animates from its last recorded positions after applying a native reorder.
+    for (const row of nodes) {
+      const delta = initial[row.id][1] - row.getBoundingClientRect().top;
+      row.animate([{ transform: `translateY(${delta}px)` }, { transform: "translateY(0px)" }], { duration: 150, easing: "ease-out" });
+    }
+    const frames = [];
+    const start = await nextFrame();
+    do {
+      frames.push(nodes.map(row => row.querySelector("[data-sidebar-row]").getBoundingClientRect().top));
+    } while ((await nextFrame()) - start < 200);
+    return frames;
+  }, initial);
+  for (const frame of painted) assert.deepEqual(frame, [boxes.p1[1], boxes.p2[1]], `post-drop frames: ${JSON.stringify(painted)}`);
   await page.waitFor("宿主 DOM 追平后交回排序", () => !document.querySelector("#p1").style.order);
   assert.deepEqual(await page.evaluate(rowBoxes), boxes);
   assert.deepEqual(fixture.commands, []);

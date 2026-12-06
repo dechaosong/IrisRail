@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { duration, decorateRows, promptDuration, sharedClock, relativeTimestamp, rowSection } from "../src/runtime/rows.js";
+import { duration, decorateRows, promptDuration, sharedClock, relativeTimestamp, rowSection, sidebarOrdering } from "../src/runtime/rows.js";
 import { groupExecutionChildren, groupSubagents, subagentBadge } from "../src/adapters/subagents.mjs";
 import { rightPanelAccess, rightThreadRequests } from "../src/adapters/right-panel.mjs";
 import { slots, splitKey, realRow } from "../src/adapters/selectors.js";
@@ -11,6 +11,20 @@ import { settingsStore } from "../src/runtime/settings.js";
 import { attentionRows, canMarkUnread, rowStatus } from "../src/runtime/attention.js";
 import { notificationTracker } from "../src/runtime/notifications.js";
 import { sample, next } from "./fixtures.mjs";
+
+test("a sidebar drop preserves a later native layout shift and an independent fade", () => {
+  const ordering = sidebarOrdering(), list = { tagName: "UL" };
+  const frames = offset => [{ transform: `translateY(${offset}px)` }, { transform: "translateY(0px)" }];
+  const fade = { effect: { getKeyframes: () => frames(-70).map((frame, i) => ({ ...frame, opacity: i })) } };
+  let translation = frames(-70);
+  const move = { effect: { getKeyframes: () => translation, setKeyframes: next => { translation = next; } } };
+  const row = { isConnected: true, parentElement: list, offsetTop: 20, getAnimations: () => [fade, move] };
+  ordering.recordMove([row], () => { row.offsetTop = 80; });
+  // A new sibling contributes 10px on top of the 60px the user already saw.
+  row.offsetTop = 90;
+  ordering.settleMoves([{ type: "childList", target: list, addedNodes: [{ nodeType: 1 }], removedNodes: [] }]);
+  assert.deepEqual(translation, frames(-10));
+});
 
 test("navigation splits only the first colon, clicks a real row, falls back to the scoped router", async () => {
   const key = "local:branch:thread", ref = { environmentId: "local", threadId: "branch:thread" };
