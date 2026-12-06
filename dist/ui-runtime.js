@@ -2211,11 +2211,16 @@ function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor,
     detailRequest = task;
     return task;
   }
-  async function refreshDetail(ref, connectionGeneration) {
+  async function refreshDetail(ref, connectionGeneration, { afterPending = false } = {}) {
     if (!ref.threadId || active?.ref.environmentId !== ref.environmentId || active.ref.threadId !== ref.threadId ||
         active.connectionGeneration !== connectionGeneration) return;
-    if (detailRequest) return detailRequest;
     const state = active, { signal } = controller;
+    if (detailRequest) {
+      // A snapshot already in flight can predate a newly mounted answer.
+      if (!afterPending) return detailRequest;
+      await detailRequest;
+      if (signal.aborted) return;
+    }
     try {
       const connection = await connectionFor(ref.environmentId, signal);
       if (!signal.aborted && connection?.environmentId === ref.environmentId) return requestDetail(connection, state, signal);
@@ -8096,10 +8101,11 @@ function install(page = window, desktop) {
       thread?.providerInstanceId, running]);
     let entry = childDetails.get(childKey);
     const sameConnection = entry && entry.generation === generation;
+    if (force && sameConnection && entry.pending) entry.refreshAfterRead = true;
     const changedReply = thread?.relationshipToParent === "side_chat" && entry?.updatedAt !== thread.updatedAt;
     const due = running ? entry?.loadedAt + 5000 <= now &&
       (sideView?.key === childKey || relations.wantsReply(childKey) || entry.updatedAt !== thread.updatedAt) : changedReply;
-    if (!sameConnection || (!entry.pending && (force || entry.signature !== signature || entry.retryAt <= now || due))) {
+    if (!sameConnection || (!entry.pending && (force || entry.refreshAfterRead || entry.signature !== signature || entry.retryAt <= now || due))) {
       entry = { signature, generation, updatedAt: thread?.updatedAt, pending: true, detail: sameConnection ? entry.detail : null };
       childDetails.set(childKey, entry);
       childQueue.push({ childKey, entry, parent, ref, generation });
@@ -8236,7 +8242,7 @@ function install(page = window, desktop) {
         detail.replyUsageRevision ?? detail.sessionHistoryKey, threads.get(key)?.latestRunCompletedAt]) });
     }
     add(parent, null, detail, () => {
-      void watches.get(parent.environmentId)?.tracker.refreshDetail(parent, connectionGeneration(parent.environmentId));
+      void watches.get(parent.environmentId)?.tracker.refreshDetail(parent, connectionGeneration(parent.environmentId), { afterPending: true });
     });
     const childKey = right.active(parent), child = childKey && splitKey(childKey), pane = child && sidePane(child.threadId);
     if (pane && pane.querySelector(timelineSelector)) {

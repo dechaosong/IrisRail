@@ -433,11 +433,16 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
     detailRequest = task;
     return task;
   }
-  async function refreshDetail(ref, connectionGeneration) {
+  async function refreshDetail(ref, connectionGeneration, { afterPending = false } = {}) {
     if (!ref.threadId || active?.ref.environmentId !== ref.environmentId || active.ref.threadId !== ref.threadId ||
         active.connectionGeneration !== connectionGeneration) return;
-    if (detailRequest) return detailRequest;
     const state = active, { signal } = controller;
+    if (detailRequest) {
+      // A snapshot already in flight can predate a newly mounted answer.
+      if (!afterPending) return detailRequest;
+      await detailRequest;
+      if (signal.aborted) return;
+    }
     try {
       const connection = await connectionFor(ref.environmentId, signal);
       if (!signal.aborted && connection?.environmentId === ref.environmentId) return requestDetail(connection, state, signal);

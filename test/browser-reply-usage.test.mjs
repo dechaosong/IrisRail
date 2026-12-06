@@ -7,8 +7,9 @@ import { shell, sample } from "./fixtures.mjs";
 
 const button = 'main .ir-reply-usage';
 const built = process.env.IRISRAIL_TEST_REPLY_SOURCE !== "1";
-test(`${built ? "built" : "source"} runtime mounts at both native timestamps, isolates panes and reuses the restored history`, async t => {
+test(`${built ? "built" : "source"} runtime mounts at both native timestamps, isolates panes and reuses the restored history`, { timeout: 60_000 }, async t => {
   const main = replySnapshot(), child = replySnapshot("child", 2400000), histories = [], details = [];
+  let holdDetail;
   const childRun = child.projection.runs[0];
   childRun.completedAt = new Date(Date.parse(childRun.startedAt) + 5400000).toISOString();
   const origin = await servePage(t, async (req, res) => {
@@ -35,7 +36,14 @@ test(`${built ? "built" : "source"} runtime mounts at both native timestamps, is
     if (match) {
       const snapshot = match[1] === "child" ? child : main;
       (match[2] ? details : histories).push(match[1]);
-      return res.end(JSON.stringify(match[2] ? { ...snapshot, hasMoreHistory: true } : snapshot));
+      const body = JSON.stringify(match[2] ? { ...snapshot, hasMoreHistory: true } : snapshot);
+      if (match[2] && holdDetail?.threadId === match[1]) {
+        const { captured, release } = holdDetail;
+        holdDetail = null;
+        captured.resolve();
+        await release.promise;
+      }
+      return res.end(body);
     }
     res.writeHead(404).end("{}");
   });
@@ -83,26 +91,46 @@ test(`${built ? "built" : "source"} runtime mounts at both native timestamps, is
     assert.equal(await page.evaluate(() => document.querySelector("main").offsetHeight), height);
     await page.mouse("mousePressed", 300, 450); await page.mouse("mouseReleased", 300, 450);
     await page.waitFor("outside dismissal", () => !document.querySelector("#ir-reply-detail:popover-open"));
-    await page.evaluate(() => { document.querySelector("main [data-message-id]").dataset.messageId = "unreported"; });
-    await page.waitFor("recycled row cleared", () => !document.querySelector("main .ir-reply-usage"));
-    assert.deepEqual(histories, ["main", "child"]);
-    // The host mounts a new final row before the next detail poll. A partial
-    // receipt must replace the old value even if the shell timestamps are equal.
-    const item = main.projection.turnItems[0], turn = main.projection.providerTurns[0];
-    const fullUsage = turn.turnTokenUsage;
-    item.messageId = "late"; turn.turnTokenUsage = { usageScope: "main_agent", usageStatus: "partial", outputTokens: 13 };
-    await page.evaluate(row => { document.querySelector("main").innerHTML = row; }, replyRow("message", "main", "late"));
-    await page.waitFor("late, partial receipt", () => document.querySelector("main .ir-reply-usage")?.textContent === "Usage incomplete");
-    await page.click(button);
-    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#ir-reply-detail dd")].map(n => n.textContent)),
-      ["Unavailable", "Unavailable", "13", "52 s"]);
-    assert.match(await page.evaluate(() => document.querySelector("#ir-reply-detail p").textContent), /1 of 1/);
-    assert.deepEqual(histories, ["main", "child", "main"]);
-    item.messageId = "answer"; turn.turnTokenUsage = fullUsage;
+    const expectedHistories = ["main", "child"];
+    const fullMainUsage = main.projection.providerTurns[0].turnTokenUsage;
+    for (const [pane, threadId, snapshot, outputTokens, duration] of [
+      ["aside", "child", child, 17, "1.5 h"], ["main", "main", main, 13, "52 s"]
+    ]) {
+      const captured = Promise.withResolvers(), release = Promise.withResolvers();
+      holdDetail = { threadId, captured, release };
+      await page.evaluate(pane => {
+        const row = document.querySelector(pane + " [data-message-id]");
+        row.dataset.messageId = "unreported";
+        const source = row.querySelector("[data-assistant-citation-source]");
+        if (source) source.dataset.assistantCitationSource = "unreported";
+      }, pane);
+      const selector = pane + " .ir-reply-usage";
+      await page.waitFor("recycled row cleared", selector => !document.querySelector(selector), selector);
+      await captured.promise;
+      assert.deepEqual(histories, expectedHistories);
+      const item = snapshot.projection.turnItems[0], turn = snapshot.projection.providerTurns[0];
+      item.messageId = "late"; turn.turnTokenUsage = { usageScope: "main_agent", usageStatus: "partial", outputTokens };
+      await page.evaluate(async (pane, row) => {
+        document.querySelector(pane).innerHTML = row;
+        // Deliver the earlier snapshot after the new native footer has rendered.
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, pane, replyRow("message", threadId, "late"));
+      release.resolve();
+      await page.waitFor("late, partial receipt", selector => document.querySelector(selector)?.textContent === "Usage incomplete", selector);
+      await page.click(selector);
+      assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#ir-reply-detail dd")].map(n => n.textContent)),
+        ["Unavailable", "Unavailable", String(outputTokens), duration]);
+      assert.match(await page.evaluate(() => document.querySelector("#ir-reply-detail p").textContent), /1 of 1/);
+      expectedHistories.push(threadId);
+      assert.deepEqual(histories, expectedHistories);
+      await page.press("Escape");
+    }
+    main.projection.turnItems[0].messageId = "answer";
+    main.projection.providerTurns[0].turnTokenUsage = fullMainUsage;
     await page.send("Page.reload");
     await page.waitFor("restored setting and reading", () => document.querySelector("main .ir-reply-usage")?.textContent === "本轮 14.2k tokens");
     await page.evaluate(() => window.setPreference({ replyUsage: false }));
     await page.waitFor("disabled", () => !document.querySelector(".ir-reply-usage, #ir-reply-detail"));
-    assert.deepEqual(histories, ["main", "child", "main", "main"]);
+    assert.deepEqual(histories, [...expectedHistories, "main"]);
   });
 });
