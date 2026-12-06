@@ -183,7 +183,9 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     view.currentTag.hidden = current !== id;
     view.read.hidden = !canRefresh || !account.refreshable; view.read.disabled = account.refreshing;
     view.read.setAttribute("aria-busy", String(account.refreshing));
-    const status = account.refreshing ? "正在读取…" : account.refreshFailed ? "刷新失败" : account.stale ? "上次读数" :
+    view.table.hidden = account.status === "needsUsageAccess";
+    const status = account.status === "needsUsageAccess" ? statusText(account.status) :
+      account.refreshing ? "正在读取…" : account.refreshFailed ? "刷新失败" : account.stale ? "上次读数" :
       account.status === "idle" ? "待首次读取" : "";
     view.state.textContent = status; view.state.hidden = !status;
     view.state.dataset.warning = String(account.refreshFailed && !account.refreshing);

@@ -1,5 +1,7 @@
 import { randomBytes, createHash } from "node:crypto";
 
+import { openLocalHtml } from "./external-html.mjs";
+
 const digest = value => createHash("sha256").update(value).digest("hex");
 export const windowHeader = "x-irisrail-window";
 
@@ -84,9 +86,9 @@ export function revisions() {
   };
 }
 
-export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation }) {
+export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -124,6 +126,10 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
       return send(409, '{"error":"plugin_paused"}');
     }
     switch (url.pathname) {
+      case "/v1/open-local-html":
+        try { result = await openLocalHtml(body, session, admission, launchHtml); }
+        catch { return send(409, '{"error":"local_html_unavailable"}'); }
+        break;
       case "/v1/activation":
         if (!setActivation || (Object.hasOwn(body, "enabled") && typeof body.enabled !== "boolean") || !["en", "zh", "auto"].includes(body.language) ||
             !["light", "dark", "system"].includes(body.appearance)) return send(400, '{"error":"invalid_activation"}');

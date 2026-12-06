@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
-export async function checkInterface({ bundle, origin, cookie, environmentId, threads, dir }) {
-  const { chromium } = await import(pathToFileURL(join(bundle, "node_modules/playwright-core/index.mjs")).href);
-  const browser = await chromium.launch({ channel: "msedge", executablePath: process.env.IRISRAIL_TEST_EDGE,
-    args: ["--disable-background-networking", "--disable-component-update", "--use-mock-keychain"] });
+export async function checkInterface({ browser, origin, cookieForOrigin, environmentId, threads, dir }) {
   const [parent, second, child] = threads;
   const stamp = new Date().toISOString();
   const message = { id: "sample-note", threadId: parent.id, role: "user", text: "Count the map symbols.",
@@ -23,10 +20,9 @@ export async function checkInterface({ bundle, origin, cookie, environmentId, th
           usedPercent: sampleQuota.get(provider.instanceId) }] } });
     }
   }
+  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
   try {
-    const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
-    const equals = cookie.indexOf("=");
-    await context.addCookies([{ name: cookie.slice(0, equals), value: cookie.slice(equals + 1), url: origin, httpOnly: true }]);
+    await context.addCookies([cookieForOrigin]);
     await context.route("**/*", async route => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
@@ -149,5 +145,5 @@ export async function checkInterface({ bundle, origin, cookie, environmentId, th
     assert.equal(await settings.locator(".ir-related-settings [role=switch]").count(), 4);
     assert.equal(new URL(page.url()).pathname, `/${environmentId}/${parent.id}`);
     console.log("Release UI: child quota beside the native model picker, separate parent quota, child details and direct settings focus passed");
-  } finally { await browser.close(); }
+  } finally { await context.close(); }
 }

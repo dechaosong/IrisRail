@@ -313,6 +313,21 @@ test("disabled providers show their status in usage details in both languages", 
   await page.waitFor("英文显示停用状态", () => ui("hud", ".ir-quota-body")?.textContent.includes("Disabled"));
 }, { paired: true }));
 
+test("a missing native reading names the instance's T3 setting in the details and account list", t => withChat(t, async (page, fixture) => {
+  const id = "demo-primary";
+  Object.assign(fixture.config.providers.find(provider => provider.instanceId === id), { driver: "opencode", needsUsageAccess: true });
+  fixture.quotas[id] = { instanceId: id, label: "Sample Go", driver: "opencode", status: "unavailable" };
+  await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await page.click(".ir-hud", "hud");
+  await page.waitFor("当前实例指出 T3 用量访问入口", () => ui("hud", ".ir-quota-body")?.innerText.includes("智能体提供方 → 用量访问"));
+  await page.click('[aria-label="打开设置"]', "hud");
+  await page.click(quotaTab, "modal");
+  await selectLanguage(page, "modal", "en");
+  await page.waitFor("英文账号列表给出对应入口并保留其他实例读数", () =>
+    ui("modal", '[data-account="demo-primary"]')?.innerText.includes("T3 Settings → Providers → Usage access") &&
+    ui("modal", '[data-account="antigravity"]')?.innerText.includes("%"));
+}, { paired: true }));
+
 test("web Appearance reads site quotas without a selected chat and explains desktop-only features", t => withChat(t, async page => {
   await openAppearanceQuota(page);
   await page.waitFor("外观页从当前站点读取账号额度", () => ui("settings", '[data-account="demo-primary"]')?.innerText.includes("59%"));

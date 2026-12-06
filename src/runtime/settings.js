@@ -42,7 +42,7 @@ export function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", showQuotaResetTimes: true, replyUsage: false, lang: "auto",
+    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -203,6 +203,7 @@ function bindPickOrdering(grid, move) {
   return reset;
 }
 const hints = {
+  externalBrowser: "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。",
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
   replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
@@ -224,7 +225,8 @@ const stateText = { ready: "已就绪", connected: "已连接", connecting: "连
   configured: "已配置", failed: "读取失败", unavailable: "暂不可用", "prompt-failed": "提示未显示",
   proxy: "自定义网关", unverified: "等待账号设置", unauthenticated: "未登录", interactionRequired: "需登录验证",
   idle: "等待读取", loading: "正在读取", pendingVerification: "额度待确认", reconnecting: "正在重连本机 T3",
-  pairingRequired: "此 T3 环境需要配对", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度" };
+  pairingRequired: "此 T3 环境需要配对", externalUsage: "请查看官方用量", noSource: "当前来源未提供额度",
+  needsUsageAccess: "请在 T3 设置 → 智能体提供方 → 用量访问中允许此实例读取用量。" };
 
 export const proxyQuotaNote = "通过代理网关接入，不计入官方订阅限额";
 export function quotaStatusText(status) { return stateText[status] ?? stateText.noSource; }
@@ -307,6 +309,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const mainInput = section(panels[0], "主输入框");
   for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
   feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
+  if (actions.status().desktopWindow) feature(section(panels[0], "正文与浏览器标签"), "externalBrowser", "在外部浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
   const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
   function focusSideUsage() {

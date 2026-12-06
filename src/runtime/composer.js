@@ -316,7 +316,7 @@ export function createComposer(document, actions, side = false) {
     const pending = refreshing || account?.refreshing;
     const needsPairing = ["pairingRequired", "reconnect"].includes(frame?.quotaState);
     const reconnecting = frame?.quotaState === "reconnecting";
-    const failed = !pending && !reconnecting && !needsPairing && quotaReadFailed(account);
+    const failed = !pending && !reconnecting && !needsPairing && status !== "needsUsageAccess" && quotaReadFailed(account);
     const stale = account?.stale || failed || pending || reconnecting || needsPairing ||
       (managed && account?.status === "ready" && quotaFreshUntil(account) <= Date.now());
     const [healthText, healthTone] = quotaHealth(stale ? [] : windows);

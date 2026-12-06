@@ -246,8 +246,10 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       provider.auth === "interactionRequired" ? "interactionRequired" :
       driver === "codex" && (!route || !codex || (route.loopbackBridge && !provider.account)) ? "unverified" : null;
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
-    const native = !route?.loopbackBridge && (provider.windows.length || provider.credits.resetCredits != null) ? { ...base, status: "ready", plan: planLabel(provider.plan),
+    const native = !route?.loopbackBridge && (provider.windows.length || provider.credits.resetCredits != null || provider.credits.creditsBalance != null) ? { ...base, status: "ready", plan: planLabel(provider.plan),
       checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
+    // Providers without an IrisRail probe get their entire reading from the latest T3 snapshot.
+    if (!scoped) return { value: native ?? { ...base, status: "unavailable" } };
     const nativeCardsComplete = native?.resetCredits != null && native.resetCreditExpiries.length === native.resetCredits;
     const nativeUntil = codex && provider.windows.length && native?.creditsBalance != null && nativeCardsComplete ? quotaFreshUntil(native) : 0;
     const nativeFresh = nativeUntil > now();

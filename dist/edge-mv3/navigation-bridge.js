@@ -55,6 +55,209 @@ function composerSelection(route, state, detail, thread) {
 
 return { composerKey, composerRoute, composerState, reasoningEffort, modelSlug, modelDisplay, composerSelection };
 })();
+modules["src/adapters/local-html-client.mjs"] = (() => {
+const tabSelector = "[data-right-panel-tab-list] [data-active-tab]";
+const chipSelector = ".chat-markdown-file-link";
+const fileTargetSelector = `${tabSelector}, ${chipSelector}`;
+const localRequest = "irisrail:local-html:v1";
+const localResult = "irisrail:local-html-result:v1";
+
+function webUrl(value) {
+  if (typeof value !== "string") return null;
+  const url = URL.parse(value);
+  return url && ["https:", "http:"].includes(url.protocol) ? url.href : null;
+}
+
+// The desktop credential stays in the isolated world. Accept one request for
+// the exact chip/tab that received a physical context click, while enabled.
+function bindLocalHtmlClient(page, desktop, enabled, signal) {
+  if (!desktop) return;
+  let clicked;
+  page.document.addEventListener("contextmenu", event => {
+    clicked = event.isTrusted && enabled() ? event.target.closest?.(fileTargetSelector) : null;
+  }, { capture: true, signal });
+  page.document.addEventListener(localRequest, event => {
+    if (!clicked || clicked !== event.target || !enabled() || event.defaultPrevented) return;
+    clicked = null;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (!request || !desktop.connection(request.environmentId) || !webUrl(request.url)) return;
+    event.preventDefault();
+    const { id, url, environmentId } = request;
+    const reply = status => page.document.dispatchEvent(new page.CustomEvent(localResult, {
+      detail: JSON.stringify({ id, status })
+    }));
+    void desktop.request("open-local-html", { url, environmentId }, signal).then(
+      result => reply(result.handled ? "opened" : "web"), () => reply("failed"));
+  }, { signal });
+}
+
+return { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
+})();
+modules["src/adapters/external-browser.mjs"] = (() => {
+const { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl } = modules["src/adapters/local-html-client.mjs"];
+
+const externalId = "irisrail-open-external";
+const nativeMenuIds = {
+  link: ["copy-link"], browser: ["duplicate", "close"], fileTab: ["copy-path", "close"], chip: ["copy-full"]
+};
+const htmlPath = value => typeof value === "string" && /\.html?$/i.test(value) &&
+  (!/^[a-z][\w+.-]*:/i.test(value) || /^[a-z]:[\\/]/i.test(value));
+
+// T3 exposes the tab's surface, URL and file-chip resolver as React props.
+// The DOM pointer can still reference the previous render. Follow the committed
+// tree back down to the clicked element so a background tab uses its latest URL.
+function componentProps(node) {
+  const key = Object.keys(node).find(key => key.startsWith("__reactFiber$"));
+  let fiber = node[key];
+  const path = [], props = [];
+  while (fiber?.return) { path.push(fiber); fiber = fiber.return; }
+  let current = fiber?.stateNode?.current;
+  if (!current) return [];
+  for (const child of path.reverse()) {
+    current = current.child;
+    while (current && current !== child && current !== child.alternate) current = current.sibling;
+    if (!current) return [];
+    if (current.memoizedProps) props.push(current.memoizedProps);
+  }
+  return props.reverse();
+}
+
+function targetOf(node) {
+  const tab = node.closest?.(tabSelector);
+  if (tab) {
+    const props = componentProps(tab);
+    const item = props.find(p => p.surface && Object.hasOwn(p, "previewUrl"));
+    if (item?.surface.kind === "preview") {
+      const url = webUrl(item.previewUrl);
+      return url ? { kind: "browser", url, environmentId: item.environmentId } : null;
+    }
+    if (item?.surface.kind !== "file" || item.surface.attachment || !htmlPath(item.surface.relativePath)) return null;
+    const content = props.find(p => Array.isArray(p.surfaces) && p.children?.props?.threadRef)?.children.props;
+    if (content?.threadRef.environmentId !== item.environmentId || !content?.threadRef.threadId) return null;
+    return { kind: "fileTab", path: item.surface.relativePath, ref: content.threadRef, cwd: content.files?.workspaceRoot };
+  }
+  const chip = node.closest?.(chipSelector);
+  if (chip) {
+    const props = componentProps(chip);
+    const file = props.find(p => typeof p.resolveDragPath === "function" && p.threadRef);
+    if (!file || !htmlPath(file.iconPath)) return null;
+    return { kind: "chip", ref: file.threadRef, resolvePath: file.resolveDragPath, cwd: props.find(p => typeof p.cwd === "string")?.cwd };
+  }
+  const href = node.closest?.(".chat-markdown a[href]")?.getAttribute("href");
+  const url = webUrl(href?.startsWith("//") ? `https:${href}` : href);
+  return url ? { kind: "link", url } : null;
+}
+
+// Stable desktop builds assign different public chunk names and export aliases.
+// The released-host regression exercises each binding against the actual client.
+const assetBindings = {
+  "toast-CuwWVZD5.js": {
+    runtime: "utils-BRWZdN09.js", execute: "Ff", registry: "Lu", assets: "themePalette-DTJWzGRC.js", environment: "Y",
+    session: "session-D7Do7xzi.js", media: "mediaReference-DyPqma_R.js", fileReference: "t"
+  },
+  "presentation-q1oCasyZ.js": {
+    runtime: "button-Dbe1jNP_.js", execute: "Op", registry: "Vd", assets: "themePalette-DE4vnCrk.js", environment: "Q",
+    session: "session-CdZ1Dp8V.js", media: "issuePresentation-B5GmOMfm.js", fileReference: "Uu"
+  }
+};
+
+async function htmlAssetUrl(target, hostAsset, load = url => import(url)) {
+  const path = target.resolvePath ? await target.resolvePath() : target.path;
+  if (!htmlPath(path) || !target.ref?.environmentId || !target.ref.threadId) throw Error("Invalid HTML target");
+  const binding = assetBindings[new URL(hostAsset).pathname.split("/").at(-1)];
+  if (!binding) throw Error("Unsupported T3 file interface");
+  const [runtime, assets, session, media] = await Promise.all([
+    binding.runtime, binding.assets, binding.session, binding.media
+  ].map(name => load(new URL(name, hostAsset).href)));
+  const { environmentId, threadId } = target.ref;
+  const base = webUrl(session.s(environmentId)?.httpBaseUrl);
+  if (!base) throw Error("Environment is unavailable");
+  const absolute = /^(?:[\/~]|[a-z]:[\\/])/i.test(path);
+  const workspace = !absolute || media[binding.fileReference](path, target.cwd).relativePath !== undefined;
+  const resource = { _tag: workspace ? "workspace-file" : "media-file", threadId, path };
+  const atom = assets[binding.environment].createUrl({ environmentId, input: { resource } });
+  const result = await runtime[binding.execute](runtime[binding.registry], atom, { label: "Open HTML in external browser", refresh: true });
+  const relative = result?._tag === "Success" && result.value.relativeUrl;
+  const url = typeof relative === "string" && relative.startsWith("/api/assets/") && URL.parse(relative, base);
+  if (!url || url.origin !== new URL(base).origin || !url.pathname.startsWith("/api/assets/")) throw Error("Invalid asset URL");
+  return url.href;
+}
+
+async function tryLocalHtml(page, element, url, environmentId, signal) {
+  const address = new URL(url);
+  if (!environmentId || !/^\/api\/assets\/[^/]+\/[^/]+\.html?$/i.test(address.pathname) ||
+      !["127.0.0.1", "localhost", "[::1]"].includes(address.hostname) || signal.aborted) return false;
+  let hostId;
+  try { hostId = await page.desktopBridge.getHostEnvironmentId?.(); } catch { return false; }
+  if (hostId !== environmentId) return false;
+  const id = page.crypto.randomUUID();
+  const listeners = new AbortController(), timeout = AbortSignal.timeout(20000);
+  const lifetime = AbortSignal.any([signal, timeout]);
+  try {
+    return await new Promise((resolve, reject) => {
+      const failed = () => reject(Error("Local HTML open failed"));
+      if (lifetime.aborted) return failed();
+      lifetime.addEventListener("abort", failed, { signal: listeners.signal });
+      page.document.addEventListener(localResult, event => {
+        let result;
+        try { result = JSON.parse(event.detail); } catch { return; }
+        if (result?.id !== id) return;
+        if (result.status === "failed") failed(); else resolve(result.status === "opened");
+      }, { signal: listeners.signal });
+      if (element.dispatchEvent(new page.CustomEvent(localRequest, { bubbles: true, cancelable: true,
+        detail: JSON.stringify({ id, url, environmentId }) }))) resolve(false);
+    });
+  } finally { listeners.abort(); }
+}
+
+function externalBrowserMenus(page, signal, hostAsset, resolveAsset = htmlAssetUrl) {
+  const document = page.document;
+  const label = () => document.querySelector("body > #irisrail-root:not([data-paused])")?.dataset.externalBrowserLabel;
+  let pending;
+  document.addEventListener("contextmenu", event => {
+    pending = null;
+    if (!event.isTrusted || !label() || typeof page.desktopBridge?.openExternal !== "function") return;
+    const target = targetOf(event.target);
+    if (!target) return;
+    target.element = event.target.closest(fileTargetSelector);
+    pending = target;
+    // All three native handlers call contextMenu.show during this event dispatch.
+    page.setTimeout(() => { if (pending === target) pending = null; }, 0);
+  }, { capture: true, signal });
+  return function extend(items) {
+    const target = pending;
+    pending = null;
+    if (!target || !Array.isArray(items)) return null;
+    const text = label();
+    if (!text) return null;
+    const has = id => items.some(item => item.id === id);
+    const nativeLink = target.kind === "link" && has("open-external");
+    const required = nativeMenuIds[target.kind];
+    if (!required.every(has)) return null;
+    const id = nativeLink ? "open-external" : externalId;
+    const anchor = items.findIndex(item => ["open-in-browser", "open-in-preview", "copy-path", "duplicate"].includes(item.id));
+    const choices = nativeLink ? items.map(item => item.id === id ? { ...item, label: text } : item) :
+      items.toSpliced(anchor + 1, 0, { id, label: text });
+    async function open() {
+      if (signal.aborted || !label()) return;
+      try {
+        const url = webUrl(target.url ?? await resolveAsset(target, hostAsset));
+        if (!url) throw Error("Invalid URL");
+        if (signal.aborted || !label()) return;
+        if (target.element && await tryLocalHtml(page, target.element, url, target.ref?.environmentId ?? target.environmentId, signal)) return;
+        if (signal.aborted || !label()) return;
+        if (!await page.desktopBridge.openExternal(url)) throw Error("External open failed");
+      } catch {
+        if (!signal.aborted) document.dispatchEvent(new page.Event("irisrail:external-browser-failed:v1"));
+      }
+    }
+    return { id, items: choices, open };
+  };
+}
+
+return { htmlAssetUrl, externalBrowserMenus };
+})();
 modules["src/adapters/selectors.js"] = (() => {
 const slots = Object.freeze({
   sidebar: '[data-slot="sidebar-inner"]',
@@ -112,7 +315,7 @@ return { slots, splitKey, realRows, realRow, nativeSettings, visibleSettings };
 modules["src/adapters/right-panel.mjs"] = (() => {
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 
-const assetPattern = /\/assets\/rightPanelStore-[\w-]+\.js$/;
+const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation)-[\w-]+\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -135,7 +338,7 @@ function rightPanelAccess(page, load = url => import(url)) {
     if (pending) return pending;
     const names = [
       ...page.performance.getEntriesByType("resource").map(entry => entry.name),
-      ...[...document.querySelectorAll(moduleSelector)].map(node => node.src ?? node.href)
+      ...[...document.querySelectorAll(moduleSelector)].map(node => node.src || node.href)
     ];
     const assets = new Set();
     for (const name of names) {
@@ -248,48 +451,79 @@ const rowMenuEvents = {
 const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-const hostApiAsset = /\/assets\/toast-[\w-]+\.js$/;
+const hostApiAsset = /\/assets\/(?:toast|presentation)-[\w-]+\.js$/;
 
-function findHostAsset(page, pattern, candidates = [
+function findHostAssets(page, pattern, candidates = [
   ...page.performance.getEntriesByType("resource").map(entry => entry.name),
   ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
 ]) {
+  const matches = new Set();
   for (const raw of candidates) {
     if (!raw) continue;
     try {
       const url = new URL(raw, page.location.href);
-      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
+      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) matches.add(url.href);
     } catch {}
   }
-  return null;
+  return [...matches];
+}
+
+async function hostStore(page, pattern, accepts) {
+  for (const asset of findHostAssets(page, pattern)) {
+    try {
+      const module = await import(asset);
+      const store = Object.values(module).find(candidate => typeof candidate?.getState === "function" && accepts(candidate.getState()));
+      if (store) return store;
+    } catch {}
+  }
+}
+
+async function readHostApi(page, candidates) {
+  for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
+    try {
+      const bundle = await import(asset);
+      // readLocalApi moved from toast in 0.1.13 to presentation in 0.1.14.
+      const read = new URL(asset).pathname.includes("/presentation-") ? bundle.L : bundle.S;
+      const api = read?.();
+      if (typeof api?.contextMenu?.show === "function") return { api, asset };
+    } catch {}
+  }
 }
 
 async function hostConfirmsSideChatDelete(page) {
-  const asset = findHostAsset(page, hostApiAsset);
-  if (!asset) return false;
   try {
-    const settings = await (await import(asset)).S().persistence.getClientSettings();
+    const host = await readHostApi(page);
+    if (!host) return false;
+    const settings = await host.api.persistence.getClientSettings();
     return settings?.confirmThreadDelete !== false;
   } catch { return false; }
 }
 
-function bindHostRowMenu(page, signal) {
+function bindHostRowMenu(page, signal, externalBrowserMenus) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
-    const asset = findHostAsset(page, hostApiAsset, candidates);
-    if (!asset) return;
+    if (!findHostAssets(page, hostApiAsset, candidates).length) return;
     preparing = true;
     try {
-      const menu = (await import(asset)).S?.()?.contextMenu;
-      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
+      const host = await readHostApi(page, candidates);
+      if (!host || signal.aborted) return;
+      const menu = host.api.contextMenu;
+      const externalMenu = externalBrowserMenus?.(page, signal, host.asset);
       const original = menu.show;
       async function show(items, ...args) {
         const request = pending;
         pending = null;
+        const external = externalMenu?.(items);
+        if (!request && external) {
+          const selected = await original.call(this, external.items, ...args);
+          if (selected !== external.id) return selected;
+          await external.open();
+          return null;
+        }
         if (!request) return original.call(this, items, ...args);
         const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
         const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
@@ -383,7 +617,7 @@ function bindHostRowMenu(page, signal) {
   void connect();
 }
 
-return { rowMenuEvents, shortcutIds, findHostAsset, hostConfirmsSideChatDelete, bindHostRowMenu };
+return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, bindHostRowMenu };
 })();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
@@ -633,8 +867,9 @@ return { notificationPermission, requestNotificationPermission, showNotification
 })();
 modules["packaging/edge/navigation-bridge.js"] = (() => {
 const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
+const { externalBrowserMenus } = modules["src/adapters/external-browser.mjs"];
 const { bindNotifications } = modules["src/adapters/notifications.mjs"];
-const { bindHostRowMenu, findHostAsset, hostConfirmsSideChatDelete } = modules["src/adapters/host-menu.mjs"];
+const { bindHostRowMenu, hostConfirmsSideChatDelete, hostStore } = modules["src/adapters/host-menu.mjs"];
 const { hostAccessRoute, navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
 
@@ -659,7 +894,7 @@ function startBridge() {
 function bindBridge() {
   const listeners = new AbortController(), { signal } = listeners;
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
-  bindHostRowMenu(self, signal);
+  bindHostRowMenu(self, signal, externalBrowserMenus);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
@@ -760,11 +995,9 @@ function bindBridge() {
     restore.push(() => { if (Storage.prototype[method] === observe) Storage.prototype[method] = original; });
   }
   async function observeStore() {
-    const asset = findHostAsset(self, /\/assets\/utils-[\w-]+\.js$/);
-    if (!asset) return;
     try {
-      const candidate = (await import(asset)).F;
-      if (signal.aborted || candidate === store || !candidate?.getState?.().draftsByThreadKey || !candidate.subscribe) return;
+      const candidate = await hostStore(self, /\/assets\/(?:button|utils)-[\w-]+\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+      if (signal.aborted || !candidate?.subscribe || candidate === store) return;
       store = candidate;
       for (const undo of restore.splice(0)) undo();
       const cancel = store.subscribe(() => { if (!signal.aborted) publish(); });
@@ -801,8 +1034,7 @@ function bindBridge() {
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
     if (!uiStore) {
-      const asset = findHostAsset(self, /\/assets\/uiStateStore-[\w-]+\.js$/);
-      if (asset) try { uiStore = (await import(asset)).r; } catch {}
+      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
     }
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);

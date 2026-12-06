@@ -3805,3 +3805,11 @@ test("desktop menu export handles a replaced row, cancellation, write failure an
     return (await (await folder.getFileHandle("chosen-location.md")).getFile()).text();
   }), "# Demo: release\n\n## User\n\nQuestion\n\n## Assistant\n\n```js\nconsole.log('demo')\n```\n");
 }, { paired: true }));
+
+test("a stopped Web thread cannot acquire an unread shortcut absent from the native menu", { timeout }, t => withChat(t, async page => {
+  await installHostMenu(page, false);
+  await page.evaluate(() => { window.hostItems = hostItems.filter(item => item.id !== "mark-unread"); });
+  await page.contextmenu("#live [data-sidebar-row]");
+  assert.ok(await page.evaluate(() => !lastMenu.items.some(item => item.id === "irisrail-unread")));
+  assert.ok(await page.evaluate(() => ui("row", '[data-action="unread"]').disabled));
+}, { mv3: true, initialRowState: "idle", threads: base => { base.status = "interrupted"; return []; } }));

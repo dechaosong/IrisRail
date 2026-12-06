@@ -312,3 +312,16 @@ test("site Codex totals and earliest expiry are visible without a paired Mac, sc
   assert.equal(subscriptionView({ config }, { instanceId: "a" }).account.resetCredits, 2);
   assert.equal(subscriptionView({ config }, { instanceId: "b" }).account.resetCredits, 0);
 });
+
+test("the site shows T3's usage access hint only for an instance with no usable reading", async () => {
+  const { configData } = await import("../src/adapters/snapshots.mjs");
+  const provider = { instanceId: "sample", driver: "codex", usageLimits: { needsUsageAccess: true, windows: [] } };
+  const frame = { config: configData({ providers: [provider] }) }, selection = { instanceId: "sample" };
+  assert.equal(subscriptionView(frame, selection).status, "needsUsageAccess");
+  assert.equal(accountOverview(frame, false)[0].status, "needsUsageAccess");
+  provider.usageLimits.resetCredits = { availableCount: 0 };
+  frame.config = configData({ providers: [provider] });
+  assert.equal(subscriptionView(frame, selection).account.resetCredits, 0);
+  assert.notEqual(subscriptionView(frame, selection).status, "needsUsageAccess");
+  assert.equal(accountOverview(frame, false)[0].status, "ready");
+});

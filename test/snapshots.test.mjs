@@ -555,9 +555,11 @@ test("detail ticks coalesce and use only bounded detail on desktop and Web", asy
     delayed = Promise.withResolvers();
     const stale = tracker.refreshDetail(ref, "generation");
     await next();
+    const queued = tracker.refreshDetail(ref, "generation", { afterPending: true });
     tracker.stop();
     delayed.resolve({ ...detail, snapshotSequence: 9 });
-    await stale;
+    await Promise.all([stale, queued]);
+    assert.equal(reads.detail, 3);
     assert.equal(frames.at(-1).detail.sequence, 8);
   }
 });

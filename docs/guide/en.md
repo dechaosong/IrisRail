@@ -2,7 +2,7 @@
 
 [Overview and installation](../../README_EN.md) · [简体中文](zh-CN.md)
 
-*Tide Atlas* is a fictional project. The screenshots were captured in an isolated T3 Code `0.1.13` frontend using sample conversations, accounts and usage readings. Select an image to see it at full size.
+*Tide Atlas* is a fictional project with sample conversations, accounts and usage readings. The external browser setting is shown in stable T3 Code `0.1.14`. The other screenshots were captured in `0.1.13`. Select an image to see it at full size.
 
 ## Subtasks
 
@@ -78,6 +78,8 @@ On a paired Mac, open **IrisRail Settings → Subscription quota** from any loca
 
 Usage details estimates when a quota will run out or how much will remain at reset. Each window has its own observation period of 5%, or 15 minutes for a five-hour window and 8 hours 24 minutes for a weekly one. API-key instances, proxies and custom endpoints appear as **Custom gateway**. An optional HTTP source can supply missing quota windows by account instance once configured.
 
+In T3 `0.1.14`, some instances require permission to read usage. If the account card or Usage details shows a permission hint, open **T3 Settings → Providers**, find that instance and turn on **Usage access**. Antigravity shows separate readings for the Gemini and Claude / GPT pools.
+
 ## Settings and thread actions
 
 Open **T3 Settings → Appearance → IrisRail** or use the gear in Usage details. Language options are Auto, Chinese and English.
@@ -91,6 +93,14 @@ Open **T3 Settings → Appearance → IrisRail** or use the gear in Usage detail
 - In **Sidebar**, adjust row tints, the left status stripe, unread side-chat dots and device names independently. Row shortcuts start with Archive, Mark unread and Create chat branch. Choose up to three and reorder them. As space narrows, extra actions move to `⋯`. **Export Markdown** uses full thread history when available. If only visible messages can be exported, the file says so.
 - **Thread organization** includes drag reordering. Paired desktops can reorder pinned and active threads. Project folder order stays on the current client. Desktop archiving gives you eight seconds to undo. Background alerts are off by default. When enabled, IrisRail keeps successful scheduled runs quiet and still alerts you to approvals, questions and failures.
 - **Composer** controls the subtask preview above the main input (off by default) and usage in the right pane (on by default).
+
+## Open HTML files and links in your default browser
+
+On the macOS desktop, right-click an `.html` or `.htm` file or an HTTP(S) link in a message and choose **Open in external browser**. The same action appears on HTML file tabs and browser tabs in the right pane. When you right-click a background tab, the current tab stays selected. Web pages open at the tab’s most recent URL. Files on the paired Mac open at their original location so relative images, scripts and styles can load. Files in a remote environment open at the temporary URL provided by that environment.
+
+The switch is on by default under **IrisRail Settings → Composer → Message links and browser tabs**. Turning it off restores T3’s native menus, including its system-browser action for web links.
+
+<a href="../images/guide/en/external-browser.png"><img src="../images/guide/en/external-browser.png" alt="Open in external browser enabled in the Message links and browser tabs section" width="620"></a>
 
 ## Browser and self-hosted sites
 

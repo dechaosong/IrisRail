@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readLiveDetail, threadData } from "../src/adapters/snapshots.mjs";
+import { readLiveDetail, shellData, threadData } from "../src/adapters/snapshots.mjs";
 import { notificationTracker } from "../src/runtime/notifications.js";
 
 const environmentId = "env", threadId = "shared", scheduledTaskId = "scheduled-task:nightly";
@@ -123,4 +123,24 @@ test("a scheduled and a manual run with identical completion timestamps remain s
   send([completed("manual", 100)], { detail });
   assert.equal(events.length, 1);
   assert.equal(reads, 1);
+});
+
+test("a completed parent waits for pending delegated delivery, then notifies only once", async () => {
+  const { send, events } = harness();
+  const project = tasks => shellData({ snapshotSequence: 2, threads: [{ ...completed("r1", 200), pendingBackgroundTasks: tasks }] }).threads;
+  await send(project([{ taskId: "job-1", kind: "subagent", childThreadId: "child" }]));
+  assert.equal(events.length, 0);
+  await send(project([]));
+  await send(project([]));
+  assert.deepEqual(events.map(event => event.key), ["env:shared"]);
+});
+
+test("a linked environment's child outcome stays with the parent while input still notifies", async () => {
+  const { send, events } = harness();
+  const child = { ...completed("child-run", 200), creationSource: "mcp", delegatedFrom: { environmentId: "parent-host", threadId: "parent" } };
+  await send([child]);
+  await send([{ ...child, status: "failed" }]);
+  await send([{ ...child, status: "waiting", pendingRuntimeRequest: { kind: "user_input", id: "question" } }]);
+  await send([{ ...completed("own-run", 400), delegatedFrom: null }]);
+  assert.deepEqual(events.map(event => event.title), ["等待输入", "会话已完成"]);
 });

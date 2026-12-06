@@ -9,7 +9,7 @@
   <img src="docs/images/overview/en-dark.webp" alt="The Tide Atlas parent thread shows the map legend waiting for approval, the shore trail in progress and the tide table completed.">
 </picture>
 
-[Stable release v1.2.3](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.3) · Tested with stable T3 Code <!-- t3-stable -->`0.1.13`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v1.2.4](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.4) · Tested with stable T3 Code <!-- t3-stable -->`0.1.14`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## Features
 
@@ -39,6 +39,10 @@ On a paired Mac, open the account overview from any thread. Check when each Code
 
 Pick up to three shortcuts, including archive, mark unread, branch and export to Markdown. Drag threads into order, adjust the state tint and left stripe separately, or undo a recent archive on desktop. [Thread actions and presets](docs/guide/en.md#settings-and-thread-actions)
 
+### Open HTML files and links in your default browser
+
+On macOS, right-click an HTML file or web link in a message, or an HTML file tab or browser tab in the right pane, and choose **Open in external browser**. On a paired Mac, local HTML opens from its original location so relative stylesheets, scripts and images load. Opening a background tab this way keeps the current tab selected. The option is on by default. [Context menu and settings](docs/guide/en.md#open-html-files-and-links-in-your-default-browser)
+
 ## Installation
 
 All three installs share the sidebar and composer. Choose the macOS integration for cross-account quotas, in-window updates and local maintenance. Browser installs use the readings supplied by the open T3 site.
@@ -48,7 +52,7 @@ All three installs share the sidebar and composer. Choose the macOS integration 
 You’ll need Git, **Node.js 22.13 or later**, and the T3 app at `/Applications/T3 Code (Beta).app`. Run these commands from a directory where you plan to keep the checkout. [Download T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.2.3 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v1.2.4 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -57,11 +61,11 @@ Open a T3 thread and click the usage reading next to its model. After restarting
 
 ### Edge extension
 
-Download and unzip the [Edge extension](https://github.com/dechaosong/IrisRail/releases/download/v1.2.3/irisrail-edge-v1.2.3.zip). Open `edge://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. Refresh T3.
+Download and unzip the [Edge extension](https://github.com/dechaosong/IrisRail/releases/download/v1.2.4/irisrail-edge-v1.2.4.zip). Open `edge://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.3/irisrail.user.js) into Tampermonkey or Violentmonkey, then refresh T3. Both browser installs cover `https://app.t3.codes` and local HTTP pages on `localhost` and `127.0.0.1` by default. [Self-hosted sites](docs/guide/en.md#browser-and-self-hosted-sites)
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.4/irisrail.user.js) into Tampermonkey or Violentmonkey, then refresh T3. Both browser installs cover `https://app.t3.codes` and local HTTP pages on `localhost` and `127.0.0.1` by default. [Self-hosted sites](docs/guide/en.md#browser-and-self-hosted-sites)
 
 ## Settings and privacy
 
@@ -73,4 +77,4 @@ T3 and your provider handle model calls and sign-in. IrisRail collects no teleme
 
 All three installs share a [UI runtime](src/runtime/) and [T3 adapters](src/adapters/). The [macOS service](src/desktop/) attaches the window, pairs with T3 and reads local account quotas. Run `npm run check` from the checkout to build the distributions and run the tests. Browser tests use Microsoft Edge.
 
-IrisRail tracks stable T3 releases and orchestration protocol `v2`. Daily checks verify the official macOS arm64 archive checksum and exercise thread history, the right pane, usage and Markdown export against an isolated T3 host. [Verified releases](docs/t3-compatibility.json) · [Compatibility runs](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [Report an issue](https://github.com/dechaosong/IrisRail/issues)
+IrisRail tracks stable T3 releases and orchestration protocol `v2`. When the daily check finds a new release, it verifies the official macOS arm64 archive checksum and exercises thread history, native menus, the right pane, draft model selection, unread markers, usage and Markdown export in an isolated T3 host. It also right-clicks a background HTML tab and checks the file contents served by the URL that T3 returns. [Verified releases](docs/t3-compatibility.json) · [Compatibility runs](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [Report an issue](https://github.com/dechaosong/IrisRail/issues)

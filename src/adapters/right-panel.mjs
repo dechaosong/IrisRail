@@ -1,6 +1,6 @@
 import { composerRoute } from "./selection.mjs";
 
-const assetPattern = /\/assets\/rightPanelStore-[\w-]+\.js$/;
+const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation)-[\w-]+\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 export const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -23,7 +23,7 @@ export function rightPanelAccess(page, load = url => import(url)) {
     if (pending) return pending;
     const names = [
       ...page.performance.getEntriesByType("resource").map(entry => entry.name),
-      ...[...document.querySelectorAll(moduleSelector)].map(node => node.src ?? node.href)
+      ...[...document.querySelectorAll(moduleSelector)].map(node => node.src || node.href)
     ];
     const assets = new Set();
     for (const name of names) {

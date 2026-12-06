@@ -7,6 +7,7 @@ import { localRequest, startDaemon } from "../src/desktop/daemon.mjs";
 import { dockIdentity, guiEnv, launch, launchAgent, parseAppProcesses, processIdentity, relaunch } from "../src/desktop/macos.mjs";
 import { windowHeader } from "../src/desktop/control.mjs";
 import { createSession, parseLocalPair, scopes } from "../src/desktop/session.mjs";
+import { accountOverview, subscriptionView } from "../src/adapters/metrics.mjs";
 import { replySnapshot } from "./reply-usage-fixture.mjs";
 import { bounded, next, quota, sample, shell, temporary } from "./fixtures.mjs";
 
@@ -757,6 +758,41 @@ test("a paired config stream reconnect retains ready quotas and the connection g
   t.mock.timers.tick(2500); await next();
   assert.equal(session.status().connectionGeneration, generation);
   assert.deepEqual((await session.view(ref)).quotas, {});
+});
+
+test("native provider limits follow per-instance usage access updates on a paired desktop", async t => {
+  const provider = { instanceId: "sample-go", driver: "opencode", usageLimits: { windows: [], needsUsageAccess: true } };
+  const other = { ...provider, instanceId: "sample-other", usageLimits: { windows: [] } };
+  const env = environment(t, [provider, other]), session = createSession(env.options);
+  t.after(session.close);
+  await session.pair("a");
+  await next();
+  const ref = { environmentId: "a", instanceId: provider.instanceId };
+  const week = { id: "weekly", kind: "weekly", usedPercent: 9 };
+  const limits = async () => {
+    const frame = await session.view(ref);
+    assert.ok(frame.config.providers.every(value => !value.usageLimits));
+    return { selected: subscriptionView(frame, ref, true), accounts: accountOverview(frame, true) };
+  };
+  const blocked = await limits();
+  assert.equal(blocked.selected.status, "needsUsageAccess");
+  assert.equal(blocked.accounts[0].status, "needsUsageAccess");
+  assert.notEqual(blocked.accounts[1].status, "needsUsageAccess");
+
+  const update = usageLimits => env.update({ type: "providerStatusDeltas", payload: { providers: [{ ...provider, usageLimits }] } });
+  update({ windows: [week] });
+  const allowed = await limits();
+  assert.equal(allowed.selected.week.remainingPercent, 91);
+  assert.equal(allowed.accounts[0].pools[0].week.remaining, 91);
+  update(provider.usageLimits);
+  const revoked = await limits();
+  assert.deepEqual(revoked.selected.windows, []);
+  assert.deepEqual(revoked.accounts[0].pools, []);
+  assert.equal(revoked.selected.status, "needsUsageAccess");
+  const source = [{ quotaAccounts: [{ providerInstanceId: provider.instanceId, windows: [week] }] }];
+  const withSource = await session.view(ref, source);
+  assert.equal(subscriptionView(withSource, ref, true).week.remainingPercent, 91);
+  assert.equal(accountOverview(withSource, true)[0].pools[0].week.remaining, 91);
 });
 
 test("a rejected websocket ticket or changed environment identity invalidates the paired generation", async t => {

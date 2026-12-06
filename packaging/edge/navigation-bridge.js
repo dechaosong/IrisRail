@@ -1,6 +1,7 @@
 import { composerKey, composerRoute, composerSelection, composerState } from "../../src/adapters/selection.mjs";
+import { externalBrowserMenus } from "../../src/adapters/external-browser.mjs";
 import { bindNotifications } from "../../src/adapters/notifications.mjs";
-import { bindHostRowMenu, findHostAsset, hostConfirmsSideChatDelete } from "../../src/adapters/host-menu.mjs";
+import { bindHostRowMenu, hostConfirmsSideChatDelete, hostStore } from "../../src/adapters/host-menu.mjs";
 import { hostAccessRoute, navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
 
@@ -25,7 +26,7 @@ export function startBridge() {
 function bindBridge() {
   const listeners = new AbortController(), { signal } = listeners;
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
-  bindHostRowMenu(self, signal);
+  bindHostRowMenu(self, signal, externalBrowserMenus);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
@@ -126,11 +127,9 @@ function bindBridge() {
     restore.push(() => { if (Storage.prototype[method] === observe) Storage.prototype[method] = original; });
   }
   async function observeStore() {
-    const asset = findHostAsset(self, /\/assets\/utils-[\w-]+\.js$/);
-    if (!asset) return;
     try {
-      const candidate = (await import(asset)).F;
-      if (signal.aborted || candidate === store || !candidate?.getState?.().draftsByThreadKey || !candidate.subscribe) return;
+      const candidate = await hostStore(self, /\/assets\/(?:button|utils)-[\w-]+\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+      if (signal.aborted || !candidate?.subscribe || candidate === store) return;
       store = candidate;
       for (const undo of restore.splice(0)) undo();
       const cancel = store.subscribe(() => { if (!signal.aborted) publish(); });
@@ -167,8 +166,7 @@ function bindBridge() {
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
     if (!uiStore) {
-      const asset = findHostAsset(self, /\/assets\/uiStateStore-[\w-]+\.js$/);
-      if (asset) try { uiStore = (await import(asset)).r; } catch {}
+      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
     }
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);

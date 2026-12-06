@@ -8,6 +8,7 @@ import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
+import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
@@ -85,7 +86,11 @@ export function install(page = window, desktop) {
   const idleRate = { value: 0, estimated: false };
   const recentQuotas = quotaCache(storage);
   let flags = settings.get();
-  localizeShadow(document, flags.lang);
+  function syncLanguage() {
+    localizeShadow(document, flags.lang);
+    root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
+  }
+  syncLanguage();
   let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let meter, sampledSecond, measuredDetail, textTurn, textStart, tps, chart;
@@ -93,6 +98,7 @@ export function install(page = window, desktop) {
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
   const subscriptions = new AbortController();
+  bindLocalHtmlClient(page, desktop, () => flags.externalBrowser, subscriptions.signal);
   if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
     bindHostRowMenu(page, subscriptions.signal);
   }
@@ -314,13 +320,14 @@ export function install(page = window, desktop) {
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     const state = row.dataset.irisrailState, running = isRunning(thread) || state === "running" || state === "thread-wait";
     const paired = !!connection(ref?.environmentId);
-    const unread = !running && (paired ? canMarkUnread(thread, state) : !desktopWindow);
+    const stopped = thread?.status === "interrupted" || thread?.status === "cancelled";
+    const unread = !running && !stopped && (paired ? canMarkUnread(thread, state) : !desktopWindow);
     const extras = ref ? ["branch"] : [], labels = {}, tips = {};
     if (thread?.pinnedAt) labels.pin = "取消置顶";
     if (thread?.settledAt) labels.settle = "取消会话收尾";
     if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
     if (running) tips.unread = "会话运行中，完成后可标为未读";
-    else if (paired && !unread) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
+    else if (stopped || (paired && !unread)) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
     if (flags.subagents) {
       const group = related.get(key);
       if (group?.jobs.length) extras.push("tasks");
@@ -338,8 +345,8 @@ export function install(page = window, desktop) {
       if (id === "filter-by-project" || id === "project-settings") return !!thread?.projectId;
       return true;
     }
-    return { extras, labels, tips, applicable, allowUnread: unread, shortcuts: flags.menuActions, sortable: !!group,
-      disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || (paired && !unread),
+    return { extras, labels, tips, applicable, allowUnread: paired && unread, shortcuts: flags.menuActions, sortable: !!group,
+      disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || stopped || (paired && !unread),
         branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
   }
   async function readHistory(ref, lifetime, summary) {
@@ -944,10 +951,11 @@ export function install(page = window, desktop) {
       thread?.providerInstanceId, running]);
     let entry = childDetails.get(childKey);
     const sameConnection = entry && entry.generation === generation;
+    if (force && sameConnection && entry.pending) entry.refreshAfterRead = true;
     const changedReply = thread?.relationshipToParent === "side_chat" && entry?.updatedAt !== thread.updatedAt;
     const due = running ? entry?.loadedAt + 5000 <= now &&
       (sideView?.key === childKey || relations.wantsReply(childKey) || entry.updatedAt !== thread.updatedAt) : changedReply;
-    if (!sameConnection || (!entry.pending && (force || entry.signature !== signature || entry.retryAt <= now || due))) {
+    if (!sameConnection || (!entry.pending && (force || entry.refreshAfterRead || entry.signature !== signature || entry.retryAt <= now || due))) {
       entry = { signature, generation, updatedAt: thread?.updatedAt, pending: true, detail: sameConnection ? entry.detail : null };
       childDetails.set(childKey, entry);
       childQueue.push({ childKey, entry, parent, ref, generation });
@@ -1084,7 +1092,7 @@ export function install(page = window, desktop) {
         detail.replyUsageRevision ?? detail.sessionHistoryKey, threads.get(key)?.latestRunCompletedAt]) });
     }
     add(parent, null, detail, () => {
-      void watches.get(parent.environmentId)?.tracker.refreshDetail(parent, connectionGeneration(parent.environmentId));
+      void watches.get(parent.environmentId)?.tracker.refreshDetail(parent, connectionGeneration(parent.environmentId), { afterPending: true });
     });
     const childKey = right.active(parent), child = childKey && splitKey(childKey), pane = child && sidePane(child.threadId);
     if (pane && pane.querySelector(timelineSelector)) {
@@ -1272,7 +1280,7 @@ export function install(page = window, desktop) {
     void desktop.request("activation", next).catch(() => { if (lastAppearance === next) lastAppearance = null; });
   }
   const localeObserver = new page.MutationObserver(() => {
-    localizeShadow(document, flags.lang);
+    syncLanguage();
     rememberAppearance();
     if (flags.replyUsage) render();
     if (quote) page.queueMicrotask(positionQuote);
@@ -1283,6 +1291,7 @@ export function install(page = window, desktop) {
     attributeFilter: ["data-state", "data-streaming", "class", "inert", "data-thread-item", "data-message-id", "data-timeline-row-kind", "data-sidebar-row", "data-sidebar-parent", "aria-current", "aria-expanded", "aria-checked", "hidden"]
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
+  on(document, "irisrail:external-browser-failed:v1", () => notify("未能在外部浏览器中打开"));
   on(document, "scroll", hud.layout, true);
   on(page, "pointerdown", event => {
     if (!event.isPrimary || event.button !== 0) return;
@@ -1324,7 +1333,7 @@ export function install(page = window, desktop) {
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
-    localizeShadow(document, flags.lang);
+    syncLanguage();
     rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
     right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);

@@ -76,6 +76,9 @@ export function notificationTracker(deliver) {
         const { key, status, request, thread } = entry;
         const event = JSON.stringify([status, eventToken(entry)]);
         const completion = status === "completed-unread";
+        if (completion && thread.completionHeld) continue;
+        if (!entry.childKey && (completion || status === "failed") && thread.delegatedFrom?.environmentId &&
+            thread.delegatedFrom.environmentId !== id) continue;
         if (completion && !thread.latestRunStopRequested) state.completions.set(key, event);
         const seen = state.seen.get(key) ?? new Set();
         state.seen.set(key, seen);
@@ -90,7 +93,7 @@ export function notificationTracker(deliver) {
         seen.add(event);
       }
       for (const [key, thread] of threads) {
-        if (!thread.latestRunCompletedAt) continue;
+        if (!thread.latestRunCompletedAt || (!baseline && thread.completionHeld)) continue;
         const seen = state.seen.get(key) ?? new Set();
         seen.add(JSON.stringify(["completed-unread", completionToken(thread)]));
         state.seen.set(key, seen);

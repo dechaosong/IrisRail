@@ -6,11 +6,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createRpc } from "../../src/adapters/rpc.mjs";
 import { httpReader, shellData, threadData } from "../../src/adapters/snapshots.mjs";
 import { hostDatabase } from "../../src/desktop/host-database.mjs";
 import { telemetryEnvironment } from "../../src/desktop/host-privacy.mjs";
+import { checkReleaseBridges } from "./release-bridges.mjs";
 import { checkInterface } from "./ui-smoke.mjs";
 
 const [directory, tag] = process.argv.slice(2);
@@ -22,7 +24,10 @@ const env = { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, ...telemetryEnviron
 const execute = promisify(execFile);
 let server, stopped, rpc;
 try {
+  const htmlFile = { name: "Field notes #1.html", marker: `<p>${randomUUID()}</p>` };
+  htmlFile.path = join(project, htmlFile.name);
   await mkdir(project);
+  await writeFile(htmlFile.path, `<!doctype html><title>Field notes</title>${htmlFile.marker}`);
   await mkdir(state, { recursive: true });
   await writeFile(join(state, "settings.json"), '{"enableProviderUpdateChecks":false}');
   const listener = createServer();
@@ -47,7 +52,7 @@ try {
   assert.equal(descriptor.serverVersion, tag.slice(1));
   assert.equal(descriptor.orchestrationProtocolVersion, 2);
   const session = await execute(executable, ["auth", "pairing", "create", "--base-dir", data,
-    "--scope", "orchestration:read", "--scope", "orchestration:operate", "--ttl", "5m", "--json"],
+    "--scope", "orchestration:read", "--scope", "orchestration:operate", "--scope", "filesystem:read", "--ttl", "5m", "--json"],
   { cwd: project, env, timeout: 15000 }).catch(() => { throw new Error("Could not authorize the disposable T3 session"); });
   const signIn = await fetch(`${origin}/api/auth/browser-session`, { method: "POST", redirect: "error",
     headers: { "content-type": "application/json", origin }, body: JSON.stringify({ credential: JSON.parse(session.stdout).credential }) });
@@ -80,7 +85,16 @@ try {
   assert.equal(database.deletedThreads, 0);
   assert.ok(database.databaseBytes > 0);
   console.log(`${tag}: live descriptor, protocol v2, config stream, shell, bounded detail, full history and SQLite passed`);
-  await checkInterface({ bundle, origin, cookie, environmentId: descriptor.environmentId, threads, dir });
+  const { chromium } = await import(pathToFileURL(join(bundle, "node_modules/playwright-core/index.mjs")).href);
+  const browser = await chromium.launch({ channel: "msedge", executablePath: process.env.IRISRAIL_TEST_EDGE,
+    args: ["--disable-background-networking", "--disable-component-update", "--use-mock-keychain"] });
+  try {
+    const equals = cookie.indexOf("=");
+    const cookieForOrigin = { name: cookie.slice(0, equals), value: cookie.slice(equals + 1), url: origin, httpOnly: true };
+    const options = { browser, origin, cookieForOrigin, environmentId: descriptor.environmentId, threads, dir };
+    await checkReleaseBridges({ ...options, htmlFile });
+    await checkInterface(options);
+  } finally { await browser.close(); }
 } finally {
   rpc?.close();
   if (server?.pid && server.exitCode === null && server.signalCode === null) {

@@ -1,4 +1,7 @@
 const english = {
+  "正文与浏览器标签": "Message links and browser tabs", "在外部浏览器中打开": "Open in external browser",
+  "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。": "Right-click an HTML file, web link, or right-panel tab to open it in your default browser.",
+  "未能在外部浏览器中打开": "Could not open in the external browser",
   "回答下方": "Below replies", "显示本轮 token 用量": "Show token usage per reply",
   "点击原生时间旁的用量，查看本轮主模型的回执。": "Select usage beside the timestamp to see this run’s main-model receipts.",
   "有新版本": "Update available", "查看 IrisRail 更新": "View IrisRail updates",
@@ -141,6 +144,7 @@ const english = {
   "暂不可用": "Unavailable", "提示未显示": "Prompt unavailable", "自定义网关": "Custom gateway", "等待账号设置": "Waiting for account setup",
   "未登录": "Signed out", "需登录验证": "Sign-in verification required", "等待读取": "Waiting to read", "正在读取": "Loading",
   "请查看官方用量": "See official usage", "当前来源未提供额度": "No quota from this source", "等待数据": "Waiting for data",
+  "请在 T3 设置 → 智能体提供方 → 用量访问中允许此实例读取用量。": "Allow usage access for this instance in T3 Settings → Providers → Usage access.",
   "通过代理网关接入，不计入官方订阅限额": "This gateway is separate from official subscription quota.",
   "查看 ChatGPT 用量": "View ChatGPT usage", "外部额度": "External quota", "Gemini 模型": "Gemini models", "Claude / GPT 模型": "Claude / GPT models",
   "打开用量明细": "Open usage details", "用量明细": "Usage details", "刷新配额": "Refresh quota",
