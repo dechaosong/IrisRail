@@ -4,48 +4,79 @@ export const rowMenuEvents = {
 export const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-const hostApiAsset = /\/assets\/toast-[\w-]+\.js$/;
+const hostApiAsset = /\/assets\/(?:toast|presentation)-[\w-]+\.js$/;
 
-export function findHostAsset(page, pattern, candidates = [
+export function findHostAssets(page, pattern, candidates = [
   ...page.performance.getEntriesByType("resource").map(entry => entry.name),
   ...Array.from(page.document.querySelectorAll("script[src], link[href]"), node => node.src || node.href)
 ]) {
+  const matches = new Set();
   for (const raw of candidates) {
     if (!raw) continue;
     try {
       const url = new URL(raw, page.location.href);
-      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) return url.href;
+      if (url.protocol === page.location.protocol && url.host === page.location.host && pattern.test(url.pathname)) matches.add(url.href);
     } catch {}
   }
-  return null;
+  return [...matches];
+}
+
+export async function hostStore(page, pattern, accepts) {
+  for (const asset of findHostAssets(page, pattern)) {
+    try {
+      const module = await import(asset);
+      const store = Object.values(module).find(candidate => typeof candidate?.getState === "function" && accepts(candidate.getState()));
+      if (store) return store;
+    } catch {}
+  }
+}
+
+export async function readHostApi(page, candidates) {
+  for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
+    try {
+      const bundle = await import(asset);
+      // readLocalApi moved from toast in 0.1.13 to presentation in 0.1.14.
+      const read = new URL(asset).pathname.includes("/presentation-") ? bundle.L : bundle.S;
+      const api = read?.();
+      if (typeof api?.contextMenu?.show === "function") return { api, asset };
+    } catch {}
+  }
 }
 
 export async function hostConfirmsSideChatDelete(page) {
-  const asset = findHostAsset(page, hostApiAsset);
-  if (!asset) return false;
   try {
-    const settings = await (await import(asset)).S().persistence.getClientSettings();
+    const host = await readHostApi(page);
+    if (!host) return false;
+    const settings = await host.api.persistence.getClientSettings();
     return settings?.confirmThreadDelete !== false;
   } catch { return false; }
 }
 
-export function bindHostRowMenu(page, signal) {
+export function bindHostRowMenu(page, signal, externalBrowserMenus) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
-    const asset = findHostAsset(page, hostApiAsset, candidates);
-    if (!asset) return;
+    if (!findHostAssets(page, hostApiAsset, candidates).length) return;
     preparing = true;
     try {
-      const menu = (await import(asset)).S?.()?.contextMenu;
-      if (!menu || typeof menu.show !== "function" || signal.aborted) return;
+      const host = await readHostApi(page, candidates);
+      if (!host || signal.aborted) return;
+      const menu = host.api.contextMenu;
+      const externalMenu = externalBrowserMenus?.(page, signal, host.asset);
       const original = menu.show;
       async function show(items, ...args) {
         const request = pending;
         pending = null;
+        const external = externalMenu?.(items);
+        if (!request && external) {
+          const selected = await original.call(this, external.items, ...args);
+          if (selected !== external.id) return selected;
+          await external.open();
+          return null;
+        }
         if (!request) return original.call(this, items, ...args);
         const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
         const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {

@@ -38,14 +38,15 @@ export function staleQuotas(quotas, refreshFailed = false) {
   return Object.fromEntries(result);
 }
 
-export function retainQuotas(previous, next) {
+export function retainQuotas(previous, next, providers = []) {
   let result = next;
   for (const [id, account] of Object.entries(next)) {
     const old = previous?.[id];
     let value;
     if (hasQuota(account) && missingScope(account)) value = unconfirmed(id, account);
     else if (verifiedReading(old) && !missingScope(account) && old.quotaScope === account.quotaScope &&
-        ["idle", "loading", "unavailable", "failed"].includes(account.status)) {
+        ["idle", "loading", "unavailable", "failed"].includes(account.status) &&
+        !providers.some(provider => provider.instanceId === id && provider.needsUsageAccess)) {
       value = { ...account, ...old, status: "ready", stale: true, refreshFailed: ["unavailable", "failed"].includes(account.status) };
     } else continue;
     if (result === next) result = { ...next };

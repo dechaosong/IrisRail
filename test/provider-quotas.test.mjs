@@ -579,3 +579,21 @@ test("upgrading rejects old Antigravity disk readings until each instance succee
   assert.equal(afterSignOut.right.pools, undefined);
   assert.equal(afterSignOut.left.pools.gemini.windows[0].remainingPercent, 77);
 });
+
+test("T3 0.1.14 native Antigravity windows keep Claude and Gemini apart before any probe", t => {
+  const quotas = createProviderQuotas({ environmentId: "test", antigravityProbe: () => assert.fail("unexpected probe") });
+  t.after(() => quotas.close());
+  const provider = { driver: "antigravity", instanceId: "agy", usageLimits: { windows: [
+    { id: "gemini-5h", kind: "session", windowDurationMins: 300, usedPercent: 97 },
+    { id: "3p-5h", kind: "session", windowDurationMins: 300, usedPercent: 13 }
+  ] } };
+  quotas.update({ type: "snapshot", config: { providers: [provider] } });
+  const frame = { quotas: quotas.snapshot(), config: { providers: [provider] } };
+  for (const [model, remaining] of [["claude-opus", 87], ["gemini", 3]]) {
+    assert.equal(subscriptionView(frame, { instanceId: "agy", model }, true).five.remainingPercent, remaining);
+    assert.equal(subscriptionView({ config: frame.config }, { instanceId: "agy", model }).five.remainingPercent, remaining);
+  }
+  provider.usageLimits.windows.pop();
+  quotas.update({ type: "snapshot", config: { providers: [provider] } });
+  assert.equal(subscriptionView({ config: frame.config, quotas: quotas.snapshot() }, { instanceId: "agy", model: "claude-opus" }, true).five, undefined);
+});

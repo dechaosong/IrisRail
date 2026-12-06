@@ -20,7 +20,16 @@ li[data-irisrail-stripe][data-irisrail-state="waiting-input"]:not([inert], [iner
 [data-testid="sidebar-draft-row"]:not([inert], [inert] *) > div:first-child { height: auto; }
 li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }
 li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5) { height: auto; }
+/* Configurable rows wrap each machine token. Linux and Mac use custom SVGs;
+   the compact branch, worktree and subagent tokens use other Lucide icons. */
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) > [data-sidebar-row] :is(
+  span.flex.items-center:has(> svg:first-child + span.min-w-0.truncate:last-child),
+  span.inline-flex.shrink-0.items-center[role="img"][aria-label]:has(> svg:only-child)
+):has(> svg[aria-hidden="true"].size-3\.5.text-icon-muted:is(
+  .lucide-server, .lucide-cloud, .lucide-monitor, .lucide-laptop,
+  [viewBox="-2 -2 28 28"][fill="currentColor"], [viewBox="0 0 24 24"][stroke-width="1.75"]:not(.lucide)
+)) { display: none; }
+li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5:not(.min-h-4)) { height: auto; }
 li[data-irisrail-compact-card="true"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }
 li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5) {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;
@@ -70,3 +79,8 @@ li:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: ""; p
 [data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }
 [data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }
 [data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }
+
+/* The inline time token contains a text node rather than a separate label and hover controls. */
+li[data-irisrail-hide-timestamp="true"] [data-irisrail-timestamp-slot].truncate.tabular-nums { display: none; }
+li[data-irisrail-duration] [data-irisrail-timestamp-slot].truncate.tabular-nums { font-size: 0; }
+li[data-irisrail-duration] > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot].truncate.tabular-nums::before { position: static; visibility: visible; }

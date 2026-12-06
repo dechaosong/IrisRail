@@ -39,6 +39,10 @@ function rowData(thread) {
         task.kind === "subagent" && task.childThreadId && (!task.runId || task.runId === thread.activeRunId)
       ).map(task => task.childThreadId))]
     }),
+    ...((thread.pendingBackgroundTasks ?? []).some(task => task.awaited === true ||
+      task.kind === "subagent" || task.kind === "background_task" ||
+      (thread.latestRunBackgroundWake === true && task.kind === "monitor" && !task.taskId?.startsWith("pull-request-watch:"))) &&
+      { completionHeld: true }),
     delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
     pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
   };
@@ -144,6 +148,7 @@ export function configData(config) {
         instanceId: provider.instanceId, ...(provider.driver && { driver: provider.driver }),
         ...(displayName && { displayName }),
         ...(provider.enabled === false && { enabled: false }),
+        ...(provider.usageLimits?.needsUsageAccess === true && { needsUsageAccess: true }),
         ...(["unauthenticated", "interactionRequired"].includes(provider.auth?.status) && { authStatus: provider.auth.status }),
         ...(Array.isArray(provider.models) && { models: provider.models.flatMap(model => {
           const slug = modelSlug(model?.slug), name = labelOf(model?.name);
@@ -238,7 +243,7 @@ function applyOverview(state, frame) {
   } else if (frame.shellError && state.shell) state.shellSource = "cached";
   if (frame.config) state.config = frame.config;
   if (Object.hasOwn(frame, "quotas")) {
-    state.quotas = retainQuotas(state.quotas, frame.quotas);
+    state.quotas = retainQuotas(state.quotas, frame.quotas, state.config?.providers);
     state.quotaConfirmed = true;
   }
   if (Object.hasOwn(frame, "custom")) state.custom = frame.custom;

@@ -1,6 +1,6 @@
 import { tpsHistoryMs, tpsWindowMs } from "./throughput.mjs";
 import { tokenBreakdown, windowKind } from "./usage.mjs";
-import { isAntigravity, quotaFreshUntil } from "./quota-cache.mjs";
+import { hasQuota, isAntigravity, quotaFreshUntil } from "./quota-cache.mjs";
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
@@ -295,6 +295,9 @@ export function accountOverview(frame, managed, now = Date.now()) {
     const readings = pools.flatMap(pool => [pool.five, pool.week]).filter(Boolean);
     const refreshable = managed && supportsQuotaProbe(driver);
     const hasCredits = account?.creditsBalance != null || account?.resetCredits != null;
+    if (provider?.needsUsageAccess && !windows.length && !hasQuota(account)) {
+      return { ...base, status: "needsUsageAccess", pools: [], refreshable: false };
+    }
     const checkedAt = (readings.length || hasCredits) ?
       account?.checkedAt ?? readings.find(item => item.checkedAt)?.checkedAt : undefined;
     if (!readings.length && !refreshable && !hasCredits) return { ...base, status: status ?? "noSource", other: true };
@@ -320,8 +323,20 @@ export function subscriptionView(frame, selection, managed = false, selectedPool
     return { account: status === "disabled" ? undefined : account, label, status: needsReading ? "pendingVerification" : status, windows: [] };
   }
   const preferred = agyPool(model);
-  const pools = account?.pools;
+  let pools = account?.pools;
   const agy = isAntigravity(account?.driver ?? provider?.driver);
+  if (agy && pools?.default && !pools.gemini && !pools["claude-gpt"]) {
+    // Native T3 limits keep both model groups in a single array. Older cached frames do too.
+    const grouped = {};
+    for (const item of pools.default.windows) {
+      const ids = windowPools(item);
+      for (const id of ids.length ? ids : ["default"]) {
+        const bucket = grouped[id] ??= { windows: [] };
+        bucket.windows.push(item);
+      }
+    }
+    pools = grouped;
+  }
   const dual = pools?.gemini && pools?.["claude-gpt"];
   const poolKey = dual && selectedPool ? selectedPool : preferred;
   const pool = pools?.[poolKey] ?? pools?.default ?? (!agy ? pools?.gemini ?? pools?.["claude-gpt"] : undefined);
@@ -342,6 +357,12 @@ export function subscriptionView(frame, selection, managed = false, selectedPool
     if (kind) kinds.add(kind);
     windows.push({ ...item, remainingPercent: item.remainingPercent ?? 100 - item.usedPercent });
   }
-  return { account: account ?? (!managed && provider?.usageLimits?.resetCredits != null ? provider.usageLimits : undefined), label, status: needsReading && !windows.length ? "pendingVerification" : status, pool, poolKey, otherPool, windows,
+  const balance = account ?? (!managed && provider?.usageLimits?.resetCredits != null ? provider.usageLimits : undefined);
+  let displayStatus = status;
+  if (!windows.length && balance?.creditsBalance == null && balance?.resetCredits == null) {
+    if (provider?.needsUsageAccess) displayStatus = "needsUsageAccess";
+    else if (needsReading) displayStatus = "pendingVerification";
+  }
+  return { account: balance, label, status: displayStatus, pool, poolKey, otherPool, windows,
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }

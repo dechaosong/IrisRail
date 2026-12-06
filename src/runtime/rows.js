@@ -107,7 +107,10 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
   const observed = new Set();
   for (const row of realRows(sidebar)) {
     const key = row.dataset.threadItem, thread = threads.get(key), button = row.querySelector(slots.button);
-    const slot = statusSlot(button), stamp = slot?.firstElementChild;
+    const slot = statusSlot(button);
+    const inlineTime = button?.querySelector('span.truncate.tabular-nums[class~="shrink-[0.01]"]');
+    const stamp = inlineTime ?? slot?.firstElementChild;
+    const stampSlot = inlineTime ?? slot;
     const time = stamp && !stamp.matches('svg, button, [aria-hidden="true"].tabular-nums') &&
       !stamp.querySelector('svg, button, .inline-flex, [aria-hidden="true"] .tabular-nums') &&
       relativeTimestamp(stamp.textContent);
@@ -130,7 +133,7 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
     const bottom = body && body.lastElementChild;
     const pinned = thread?.pinnedAt || parent === "pinned" || (!thread && !paired && button?.querySelector('svg.lucide-pin, [class~="group/unpin"]'));
     const compact = hideMachine && !parent.startsWith("shelf:") && !parent.startsWith("folder:") && pinned && body?.children?.length === 3 &&
-      bottom.matches(footerSelector) && [...bottom.childNodes].every(node =>
+      bottom.matches(footerSelector) && !bottom.classList.contains("min-h-4") && [...bottom.childNodes].every(node =>
         node.nodeType !== 1 ? !node.textContent?.trim() || node.nodeType === 8 : node.matches(`${machineIcon}, ${machineName}`) ||
         (node.matches(".ml-auto:last-child") && (thread || (!node.textContent.trim() && !node.childElementCount))) ||
         !node.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
@@ -142,13 +145,13 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
     setRowAttribute(row, "data-irisrail-duration", span);
     setRowAttribute(row, "data-irisrail-hide-timestamp", hideTimestamp && "true");
     const marked = row.querySelector("[data-irisrail-timestamp-slot]");
-    if (marked && marked !== slot) {
+    if (marked && marked !== stampSlot) {
       marked.removeAttribute("data-irisrail-timestamp-slot");
       marked.removeAttribute("data-irisrail-run-time");
     }
-    if (slot) {
-      setRowAttribute(slot, "data-irisrail-timestamp-slot", (span || hideTimestamp) && "true");
-      setRowAttribute(slot, "data-irisrail-run-time", span);
+    if (stampSlot) {
+      setRowAttribute(stampSlot, "data-irisrail-timestamp-slot", (span || hideTimestamp) && "true");
+      setRowAttribute(stampSlot, "data-irisrail-run-time", span);
     }
   }
   if (feedback) for (const key of feedback.keys()) if (!observed.has(key)) feedback.delete(key);
