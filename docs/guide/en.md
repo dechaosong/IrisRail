@@ -94,6 +94,13 @@ Open **T3 Settings → Appearance → IrisRail** or use the gear in Usage detail
 - **Thread organization** includes drag reordering. Paired desktops can reorder pinned and active threads. Project folder order stays on the current client. Desktop archiving gives you eight seconds to undo. Background alerts are off by default. When enabled, IrisRail keeps successful scheduled runs quiet and still alerts you to approvals, questions and failures.
 - **Composer** controls the subtask preview above the main input (off by default) and usage in the right pane (on by default).
 
+## Turn details
+
+Under **IrisRail Settings → Composer → Turn details**, both options are off by default. You can enable either one. Switching presets preserves your choices.
+
+- **Allow collapsing failed or stopped turns** adds a manual control when T3 has no way to collapse the whole turn. Expanded turns stay open until you collapse them, and each turn can be collapsed or expanded independently. The final reply, any errors and interactive controls stay visible.
+- **View progress updates by turn** lets you read the model’s progress updates separately once a finished turn is collapsed. This includes turns that completed successfully. Active turns use T3’s native display.
+
 ## Open HTML files and links in your default browser
 
 On the macOS desktop, right-click an `.html` or `.htm` file or an HTTP(S) link in a message and choose **Open in external browser**. The same action appears on HTML file tabs and browser tabs in the right pane. When you right-click a background tab, the current tab stays selected. Web pages open at the tab’s most recent URL. Files on the paired Mac open at their original location so relative images, scripts and styles can load. Files in a remote environment open at the temporary URL provided by that environment.
