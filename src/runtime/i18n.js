@@ -1,4 +1,6 @@
 const english = {
+  "突出显示项目标题": "Highlight project headers",
+  "在项目分组视图中，用暖石灰底色和半粗体标出项目名。收起时底色更淡。": "Give project folders a warm gray background and a semibold name. Collapsed folders use a fainter tint.",
   "正文与浏览器标签": "Message links and browser tabs", "在外部浏览器中打开": "Open in external browser",
   "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。": "Right-click an HTML file, web link, or right-panel tab to open it in your default browser.",
   "未能在外部浏览器中打开": "Could not open in the external browser",

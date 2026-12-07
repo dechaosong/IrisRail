@@ -44,7 +44,7 @@ export function settingsStore(storage) {
     const { turnProgress, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, autoHistory: false,
+      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -221,6 +221,7 @@ const hints = {
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
+  projectHeaderHighlight: "在项目分组视图中，用暖石灰底色和半粗体标出项目名。收起时底色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。",
@@ -329,6 +330,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const appearance = section(panels[1], "会话行");
   for (const key of ["rowStripe", "status", "hideLocalMachine"]) feature(appearance, key);
   feature(appearance, "order", "拖动调整顺序");
+  feature(appearance, "projectHeaderHighlight", "突出显示项目标题");
   const rowActions = section(panels[1], "行尾与右键");
   const rowMode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
   settingRow(rowActions, "行尾入口", "指向或聚焦会话时显示快捷操作。", rowMode.group);

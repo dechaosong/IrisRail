@@ -88,8 +88,9 @@ export function install(page = window, desktop) {
   const idleRate = { value: 0, estimated: false };
   const recentQuotas = quotaCache(storage);
   let flags = settings.get();
-  function syncLanguage() {
+  function syncRootSettings() {
     localizeShadow(document, flags.lang);
+    root.toggleAttribute("data-project-header-highlight", flags.projectHeaderHighlight === true);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
     const value = (flags.turnFold === true ? "f" : "") + (flags.autoHistory === true ? "h" : "");
     const language = locale(document, flags.lang);
@@ -98,7 +99,7 @@ export function install(page = window, desktop) {
       document.dispatchEvent(new page.Event(turnViewEvent));
     }
   }
-  syncLanguage();
+  syncRootSettings();
   let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let meter, sampledSecond, measuredDetail, textTurn, textStart, tps, chart;
@@ -1297,7 +1298,7 @@ export function install(page = window, desktop) {
     void desktop.request("activation", next).catch(() => { if (lastAppearance === next) lastAppearance = null; });
   }
   const localeObserver = new page.MutationObserver(() => {
-    syncLanguage();
+    syncRootSettings();
     rememberAppearance();
     if (flags.replyUsage) render();
     if (quote) page.queueMicrotask(positionQuote);
@@ -1350,7 +1351,7 @@ export function install(page = window, desktop) {
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
-    syncLanguage();
+    syncRootSettings();
     rememberAppearance();
     if (quote) page.queueMicrotask(positionQuote);
     right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);

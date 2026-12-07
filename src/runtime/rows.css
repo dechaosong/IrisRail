@@ -1,4 +1,13 @@
 li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }
+body:has(> #irisrail-root[data-project-header-highlight]) [data-testid="sidebar-project-folder"]:not([inert], [inert] *) > button[data-sidebar-row^="folder:"][aria-expanded] {
+  --ir-project-fill: light-dark(#f3f1ef, #1a1817);
+  background-color: var(--ir-project-fill);
+  &[aria-expanded="true"] { --ir-project-fill: light-dark(#ece9e6, #24211f); }
+  & > span.truncate { font-weight: 600; }
+  @media (hover: hover) {
+    &:hover { background-color: color-mix(in srgb, var(--ir-project-fill) 96%, currentColor); }
+  }
+}
 [inert] [data-irisrail-host="subagents"], [inert] [data-irisrail-host="row"] { display: none; }
 li[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }
 li[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],

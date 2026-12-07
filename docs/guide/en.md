@@ -91,6 +91,7 @@ Open **T3 Settings → Appearance → IrisRail** or use the gear in Usage detail
 | Power saver | Hides the enhancements and pauses live sampling. Settings remain accessible. |
 
 - In **Sidebar**, adjust row tints, the left status stripe, unread side-chat dots and device names independently. Row shortcuts start with Archive, Mark unread and Create chat branch. Choose up to three and reorder them. As space narrows, extra actions move to `⋯`. **Export Markdown** uses full thread history when available. If only visible messages can be exported, the file says so.
+- Under **Sidebar → Conversation rows**, turn on **Highlight project headers** to give project folders a warm gray background and semibold (600) names. Expanded folders have a slightly stronger tint. Each folder uses its own T3 project icon. This option defaults to off.
 - **Thread organization** includes drag reordering. Paired desktops can reorder pinned and active threads. Project folder order stays on the current client. Desktop archiving gives you eight seconds to undo. Background alerts are off by default. When enabled, IrisRail keeps successful scheduled runs quiet and still alerts you to approvals, questions and failures.
 - **Composer** controls the subtask preview above the main input (off by default) and usage in the right pane (on by default).
 
