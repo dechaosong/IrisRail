@@ -876,22 +876,34 @@ modules["src/adapters/turn-process.mjs"] = (() => {
 const stopped = new Set(["failed", "interrupted", "cancelled"]);
 const tools = new Set(["reasoning", "command_execution", "file_change", "file_search", "web_search", "dynamic_tool", "todo_list"]);
 
-function normalWork(entry) {
-  return tools.has(entry.itemType) && !entry.questionAnswer && !entry.requestKind;
+function localItem(projected, threadId) {
+  if (projected?.visibility === "local" && projected.item?.threadId === threadId &&
+      (!projected.sourceThreadId || projected.sourceThreadId === threadId)) return projected.item;
 }
 
-// Work rows can represent multiple items. Never assign mixed, interactive or
-// unknown rows to a fold just because they happen to follow the same prompt.
-function processOwner(row, entries) {
+function completedChild(item) {
+  return item?.status === "completed" && (item.type === "subagent" || (item.type === "notification" &&
+    item.outcome === "completed" && ["delegated_task", "subagent"].includes(item.source?.kind)));
+}
+
+function foldableWork(entry, threadId) {
+  const item = localItem(entry?.projectedItem, threadId);
+  return item && item.runId === entry.runId && !entry.questionAnswer && !entry.requestKind &&
+    (tools.has(entry.itemType) || completedChild(item));
+}
+
+function processOwner(row, entries, threadId) {
   if (row.kind === "work" && row.groupedEntries?.length) {
     const id = row.groupedEntries[0].runId;
-    if (row.groupedEntries.every(entry => entry.runId === id && entry.projectedItem?.visibility === "local" && normalWork(entry))) return id;
+    if (row.groupedEntries.every(entry => entry.runId === id && foldableWork(entry, threadId))) return id;
   }
   if (row.kind === "work-toggle") {
     const first = entries.get(row.groupId?.slice("work-group:".length))?.entry;
-    if (first?.projectedItem?.visibility === "local" && normalWork(first)) return row.runId;
+    if (first?.runId === row.runId && foldableWork(first, threadId)) return row.runId;
   }
-  if (row.kind === "context-compaction" && !row.active && !row.failed) return entries.get(row.id)?.entry?.runId;
+  if (row.kind === "context-compaction" && !row.active && !row.failed) {
+    return localItem(entries.get(row.id)?.entry?.projectedItem, threadId)?.runId;
+  }
   return null;
 }
 
@@ -908,26 +920,50 @@ function projectProgress(entry) {
     showAssistantCopyButton: false, assistantCopyStreaming: false };
 }
 
-function turnProcessRows(props, source, flags, choices) {
-  const controls = new Map(), scope = props.displayThreadKey ?? props.routeThreadKey, groups = new Map();
-  if ((!flags.fold && !flags.progress) || !scope || props.syncing || props.detailBehindShell || props.findExpanded) return { rows: source, controls };
-  for (const run of props.runs) {
-    if ((!stopped.has(run.status) && (run.status !== "completed" || !flags.progress)) || run.id === props.runningRunId ||
-        (props.latestRun?.runId === run.id && (props.isWorking || props.latestRun.status !== run.status)) ||
-        !run.threadId || scope !== `${props.activeThreadEnvironmentId}:${run.threadId}`) continue;
-    groups.set(run.id, { run, updates: [], ids: new Set(), hasAnswer: false });
+// Earlier-history pages add projected items, but not their run records. Use
+// the same root failure / confirmed stop that T3 displays, or T3's own fold.
+// Never infer failure from a failed tool, child, retry or interruption request.
+function turnGroups(props, source, threadId, flags) {
+  const known = new Map(props.runs.filter(run => run.threadId === threadId).map(run => [run.id, run]));
+  const native = new Set(source.filter(row => row.kind === "turn-fold").map(row => row.runId));
+  const historical = new Map();
+  for (const entry of props.timelineEntries) {
+    const item = localItem(entry.projectedItem ?? entry.entry?.projectedItem, threadId);
+    if (!item?.runId || known.has(item.runId) || item.runId === props.runningRunId || item.runId === props.latestRun?.runId ||
+        entry.attempt?.status === "superseded") continue;
+    let status;
+    if (item.type === "error" && item.parentItemId === null && item.status === "failed" && !item.retry) status = "failed";
+    else if (item.type === "run_interrupt_result" && ["completed", "interrupted", "cancelled"].includes(item.status)) status = "interrupted";
+    else if (item.type === "assistant_message" && item.phase === "final_answer" && item.delivery !== "async" &&
+        !entry.message?.streaming && item.status === "completed") status = "completed";
+    else if (!historical.has(item.runId) && native.has(item.runId)) status = "settled";
+    if (status) historical.set(item.runId, { id: item.runId, threadId, status });
   }
+  const groups = new Map();
+  for (const run of [...known.values(), ...historical.values()]) {
+    if ((!stopped.has(run.status) && !(flags.progress && ["completed", "settled"].includes(run.status))) || run.id === props.runningRunId ||
+        (props.latestRun?.runId === run.id && (props.isWorking || props.latestRun.status !== run.status))) continue;
+    groups.set(run.id, { run, updates: [], ids: new Set(), childRows: new Map(), hasAnswer: false });
+  }
+  return groups;
+}
+
+function turnProcessRows(props, source, flags, choices) {
+  const controls = new Map(), progress = new Map(), result = { rows: source, controls, progress };
+  const scope = props.displayThreadKey ?? props.routeThreadKey, prefix = `${props.activeThreadEnvironmentId}:`;
+  if ((!flags.fold && !flags.progress) || !scope?.startsWith(prefix) || props.syncing || props.detailBehindShell || props.findExpanded) return result;
+  const threadId = scope.slice(prefix.length), groups = turnGroups(props, source, threadId, flags);
   const citedId = props.citationRequest?.citation?.messageId;
   if (citedId) {
     const cited = props.timelineEntries.find(entry => entry.id === citedId || entry.message?.id === citedId);
-    if (cited) groups.delete(cited.message?.runId ?? cited.runId ?? cited.proposedPlan?.runId);
+    if (cited) groups.delete(cited.message?.runId ?? cited.runId ?? cited.proposedPlan?.runId ?? cited.entry?.runId ?? cited.projectedItem?.item?.runId);
   }
-  if (!groups.size) return { rows: source, controls };
+  if (!groups.size) return result;
   const entries = new Map(), segments = new Map(), segmentUpdates = new Map();
   for (const entry of props.timelineEntries) {
     entries.set(entry.id, entry);
     const group = groups.get(entry.message?.runId);
-    if (!group || entry.projectedItem?.visibility !== "local" || entry.projectedItem.item?.threadId !== group.run.threadId) continue;
+    if (!group || localItem(entry.projectedItem, threadId)?.runId !== group.run.id) continue;
     if (entry.message.streaming) { groups.delete(group.run.id); continue; }
     if (entry.message.role === "user" && ["steer", "promoted_queued_to_steer"].includes(entry.message.inputIntent)) {
       const segment = `${group.run.id}:steer:${entry.id}`;
@@ -955,49 +991,71 @@ function turnProcessRows(props, source, flags, choices) {
       if (showUpdates) pendingInsert.set(row.id, available.map(projectProgress));
       continue;
     }
-    if (row.kind === "message" && row.message.role === "user" && group && row.projectedItem?.visibility === "local" &&
-        (row.message.id === group.run.userMessageId || (!group.prompt && row.message.inputIntent === "turn_start"))) {
+    if (row.kind === "message" && row.message.role === "user" && group && localItem(row.projectedItem, threadId)?.runId === group.run.id &&
+        (row.message.id === group.run.userMessageId || (!group.prompt && ["turn_start", "queued_turn"].includes(row.message.inputIntent)))) {
       group.prompt = row;
     }
-    const owner = groups.get(processOwner(row, entries));
+    if (row.kind === "event" && ["subagent", "notification"].includes(row.projectedItem?.item?.type)) {
+      const owner = groups.get(localItem(row.projectedItem, threadId)?.runId);
+      if (!owner) continue;
+      const members = row.subagents ?? [row.projectedItem];
+      const remaining = members.filter(member => {
+        const item = localItem(member, threadId);
+        return item?.runId !== owner.run.id || !completedChild(item);
+      });
+      if (!remaining.length) owner.ids.add(row.id);
+      else if (remaining.length < members.length) {
+        // T3 uses projectedItem for a single row and subagents for a group.
+        // Preserve its list key and native links when only part of a group folds.
+        owner.childRows.set(row.id, { ...row, projectedItem: remaining[0], subagents: remaining });
+      }
+      continue;
+    }
+    const owner = groups.get(processOwner(row, entries, threadId));
     if (owner) owner.ids.add(row.id);
   }
+  const replacements = new Map();
   for (const group of groups.values()) {
     const { run, updates, ids } = group;
+    if (flags.progress) for (const entry of updates) progress.set(entry.id, "update");
     if (group.native || !flags.fold || !stopped.has(run.status) || !group.prompt) continue;
     const choiceKey = JSON.stringify([scope, run.id]), choice = choices.get(choiceKey);
     const collapsed = choice?.folded === true;
     const last = group.hasAnswer ? null : updates.findLast(entry => present.has(entry.id))?.id;
     const available = updates.filter(entry => entry.id !== last && present.has(entry.id));
     for (const entry of available) ids.add(entry.id);
-    if (!ids.size) continue;
+    if (!ids.size && !group.childRows.size) continue;
     const count = collapsed && flags.progress ? available.length : 0;
     const showUpdates = count > 0 && choice?.progress === true;
     controls.set(group.prompt.id, { run, choiceKey, native: false, collapsed, showUpdates, last: collapsed ? last : null, count });
     if (!collapsed) continue;
+    if (last) progress.set(last, "last");
+    for (const [id, row] of group.childRows) replacements.set(id, row);
     for (const id of ids) omit.add(id);
     if (showUpdates) for (const entry of available) omit.delete(entry.id);
   }
-  if (!omit.size && !pendingInsert.size) return { rows: source, controls };
-  if (!pendingInsert.size) return { rows: source.filter(row => !omit.has(row.id)), controls };
-  const order = new Map(props.timelineEntries.map((entry, index) => [entry.id, index]));
+  if (!pendingInsert.size && !replacements.size && !omit.size) return result;
+  const order = pendingInsert.size ? new Map(props.timelineEntries.map((entry, index) => [entry.id, index])) : null;
   const rows = [];
   let pending = [];
   for (const row of source) {
-    const position = order.get(row.id) ?? order.get(row.groupedEntries?.[0]?.id);
     // T3 can retain individual responses or resource cards inside a native
     // fold. Interleave revealed progress with those rows in transcript order.
-    if (pending.length && (position !== undefined || row.kind === "turn-fold")) {
+    if (pending.length) {
+      const position = order.get(row.id) ?? order.get(row.groupedEntries?.[0]?.id);
       const boundary = row.kind === "turn-fold" ? Infinity : position;
-      const split = pending.findIndex(update => order.get(update.id) >= boundary);
-      rows.push(...pending.splice(0, split < 0 ? pending.length : split));
+      if (boundary !== undefined) {
+        const split = pending.findIndex(update => order.get(update.id) >= boundary);
+        rows.push(...pending.splice(0, split < 0 ? pending.length : split));
+      }
     }
-    if (!omit.has(row.id)) rows.push(row);
+    if (!omit.has(row.id)) rows.push(replacements.get(row.id) ?? row);
     const insert = pendingInsert.get(row.id);
     if (insert) pending = insert;
   }
   rows.push(...pending);
-  return { rows, controls };
+  result.rows = rows;
+  return result;
 }
 
 return { turnProcessRows };
@@ -1015,7 +1073,10 @@ const styleText = `
 .ir-turn-controls button:focus-visible,.ir-turn-progress-button:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
 .ir-turn-controls button::after,.ir-turn-progress-button::after{content:"";width:.38rem;height:.38rem;margin-inline:.18rem;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
 .ir-turn-controls button[aria-expanded=true]::after,.ir-turn-progress-button[aria-expanded=true]::after{transform:rotate(45deg)}
-.ir-turn-last-progress{color:var(--muted-foreground);font-size:var(--text-xs,.75rem);line-height:1.5}`;
+[data-ir-turn-progress]{position:relative;padding-inline-start:.75rem}
+[data-ir-turn-progress]::before{content:"";position:absolute;inset-block:.2rem .4rem;inset-inline-start:.25rem;border-inline-start:2px solid var(--border);pointer-events:none}
+[data-ir-turn-progress] .chat-markdown{color:var(--muted-foreground);font-size:.8125rem;line-height:1.55}
+.ir-turn-progress-label{display:block;margin:.12rem .25rem;color:var(--muted-foreground);font-size:var(--text-xs,.75rem);line-height:1.4;font-weight:500}`;
 
 // T3 0.1.14 passes useStableRows' result to LegendList, Find and the minimap.
 // Project at that boundary so offscreen rows also stop taking up scroll space.
@@ -1044,9 +1105,9 @@ function duration(run, en) {
   const ms = value => typeof value?.epochMilliseconds === "number" ? value.epochMilliseconds : Date.parse(value);
   const seconds = Math.round((ms(run.completedAt) - ms(run.startedAt)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return "";
-  const unit = seconds < 60 ? 1 : seconds < 3600 ? 60 : 3600;
-  const number = Math.floor(seconds / unit);
-  return en ? `${number}${unit === 1 ? "s" : unit === 60 ? "m" : "h"}` : `${number} ${unit === 1 ? "秒" : unit === 60 ? "分钟" : "小时"}`;
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
+  return [hours && (en ? `${hours}h` : `${hours} 小时`), minutes && (en ? `${minutes}m` : `${minutes} 分`),
+    (rest || seconds === 0) && (en ? `${rest}s` : `${rest} 秒`)].filter(Boolean).join(" ");
 }
 
 function foldLabel(control, en) {
@@ -1080,10 +1141,24 @@ function bindTurnView(page, signal) {
     el.addEventListener("click", choose);
     return el;
   }
-  function mount(row, info, binding, isLast) {
-    const slot = info.native && !isLast ? row.querySelector('button[data-scroll-anchor-ignore][aria-expanded="false"]') : null;
-    if (info.native && !isLast && !slot) return;
-    const signature = JSON.stringify([info.choiceKey, info.native, isLast, info.count, info.collapsed, info.showUpdates, en,
+  const decorated = new Map();
+  function markProgress(row, kind) {
+    const label = kind === "last" ? (en ? "Last progress update" : "最后进度") : (en ? "Progress update" : "中间进度");
+    const old = decorated.get(row);
+    if (old?.kind === kind && old.label === label && (kind === "continued" || old.el?.parentNode === row)) return;
+    old?.el?.remove();
+    row.dataset.irTurnProgress = kind;
+    let el;
+    if (kind !== "continued") {
+      el = doc.createElement("small"); el.className = "ir-turn-progress-label" + (kind === "last" ? " ir-turn-last-progress" : "");
+      el.textContent = label; row.prepend(el);
+    }
+    decorated.set(row, { el, kind, label });
+  }
+  function mount(row, info, binding) {
+    const slot = info.native ? row.querySelector('button[data-scroll-anchor-ignore][aria-expanded="false"]') : null;
+    if (info.native && !slot) return;
+    const signature = JSON.stringify([info.choiceKey, info.native, info.count, info.collapsed, info.showUpdates, en,
       info.run.status, duration(info.run, en)]);
     const old = mounted.get(row);
     if (old?.signature === signature && old.el.isConnected) return true;
@@ -1100,24 +1175,19 @@ function bindTurnView(page, signal) {
       revision++; render();
     };
     let el;
-    if (isLast) {
-      el = doc.createElement("small"); el.className = "ir-turn-last-progress";
-      el.textContent = en ? "Last progress update" : "最后进度"; row.prepend(el);
+    const label = foldLabel(info, en);
+    const updates = info.count && button("progress", info.showUpdates ? (en ? "Hide progress" : "收起中间信息") :
+      (en ? "Show progress" : "展示中间信息"), info.showUpdates,
+      en ? `${info.showUpdates ? "Hide" : "Show"} ${info.count} progress updates` :
+        `${info.showUpdates ? "收起" : "展示"} ${info.count} 条中间信息`, () => set("progress", !info.showUpdates));
+    if (slot) {
+      el = updates; el.className = "ir-turn-progress-button"; slot.after(el);
     } else {
-      const label = foldLabel(info, en);
-      const updates = info.count && button("progress", info.showUpdates ? (en ? "Hide progress" : "收起中间信息") :
-        (en ? "Show progress" : "展示中间信息"), info.showUpdates,
-        en ? `${info.showUpdates ? "Hide" : "Show"} ${info.count} progress updates` :
-          `${info.showUpdates ? "收起" : "展示"} ${info.count} 条中间信息`, () => set("progress", !info.showUpdates));
-      if (slot) {
-        el = updates; el.className = "ir-turn-progress-button"; slot.after(el);
-      } else {
-        el = doc.createElement("div"); el.className = "ir-turn-controls";
-        const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
-        el.append(button("fold", label, !info.collapsed, `${label} · ${action}`, () => set("folded", !info.collapsed)));
-        if (updates) el.append(updates);
-        row.after(el);
-      }
+      el = doc.createElement("div"); el.className = "ir-turn-controls";
+      const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
+      el.append(button("fold", label, !info.collapsed, `${label} · ${action}`, () => set("folded", !info.collapsed)));
+      if (updates) el.append(updates);
+      row.after(el);
     }
     el.dataset.irisrailHost = "turn-process";
     mounted.set(row, { signature, el });
@@ -1129,7 +1199,7 @@ function bindTurnView(page, signal) {
   }
   function render() {
     page.cancelAnimationFrame(frame); frame = 0;
-    const keep = new Set(), visiblePanes = new Set();
+    const keep = new Set(), marked = new Set(), visiblePanes = new Set();
     for (const scroll of fold || progress ? doc.querySelectorAll(".messages-timeline-scroll") : []) {
       const binding = timelineBinding(scroll);
       if (!binding) continue;
@@ -1147,16 +1217,26 @@ function bindTurnView(page, signal) {
         const projection = turnProcessRows(props, source, { fold, progress }, choices);
         const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
         pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
-        pane.last = new Map([...pane.controls.values()].filter(control => control.last).map(control => [control.last, control]));
+        pane.progress = new Map();
+        let previous;
+        for (const row of actual) {
+          const kind = projection.progress.get(row.id);
+          if (kind) pane.progress.set(row.id, kind === "update" && previous === row.message.runId ? "continued" : kind);
+          previous = kind ? row.message.runId : null;
+        }
       }
       if (state.stable.result !== pane.rows) {
         const desired = pane.rows;
         dispatch(current => current === state ? { ...current, stable: { ...current.stable, result: desired } } : current);
       }
       for (const row of scroll.querySelectorAll(rowSelector)) {
-        const key = row.dataset.timelineRowId, control = pane.controls.get(key) ?? pane.last.get(key);
-        if (control && mount(row, control, binding, pane.last.has(key))) keep.add(row);
+        const key = row.dataset.timelineRowId, control = pane.controls.get(key), kind = pane.progress.get(key);
+        if (control && mount(row, control, binding)) keep.add(row);
+        if (kind) { markProgress(row, kind); marked.add(row); }
       }
+    }
+    for (const [row, mark] of decorated) if (!marked.has(row)) {
+      mark.el?.remove(); delete row.dataset.irTurnProgress; decorated.delete(row);
     }
     for (const [row, entry] of mounted) if (!keep.has(row)) { entry.el.remove(); mounted.delete(row); }
     for (const scroll of panes.keys()) if (!visiblePanes.has(scroll)) {
@@ -1191,6 +1271,199 @@ function bindTurnView(page, signal) {
 
 return { turnViewEvent, bindTurnView };
 })();
+modules["src/adapters/turn-history.mjs"] = (() => {
+const { hostComponents } = modules["src/adapters/host-components.mjs"];
+const { turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
+
+const timelineSelector = ".messages-timeline-scroll";
+const surfaceSelector = `${timelineSelector},[data-thread-find-bar],[data-side-chat-pane]`;
+
+// T3 0.1.14 keeps a committed display identity on ThreadTimeline, and the
+// actual target of its history callbacks in threadDetailRef. During a switch
+// the list can still be painting a remembered timeline.
+function historyBinding(scroll) {
+  const path = hostComponents(scroll);
+  const timeline = path.find(({ memoizedProps: props }) => Array.isArray(props.timelineEntries) &&
+    props.listRef?.current?.getScrollableNode?.() === scroll)?.memoizedProps;
+  if (!timeline) return;
+  const owner = path.find(({ memoizedProps: props }) => props.threadDetailRef && props.listRef === timeline.listRef)?.memoizedProps;
+  const ref = owner?.threadDetailRef;
+  if (!ref) return;
+  const key = `${ref.environmentId}:${ref.threadId}`;
+  if (owner.activeThreadKey !== key || (timeline.displayThreadKey ?? timeline.routeThreadKey) !== key) return;
+  const chat = path.find(({ memoizedProps: props }) => props.routeKind === "server" &&
+    props.environmentId === ref.environmentId && props.threadId === ref.threadId);
+
+  // useThreadHistory is a useSyncExternalStore hook. Subscribe to its native
+  // notifications: an offscreen gap need not change any mounted DOM node.
+  for (let hook = chat?.memoizedState; hook; hook = hook.next) {
+    const meta = hook.memoizedState;
+    if (!meta || typeof meta.hasMoreHistory !== "boolean" || !("historyCursor" in meta)) continue;
+    const subscribe = hook.next?.memoizedState?.deps?.[0];
+    if (typeof hook.queue?.getSnapshot === "function" && typeof subscribe === "function") {
+      const listProps = path.find(({ memoizedProps: p }) => typeof p.keyExtractor === "function" &&
+        "maintainVisibleContentPosition" in p)?.memoizedProps;
+      return { key, timeline, listProps, meta, read: hook.queue.getSnapshot, subscribe };
+    }
+  }
+}
+
+function bindAutoHistory(page, signal) {
+  if (signal.aborted) return;
+  const doc = page.document, threads = new Map();
+  let observer, frame = 0, waitingForCommit = false;
+
+  function schedule() {
+    if (observer && !frame) frame = page.requestAnimationFrame(reconcile);
+  }
+
+  function settleFollow(thread, binding) {
+    const follow = thread.follow;
+    if (!follow || !binding || binding.key !== thread.key) return;
+    const { timeline, meta, listProps } = binding;
+    const list = timeline.listRef.current, state = list.getState();
+    if (state.data === follow.data || (meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) return;
+    thread.follow = null;
+    if (list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
+        !state.isFollowingEnd || timeline.findExpanded || timeline.citationRequest) return;
+    // A smooth follow through a large prepend can paint old turns for several
+    // frames. Settle the just-committed list before paint, with the same end
+    // measurement that T3 uses when restoring a following viewport.
+    void list.scrollToEnd({ animated: false });
+    follow.scroll.scrollTo({ top: follow.scroll.scrollHeight, behavior: "instant" });
+  }
+
+  function reconcile() {
+    frame = 0;
+    waitingForCommit = false;
+    const visible = new Set();
+    for (const scroll of doc.querySelectorAll(timelineSelector)) {
+      if (!scroll.clientHeight || !scroll.clientWidth || scroll.closest("[inert],[hidden]")) continue;
+      const binding = historyBinding(scroll);
+      if (!binding) continue;
+      const { key, timeline, listProps, meta, read, subscribe } = binding;
+      visible.add(key);
+      let thread = threads.get(key);
+      if (thread?.subscribe !== subscribe) {
+        thread?.stop(); thread?.stopWaiting?.();
+        let previous = read();
+        const stop = subscribe(() => {
+          const next = read();
+          if (next.historyCursor !== previous.historyCursor || next.loading !== previous.loading ||
+              next.hasMoreHistory !== previous.hasMoreHistory || next.error !== previous.error ||
+              next.gaps !== previous.gaps) schedule();
+          previous = next;
+        });
+        thread = { key, subscribe, stop, attempted: new Set() };
+        threads.set(key, thread);
+      }
+      // Native Find owns its detached jumps and viewport while navigating.
+      // LegendList itself maintains the reading anchor and live bottom follow.
+      if (timeline.findExpanded) continue;
+      if (timeline.syncing || meta !== read()) {
+        waitingForCommit = true;
+        continue;
+      }
+      const controls = timeline.historyControls;
+      const gap = meta.gaps?.at(-1);
+      const cursor = gap ? gap.cursor : meta.hasMoreHistory && meta.historyCursor;
+      const list = timeline.listRef.current;
+      const state = list.getState();
+      const expectsEnd = timeline.liveFollowEnabled && listProps?.maintainScrollAtEnd && !timeline.citationRequest;
+      const following = expectsEnd && state.isFollowingEnd;
+      settleFollow(thread, binding);
+      if (!meta.hasMoreHistory && !meta.gaps?.length) thread.attempted.clear();
+      // An existing native load (including retry) may have scrolled its
+      // header into view without a wheel event. Its next page is a prepend
+      // for that reader, even if the outer follow prop still says true.
+      if (meta.loading || meta.error !== null) thread.positionedOn = scroll;
+      if (!controls || meta.loading || meta.error !== null) continue;
+      if (!cursor) continue;
+      const request = JSON.stringify([gap?.seamItemId ?? null, cursor]);
+      if (thread.attempted.has(request)) continue;
+      const load = gap ? controls.onLoadGap : controls.onLoadEarlier;
+      if (typeof load !== "function") continue;
+      // A newly reused list may have rows well before T3 has restored this
+      // visit. LegendList returns a measurement only after its initial scroll
+      // and data transition finish. hold:false reads it without anchoring.
+      const nearBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+      if (!listProps?.maintainVisibleContentPosition || !list.anchorVisibleContent({ hold: false }) ||
+          (thread.positionedOn !== scroll && expectsEnd && (!following || !nearBottom))) {
+        waitingForCommit = true;
+        if (!thread.stopWaiting) {
+          const stops = ["readyToRender", "isAtEnd", "isFollowingEnd"].map(name => state.listen(name, schedule));
+          thread.stopWaiting = () => stops.forEach(stop => stop());
+        }
+        continue;
+      }
+      thread.stopWaiting?.(); thread.stopWaiting = null;
+      // Remember before calling. A rejected/no-op page or repeated render
+      // must leave retry to the native button. A manual success advances the
+      // cursor and wakes this subscription, even for an unmounted seam.
+      thread.positionedOn = scroll;
+      thread.follow = following && nearBottom ? { scroll, list, cursor, data: state.data } : null;
+      thread.attempted.add(request);
+      if (gap) Promise.resolve(load(gap.seamItemId)).catch(() => {});
+      else load();
+    }
+    for (const [key, thread] of threads) if (!visible.has(key)) {
+      thread.stop(); thread.stopWaiting?.(); threads.delete(key);
+    }
+  }
+
+  function surfacesChanged(records) {
+    for (const thread of threads.values()) {
+      const follow = thread.follow;
+      if (follow && follow.scroll.isConnected && follow.list.getState().data !== follow.data) {
+        settleFollow(thread, historyBinding(follow.scroll));
+      }
+    }
+    if (waitingForCommit) return schedule();
+    for (const record of records) {
+      if (record.type === "attributes" || record.target.closest?.("[data-chat-header]")) return schedule();
+      // Recycled list rows and streaming text cannot introduce another pane.
+      if (record.target.closest?.(timelineSelector)) continue;
+      for (const nodes of [record.addedNodes, record.removedNodes]) for (const node of nodes) {
+        if (node.matches?.(surfaceSelector) || node.querySelector?.(surfaceSelector)) return schedule();
+      }
+    }
+  }
+
+  function stop() {
+    observer?.disconnect(); observer = null;
+    page.cancelAnimationFrame(frame); frame = 0;
+    for (const thread of threads.values()) { thread.stop(); thread.stopWaiting?.(); }
+    threads.clear();
+  }
+  function configure() {
+    const value = doc.querySelector("body > #irisrail-root:not([data-paused])")?.dataset.turnView;
+    if (!value?.includes("h")) return stop();
+    if (!observer) {
+      observer = new page.MutationObserver(surfacesChanged);
+      observer.observe(doc.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ["data-side-chat-pane", "data-chat-column-maximized-away"] });
+    }
+    schedule();
+  }
+  doc.addEventListener("scroll", () => { if (waitingForCommit) schedule(); }, { capture: true, passive: true, signal });
+  function releaseFollow(event) {
+    const scroll = event.target.closest?.(timelineSelector);
+    for (const thread of threads.values()) if (scroll && thread.follow?.scroll === scroll) thread.follow = null;
+  }
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+    doc.addEventListener(type, releaseFollow, { capture: true, passive: true, signal });
+  }
+  doc.addEventListener("input", event => {
+    if (event.target.closest?.("[data-thread-find-bar]")) schedule();
+  }, { signal });
+  page.navigation?.addEventListener("currententrychange", schedule, { signal });
+  doc.addEventListener(turnViewEvent, configure, { signal });
+  signal.addEventListener("abort", stop, { once: true });
+  configure();
+}
+
+return { bindAutoHistory };
+})();
 modules["packaging/edge/navigation-bridge.js"] = (() => {
 const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
 const { externalBrowserMenus } = modules["src/adapters/external-browser.mjs"];
@@ -1199,6 +1472,7 @@ const { bindHostRowMenu, hostConfirmsSideChatDelete, hostStore } = modules["src/
 const { hostAccessRoute, navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
 const { bindTurnView } = modules["src/adapters/turn-fold-view.mjs"];
+const { bindAutoHistory } = modules["src/adapters/turn-history.mjs"];
 
 function startBridge() {
   if (self !== top || self.opener) return;
@@ -1223,6 +1497,7 @@ function bindBridge() {
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal, externalBrowserMenus);
   bindTurnView(self, signal);
+  bindAutoHistory(self, signal);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({

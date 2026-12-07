@@ -10,7 +10,10 @@ const styleText = `
 .ir-turn-controls button:focus-visible,.ir-turn-progress-button:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
 .ir-turn-controls button::after,.ir-turn-progress-button::after{content:"";width:.38rem;height:.38rem;margin-inline:.18rem;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
 .ir-turn-controls button[aria-expanded=true]::after,.ir-turn-progress-button[aria-expanded=true]::after{transform:rotate(45deg)}
-.ir-turn-last-progress{color:var(--muted-foreground);font-size:var(--text-xs,.75rem);line-height:1.5}`;
+[data-ir-turn-progress]{position:relative;padding-inline-start:.75rem}
+[data-ir-turn-progress]::before{content:"";position:absolute;inset-block:.2rem .4rem;inset-inline-start:.25rem;border-inline-start:2px solid var(--border);pointer-events:none}
+[data-ir-turn-progress] .chat-markdown{color:var(--muted-foreground);font-size:.8125rem;line-height:1.55}
+.ir-turn-progress-label{display:block;margin:.12rem .25rem;color:var(--muted-foreground);font-size:var(--text-xs,.75rem);line-height:1.4;font-weight:500}`;
 
 // T3 0.1.14 passes useStableRows' result to LegendList, Find and the minimap.
 // Project at that boundary so offscreen rows also stop taking up scroll space.
@@ -39,9 +42,9 @@ function duration(run, en) {
   const ms = value => typeof value?.epochMilliseconds === "number" ? value.epochMilliseconds : Date.parse(value);
   const seconds = Math.round((ms(run.completedAt) - ms(run.startedAt)) / 1000);
   if (!Number.isFinite(seconds) || seconds < 0) return "";
-  const unit = seconds < 60 ? 1 : seconds < 3600 ? 60 : 3600;
-  const number = Math.floor(seconds / unit);
-  return en ? `${number}${unit === 1 ? "s" : unit === 60 ? "m" : "h"}` : `${number} ${unit === 1 ? "秒" : unit === 60 ? "分钟" : "小时"}`;
+  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
+  return [hours && (en ? `${hours}h` : `${hours} 小时`), minutes && (en ? `${minutes}m` : `${minutes} 分`),
+    (rest || seconds === 0) && (en ? `${rest}s` : `${rest} 秒`)].filter(Boolean).join(" ");
 }
 
 function foldLabel(control, en) {
@@ -75,10 +78,24 @@ export function bindTurnView(page, signal) {
     el.addEventListener("click", choose);
     return el;
   }
-  function mount(row, info, binding, isLast) {
-    const slot = info.native && !isLast ? row.querySelector('button[data-scroll-anchor-ignore][aria-expanded="false"]') : null;
-    if (info.native && !isLast && !slot) return;
-    const signature = JSON.stringify([info.choiceKey, info.native, isLast, info.count, info.collapsed, info.showUpdates, en,
+  const decorated = new Map();
+  function markProgress(row, kind) {
+    const label = kind === "last" ? (en ? "Last progress update" : "最后进度") : (en ? "Progress update" : "中间进度");
+    const old = decorated.get(row);
+    if (old?.kind === kind && old.label === label && (kind === "continued" || old.el?.parentNode === row)) return;
+    old?.el?.remove();
+    row.dataset.irTurnProgress = kind;
+    let el;
+    if (kind !== "continued") {
+      el = doc.createElement("small"); el.className = "ir-turn-progress-label" + (kind === "last" ? " ir-turn-last-progress" : "");
+      el.textContent = label; row.prepend(el);
+    }
+    decorated.set(row, { el, kind, label });
+  }
+  function mount(row, info, binding) {
+    const slot = info.native ? row.querySelector('button[data-scroll-anchor-ignore][aria-expanded="false"]') : null;
+    if (info.native && !slot) return;
+    const signature = JSON.stringify([info.choiceKey, info.native, info.count, info.collapsed, info.showUpdates, en,
       info.run.status, duration(info.run, en)]);
     const old = mounted.get(row);
     if (old?.signature === signature && old.el.isConnected) return true;
@@ -95,24 +112,19 @@ export function bindTurnView(page, signal) {
       revision++; render();
     };
     let el;
-    if (isLast) {
-      el = doc.createElement("small"); el.className = "ir-turn-last-progress";
-      el.textContent = en ? "Last progress update" : "最后进度"; row.prepend(el);
+    const label = foldLabel(info, en);
+    const updates = info.count && button("progress", info.showUpdates ? (en ? "Hide progress" : "收起中间信息") :
+      (en ? "Show progress" : "展示中间信息"), info.showUpdates,
+      en ? `${info.showUpdates ? "Hide" : "Show"} ${info.count} progress updates` :
+        `${info.showUpdates ? "收起" : "展示"} ${info.count} 条中间信息`, () => set("progress", !info.showUpdates));
+    if (slot) {
+      el = updates; el.className = "ir-turn-progress-button"; slot.after(el);
     } else {
-      const label = foldLabel(info, en);
-      const updates = info.count && button("progress", info.showUpdates ? (en ? "Hide progress" : "收起中间信息") :
-        (en ? "Show progress" : "展示中间信息"), info.showUpdates,
-        en ? `${info.showUpdates ? "Hide" : "Show"} ${info.count} progress updates` :
-          `${info.showUpdates ? "收起" : "展示"} ${info.count} 条中间信息`, () => set("progress", !info.showUpdates));
-      if (slot) {
-        el = updates; el.className = "ir-turn-progress-button"; slot.after(el);
-      } else {
-        el = doc.createElement("div"); el.className = "ir-turn-controls";
-        const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
-        el.append(button("fold", label, !info.collapsed, `${label} · ${action}`, () => set("folded", !info.collapsed)));
-        if (updates) el.append(updates);
-        row.after(el);
-      }
+      el = doc.createElement("div"); el.className = "ir-turn-controls";
+      const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
+      el.append(button("fold", label, !info.collapsed, `${label} · ${action}`, () => set("folded", !info.collapsed)));
+      if (updates) el.append(updates);
+      row.after(el);
     }
     el.dataset.irisrailHost = "turn-process";
     mounted.set(row, { signature, el });
@@ -124,7 +136,7 @@ export function bindTurnView(page, signal) {
   }
   function render() {
     page.cancelAnimationFrame(frame); frame = 0;
-    const keep = new Set(), visiblePanes = new Set();
+    const keep = new Set(), marked = new Set(), visiblePanes = new Set();
     for (const scroll of fold || progress ? doc.querySelectorAll(".messages-timeline-scroll") : []) {
       const binding = timelineBinding(scroll);
       if (!binding) continue;
@@ -142,16 +154,26 @@ export function bindTurnView(page, signal) {
         const projection = turnProcessRows(props, source, { fold, progress }, choices);
         const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
         pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
-        pane.last = new Map([...pane.controls.values()].filter(control => control.last).map(control => [control.last, control]));
+        pane.progress = new Map();
+        let previous;
+        for (const row of actual) {
+          const kind = projection.progress.get(row.id);
+          if (kind) pane.progress.set(row.id, kind === "update" && previous === row.message.runId ? "continued" : kind);
+          previous = kind ? row.message.runId : null;
+        }
       }
       if (state.stable.result !== pane.rows) {
         const desired = pane.rows;
         dispatch(current => current === state ? { ...current, stable: { ...current.stable, result: desired } } : current);
       }
       for (const row of scroll.querySelectorAll(rowSelector)) {
-        const key = row.dataset.timelineRowId, control = pane.controls.get(key) ?? pane.last.get(key);
-        if (control && mount(row, control, binding, pane.last.has(key))) keep.add(row);
+        const key = row.dataset.timelineRowId, control = pane.controls.get(key), kind = pane.progress.get(key);
+        if (control && mount(row, control, binding)) keep.add(row);
+        if (kind) { markProgress(row, kind); marked.add(row); }
       }
+    }
+    for (const [row, mark] of decorated) if (!marked.has(row)) {
+      mark.el?.remove(); delete row.dataset.irTurnProgress; decorated.delete(row);
     }
     for (const [row, entry] of mounted) if (!keep.has(row)) { entry.el.remove(); mounted.delete(row); }
     for (const scroll of panes.keys()) if (!visiblePanes.has(scroll)) {

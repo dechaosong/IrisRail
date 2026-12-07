@@ -25,7 +25,7 @@ Select a passage to ask a follow-up in a side chat. **Add to chat** places a ref
 
 ### Collapse turn activity and review progress updates
 
-v1.2.6 adds two independent options under Composer, both off by default. You can manually collapse activity in failed or stopped turns and view the model’s progress updates separately in collapsed turns. [Turn details settings](docs/guide/en.md#turn-details)
+Under Composer, you can collapse activity in an individual failed or stopped turn, show progress updates with a margin line in finished turns, or automatically load earlier turns in long conversations. All three options are off by default. [Turn details settings](docs/guide/en.md#turn-details)
 
 ### See how fast a reply is streaming and where the tokens went
 
