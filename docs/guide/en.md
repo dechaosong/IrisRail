@@ -96,10 +96,11 @@ Open **T3 Settings → Appearance → IrisRail** or use the gear in Usage detail
 
 ## Turn details
 
-Under **IrisRail Settings → Composer → Turn details**, both options are off by default. You can enable either one. Switching presets preserves your choices.
+Open **IrisRail Settings → Composer → Turn details**. All three options are off by default. You can enable each one independently. Switching presets preserves your choices.
 
-- **Allow collapsing failed or stopped turns** adds a manual control when T3 has no way to collapse the whole turn. Expanded turns stay open until you collapse them, and each turn can be collapsed or expanded independently. The final reply, any errors and interactive controls stay visible.
-- **View progress updates by turn** lets you read the model’s progress updates separately once a finished turn is collapsed. This includes turns that completed successfully. Active turns use T3’s native display.
+- **Allow collapsing failed or stopped turns** adds a disclosure beside an individual prompt. Collapsing it also tucks away completed subagents and their completion notices. Expand the turn to open their original cards. The final reply, top-level errors and pending requests stay visible. If the model only wrote progress updates, the last one is labeled **Last progress update**.
+- **View progress updates by turn** lets you select **Show progress** in a collapsed turn, including a successful one. Updates have a margin line and a **Progress update** label. The final answer uses the normal reply style.
+- **Automatically load earlier turns** uses T3’s history pages to fill in older prompts and replies when you open a chat or enable this option. You can keep reading in place and expand individual turns as needed. Turning the option off stops further loading and keeps the history already on screen.
 
 ## Open HTML files and links in your default browser
 

@@ -10,6 +10,7 @@ import { isRunning, actionClient, archiveThread, buildCommand } from "../adapter
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
+import { bindAutoHistory } from "../adapters/turn-history.mjs";
 import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
@@ -90,7 +91,7 @@ export function install(page = window, desktop) {
   function syncLanguage() {
     localizeShadow(document, flags.lang);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
-    const value = (flags.turnFold === true ? "f" : "") + (flags.turnProgress === true ? "p" : "");
+    const value = (flags.turnFold === true ? "f" : "") + (flags.turnProgress === true ? "p" : "") + (flags.autoHistory === true ? "h" : "");
     const language = locale(document, flags.lang);
     if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
       root.dataset.turnView = value; root.dataset.turnLanguage = language;
@@ -109,6 +110,7 @@ export function install(page = window, desktop) {
   if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
     bindHostRowMenu(page, subscriptions.signal);
     bindTurnView(page, subscriptions.signal);
+    bindAutoHistory(page, subscriptions.signal);
   }
   const clock = sharedClock(() => {
     render();

@@ -43,7 +43,7 @@ export function settingsStore(storage) {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, turnProgress: false,
+      turnFold: false, turnProgress: false, autoHistory: false,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -208,7 +208,8 @@ const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
   turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
-  turnProgress: "回合结束并收起后，可单独查看模型的进度说明。",
+  turnProgress: "展开进度时，用侧线和标签区分中间信息与最终回答。",
+  autoHistory: "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。",
   replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
   sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
   subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
@@ -315,6 +316,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const turnDetails = section(panels[0], "会话过程");
   feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
   feature(turnDetails, "turnProgress", "按回合查看中间信息");
+  feature(turnDetails, "autoHistory", "自动加载更早的轮次");
   if (actions.status().desktopWindow) feature(section(panels[0], "正文与浏览器标签"), "externalBrowser", "在外部浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
   const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
