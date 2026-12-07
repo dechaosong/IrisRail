@@ -1,4 +1,5 @@
 import { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl } from "./local-html-client.mjs";
+import { hostComponents } from "./host-components.mjs";
 
 const externalId = "irisrail-open-external";
 const nativeMenuIds = {
@@ -7,23 +8,8 @@ const nativeMenuIds = {
 const htmlPath = value => typeof value === "string" && /\.html?$/i.test(value) &&
   (!/^[a-z][\w+.-]*:/i.test(value) || /^[a-z]:[\\/]/i.test(value));
 
-// T3 exposes the tab's surface, URL and file-chip resolver as React props.
-// The DOM pointer can still reference the previous render. Follow the committed
-// tree back down to the clicked element so a background tab uses its latest URL.
 function componentProps(node) {
-  const key = Object.keys(node).find(key => key.startsWith("__reactFiber$"));
-  let fiber = node[key];
-  const path = [], props = [];
-  while (fiber?.return) { path.push(fiber); fiber = fiber.return; }
-  let current = fiber?.stateNode?.current;
-  if (!current) return [];
-  for (const child of path.reverse()) {
-    current = current.child;
-    while (current && current !== child && current !== child.alternate) current = current.sibling;
-    if (!current) return [];
-    if (current.memoizedProps) props.push(current.memoizedProps);
-  }
-  return props.reverse();
+  return hostComponents(node).map(component => component.memoizedProps);
 }
 
 function targetOf(node) {

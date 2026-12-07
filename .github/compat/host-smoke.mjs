@@ -13,6 +13,7 @@ import { httpReader, shellData, threadData } from "../../src/adapters/snapshots.
 import { hostDatabase } from "../../src/desktop/host-database.mjs";
 import { telemetryEnvironment } from "../../src/desktop/host-privacy.mjs";
 import { checkReleaseBridges } from "./release-bridges.mjs";
+import { checkTurnFold } from "./turn-fold-smoke.mjs";
 import { checkInterface } from "./ui-smoke.mjs";
 
 const [directory, tag] = process.argv.slice(2);
@@ -94,6 +95,7 @@ try {
     const options = { browser, origin, cookieForOrigin, environmentId: descriptor.environmentId, threads, dir };
     await checkReleaseBridges({ ...options, htmlFile });
     await checkInterface(options);
+    await checkTurnFold({ ...options, threadId: threads[0].id, database: join(state, "statev2.sqlite") });
   } finally { await browser.close(); }
 } finally {
   rpc?.close();

@@ -2636,6 +2636,346 @@ function bindLocalHtmlClient(page, desktop, enabled, signal) {
 
 return { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
 })();
+modules["src/adapters/host-components.mjs"] = (() => {
+// A DOM node can point at either half of React's tree. Only use the committed
+// path, including after a row, a background tab or a whole viewport is reused.
+function hostComponents(node) {
+  const key = Object.keys(node).find(key => key.startsWith("__reactFiber$"));
+  let fiber = node[key];
+  const path = [], components = [];
+  while (fiber?.return) { path.push(fiber); fiber = fiber.return; }
+  let current = fiber?.stateNode?.current;
+  if (!current) return [];
+  for (const child of path.reverse()) {
+    current = current.child;
+    while (current && current !== child && current !== child.alternate) current = current.sibling;
+    if (!current) return [];
+    if (current.memoizedProps) components.push(current);
+  }
+  return components.reverse();
+}
+
+return { hostComponents };
+})();
+modules["src/adapters/turn-process.mjs"] = (() => {
+const stopped = new Set(["failed", "interrupted", "cancelled"]);
+const tools = new Set(["reasoning", "command_execution", "file_change", "file_search", "web_search", "dynamic_tool", "todo_list"]);
+
+function normalWork(entry) {
+  return tools.has(entry.itemType) && !entry.questionAnswer && !entry.requestKind;
+}
+
+// Work rows can represent multiple items. Never assign mixed, interactive or
+// unknown rows to a fold just because they happen to follow the same prompt.
+function processOwner(row, entries) {
+  if (row.kind === "work" && row.groupedEntries?.length) {
+    const id = row.groupedEntries[0].runId;
+    if (row.groupedEntries.every(entry => entry.runId === id && entry.projectedItem?.visibility === "local" && normalWork(entry))) return id;
+  }
+  if (row.kind === "work-toggle") {
+    const first = entries.get(row.groupId?.slice("work-group:".length))?.entry;
+    if (first?.projectedItem?.visibility === "local" && normalWork(first)) return row.runId;
+  }
+  if (row.kind === "context-compaction" && !row.active && !row.failed) return entries.get(row.id)?.entry?.runId;
+  return null;
+}
+
+function commentary(entry) {
+  const item = entry.projectedItem?.item;
+  return entry.kind === "message" && entry.message.role === "assistant" && !entry.message.streaming &&
+    !entry.message.attachments?.length && item?.type === "assistant_message" && item.phase === "commentary" &&
+    item.delivery !== "async" && !!entry.message.text?.trim();
+}
+
+function projectProgress(entry) {
+  return { kind: "message", id: entry.id, createdAt: entry.createdAt, message: entry.message,
+    projectedItem: entry.projectedItem, showAssistantMeta: false, suppressEmptyResponse: true,
+    showAssistantCopyButton: false, assistantCopyStreaming: false };
+}
+
+function turnProcessRows(props, source, flags, choices) {
+  const controls = new Map(), scope = props.displayThreadKey ?? props.routeThreadKey, groups = new Map();
+  if ((!flags.fold && !flags.progress) || !scope || props.syncing || props.detailBehindShell || props.findExpanded) return { rows: source, controls };
+  for (const run of props.runs) {
+    if ((!stopped.has(run.status) && (run.status !== "completed" || !flags.progress)) || run.id === props.runningRunId ||
+        (props.latestRun?.runId === run.id && (props.isWorking || props.latestRun.status !== run.status)) ||
+        !run.threadId || scope !== `${props.activeThreadEnvironmentId}:${run.threadId}`) continue;
+    groups.set(run.id, { run, updates: [], ids: new Set(), hasAnswer: false });
+  }
+  const citedId = props.citationRequest?.citation?.messageId;
+  if (citedId) {
+    const cited = props.timelineEntries.find(entry => entry.id === citedId || entry.message?.id === citedId);
+    if (cited) groups.delete(cited.message?.runId ?? cited.runId ?? cited.proposedPlan?.runId);
+  }
+  if (!groups.size) return { rows: source, controls };
+  const entries = new Map(), segments = new Map(), segmentUpdates = new Map();
+  for (const entry of props.timelineEntries) {
+    entries.set(entry.id, entry);
+    const group = groups.get(entry.message?.runId);
+    if (!group || entry.projectedItem?.visibility !== "local" || entry.projectedItem.item?.threadId !== group.run.threadId) continue;
+    if (entry.message.streaming) { groups.delete(group.run.id); continue; }
+    if (entry.message.role === "user" && ["steer", "promoted_queued_to_steer"].includes(entry.message.inputIntent)) {
+      const segment = `${group.run.id}:steer:${entry.id}`;
+      segments.set(segment, group); group.segment = segment;
+    }
+    if (commentary(entry)) {
+      group.updates.push(entry);
+      const segment = group.segment ?? group.run.id;
+      if (!segmentUpdates.has(segment)) segmentUpdates.set(segment, []);
+      segmentUpdates.get(segment).push(entry);
+    } else if (entry.message.role === "assistant" && (entry.message.text?.trim() || entry.message.attachments?.length)) group.hasAnswer = true;
+  }
+  const pendingInsert = new Map(), omit = new Set();
+  const present = new Set(source.map(row => row.id));
+  for (const row of source) {
+    const group = groups.get(row.runId ?? row.message?.runId) ?? segments.get(row.runId);
+    if (row.kind === "turn-fold" && group && groups.has(group.run.id)) {
+      group.native = true;
+      if (!flags.progress || row.expanded) continue;
+      const available = (segmentUpdates.get(row.runId) ?? []).filter(entry => !present.has(entry.id));
+      if (!available.length) continue;
+      const choiceKey = JSON.stringify([scope, row.runId]);
+      const showUpdates = choices.get(choiceKey)?.progress === true;
+      controls.set(row.id, { run: group.run, choiceKey, native: true, collapsed: true, showUpdates, count: available.length });
+      if (showUpdates) pendingInsert.set(row.id, available.map(projectProgress));
+      continue;
+    }
+    if (row.kind === "message" && row.message.role === "user" && group && row.projectedItem?.visibility === "local" &&
+        (row.message.id === group.run.userMessageId || (!group.prompt && row.message.inputIntent === "turn_start"))) {
+      group.prompt = row;
+    }
+    const owner = groups.get(processOwner(row, entries));
+    if (owner) owner.ids.add(row.id);
+  }
+  for (const group of groups.values()) {
+    const { run, updates, ids } = group;
+    if (group.native || !flags.fold || !stopped.has(run.status) || !group.prompt) continue;
+    const choiceKey = JSON.stringify([scope, run.id]), choice = choices.get(choiceKey);
+    const collapsed = choice?.folded === true;
+    const last = group.hasAnswer ? null : updates.findLast(entry => present.has(entry.id))?.id;
+    const available = updates.filter(entry => entry.id !== last && present.has(entry.id));
+    for (const entry of available) ids.add(entry.id);
+    if (!ids.size) continue;
+    const count = collapsed && flags.progress ? available.length : 0;
+    const showUpdates = count > 0 && choice?.progress === true;
+    controls.set(group.prompt.id, { run, choiceKey, native: false, collapsed, showUpdates, last: collapsed ? last : null, count });
+    if (!collapsed) continue;
+    for (const id of ids) omit.add(id);
+    if (showUpdates) for (const entry of available) omit.delete(entry.id);
+  }
+  if (!omit.size && !pendingInsert.size) return { rows: source, controls };
+  if (!pendingInsert.size) return { rows: source.filter(row => !omit.has(row.id)), controls };
+  const order = new Map(props.timelineEntries.map((entry, index) => [entry.id, index]));
+  const rows = [];
+  let pending = [];
+  for (const row of source) {
+    const position = order.get(row.id) ?? order.get(row.groupedEntries?.[0]?.id);
+    // T3 can retain individual responses or resource cards inside a native
+    // fold. Interleave revealed progress with those rows in transcript order.
+    if (pending.length && (position !== undefined || row.kind === "turn-fold")) {
+      const boundary = row.kind === "turn-fold" ? Infinity : position;
+      const split = pending.findIndex(update => order.get(update.id) >= boundary);
+      rows.push(...pending.splice(0, split < 0 ? pending.length : split));
+    }
+    if (!omit.has(row.id)) rows.push(row);
+    const insert = pendingInsert.get(row.id);
+    if (insert) pending = insert;
+  }
+  rows.push(...pending);
+  return { rows, controls };
+}
+
+return { turnProcessRows };
+})();
+modules["src/adapters/turn-fold-view.mjs"] = (() => {
+const { hostComponents } = modules["src/adapters/host-components.mjs"];
+const { turnProcessRows } = modules["src/adapters/turn-process.mjs"];
+
+const turnViewEvent = "irisrail:turn-view:v1";
+const rowSelector = "[data-timeline-row-id]";
+const styleText = `
+.ir-turn-controls{display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .75rem;border-bottom:1px solid var(--border);padding:.25rem 0 .5rem;color:var(--muted-foreground);font:inherit}
+.ir-turn-controls button,.ir-turn-progress-button{background:none;border:0;border-radius:var(--radius-md,5px);color:var(--muted-foreground);cursor:pointer;display:inline-flex;align-items:center;gap:.25rem;padding:0 .25rem;font:inherit;font-size:var(--text-sm,.875rem);line-height:1.625;font-variant-numeric:tabular-nums}
+.ir-turn-controls button:hover,.ir-turn-progress-button:hover{color:var(--foreground)}
+.ir-turn-controls button:focus-visible,.ir-turn-progress-button:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
+.ir-turn-controls button::after,.ir-turn-progress-button::after{content:"";width:.38rem;height:.38rem;margin-inline:.18rem;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.ir-turn-controls button[aria-expanded=true]::after,.ir-turn-progress-button[aria-expanded=true]::after{transform:rotate(45deg)}
+.ir-turn-last-progress{color:var(--muted-foreground);font-size:var(--text-xs,.75rem);line-height:1.5}`;
+
+// T3 0.1.14 passes useStableRows' result to LegendList, Find and the minimap.
+// Project at that boundary so offscreen rows also stop taking up scroll space.
+// The source and host map stay intact. A changed source first rebuilds native
+// stable rows, including when an active run finishes or history pages arrive.
+function timelineBinding(scroll) {
+  for (const component of hostComponents(scroll)) {
+    const props = component.memoizedProps;
+    if (!Array.isArray(props.timelineEntries) || !Array.isArray(props.runs)) continue;
+    const list = props.listRef?.current;
+    if (list?.getScrollableNode?.() !== scroll) continue;
+    const data = list.getState?.().data;
+    for (let hook = component.memoizedState; hook; hook = hook.next) {
+      const state = hook.memoizedState;
+      if (state?.identity === (props.displayThreadKey ?? props.routeThreadKey) && Array.isArray(state.source) &&
+          Array.isArray(data) && state.stable?.result === data && state.stable.byId instanceof Map && typeof hook.queue?.dispatch === "function") {
+        return { props, state, dispatch: hook.queue.dispatch, list };
+      }
+    }
+  }
+  return null;
+}
+
+const sameRows = (a, b) => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
+function duration(run, en) {
+  const ms = value => typeof value?.epochMilliseconds === "number" ? value.epochMilliseconds : Date.parse(value);
+  const seconds = Math.round((ms(run.completedAt) - ms(run.startedAt)) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const unit = seconds < 60 ? 1 : seconds < 3600 ? 60 : 3600;
+  const number = Math.floor(seconds / unit);
+  return en ? `${number}${unit === 1 ? "s" : unit === 60 ? "m" : "h"}` : `${number} ${unit === 1 ? "秒" : unit === 60 ? "分钟" : "小时"}`;
+}
+
+function foldLabel(control, en) {
+  const span = duration(control.run, en), failed = control.run.status === "failed";
+  if (en) return `${failed ? "Failed" : "Stopped"}${span ? ` after ${span}` : ""}`;
+  return `${failed ? "本轮失败" : "本轮已停止"}${span ? ` · 工作了 ${span}` : ""}`;
+}
+
+function bindTurnView(page, signal) {
+  const doc = page.document, choices = new Map(), panes = new Map(), mounted = new Map();
+  const style = doc.createElement("style");
+  style.textContent = styleText;
+  let frame, observer, fold = false, progress = false, en = false, revision = 0;
+  function schedule() {
+    if (!frame && !signal.aborted && (fold || progress)) frame = page.requestAnimationFrame(render);
+  }
+  function restore(binding) {
+    if (!binding) return;
+    const { state, dispatch } = binding;
+    dispatch(current => {
+      if (current.identity !== state.identity) return current;
+      const result = current.source.map(row => current.stable.byId.get(row.id) ?? row);
+      return sameRows(current.stable.result, result) ? current : { ...current, stable: { ...current.stable, result } };
+    });
+  }
+  function button(action, label, expanded, title, choose) {
+    const el = doc.createElement("button");
+    el.type = "button"; el.dataset.irTurnAction = action;
+    el.dataset.scrollAnchorIgnore = ""; el.setAttribute("aria-expanded", String(expanded));
+    el.textContent = label; el.title = title; el.setAttribute("aria-label", title);
+    el.addEventListener("click", choose);
+    return el;
+  }
+  function mount(row, info, binding, isLast) {
+    const slot = info.native && !isLast ? row.querySelector('button[data-scroll-anchor-ignore][aria-expanded="false"]') : null;
+    if (info.native && !isLast && !slot) return;
+    const signature = JSON.stringify([info.choiceKey, info.native, isLast, info.count, info.collapsed, info.showUpdates, en,
+      info.run.status, duration(info.run, en)]);
+    const old = mounted.get(row);
+    if (old?.signature === signature && old.el.isConnected) return true;
+    const activeAction = old?.el.contains(doc.activeElement) ? doc.activeElement.dataset.irTurnAction : null;
+    old?.el.remove();
+    const set = (field, value) => {
+      choices.set(info.choiceKey, { ...choices.get(info.choiceKey), [field]: value });
+      // Match T3's disclosure behavior. When a live turn is following the
+      // bottom it keeps following; otherwise the clicked row stays in place.
+      if (!binding.props.isWorking || !binding.list.getState().isFollowingEnd) {
+        binding.list.cancelScroll?.();
+        binding.list.anchorVisibleContent?.({ key: row.dataset.timelineRowId });
+      }
+      revision++; render();
+    };
+    let el;
+    if (isLast) {
+      el = doc.createElement("small"); el.className = "ir-turn-last-progress";
+      el.textContent = en ? "Last progress update" : "最后进度"; row.prepend(el);
+    } else {
+      const label = foldLabel(info, en);
+      const updates = info.count && button("progress", info.showUpdates ? (en ? "Hide progress" : "收起中间信息") :
+        (en ? "Show progress" : "展示中间信息"), info.showUpdates,
+        en ? `${info.showUpdates ? "Hide" : "Show"} ${info.count} progress updates` :
+          `${info.showUpdates ? "收起" : "展示"} ${info.count} 条中间信息`, () => set("progress", !info.showUpdates));
+      if (slot) {
+        el = updates; el.className = "ir-turn-progress-button"; slot.after(el);
+      } else {
+        el = doc.createElement("div"); el.className = "ir-turn-controls";
+        const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
+        el.append(button("fold", label, !info.collapsed, `${label} · ${action}`, () => set("folded", !info.collapsed)));
+        if (updates) el.append(updates);
+        row.after(el);
+      }
+    }
+    el.dataset.irisrailHost = "turn-process";
+    mounted.set(row, { signature, el });
+    if (activeAction === "fold" || activeAction === "progress") {
+      const selector = `[data-ir-turn-action="${activeAction}"]`;
+      (el.matches(selector) ? el : el.querySelector(selector))?.focus({ preventScroll: true });
+    }
+    return true;
+  }
+  function render() {
+    page.cancelAnimationFrame(frame); frame = 0;
+    const keep = new Set(), visiblePanes = new Set();
+    for (const scroll of fold || progress ? doc.querySelectorAll(".messages-timeline-scroll") : []) {
+      const binding = timelineBinding(scroll);
+      if (!binding) continue;
+      const { state, props, dispatch } = binding;
+      visiblePanes.add(scroll);
+      let pane = panes.get(scroll);
+      if (pane?.dispatch !== dispatch || pane.identity !== state.identity) {
+        pane = { dispatch, identity: state.identity }; panes.set(scroll, pane);
+      }
+      const inputs = [state.source, state.stable.byId, props.runs, props.timelineEntries, props.runningRunId,
+        props.latestRun?.runId, props.latestRun?.status, props.isWorking, props.syncing, props.detailBehindShell,
+        props.findExpanded, props.citationRequest, revision];
+      if (!pane.inputs || inputs.some((v, i) => v !== pane.inputs[i])) {
+        const source = state.source.map(row => state.stable.byId.get(row.id) ?? row);
+        const projection = turnProcessRows(props, source, { fold, progress }, choices);
+        const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
+        pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
+        pane.last = new Map([...pane.controls.values()].filter(control => control.last).map(control => [control.last, control]));
+      }
+      if (state.stable.result !== pane.rows) {
+        const desired = pane.rows;
+        dispatch(current => current === state ? { ...current, stable: { ...current.stable, result: desired } } : current);
+      }
+      for (const row of scroll.querySelectorAll(rowSelector)) {
+        const key = row.dataset.timelineRowId, control = pane.controls.get(key) ?? pane.last.get(key);
+        if (control && mount(row, control, binding, pane.last.has(key))) keep.add(row);
+      }
+    }
+    for (const [row, entry] of mounted) if (!keep.has(row)) { entry.el.remove(); mounted.delete(row); }
+    for (const scroll of panes.keys()) if (!visiblePanes.has(scroll)) {
+      if (scroll.isConnected && !fold && !progress) restore(timelineBinding(scroll));
+      panes.delete(scroll);
+    }
+  }
+  function configure() {
+    const root = doc.querySelector("body > #irisrail-root:not([data-paused])");
+    const value = root?.dataset.turnView ?? "";
+    fold = value.includes("f"); progress = value.includes("p"); en = root?.dataset.turnLanguage === "en";
+    revision++;
+    if (fold || progress) {
+      if (!observer) {
+        observer = new page.MutationObserver(schedule);
+        observer.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true,
+          attributeFilter: ["data-timeline-row-id", "aria-expanded", "data-streaming", "hidden"] });
+        root.append(style);
+      }
+      schedule();
+    } else {
+      observer?.disconnect(); observer = null;
+      render(); style.remove();
+    }
+  }
+  doc.addEventListener(turnViewEvent, configure, { signal });
+  signal.addEventListener("abort", () => {
+    observer?.disconnect(); fold = progress = false; render(); choices.clear(); style.remove();
+  }, { once: true });
+  configure();
+}
+
+return { turnViewEvent, bindTurnView };
+})();
 modules["src/adapters/notifications.mjs"] = (() => {
 const { navigateChecked } = modules["src/adapters/navigation.js"];
 const { splitKey } = modules["src/adapters/selectors.js"];
@@ -2704,6 +3044,11 @@ const english = {
   "正文与浏览器标签": "Message links and browser tabs", "在外部浏览器中打开": "Open in external browser",
   "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。": "Right-click an HTML file, web link, or right-panel tab to open it in your default browser.",
   "未能在外部浏览器中打开": "Could not open in the external browser",
+  "会话过程": "Turn details",
+  "允许折叠失败或停止的回合": "Allow collapsing failed or stopped turns",
+  "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。": "Manually collapse a turn’s activity when T3 has no control for collapsing the whole turn.",
+  "按回合查看中间信息": "View progress updates by turn",
+  "回合结束并收起后，可单独查看模型的进度说明。": "View the model’s progress updates separately when a finished turn is collapsed.",
   "回答下方": "Below replies", "显示本轮 token 用量": "Show token usage per reply",
   "点击原生时间旁的用量，查看本轮主模型的回执。": "Select usage beside the timestamp to see this run’s main-model receipts.",
   "有新版本": "Update available", "查看 IrisRail 更新": "View IrisRail updates",
@@ -5047,7 +5392,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "1.2.5";
+const version = "1.2.6";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -5581,6 +5926,7 @@ function settingsStore(storage) {
     const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
+      turnFold: false, turnProgress: false,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -5744,6 +6090,8 @@ const hints = {
   externalBrowser: "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。",
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
+  turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
+  turnProgress: "回合结束并收起后，可单独查看模型的进度说明。",
   replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
   sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
   subagents: "从父会话查看委派任务的结果、聊天分支与侧聊。",
@@ -5847,6 +6195,9 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const mainInput = section(panels[0], "主输入框");
   for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
   feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
+  const turnDetails = section(panels[0], "会话过程");
+  feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
+  feature(turnDetails, "turnProgress", "按回合查看中间信息");
   if (actions.status().desktopWindow) feature(section(panels[0], "正文与浏览器标签"), "externalBrowser", "在外部浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
   const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
@@ -7192,6 +7543,7 @@ const { activeOrderKey, planReorder, reorderItems, saveFolderOrder } = modules["
 const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/adapters/native-actions.mjs"];
 const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } = modules["src/adapters/native-menu.mjs"];
 const { bindLocalHtmlClient } = modules["src/adapters/local-html-client.mjs"];
+const { bindTurnView, turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
 const { bindHostRowMenu, shortcutIds } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { accountOverview, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
@@ -7272,6 +7624,12 @@ function install(page = window, desktop) {
   function syncLanguage() {
     localizeShadow(document, flags.lang);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
+    const value = (flags.turnFold === true ? "f" : "") + (flags.turnProgress === true ? "p" : "");
+    const language = locale(document, flags.lang);
+    if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
+      root.dataset.turnView = value; root.dataset.turnLanguage = language;
+      document.dispatchEvent(new page.Event(turnViewEvent));
+    }
   }
   syncLanguage();
   let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
@@ -7284,6 +7642,7 @@ function install(page = window, desktop) {
   bindLocalHtmlClient(page, desktop, () => flags.externalBrowser, subscriptions.signal);
   if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
     bindHostRowMenu(page, subscriptions.signal);
+    bindTurnView(page, subscriptions.signal);
   }
   const clock = sharedClock(() => {
     render();
@@ -8551,6 +8910,8 @@ function install(page = window, desktop) {
   });
   function dispose(event) {
     if (activeRoot === root) activeRoot = null;
+    delete root.dataset.turnView;
+    document.dispatchEvent(new page.Event(turnViewEvent));
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();

@@ -9,6 +9,7 @@ import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../a
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
+import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
 import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
@@ -89,6 +90,12 @@ export function install(page = window, desktop) {
   function syncLanguage() {
     localizeShadow(document, flags.lang);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
+    const value = (flags.turnFold === true ? "f" : "") + (flags.turnProgress === true ? "p" : "");
+    const language = locale(document, flags.lang);
+    if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
+      root.dataset.turnView = value; root.dataset.turnLanguage = language;
+      document.dispatchEvent(new page.Event(turnViewEvent));
+    }
   }
   syncLanguage();
   let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
@@ -101,6 +108,7 @@ export function install(page = window, desktop) {
   bindLocalHtmlClient(page, desktop, () => flags.externalBrowser, subscriptions.signal);
   if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
     bindHostRowMenu(page, subscriptions.signal);
+    bindTurnView(page, subscriptions.signal);
   }
   const clock = sharedClock(() => {
     render();
@@ -1368,6 +1376,8 @@ export function install(page = window, desktop) {
   });
   function dispose(event) {
     if (activeRoot === root) activeRoot = null;
+    delete root.dataset.turnView;
+    document.dispatchEvent(new page.Event(turnViewEvent));
     disposed = true; clock(false); hideNotice(); observer.disconnect(); localeObserver.disconnect(); stopTranslations(document); subscriptions.abort();
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
