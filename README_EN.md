@@ -23,9 +23,9 @@ Select a passage to ask a follow-up in a side chat. **Add to chat** places a ref
 
 <a href="docs/images/guide/en/related.png"><img src="docs/images/guide/en/related.png" width="410" alt="Tide Atlas lists a side chat and a rainy-day branch together. The side-chat menu offers Add to chat."></a>
 
-### Collapse turn activity and review progress updates
+### Collapse failed turns and load earlier turns
 
-Under Composer, you can collapse activity in an individual failed or stopped turn, show progress updates with a margin line in finished turns, or automatically load earlier turns in long conversations. All three options are off by default. [Turn details settings](docs/guide/en.md#turn-details)
+Under Composer, enable turn folding to collapse tool calls, progress messages and recovered retries in an individual failed or stopped turn. The final error stays visible. A separate option automatically loads earlier turns in long conversations. Both options are off by default. [Turn details settings](docs/guide/en.md#turn-details)
 
 ### See how fast a reply is streaming and where the tokens went
 

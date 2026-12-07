@@ -5,8 +5,6 @@ const english = {
   "会话过程": "Turn details",
   "允许折叠失败或停止的回合": "Allow collapsing failed or stopped turns",
   "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。": "Manually collapse a turn’s activity when T3 has no control for collapsing the whole turn.",
-  "按回合查看中间信息": "View progress updates by turn",
-  "展开进度时，用侧线和标签区分中间信息与最终回答。": "Show a margin line and label beside progress updates in finished turns.",
   "自动加载更早的轮次": "Automatically load earlier turns",
   "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。": "Load earlier turns page by page when you open a chat. Long conversations may take a while.",
   "回答下方": "Below replies", "显示本轮 token 用量": "Show token usage per reply",

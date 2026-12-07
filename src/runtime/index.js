@@ -91,7 +91,7 @@ export function install(page = window, desktop) {
   function syncLanguage() {
     localizeShadow(document, flags.lang);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
-    const value = (flags.turnFold === true ? "f" : "") + (flags.turnProgress === true ? "p" : "") + (flags.autoHistory === true ? "h" : "");
+    const value = (flags.turnFold === true ? "f" : "") + (flags.autoHistory === true ? "h" : "");
     const language = locale(document, flags.lang);
     if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
       root.dataset.turnView = value; root.dataset.turnLanguage = language;
