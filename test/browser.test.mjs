@@ -51,6 +51,53 @@ function visibleRowActions(id = "live") {
 }
 const switchFor = name => `[role="switch"][aria-label="${name}"]`;
 
+test("project folder highlights follow the theme and disclosure without changing native icons or other headings", { timeout }, t => withChat(t, async page => {
+  await page.click("#go-settings");
+  await page.waitFor("embedded sidebar settings", () => ui("settings", '[role="tab"][aria-label="会话栏"]'));
+  await page.click('[role="tab"][aria-label="会话栏"]', "settings");
+  const toggle = "[data-setting=projectHeaderHighlight]";
+  assert.equal(await page.evaluate(key => ui("settings", key).getAttribute("aria-checked"), toggle), "false");
+  await page.evaluate(() => {
+    const shelf = document.createElement("ul");
+    shelf.id = "sample-folders";
+    shelf.innerHTML = `<li data-testid="sidebar-project-folder"><button data-sidebar-row="folder:atlas" aria-expanded="true">
+      <span aria-hidden="true">🌱</span><span class="truncate">Atlas</span><span>2</span></button></li>
+      <li><button data-sidebar-row="shelf:working" aria-expanded="true"><span class="truncate">Working</span></button></li>`;
+    document.querySelector("[data-slot=sidebar-inner]").append(shelf);
+  });
+  function appearance() {
+    const [folder, working] = document.querySelectorAll("#sample-folders button");
+    return {
+      fill: getComputedStyle(folder).backgroundColor,
+      weight: getComputedStyle(folder.querySelector(".truncate")).fontWeight,
+      siblings: [...folder.children].filter(child => !child.matches(".truncate")).map(child => [child.outerHTML, getComputedStyle(child).fontWeight]),
+      working: [getComputedStyle(working).backgroundColor, getComputedStyle(working.firstElementChild).fontWeight]
+    };
+  }
+  const native = await page.evaluate(appearance);
+  await page.click(toggle, "settings");
+  for (const [theme, open, closed] of [
+    ["dark", "rgb(36, 33, 31)", "rgb(26, 24, 23)"], ["light", "rgb(236, 233, 230)", "rgb(243, 241, 239)"]
+  ]) {
+    for (const [expanded, fill] of [[true, open], [false, closed]]) {
+      await page.evaluate((theme, expanded) => {
+        document.documentElement.style.colorScheme = theme;
+        document.querySelector("#sample-folders button").setAttribute("aria-expanded", String(expanded));
+      }, theme, expanded);
+      const result = await page.evaluate(appearance);
+      assert.equal(result.fill, fill);
+      assert.equal(result.weight, "600");
+      assert.deepEqual(result.siblings, native.siblings);
+      assert.notEqual(result.working[0], fill);
+      assert.equal(result.working[1], native.working[1]);
+    }
+  }
+  await page.evaluate(() => { document.documentElement.style.removeProperty("color-scheme"); });
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("irisrail.settings.v1")).projectHeaderHighlight), true);
+  await page.click(toggle, "settings");
+  assert.deepEqual(await page.evaluate(appearance), native);
+}));
+
 test("Edge defaults to one quota window and fits five inline metrics at 28px and yields to the model, voice and send controls in order", { timeout }, t => withChat(t, async page => {
   assert.equal(await page.evaluate(() => document.querySelector("#irisrail-root").dataset.version), pluginVersion);
   assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-hud").querySelectorAll("[data-part]")].map(node => node.dataset.part)), ["week", "cache", "tps"]);

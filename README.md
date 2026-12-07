@@ -9,7 +9,7 @@
   <img src="docs/images/overview/zh-dark.webp" alt="潮汐图鉴的父会话列出三个子任务：地图图例在等审批，海岸步道正在绘制，潮时表已经完成。">
 </picture>
 
-[正式版 v1.2.6](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.6) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.14`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v1.2.7](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.7) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.14`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 主要功能
 
@@ -23,9 +23,9 @@
 
 <a href="docs/images/guide/zh/related.png"><img src="docs/images/guide/zh/related.png" width="410" alt="潮汐图鉴的关联聊天同时列出侧聊和雨天备选分支，右键菜单可以把侧聊引用添加到对话。"></a>
 
-### 按回合收起过程、查看进度
+### 收起失败回合的过程，自动加载较早轮次
 
-在输入框设置中，可以手动收起某个失败或停止回合的过程，或在已结束的回合里展开带侧线的进度说明。长会话还可以自动加载更早的轮次。三个选项都默认关闭。[会话过程设置](docs/guide/zh-CN.md#会话过程)
+在输入框设置中开启回合折叠后，点击「本轮失败」或「本轮已停止」，就能收起这一轮的工具调用、进度和已恢复的重试，仍可看到最终错误。长会话还可以自动加载更早的轮次。两个开关默认关闭。[会话过程设置](docs/guide/zh-CN.md#会话过程)
 
 ### 看这一轮跑得多快，整个会话花了多少
 
@@ -41,7 +41,7 @@
 
 ### 把常用操作放在会话行尾
 
-把归档、标为未读、创建分支或导出 Markdown 中最常用的操作放到行尾，最多三个。拖动会话左侧手柄即可调整顺序。状态底色和左侧亮条可以分别开关。桌面版还支持撤销刚才的归档。[会话操作与预设](docs/guide/zh-CN.md#设置与会话操作)
+把归档、标为未读、创建分支或导出 Markdown 中最常用的操作放到行尾，最多三个。拖动会话左侧手柄即可调整顺序。状态底色和左侧亮条可以分别开关。按项目浏览时，可开启「突出显示项目标题」，用暖石灰底色和半粗体区分项目。桌面版还支持撤销刚才的归档。[会话操作与预设](docs/guide/zh-CN.md#设置与会话操作)
 
 ### 用默认浏览器打开 HTML 和网页
 
@@ -56,7 +56,7 @@
 准备 Git、Node.js **22.13 或更高版本**，并确认 T3 已安装到 `/Applications/T3 Code (Beta).app`。在准备长期保留插件的目录执行以下命令。[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.2.6 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v1.2.7 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -65,11 +65,11 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.6/irisrail-edge-v1.2.6.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
+下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.7/irisrail-edge-v1.2.7.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.6/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.7/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
 
 ## 设置与隐私
 

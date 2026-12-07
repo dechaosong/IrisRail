@@ -40,10 +40,11 @@ function normalizeChoices(settings) {
 }
 export function settingsStore(storage) {
   const read = () => {
-    const stored = loadValue(storage, storageKey, null), saved = stored ?? {};
+    const stored = loadValue(storage, storageKey, null);
+    const { turnProgress, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, turnProgress: false, autoHistory: false,
+      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -59,6 +60,8 @@ export function settingsStore(storage) {
     normalizeChoices(result);
     if (["mutedSchedules", "relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
+    } else if (turnProgress !== undefined) {
+      storage.setItem(storageKey, JSON.stringify(saved));
     }
     return withIdleFlags(result);
   };
@@ -208,7 +211,6 @@ const hints = {
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
   turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
-  turnProgress: "展开进度时，用侧线和标签区分中间信息与最终回答。",
   autoHistory: "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。",
   replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
   sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
@@ -219,6 +221,7 @@ const hints = {
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
+  projectHeaderHighlight: "在项目分组视图中，用暖石灰底色和半粗体标出项目名。收起时底色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。",
@@ -315,7 +318,6 @@ function settingsCard(document, store, actions, prefix, foreground) {
   feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
   const turnDetails = section(panels[0], "会话过程");
   feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
-  feature(turnDetails, "turnProgress", "按回合查看中间信息");
   feature(turnDetails, "autoHistory", "自动加载更早的轮次");
   if (actions.status().desktopWindow) feature(section(panels[0], "正文与浏览器标签"), "externalBrowser", "在外部浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
@@ -328,6 +330,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const appearance = section(panels[1], "会话行");
   for (const key of ["rowStripe", "status", "hideLocalMachine"]) feature(appearance, key);
   feature(appearance, "order", "拖动调整顺序");
+  feature(appearance, "projectHeaderHighlight", "突出显示项目标题");
   const rowActions = section(panels[1], "行尾与右键");
   const rowMode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
   settingRow(rowActions, "行尾入口", "指向或聚焦会话时显示快捷操作。", rowMode.group);

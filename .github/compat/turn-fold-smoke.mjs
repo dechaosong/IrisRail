@@ -14,9 +14,9 @@ async function seedFailedTurn(database, threadId) {
   const db = new DatabaseSync(database);
   const runId = "sample-run", nodeId = "sample-node", providerThreadId = "sample-provider", providerTurnId = "sample-turn";
   const base = { threadId, runId, nodeId, providerThreadId, providerTurnId };
-  const start = Date.now() - 5000;
+  const start = Date.now() - 6000;
   const time = index => new Date(start + index * 1000).toISOString();
-  const startedAt = time(0), completedAt = time(4), lifetime = { status: "failed", startedAt, completedAt };
+  const startedAt = time(0), completedAt = time(5), lifetime = { status: "failed", startedAt, completedAt };
   const owner = { thread_id: threadId }, provider = { provider: "codex", provider_instance_id: "codex", provider_thread_id: providerThreadId };
   function insert(table, fields, payload) {
     const record = { ...fields, payload_json: JSON.stringify(payload) };
@@ -29,7 +29,10 @@ async function seedFailedTurn(database, threadId) {
     { type: "assistant_message", messageId: "sample-progress", text: firstUpdate, phase: "commentary" },
     { id: "sample-command", type: "command_execution", input: "echo trail-index", output: "trail-index", exitCode: 0 },
     { type: "assistant_message", messageId: "sample-last", text: lastUpdate, phase: "commentary" },
-    { id: "sample-error", type: "error", failure: { class: "provider_error", message: errorText, code: "INDEX_ERROR", retryable: false } }
+    { id: "sample-recovery", type: "error", status: "completed", retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+      failure: { class: "transport_error", message: "Sample connection restored.", code: null, retryable: true } },
+    { id: "sample-error", type: "error", status: "failed", retry: { attempt: 5, maxAttempts: 5, retryDelayMs: null },
+      failure: { class: "provider_error", message: errorText, code: "INDEX_ERROR", retryable: false } }
   ];
   try {
     db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
@@ -53,7 +56,7 @@ async function seedFailedTurn(database, threadId) {
     insert("provider_turns", { ...owner, provider_turn_id: providerTurnId, provider_thread_id: providerThreadId, node_id: nodeId, ordinal: 1,
       ...dates }, { id: providerTurnId, providerThreadId, nodeId, ordinal: 1, runAttemptId: null, nativeTurnRef: null, ...lifetime });
     for (const [index, item] of items.entries()) {
-      const at = time(index), id = item.id ?? `${item.messageId}-item`, status = item.type === "error" ? "failed" : "completed";
+      const at = time(index), id = item.id ?? `${item.messageId}-item`, status = item.status ?? "completed";
       const payload = { ...base, ...item, id, nativeItemRef: null, parentItemId: null, title: null, ordinal: index + 1, status, startedAt: at, completedAt: at, updatedAt: at };
       if (item.messageId) {
         const role = item.type === "user_message" ? "user" : "assistant";
@@ -78,28 +81,26 @@ export async function checkTurnFold({ browser, origin, cookieForOrigin, environm
     await page.goto(`${origin}/${environmentId}/${threadId}`);
     const timeline = page.locator(".messages-timeline-scroll");
     const row = id => timeline.locator(`[data-timeline-row-id="${id}"]`);
-    const command = row("sample-command"), progress = row("sample-progress");
-    const retained = [row("sample-question").getByText(question), row("sample-last").getByText(lastUpdate),
-      row("sample-error").getByText(errorText)];
-    await page.evaluate(() => localStorage.setItem("irisrail.settings.v1", JSON.stringify({ turnFold: true })));
+    const process = [row("sample-command"), row("sample-progress").getByText(firstUpdate),
+      row("sample-last").getByText(lastUpdate), row("sample-recovery")];
+    const retained = [row("sample-question").getByText(question), row("sample-error").getByText(errorText)];
+    await page.evaluate(() => localStorage.setItem("irisrail.settings.v1", JSON.stringify({ turnFold: true, turnProgress: true })));
     await page.addScriptTag({ path: fileURLToPath(new URL("../../dist/irisrail.user.js", import.meta.url)) });
     const fold = timeline.locator('[data-ir-turn-action="fold"]');
     // A host without provider credentials can show a dismissible banner over the first turn.
     const dismiss = page.getByRole("button", { name: /Dismiss Codex provider (error|warning)/i });
     await page.addLocatorHandler(dismiss, button => button.click());
-    await command.waitFor();
-    await progress.getByText(firstUpdate).waitFor();
+    for (const entry of process) await entry.waitFor();
     for (const text of retained) await text.waitFor();
     await fold.click();
-    await command.waitFor({ state: "detached" });
-    await progress.waitFor({ state: "detached" });
+    for (const entry of process) await entry.waitFor({ state: "detached" });
     for (const text of retained) await text.waitFor();
     assert.equal(await fold.getAttribute("aria-expanded"), "false");
     await fold.click();
-    await command.waitFor();
-    await progress.getByText(firstUpdate).waitFor();
+    for (const entry of process) await entry.waitFor();
     for (const text of retained) await text.waitFor();
     assert.equal(await fold.getAttribute("aria-expanded"), "true");
-    console.log("Release UI: failed turn hid command and earlier commentary, kept the prompt, last update and error, and restored the process rows on expansion");
+    assert.equal(await timeline.locator("[data-ir-turn-progress], [data-ir-turn-action=progress]").count(), 0);
+    console.log("Release UI: failed turn folded all commentary and recovered retries, kept the prompt and final error, and restored native rows on expansion");
   } finally { await context.close(); }
 }
