@@ -1,0 +1,417 @@
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, lstatSync, openSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const windows = ["week", "five"];
+const pools = ["gemini", "claude-gpt"];
+const duration = { week: 7 * 86400000, five: 5 * 3600000 };
+const poll = 300000, settle = 60000, jitter = 5000;
+const hash = (...fields) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+const unavailable = () => new Error("当前账号或模型池无法安全激活");
+
+// T3 commits the thread and first message together. Opening Scratch never moves
+// the user's current window, and a lost launch receipt must not resend a prompt.
+export async function launchQuotaThread(request, { instanceId, model, effortId, pool, windows: due }, signal, verifyLogin) {
+  const labels = windows.filter(key => due.includes(key)).map(key => key === "week" ? "7d" : "5h");
+  if (!labels.length || !pools.includes(pool)) throw unavailable();
+  const { projectId } = await request("projects.ensureScratch", {}, signal);
+  if (!projectId) throw unavailable();
+  await verifyLogin();
+  signal.throwIfAborted();
+  const threadId = randomUUID(), messageId = randomUUID();
+  const modelSelection = { instanceId, model, ...(effortId && { options: [{ id: effortId, value: "low" }] }) };
+  const result = await request("orchestration.launchThread", { commandId: randomUUID(), threadId, projectId,
+    title: `额度窗口激活 / Quota activation · ${pool === "gemini" ? "Gemini" : "Claude / GPT"} · ${labels.join(" + ")}`,
+    generateTitle: false, modelSelection, runtimeMode: "approval-required", interactionMode: "default",
+    workspaceStrategy: { type: "root" },
+    initialMessage: { messageId, text: "IrisRail quota window check. Reply with exactly OK. Do not use any tools.", attachments: [] }
+  }, signal);
+  if (result?.threadId !== threadId || result.projection?.thread?.modelSelection?.instanceId !== instanceId ||
+      result.projection.thread.modelSelection.model !== model ||
+      !result.projection.messages?.some(message => message.id === messageId && message.role === "user")) throw unavailable();
+  return { threadId };
+}
+
+// Settings belong to a paired instance. The ledger is shared by every instance of the actual account.
+// A synchronous transaction reserves a reset before the CLI is allowed to receive a prompt.
+function wakeupStore(file) {
+  let db;
+  let sqlite;
+  function connect(create) {
+    if (db) return db;
+    if (!existsSync(file)) {
+      if (!create) return;
+      try { closeSync(openSync(file, "wx", 0o600)); } catch (error) { if (error.code !== "EEXIST") throw error; }
+    }
+    const info = lstatSync(file);
+    if (!info.isFile() || (process.platform !== "win32" && ((info.mode & 0o077) || info.uid !== process.getuid()))) throw unavailable();
+    sqlite ??= require("node:sqlite");
+    const connection = new sqlite.DatabaseSync(file);
+    try {
+      connection.exec(`PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS settings(route TEXT, account TEXT, pool TEXT, week INTEGER, five INTEGER, scope TEXT, PRIMARY KEY(route,pool));
+        CREATE TABLE IF NOT EXISTS ledger(account TEXT, pool TEXT, data TEXT NOT NULL, PRIMARY KEY(account,pool));`);
+      if (!connection.prepare("PRAGMA table_info(settings)").all().some(column => column.name === "scope")) {
+        connection.exec("ALTER TABLE settings ADD COLUMN scope TEXT");
+      }
+      return db = connection;
+    } catch (error) { connection.close(); throw error; }
+  }
+  return {
+    settings(route) { return connect(false)?.prepare("SELECT account,pool,week,five,scope FROM settings WHERE route=?").all(route) ?? []; },
+    forgetOther(route, account) { connect(false)?.prepare("DELETE FROM settings WHERE route=? AND account<>?").run(route, account); },
+    bind(route, account, scope) {
+      connect(false)?.prepare("UPDATE settings SET scope=? WHERE route=? AND account=? AND scope IS NOT ?").run(scope, route, account, scope);
+    },
+    configure(route, account, pool, window, since, scope) {
+      // Column names come exclusively from the validated window enum.
+      connect(true).prepare(`INSERT INTO settings(route,account,pool,${window},scope) VALUES(?,?,?,?,?)
+        ON CONFLICT(route,pool) DO UPDATE SET account=excluded.account, ${window}=excluded.${window},scope=excluded.scope`).run(route, account, pool, since, scope);
+      db.prepare("DELETE FROM settings WHERE route=? AND week IS NULL AND five IS NULL").run(route);
+    },
+    state(account, pool) {
+      const row = connect(false)?.prepare("SELECT data FROM ledger WHERE account=? AND pool=?").get(account, pool);
+      return row ? JSON.parse(row.data) : {};
+    },
+    change(account, pool, apply) {
+      connect(true).exec("BEGIN IMMEDIATE");
+      try {
+        const state = this.state(account, pool);
+        const old = JSON.stringify(state);
+        const result = apply(state);
+        const data = JSON.stringify(state);
+        if (data !== old) db.prepare("INSERT OR REPLACE INTO ledger VALUES(?,?,?)").run(account, pool, data);
+        db.exec("COMMIT");
+        return result;
+      } catch (error) { db.exec("ROLLBACK"); throw error; }
+    },
+    close() { db?.close(); db = null; }
+  };
+}
+
+// A full bucket can have either a fixed real deadline or a projection of now + duration.
+// Only compare independent samples, retaining the first one across frequent UI refreshes.
+function observe(state, key, bucket, at) {
+  const reset = Date.parse(bucket.resetsAt) || 0, prior = state.sample;
+  const full = bucket.remainingPercent === 100;
+  const independent = prior && at - prior.at >= settle;
+  const nearHorizon = (end, time) => Math.abs(end - time - duration[key]) <= settle;
+  const rolling = full && prior?.full && independent && nearHorizon(prior.reset, prior.at) && nearHorizon(reset, at) &&
+    Math.abs(reset - prior.reset - (at - prior.at)) <= jitter;
+  const fixed = full && prior?.full && independent && prior.reset === reset;
+  if (!prior || independent || prior.full !== full) state.sample = { reset, full, at };
+  if (reset > at + duration[key] + settle) return "unknown";
+  if (reset > at && (!full || fixed || prior?.full === false && prior.reset === reset)) {
+    if (reset > (state.handled ?? 0)) {
+      state.deadline = reset;
+      if (state.attempt && !state.attempt.confirmedAt && reset > state.attempt.oldDeadline && at >= state.attempt.at) {
+        state.attempt.confirmedAt = at;
+        state.attempt.newDeadline = reset;
+      }
+    }
+    return "active";
+  }
+  // Rechecking the same projected deadline via ACP does not erase the two independent
+  // observations that established its drift. A later fixed deadline still wins above.
+  if (rolling) state.sample.rolling = true;
+  if (full && (!reset || rolling || (prior?.rolling && prior.reset === reset && !independent))) return "unused";
+  return "unknown";
+}
+
+function inspectPool(state, reading, settings, at, maySend) {
+  const due = [];
+  let unused = false;
+  let userActive = false;
+  for (const key of windows) {
+    if (settings[key] == null) continue;
+    const matches = reading.windows.filter(bucket => bucket.id === key);
+    if (matches.length !== 1) continue;
+    const track = state[key] ??= {}, old = track.deadline;
+    const expired = old >= settings[key] && old > (track.handled ?? 0) && at >= old + settle;
+    const result = observe(track, key, matches[0], at);
+    if (expired) {
+      due.push([key, old]);
+      // The sibling can prove normal use even if a tiny request still rounds to 100% here.
+      const sibling = reading.windows.find(bucket => bucket.id !== key && windows.includes(bucket.id));
+      const siblingStart = sibling && Date.parse(sibling.resetsAt) - duration[sibling.id];
+      if (result === "active" || (sibling?.remainingPercent < 100 && siblingStart >= old && siblingStart <= at)) {
+        track.handled = old;
+        userActive = true;
+      }
+      if (result === "unused") unused = true;
+    }
+  }
+  if (userActive) {
+    for (const [key, old] of due) state[key].handled = old;
+    state.status = "alreadyUsed";
+    return;
+  }
+  if (!unused) return;
+  // A reset in one window cannot supply subscription quota while its sibling is exhausted.
+  if (reading.windows.some(bucket => windows.includes(bucket.id) && bucket.remainingPercent === 0)) return;
+  if (!maySend) return due; // A cheap usage read can request verification, but cannot reserve or send.
+
+  // A prompt reaches the whole pool. Cover a known sibling reset even when another
+  // instance owns its switch, or its settling minute ends just after this one.
+  for (const key of windows) {
+    const track = state[key];
+    if (track?.deadline <= at && track.deadline > (track.handled ?? 0) && !due.some(([id]) => id === key)) {
+      due.push([key, track.deadline]);
+    }
+  }
+  for (const [key, oldDeadline] of due) {
+    state[key].handled = oldDeadline;
+    state[key].attempt = { oldDeadline, at };
+  }
+  state.status = "uncertain";
+  return due;
+}
+
+export function createQuotaWakeup({ file, environmentId, now, changed, context, inspect, readQuota, parse, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  const store = wakeupStore(file), routes = new Map();
+  let live = false, closed = false;
+  function cancel(route) {
+    route.controller.abort();
+    route.controller = new AbortController();
+    clearTimer(route.timer);
+    route.timer = route.binding = route.display = route.unbound = null;
+  }
+  function enabled(route) { return store.settings(route.key); }
+  function schedule(route, wait = poll) {
+    if (!live || closed || routes.get(route.id) !== route || !enabled(route).length) {
+      clearTimer(route.timer);
+      route.timer = null;
+      return;
+    }
+    const at = now() + wait;
+    if (route.timer && route.timerAt <= at) return;
+    clearTimer(route.timer);
+    route.timerAt = at;
+    route.timer = setTimer(() => { route.timer = null; return run(route); }, wait);
+    route.timer?.unref?.();
+  }
+  function nextDelay(route) {
+    let wait = poll;
+    for (const setting of enabled(route)) {
+      const state = store.state(setting.account, setting.pool);
+      for (const key of windows) {
+        if (setting[key] == null) continue;
+        const track = state[key];
+        if (track?.deadline >= setting[key] && track.deadline > (track.handled ?? 0)) {
+          const left = track.deadline + settle - now();
+          wait = Math.min(wait, left > 0 ? left : settle);
+        }
+      }
+    }
+    return wait;
+  }
+  function record(route, quota, scope, maySend = false, account, supported = pools) {
+    let candidate;
+    for (const setting of enabled(route)) {
+      if ((account && setting.account !== account) || !supported.includes(setting.pool)) continue;
+      const reading = quota.pools[setting.pool];
+      if (!reading) continue;
+      let due;
+      if (setting.scope !== scope) {
+        // A rotated login file may still belong to the same account. Follow its deadlines
+        // in memory until a due window warrants ACP. It cannot update the account ledger.
+        if (maySend || account) continue;
+        if (route.unbound?.scope !== scope) route.unbound = { scope, states: new Map() };
+        let state = route.unbound.states.get(setting.pool);
+        if (!state || state.account !== setting.account) {
+          state = { account: setting.account, data: store.state(setting.account, setting.pool) };
+          route.unbound.states.set(setting.pool, state);
+        }
+        due = inspectPool(state.data, reading, setting, now(), false);
+      } else {
+        due = store.change(setting.account, setting.pool, state => {
+          // Re-read consent under the write lock, including changes made by another daemon.
+          const current = enabled(route).find(row => row.pool === setting.pool && row.account === setting.account && row.scope === scope);
+          if (current) return inspectPool(state, reading, current, now(), maySend);
+        });
+      }
+      if (due) {
+        candidate ??= { pool: setting.pool, due };
+        if (maySend) break;
+      }
+    }
+    return candidate;
+  }
+  async function examine(route, signal, current, maySend) {
+    let verified, sent = false;
+    const saved = enabled(route).find(row => row.scope === current.scope);
+    const expectedAccount = current.expectedAccount ?? saved?.account ??
+      (route.binding?.scope === current.scope ? route.binding.account : undefined);
+    await inspect({ instanceId: route.id, signal, expectedAccount, poolModelIds: current.poolModelIds }, async binding => {
+      signal.throwIfAborted();
+      const account = binding?.account;
+      if (context(route.id)?.scope !== current.scope || !/^[a-f0-9]{64}$/.test(account) ||
+          (expectedAccount && expectedAccount !== account)) throw unavailable();
+      const quota = parse(binding.packet);
+      if (quota.status !== "ready") return;
+      const supported = pools.filter(pool => typeof binding.send === "function" && binding.models?.[pool]?.trim() &&
+        quota.pools[pool]?.windows.some(bucket => windows.includes(bucket.id)));
+      store.forgetOther(route.key, account);
+      if (route.unbound?.scope === current.scope) {
+        for (const [pool, sample] of route.unbound.states) {
+          if (sample.account !== account || !supported.includes(pool)) continue;
+          store.change(account, pool, state => {
+            for (const key of windows) {
+              const observed = sample.data[key];
+              if (!observed?.deadline) continue;
+              const track = state[key] ??= {};
+              if (observed.deadline >= (track.deadline ?? 0) && observed.sample?.at >= (track.sample?.at ?? 0)) {
+                track.deadline = observed.deadline;
+                track.sample = observed.sample;
+                track.handled = Math.max(track.handled ?? 0, observed.handled ?? 0);
+              }
+            }
+          });
+        }
+      }
+      route.unbound = null;
+      store.bind(route.key, account, current.scope);
+      verified = route.binding = { account, scope: current.scope, supported, quota };
+      const attempt = record(route, quota, current.scope, maySend, account, supported);
+      if (!maySend || !attempt) return;
+      signal.throwIfAborted();
+      sent = true;
+      let receipt;
+      try { receipt = await binding.send(attempt.pool, attempt.due.map(([key]) => key)); } catch { return; }
+      if (closed) return;
+      store.change(account, attempt.pool, state => {
+        for (const [key, old] of attempt.due) {
+          const target = state[key]?.attempt;
+          if (target?.oldDeadline !== old) continue;
+          target.submittedAt = now();
+          if (receipt?.threadId) target.threadId = receipt.threadId;
+          state.status = "submitted";
+        }
+      });
+    });
+    signal.throwIfAborted();
+    if (!verified) throw unavailable();
+    return { verified, sent };
+  }
+  // Serialize capability discovery and sends for an instance. Aborted stale reads cannot restore its binding.
+  function enqueue(route, operation) {
+    const signal = route.controller.signal;
+    const task = route.tail.then(() => {
+      signal.throwIfAborted();
+      return operation(signal);
+    });
+    route.tail = task.catch(() => {});
+    return task;
+  }
+  async function run(route) {
+    const signal = route.controller.signal;
+    let wait = poll;
+    try {
+      await enqueue(route, async combined => {
+        const settings = enabled(route), current = context(route.id);
+        if (!settings.length || !current) return;
+        const quota = await readQuota(route.id, combined);
+        combined.throwIfAborted();
+        if (context(route.id)?.scope !== current.scope || quota.status !== "ready") return;
+        if (!record(route, quota, current.scope)) { wait = nextDelay(route); return; }
+        const { sent } = await examine(route, combined, current, true);
+        wait = sent ? 0 : nextDelay(route);
+      });
+    } catch { if (!signal.aborted) route.binding = null; }
+    if (!signal.aborted) {
+      changed();
+      try { schedule(route, wait); } catch { route.binding = null; }
+    }
+  }
+  function present(id, value) {
+    const route = routes.get(id);
+    if (!live || !route) return value;
+    if (!value.quotaScope) { route.display = null; return value; }
+    const binding = route.binding?.scope === value.quotaScope ? route.binding : null;
+    const available = {};
+    for (const pool of pools) {
+      const prefix = pool === "gemini" ? "gemini" : "3p";
+      const keys = windows.filter(key => value.pools?.[pool]?.windows.some(bucket => bucket.id === key) ||
+        value.pools?.default?.windows.some(bucket => bucket.id === `${prefix}-${key === "week" ? "weekly" : "5h"}`));
+      if (value.status === "ready" && !value.refreshFailed && keys.length && (!binding || binding.supported.includes(pool))) available[pool] = keys;
+    }
+    route.display = { scope: value.quotaScope, available };
+    let settings;
+    try { settings = enabled(route).filter(row => row.scope === value.quotaScope); } catch { return value; }
+    const wakeup = {};
+    for (const pool of pools) {
+      const config = settings.find(item => item.pool === pool);
+      if (!config && !available[pool]) continue;
+      const detail = { week: config?.week != null, five: config?.five != null };
+      if (detail.week || detail.five) {
+        const state = store.state(config.account, pool);
+        detail.status = state.status ?? "watching";
+        detail.windows = {};
+        for (const key of windows) {
+          const track = state[key];
+          if (!detail[key] || !track?.attempt) continue;
+          const { at, oldDeadline, submittedAt, confirmedAt, newDeadline } = track.attempt;
+          detail.windows[key] = { attemptedAt: at, oldDeadline, submittedAt, confirmedAt, newDeadline };
+        }
+        const attempts = Object.values(detail.windows);
+        const latestAt = Math.max(...attempts.map(attempt => attempt.attemptedAt));
+        if (attempts.some(attempt => attempt.attemptedAt === latestAt && attempt.confirmedAt) &&
+            ["submitted", "uncertain"].includes(detail.status)) detail.status = "confirmed";
+      }
+      wakeup[pool] = detail;
+    }
+    return Object.keys(wakeup).length ? { ...value, wakeup } : value;
+  }
+  return { present,
+    sync(id, eligible, changedBinding = false, expectedAccount) {
+      let route = routes.get(id);
+      if (route && (!eligible || changedBinding)) { cancel(route); routes.delete(id); route = null; }
+      if (!eligible || route || closed) return;
+      route = { id, key: hash(environmentId, id), controller: new AbortController(), tail: Promise.resolve() };
+      routes.set(id, route);
+      try {
+        if (expectedAccount) store.forgetOther(route.key, expectedAccount);
+        schedule(route, 0);
+      } catch { /* Unreadable settings cannot authorize a task. */ }
+    },
+    live(value) {
+      if (closed || live === value) return;
+      live = value;
+      for (const route of routes.values()) {
+        if (!live) cancel(route);
+        else { try { schedule(route, 0); } catch { /* Fail closed. */ } }
+      }
+    },
+    scope(id) { return routes.has(id) ? context(id)?.scope : undefined; },
+    observe(id, scope, packet) {
+      const route = routes.get(id);
+      if (!live || !route || !enabled(route).length || context(id)?.scope !== scope) return;
+      const due = record(route, parse(packet), scope);
+      schedule(route, due ? 0 : nextDelay(route));
+    },
+    async configure({ instanceId, quotaScope, pool, window, enabled: on } = {}) {
+      const route = routes.get(instanceId), current = route && context(instanceId);
+      if (!live || closed || !current || current.scope !== quotaScope || route.display?.scope !== quotaScope ||
+          !pools.includes(pool) || !windows.includes(window) || typeof on !== "boolean") throw unavailable();
+      if (!on) {
+        const old = enabled(route).find(row => row.scope === quotaScope && row.pool === pool);
+        cancel(route);
+        if (old) store.configure(route.key, old.account, pool, window, null, quotaScope);
+      } else {
+        if (!route.display.available[pool]?.includes(window)) throw unavailable();
+        await enqueue(route, async signal => {
+          const { verified } = await examine(route, signal, current, false);
+          signal.throwIfAborted();
+          if (context(instanceId)?.scope !== quotaScope || !verified.supported.includes(pool) ||
+              verified.quota.pools[pool].windows.filter(bucket => bucket.id === window).length !== 1) throw unavailable();
+          const old = enabled(route).find(row => row.account === verified.account && row.pool === pool);
+          if (old?.[window] == null) store.configure(route.key, verified.account, pool, window, now(), quotaScope);
+          record(route, verified.quota, quotaScope);
+        });
+      }
+      schedule(route, nextDelay(route)); changed();
+    },
+    close() { closed = true; for (const route of routes.values()) cancel(route); routes.clear(); store.close(); }
+  };
+}

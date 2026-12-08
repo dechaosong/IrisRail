@@ -12,6 +12,7 @@ import { createRpc } from "../../src/adapters/rpc.mjs";
 import { httpReader, shellData, threadData } from "../../src/adapters/snapshots.mjs";
 import { hostDatabase } from "../../src/desktop/host-database.mjs";
 import { telemetryEnvironment } from "../../src/desktop/host-privacy.mjs";
+import { testEdgeExecutable } from "../../test/edge.mjs";
 import { checkReleaseBridges } from "./release-bridges.mjs";
 import { checkTurnFold } from "./turn-fold-smoke.mjs";
 import { checkInterface } from "./ui-smoke.mjs";
@@ -87,7 +88,8 @@ try {
   assert.ok(database.databaseBytes > 0);
   console.log(`${tag}: live descriptor, protocol v2, config stream, shell, bounded detail, full history and SQLite passed`);
   const { chromium } = await import(pathToFileURL(join(bundle, "node_modules/playwright-core/index.mjs")).href);
-  const browser = await chromium.launch({ channel: "msedge", executablePath: process.env.IRISRAIL_TEST_EDGE,
+  const browser = await chromium.launch({ channel: "msedge", executablePath: testEdgeExecutable,
+    env: { ...process.env, HOME: dir, CFFIXED_USER_HOME: dir },
     args: ["--disable-background-networking", "--disable-component-update", "--use-mock-keychain"] });
   try {
     const equals = cookie.indexOf("=");

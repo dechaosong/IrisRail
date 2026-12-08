@@ -132,7 +132,7 @@ function bindBridge() {
   }
   async function observeStore() {
     try {
-      const candidate = await hostStore(self, /\/assets\/(?:button|utils)-[\w-]+\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+      const candidate = await hostStore(self, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
       if (signal.aborted || !candidate?.subscribe || candidate === store) return;
       store = candidate;
       for (const undo of restore.splice(0)) undo();
@@ -170,7 +170,7 @@ function bindBridge() {
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
     if (!uiStore) {
-      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
+      uiStore = await hostStore(self, /\/assets\/(?:(?:issuePresentation|uiStateStore)-[\w-]+|collapsible-DDFZ63O2)\.js$/, state => typeof state?.markThreadUnread === "function");
     }
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);

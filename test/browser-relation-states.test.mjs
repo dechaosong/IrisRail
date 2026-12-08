@@ -184,7 +184,7 @@ test("independent subtask appearances, group order and bilingual settings follow
   await page.click('[role=tab][aria-label="会话栏"]', "modal");
   assert.deepEqual(await page.evaluate(() => [...ui("modal", ".ir-related-settings").querySelectorAll("[role=switch]")].map(n =>
     [n.dataset.setting, n.ariaChecked])), [["subagents", "true"], ["subtaskStripe", "true"], ["subtaskTint", "true"],
-    ["sideChatUnread", "true"]]);
+    ["sideChatColors", "false"], ["sideChatUnread", "true"]]);
   for (const lang of ["en", "zh"]) {
     await page.click(`[data-lang=${lang}]`, "modal");
     const text = await page.evaluate(() => ui("modal", ".ir-related-settings").innerText);
@@ -301,11 +301,89 @@ test("a stopped conversation retains its recent throughput peak until the entire
     ui("hud", ".ir-spark-caption").textContent.includes("180–175 秒前"));
   await page.press("End");
   await page.waitFor("键盘可读最后一个五秒区间", () => ui("hud", ".ir-spark-plot").ariaValueNow === "36");
+  await page.hover('[data-spark-point="35"]', "hud");
+  await page.waitFor("悬停显示五秒区间速度", () => ui("hud", ".ir-spark-caption").textContent === "5–0 秒前 · 0 tok/s");
   await page.evaluate(() => {
     const now = Date.now;
     Date.now = () => now() + 185000;
     document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
   });
-  await page.waitFor("整窗空闲保留 96px 绘图区和会话均值", () => ui("hud", ".ir-spark-card").dataset.idle === "true" &&
-    ui("hud", ".ir-spark").getBoundingClientRect().height === 96 && ui("hud", ".ir-session-rate dd").textContent === "20" && !ui("hud", ".ir-spark-mean").checkVisibility());
+  await page.waitFor("整窗空闲显示单行说明并保留会话均值", () => ui("hud", ".ir-spark-card").dataset.idle === "true" &&
+    ui("hud", ".ir-spark-empty").checkVisibility() && !ui("hud", ".ir-spark-grid").checkVisibility() &&
+    !ui("hud", ".ir-spark-foot").checkVisibility() && ui("hud", ".ir-session-rate dd").textContent === "20");
 }, { paired: true }));
+
+async function verifyExpandedUsage(page, fixture, dual) {
+  const account = fixture.quotas.demo_secondary;
+  const pool = account.pools["claude-gpt"], weekly = pool.windows.find(item => item.id === "week");
+  if (!dual) pool.windows = [weekly];
+  for (const bucket of pool.windows) bucket.resetsAt = new Date(Date.now() + 3600000).toISOString();
+  Object.assign(weekly, { remainingPercent: 0, usedPercent: 100 });
+  account.checkedAt = new Date().toISOString();
+  const end = Math.floor(Date.now() / 5000) * 5000 - 10000;
+  const projection = fixture.detail.projection, turn = projection.providerTurns[0];
+  Object.assign(turn, { startedAt: end - 5000, completedAt: end, runAttemptId: "attempt" });
+  projection.runs = [{ id: "run", threadId: fixture.data.threads[0].id, ordinal: 1, status: "completed", providerThreadId: turn.providerThreadId,
+    startedAt: turn.startedAt, completedAt: end }];
+  projection.attempts = [{ id: "attempt", runId: "run", providerThreadId: turn.providerThreadId, providerTurnId: turn.id }];
+  fixture.detail.snapshotSequence++;
+  await page.evaluate(() => choose("demo_secondary", "Claude-opus"));
+  await page.evaluate(update);
+  await page.waitFor("周额度告急", () => ui("hud", '.ir-hud [data-part="week"][data-warning="critical"] b')?.textContent === "0%");
+  // Leave the composer the full viewport width for the compact desktop layout.
+  if (dual) await page.evaluate(() => {
+    document.querySelector("aside").style.display = "none";
+    document.querySelector("#root").style.gridTemplateColumns = "minmax(0,1fr)";
+  });
+  await page.click(".ir-hud", "hud");
+  const sizes = [[1280, 800], [1000, 781], [1000, 720], [1000, 650], [900, 600], [700, 500], [560, 600]];
+  if (dual) sizes.push([800, 681], [480, 600]);
+  for (const active of [true, false]) {
+    if (!active) await page.evaluate(() => {
+      const now = Date.now;
+      Date.now = () => now() + 185000;
+      document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+    });
+    await page.waitFor("绘图区跟随近期样本", active => ui("hud", ".ir-spark-grid").checkVisibility() === active &&
+      ui("hud", ".ir-spark-empty").checkVisibility() !== active, active);
+    for (const [width, height] of sizes) {
+      await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      const layout = await page.evaluate(async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const panel = ui("hud", ".ir-detail"), box = panel.getBoundingClientRect(), button = panel.querySelector('[data-usage-entry="all"]');
+        const rect = button.getBoundingClientRect(), root = panel.getRootNode();
+        return { width: innerWidth, height: innerHeight, scroll: panel.scrollHeight - panel.clientHeight,
+          horizontal: panel.scrollWidth - panel.clientWidth, top: box.top, bottom: box.bottom,
+          footer: button.contains(root.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)),
+          quotaWindows: panel.querySelectorAll(".ir-quota-window").length,
+          expanded: [...panel.querySelectorAll(".ir-fold-toggle")].map(toggle => toggle.getAttribute("aria-expanded")),
+          warning: panel.querySelector('.ir-quota-line[data-warning="critical"]')?.checkVisibility() };
+      });
+      assert.ok(layout.scroll <= 1 && layout.horizontal <= 1 && layout.top >= 7 && layout.bottom <= height - 7 &&
+        layout.footer && layout.warning, JSON.stringify(layout));
+      assert.deepEqual(layout.expanded, ["true", "true", "true"]);
+      assert.equal(layout.quotaWindows, dual ? 2 : 1);
+    }
+  }
+  await page.click('[data-usage-entry="all"]', "hud");
+  await page.waitFor("底部入口可打开用量统计", () => ui("modal", ".ir-stats")?.checkVisibility());
+}
+
+for (const [lang, dual] of [["zh", false], ["en", true]]) {
+  test(`expanded usage details keep the weekly warning and footer on screen with and without a recent curve (${lang}, ${dual ? "two windows" : "weekly only"})`,
+    t => withChat(t, (page, fixture) => verifyExpandedUsage(page, fixture, dual), { paired: true, large: true, composition: true, preferences: { lang } }));
+}
+
+test("opening Usage details positions the toolbar using the translated quota notes", t => withChat(t, async page => {
+  const bounds = await page.evaluate(async () => {
+    const trigger = ui("hud", "button.ir-hud"), panel = ui("hud", ".ir-detail");
+    trigger.click();
+    const initial = panel.getBoundingClientRect();
+    await Promise.resolve(); // The translation observer has delivered queued text changes.
+    const localized = panel.getBoundingClientRect();
+    return { initialHeight: initial.height, localizedHeight: localized.height, gap: trigger.getBoundingClientRect().top - localized.bottom };
+  });
+  assert.ok(bounds.initialHeight > 0);
+  assert.equal(bounds.initialHeight, bounds.localizedHeight);
+  assert.ok(Math.abs(bounds.gap - 6) <= 1, `gap above the composer ${bounds.gap}px`);
+}, { preferences: { lang: "en" } }));

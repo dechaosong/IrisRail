@@ -1,14 +1,19 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { version } from "../version.mjs";
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, realpath, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
 export const t3StateDir = process.env.T3CODE_STATE_DIR || join(process.env.T3CODE_HOME || join(homedir(), ".t3"), "userdata");
 export const t3ToolsDir = join(dirname(t3StateDir), "tools");
+export function antigravityProfile(instanceId, stateDir = t3StateDir) {
+  return join(stateDir, "providers", "antigravity", createHash("sha256").update(instanceId).digest("hex"), "antigravity-acp");
+}
 const jsonFile = async path => JSON.parse(await readFile(path, "utf8"));
 const expand = value => value?.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
 const executable = name => process.platform === "win32" ? `${name}.exe` : name;
@@ -210,7 +215,7 @@ async function runAntigravityProbe({ instanceId, stateDir = t3StateDir, toolsDir
   try {
     const { releaseId } = await jsonFile(join(install, "active.json"));
     if (typeof releaseId !== "string" || !/^[A-Za-z0-9][\w.-]*$/.test(releaseId)) throw new Error();
-    const profile = join(stateDir, "providers", "antigravity", createHash("sha256").update(instanceId).digest("hex"), "antigravity-acp");
+    const profile = antigravityProfile(instanceId, stateDir);
     blockers = await mkdtemp(join(tmpdir(), "irisrail-browser-"));
     const windows = process.platform === "win32";
     if (!windows) {
@@ -252,4 +257,180 @@ async function runAntigravityProbe({ instanceId, stateDir = t3StateDir, toolsDir
         } });
   } catch { throw new Error("Antigravity 订阅额度暂时无法读取"); }
   finally { if (blockers) await rm(blockers, { recursive: true, force: true }).catch(() => {}); }
+}
+
+const execute = promisify(execFile);
+const wakeupUnavailable = () => new Error("无法验证 Antigravity 账号、模型或任务回执");
+const agentName = "irisrail-quota";
+
+// A disposable ACP session verifies the model and account. Only T3 sends a model prompt.
+function wakeupSession(binary, args, { cwd, env, signal }) {
+  signal.throwIfAborted();
+  const detached = process.platform !== "win32";
+  const child = spawn(binary, args, { cwd, env, detached, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  const stopped = new Promise(resolve => child.once("close", resolve));
+  let request, seq = 0, ended = false, bytes = 0;
+  function close() {
+    if (ended) return;
+    ended = true;
+    signal.removeEventListener("abort", close);
+    request?.reject(wakeupUnavailable());
+    if (child.pid) {
+      try { if (detached) process.kill(-child.pid, "SIGKILL"); else child.kill(); } catch { child.kill(); }
+    }
+  }
+  child.on("error", close); child.on("close", close); child.stdin.on("error", close);
+  signal.addEventListener("abort", close, { once: true });
+  child.stdout.on("data", chunk => { bytes += chunk.length; if (bytes > 2 * 1024 * 1024) close(); });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  lines.on("line", line => {
+    if (ended || !line.trim()) return;
+    try {
+      const packet = JSON.parse(line);
+      if (packet.method && packet.id != null) { close(); return; } // No client tools, permission grants or elicitation.
+      if (packet.method === "session/update") {
+        const update = packet.params?.update;
+        if (["tool_call", "tool_call_update"].includes(update?.sessionUpdate)) { close(); return; }
+      } else if (request && packet.id === seq) {
+        if (packet.error || !packet.result) close();
+        else request.resolve(packet.result);
+      }
+    } catch { close(); }
+  });
+  async function call(method, params) {
+    if (ended || request) throw wakeupUnavailable();
+    request = Promise.withResolvers();
+    try {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++seq, method, params }) + "\n");
+      return await request.promise;
+    } finally { request = null; }
+  }
+  return { call, close, stopped };
+}
+
+function wakeupModels(groups, options, poolModelIds) {
+  const models = {};
+  for (const [pool, prefix, family] of [["gemini", "gemini", /^gemini-/], ["claude-gpt", "3p", /^(?:claude|gpt)-/]]) {
+    const matches = groups.filter(group => group.buckets?.some(bucket => !bucket.disabled &&
+      [prefix + "-weekly", prefix + "-5h"].includes(bucket.id)));
+    if (matches.length !== 1) continue;
+    const group = matches[0];
+    const other = pool === "gemini" ? "claude-gpt" : "gemini";
+    const supported = poolModelIds?.[pool], elsewhere = poolModelIds?.[other];
+    const candidates = options.filter(({ value, name }) => {
+      if (typeof value !== "string" || !/^[a-z0-9][a-z0-9.-]{1,100}$/.test(value) || !family.test(value)) return false;
+      if (elsewhere !== undefined && (!Array.isArray(elsewhere) || elsewhere.includes(value))) return false;
+      if (supported !== undefined) return Array.isArray(supported) && supported.includes(value);
+      if (typeof name !== "string" || name.length < 3 || name.length > 100) return false;
+      const label = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const mentions = new RegExp(`(?<![\\w.-])${label}(?![\\w.-])`, "i");
+      return mentions.test(group.description ?? "") &&
+        !groups.some(otherGroup => otherGroup !== group && mentions.test(otherGroup.description ?? ""));
+    });
+    const preferred = candidates.find(({value}) => /flash|haiku|sonnet/.test(value)) ?? candidates[0];
+    if (preferred) models[pool] = preferred.value;
+  }
+  return models;
+}
+
+function sameCredential(a, b) {
+  return a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.ctimeNs === b.ctimeNs;
+}
+
+async function sessionAccount(logPath) {
+  if ((await lstat(logPath)).size > 1024 * 1024) return null;
+  const log = await readFile(logPath, "utf8");
+  if (log.includes("Failed to load CLI settings, using defaults")) return null;
+  let account;
+  for (const line of log.split("\n")) {
+    if (!line.includes("applyAuthResult:")) continue;
+    const match = /server_oauth\.go:\d+\]\s+applyAuthResult: email=([^@,\s]+@[^@,\s]+), authMethod=consumer,/.exec(line);
+    if (!match) return null;
+    const key = accountKey(match[1]);
+    if (account && account !== key) return null;
+    account = key;
+  }
+  return account;
+}
+
+export async function withAntigravityWakeup({ instanceId, expectedAccount, poolModelIds, launchTask, stateDir = t3StateDir, toolsDir = join(dirname(stateDir), "tools"), signal }, visit) {
+  const limit = AbortSignal.timeout(90000);
+  const lifetime = signal ? AbortSignal.any([signal, limit]) : limit;
+  lifetime.throwIfAborted();
+  const install = join(toolsDir, "antigravity-acp", `${process.platform}-${process.arch}`);
+  const profile = antigravityProfile(instanceId, stateDir), token = join(profile, "antigravity-oauth-token");
+  let root, acp;
+  try {
+    const { releaseId } = await jsonFile(join(install, "active.json"));
+    if (typeof releaseId !== "string" || !/^[a-zA-Z0-9][\w.-]+$/.test(releaseId)) return;
+    const binary = join(install, "versions", releaseId, executable("antigravity"));
+    await access(binary, constants.X_OK);
+    const expectedProfile = antigravityProfile(instanceId, await realpath(stateDir));
+    if (await realpath(token) !== join(expectedProfile, "antigravity-oauth-token")) return;
+    const authFile = await lstat(token, { bigint: true });
+    if (!authFile.isFile() || (process.platform !== "win32" && (authFile.uid !== BigInt(process.getuid()) || (authFile.mode & 0o077n)))) return;
+    root = await mkdtemp(join(tmpdir(), "irisrail-wakeup-"));
+    const home = await realpath(root), gemini = join(home, ".gemini"), data = join(gemini, "antigravity-cli"), cwd = join(home, "work");
+    const agents = join(gemini, "config", "agents"), authLog = join(home, "auth.log");
+    await Promise.all([data, agents, cwd].map(dir => mkdir(dir, { recursive: true, mode: 0o700 })));
+    // Only the official CLI opens the profile credential. All other files belong to this invocation.
+    const source = join(expectedProfile, "antigravity-oauth-token");
+    const linked = join(data, "antigravity-oauth-token");
+    await symlink(source, linked, "file");
+    const unchanged = async () => await realpath(linked) === source &&
+      sameCredential(authFile, await lstat(source, { bigint: true }));
+    if (!await unchanged()) return;
+    const deny = ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*/*)"];
+    await writeFile(join(data, "settings.json"), JSON.stringify({ useG1Credits: false, includeDefaultCustomizations: false, allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: true, toolPermission: "request-review", permissions: { deny } }), { mode: 0o600 });
+    await writeFile(join(agents, agentName + ".md"), `---\nname: ${agentName}\ndescription: Answer with OK.\nmainAgent: true\nsubagent: false\ntools: []\n---\nReply with exactly OK. Never use tools.\n`, { mode: 0o600 });
+    const env = { ...probeEnvironment(), HOME: home, USERPROFILE: home, GEMINI_HOME: gemini, XDG_CONFIG_HOME: join(home, "config"),
+      XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), BROWSER: process.platform === "win32" ? "exit" : "/usr/bin/false",
+      AGY_CLI_NONINTERACTIVE_HEADLESS: "true", AGY_CLI_DISABLE_AUTO_UPDATE: "true", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1",
+      SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0", AGY_CLI_MODEL_API_MAX_RETRIES: "0" };
+    lifetime.throwIfAborted();
+    const usage = await execute(binary, ["usage", "--json"], { cwd, env, signal: lifetime, timeout: 30000, maxBuffer: 262144, windowsHide: true });
+    const packet = JSON.parse(usage.stdout), groups = packet.command?.data?.groups;
+    if (packet.status !== "SUCCESS" || packet.command?.name !== "usage" || !Array.isArray(groups)) return;
+    if (!await unchanged()) return;
+    acp = wakeupSession(binary, ["acp", "--gemini-dir", gemini, "--app-data-dir", "antigravity-cli", "--agent", agentName,
+      "--include-default-customizations=false", "--ide-mcp-port", "0", "--sandbox", "--disable-telemetry", "--log-file", authLog], { cwd, env, signal: lifetime });
+    await acp.call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "irisrail", version } });
+    const session = await acp.call("session/new", { cwd, mcpServers: [], _meta: { disableBuiltInTools: true } });
+    const { sessionId } = session;
+    if (typeof sessionId !== "string" || !sessionId || !session.modes?.availableModes?.some(mode => mode.id === "default")) return;
+    await acp.call("session/set_mode", { sessionId, modeId: "default" });
+    const modelOption = options => options?.find(item => item.id === "model" && item.type === "select");
+    const candidates = wakeupModels(groups, modelOption(session.configOptions)?.options ?? [], poolModelIds);
+    async function select(model) {
+      const result = await acp.call("session/set_config_option", { sessionId, configId: "model", value: model });
+      if (modelOption(result.configOptions)?.currentValue !== model) throw wakeupUnavailable();
+      return result.configOptions;
+    }
+    const models = {};
+    for (const [pool, model] of Object.entries(candidates)) {
+      await select(model);
+      models[pool] = model;
+    }
+    const account = await sessionAccount(authLog);
+    if (!account || (expectedAccount != null && expectedAccount !== account) || !await unchanged()) return;
+    let used = false;
+    await visit({ account, packet, models, async send(pool, windows) {
+      if (used || !Object.hasOwn(models, pool)) throw wakeupUnavailable();
+      used = true;
+      const options = await select(models[pool]);
+      const effort = options.find(option => (option.category === "thought_level" || option.id === "thought_level") &&
+        option.options?.some(choice => choice.value === "low"));
+      const verifyLogin = async () => {
+        lifetime.throwIfAborted();
+        if (await sessionAccount(authLog) !== account || !await unchanged()) throw wakeupUnavailable();
+      };
+      await verifyLogin();
+      return launchTask({ instanceId, model: models[pool], effortId: effort?.id, pool, windows }, lifetime, verifyLogin);
+    } });
+  } catch { throw wakeupUnavailable(); }
+  finally {
+    if (acp) { acp.close(); await acp.stopped; }
+    if (root) await rm(root, { recursive: true, force: true, maxRetries: 3 });
+  }
 }

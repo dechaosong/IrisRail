@@ -63,7 +63,8 @@ async function openIpc(dir, handle) {
 export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity, foreground = foregroundLaunch,
   prompt = promptDock, reopen = relaunch, openApp = launch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates } = {}) {
   const revision = revisions(), keys = windowCredentials(), windows = new Map(), lifetime = new AbortController();
-  const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), ...sessionOptions, changed: revision.change });
+  const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), wakeupFile: join(dir, "quota-wakeup.sqlite"),
+    ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
   let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
   const status = () => ({ service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,

@@ -7,6 +7,7 @@ import { localRequest, startDaemon } from "../src/desktop/daemon.mjs";
 import { dockIdentity, guiEnv, launch, launchAgent, parseAppProcesses, processIdentity, relaunch } from "../src/desktop/macos.mjs";
 import { windowHeader } from "../src/desktop/control.mjs";
 import { createSession, parseLocalPair, scopes } from "../src/desktop/session.mjs";
+import { accountKey } from "../src/desktop/quota-probes.mjs";
 import { accountOverview, subscriptionView } from "../src/adapters/metrics.mjs";
 import { replySnapshot } from "./reply-usage-fixture.mjs";
 import { bounded, next, quota, sample, shell, temporary } from "./fixtures.mjs";
@@ -264,7 +265,7 @@ test("paired view returns before a probe, revision wakes two windows, and refres
   const changes = [0, 1].map(index => request(`changes?after=${revision}`, null, index));
   const refresh = request("refresh-quota", ref, 1);
   await seenRefresh.promise; await next();
-  gate.resolve({ account: { planType: "pro" }, limits: { rateLimits: { secondary: { windowDurationMins: 10080, usedPercent: 11 },
+  gate.resolve({ account: { key: accountKey(auth.email), planType: "pro" }, limits: { rateLimits: { secondary: { windowDurationMins: 10080, usedPercent: 11 },
     credits: { hasCredits: true, balance: "19632.08" } } } });
   for (const response of await Promise.all(changes)) assert.ok((await response.json()).revision > revision);
   assert.equal((await (await refresh).json()).creditsBalance, 19632.08);

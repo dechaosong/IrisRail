@@ -39,7 +39,16 @@ function awaitControl(page, find, container) {
 
 export async function nativeRowAction(page, button, matches, stillCurrent) {
   if (!button || !stillCurrent()) return false;
-  const doc = page.document, menuSelector = '[data-context-menu="true"][role="menu"]';
+  const id = matches === archiveLabel ? "archive" : matches === unreadLabel ? "unread" : null;
+  return runRowShortcut(page, button, id, button, matches, stillCurrent);
+}
+
+async function clickDomMenuItem(page, button, matches, stillCurrent) {
+  // Electron's popup is outside the DOM. Replaying a right-click there would
+  // leave the full native menu open with no way for the DOM fallback to select.
+  const doc = page.document;
+  if (page.location.protocol === "t3code:" || doc.documentElement.dataset.irisrailHostEnv) return false;
+  const menuSelector = '[data-context-menu="true"][role="menu"]';
   const existing = new Set(doc.querySelectorAll(menuSelector));
   const rect = button.getBoundingClientRect();
   button.dispatchEvent(new page.MouseEvent("contextmenu", {
@@ -53,7 +62,10 @@ export async function nativeRowAction(page, button, matches, stillCurrent) {
       if (item) return item;
     }
   }, doc.body);
-  if (!item?.isConnected || !stillCurrent()) return false;
+  if (!item) return false;
+  // T3 enables its Web menu click handler on the first frame after mounting.
+  await new Promise(resolve => page.requestAnimationFrame(resolve));
+  if (!item.isConnected || !stillCurrent()) return false;
   item.click();
   return true;
 }
@@ -85,15 +97,19 @@ export function showRelationMenu(page, choices, position, source, signal, finish
   }));
 }
 
-export function showRowShortcuts(page, target, anchor, choices, signal, finish) {
+export function showRowShortcuts(page, target, anchor, choices, signal, finish, source = "mouse") {
   const document = page.document, requestId = page.crypto.randomUUID();
   if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
-    detail: JSON.stringify({ requestId, personal: true, choices }), cancelable: true
+    detail: JSON.stringify({ requestId, personal: true, choices, source }), cancelable: true
   }))) return false;
+  const row = target.closest("li[data-thread-item]"), key = row?.dataset.threadItem;
   document.addEventListener(rowMenuEvents.result, event => {
     let result;
     try { result = JSON.parse(event.detail); } catch { return; }
-    if (result?.requestId === requestId) finish(result.action);
+    if (result?.requestId !== requestId) return;
+    const current = row?.isConnected && row.contains(target) && row.dataset.threadItem === key && !target.closest("[inert]");
+    if (current) event.preventDefault();
+    finish(current ? result.action : null);
   }, { signal });
   target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
     clientX: Math.round(anchor.left), clientY: Math.round(anchor.bottom) }));
@@ -102,6 +118,10 @@ export function showRowShortcuts(page, target, anchor, choices, signal, finish) 
 
 export async function nativeRowShortcut(page, target, id, anchor, stillCurrent) {
   if (!target || !Object.hasOwn(nativeShortcutText, id) || !stillCurrent()) return false;
+  return runRowShortcut(page, target, id, anchor, text => nativeShortcutText[id].test(text.trim()), stillCurrent);
+}
+
+async function runRowShortcut(page, target, id, anchor, matches, stillCurrent) {
   const document = page.document, requestId = page.crypto.randomUUID(), listeners = new AbortController();
   const receipt = new Promise(resolve => {
     document.addEventListener(rowMenuEvents.result, event => {
@@ -111,9 +131,10 @@ export async function nativeRowShortcut(page, target, id, anchor, stillCurrent) 
     }, { signal: listeners.signal });
   });
   try {
-    if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
-      detail: JSON.stringify({ requestId, shortcut: id }), cancelable: true
-    }))) return nativeRowAction(page, target, text => nativeShortcutText[id].test(text.trim()), stillCurrent);
+    const source = anchor?.matches(":focus-visible") ? "keyboard" : "mouse";
+    if (!id || document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+      detail: JSON.stringify({ requestId, shortcut: id, source }), cancelable: true
+    }))) return clickDomMenuItem(page, target, matches, stillCurrent);
     const box = (anchor ?? target).getBoundingClientRect();
     target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
       clientX: Math.round(box.left), clientY: Math.round(box.bottom) }));

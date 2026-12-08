@@ -1,17 +1,18 @@
 <h1 align="center"><img src="docs/images/overview/irisrail.png" width="48" height="48" align="absmiddle" alt=""> IrisRail</h1>
 
-<p align="center">T3 Code 的非官方插件。在父会话里跟进子任务，在模型选择器旁查看额度、缓存和输出速度。</p>
+<p align="center">T3 Code 的非官方插件。在侧栏跟进子任务，逐轮查看上下文用量，按项目和模型比较会话用量。</p>
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="docs/guide/zh-CN.md">图解指南</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/images/overview/zh-dark-sidebar.webp">
-  <img src="docs/images/overview/zh-dark.webp" alt="潮汐图鉴的父会话列出三个子任务：地图图例在等审批，海岸步道正在绘制，潮时表已经完成。">
-</picture>
-
-[正式版 v1.2.7](https://github.com/dechaosong/IrisRail/releases/tag/v1.2.7) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.14`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v2.0.0](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 主要功能
+
+### 查看会话分析和用量统计
+
+点模型旁的用量读数，选 **查看会话分析**。在上下文曲线上点一轮，可以看窗口增长了多少，再查这轮的输入构成和工具输出。要比较多个会话，点 **所有会话用量** 进入设置里的 **用量统计**。按日期、项目或模型筛选，再点会话就能找到所选范围内上下文增长最多的一轮。[会话分析](docs/guide/zh-CN.md#会话分析) · [用量统计](docs/guide/zh-CN.md#用量统计)
+
+<a href="docs/images/guide/zh/usage-statistics.png"><img src="docs/images/guide/zh/usage-statistics.png" width="560" alt="虚构项目 Atlas 的用量统计，可查看每日输入及各会话用量。"></a>
 
 ### 在父会话处理子任务
 
@@ -19,33 +20,27 @@
 
 ### 从一句话开侧聊，带着答案回来
 
-选中回复里的一段文字，在右栏问一个追问。点「添加到对话」，答案引用就进入主会话的草稿。想让两种方案各自往下走，可以创建分支，再从侧栏回到来源会话。
-
-<a href="docs/images/guide/zh/related.png"><img src="docs/images/guide/zh/related.png" width="410" alt="潮汐图鉴的关联聊天同时列出侧聊和雨天备选分支，右键菜单可以把侧聊引用添加到对话。"></a>
+选中回复正文，用 T3 0.1.15 原生的侧聊按钮在右栏追问。选中推理或工具输出时，IrisRail 也能把引文放进侧聊草稿。点「添加到对话」，答案引用就进入主会话的草稿。想让两种方案各自往下走，可以创建分支，再从侧栏回到来源会话。
 
 ### 收起失败回合的过程，自动加载较早轮次
 
 在输入框设置中开启回合折叠后，点击「本轮失败」或「本轮已停止」，就能收起这一轮的工具调用、进度和已恢复的重试，仍可看到最终错误。长会话还可以自动加载更早的轮次。两个开关默认关闭。[会话过程设置](docs/guide/zh-CN.md#会话过程)
 
-### 看这一轮跑得多快，整个会话花了多少
+### 在回答生成时查看输出速度
 
 模型旁显示额度、输入缓存命中率和最近 5 秒的输出速度。点开明细可以看上下文还剩多少、近 3 分钟的速度走势，以及父会话关联的子任务合计用了多少 token。如果想看单条回答，可以在设置里开启回答用量，点回答时间左边的 token 数查看本轮明细。打开子任务或侧聊，右栏显示那个会话自己的读数。[读懂用量和速度](docs/guide/zh-CN.md#用量与速度)
 
-<a href="docs/images/guide/zh/composer.png"><img src="docs/images/guide/zh/composer.png" width="660" alt="模型选择器旁显示每周剩余额度、输入缓存命中率和输出速度。"></a>
-
 ### 在一个地方查看多个账号的额度
 
-在配对的 Mac 上，任意会话都能打开账号总览。分别看 Codex 的 5 小时与每周额度何时重置，也能比较 Antigravity 的 Gemini 和 Claude / GPT 模型池。用量明细在可用点数上方显示 Codex 重置卡数量，开启「显示重置时间」后，账号总览还会列出每张卡已知的本地到期时间。只想查一个账号时，可单独刷新它。[额度来源与预测口径](docs/guide/zh-CN.md#跨账号额度)
+在配对的 Mac 上，任意会话都能打开账号总览。分别看 Codex 的 5 小时与每周额度何时重置，也能比较 Antigravity 的 Gemini 和 Claude / GPT 模型池。Codex 重置卡和可用点数分开显示，有该账号的余额读数时才展示点数。Antigravity 每个模型池的 **7 天**和 **5 小时**窗口可分别开启到期激活，默认都关闭。每次激活的任务会留在 T3 左栏，可自行归档或删除。[额度来源与预测口径](docs/guide/zh-CN.md#跨账号额度)
 
-<a href="docs/images/guide/zh/accounts.png"><img src="docs/images/guide/zh/accounts.png" width="620" alt="设置页按账号和模型池列出 5 小时与每周额度，以及各自的重置时间。"></a>
+### 细调侧栏外观和行尾操作
 
-### 把常用操作放在会话行尾
-
-把归档、标为未读、创建分支或导出 Markdown 中最常用的操作放到行尾，最多三个。拖动会话左侧手柄即可调整顺序。状态底色和左侧亮条可以分别开关。按项目浏览时，可开启「突出显示项目标题」，用暖石灰底色和半粗体区分项目。桌面版还支持撤销刚才的归档。[会话操作与预设](docs/guide/zh-CN.md#设置与会话操作)
+主会话和子任务可以分别调底色深浅、亮条亮度，项目标题也能自选颜色。行尾可放归档、导出 Markdown 等最多三个快捷操作。点 `⋯` 或右键会话时，操作通过 T3 0.1.15 的原生菜单作用于所选会话。[侧栏外观与会话操作](docs/guide/zh-CN.md#设置与会话操作)
 
 ### 用默认浏览器打开 HTML 和网页
 
-在 macOS 桌面版，右键消息里的 HTML 文件、网页链接，或右栏的 HTML 文件标签、网页标签，选择 **在外部浏览器中打开**。配对的 Mac 会从原位置打开本地 HTML，保留相对路径引用的样式、脚本和图片。右键后台标签时，当前标签保持选中。此功能默认开启。[右键菜单与开关](docs/guide/zh-CN.md#用默认浏览器打开-html-和网页)
+在 macOS 桌面版，T3 自带的 **在系统浏览器中打开** 可用于消息里的网页链接。IrisRail 为消息里的 HTML 文件和右栏的网页、HTML 标签补上同名操作。配对的 Mac 会从原位置打开本地 HTML，保留相对路径引用的样式、脚本和图片。右键后台标签时，当前标签保持选中。此功能默认开启。[右键菜单与开关](docs/guide/zh-CN.md#用默认浏览器打开-html-和网页)
 
 ## 安装
 
@@ -56,7 +51,7 @@
 准备 Git、Node.js **22.13 或更高版本**，并确认 T3 已安装到 `/Applications/T3 Code (Beta).app`。在准备长期保留插件的目录执行以下命令。[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)
 
 ```sh
-git clone --depth 1 --branch v1.2.7 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -65,11 +60,11 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v1.2.7/irisrail-edge-v1.2.7.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
+下载并解压 [Edge 扩展包](https://github.com/dechaosong/IrisRail/releases/download/v2.0.0/irisrail-edge-v2.0.0.zip)。打开 `edge://extensions`，开启「开发人员模式」，点「加载解压缩的扩展」，选择含 `manifest.json` 的目录，然后刷新 T3。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v1.2.7/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.0/irisrail.user.js) 导入 Tampermonkey 或 Violentmonkey，再刷新 T3。两种浏览器安装方式默认支持 `https://app.t3.codes` 及本机 HTTP 页面 `localhost`、`127.0.0.1`。[自托管站点配置](docs/guide/zh-CN.md#浏览器与自托管)
 
 ## 设置与隐私
 

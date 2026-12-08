@@ -11,39 +11,41 @@
 li[data-irisrail-state="waiting-approval"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="waiting-approval"] {
   --ir-wash-light: .086; --ir-wash-dark: .066;
-  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
-  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
+  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));
+  --ir-task-alpha: var(--ir-row-alpha);
 }
 li[data-irisrail-state="running"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="running"] {
   --ir-wash-light: .095; --ir-wash-dark: .100;
-  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));
-  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));
+  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));
+  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));
 }
 li[data-irisrail-state="failed"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="failed"] {
   --ir-wash-light: .090; --ir-wash-dark: .078;
-  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));
-  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));
+  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));
+  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));
 }
 li[data-irisrail-state="completed-unread"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status="completed-unread"],[data-status="completed"]) {
   --ir-wash-light: .088; --ir-wash-dark: .072;
-  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));
-  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));
+  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));
+  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));
 }
 li[data-irisrail-state="idle"],
 :host([data-irisrail-host=relation-links]) .ir-rel-item[data-status="idle"] {
   --ir-wash-light: .085; --ir-wash-dark: .055;
-  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));
-  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));
+  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));
+  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));
 }
 
 :is([data-irisrail-state], .ir-rel-item[data-status]) {
   --ir-wash-weight: 1;
   --ir-row-opacity: 1;
+  --ir-row-line: oklch(from var(--ir-row-alpha) l c h / calc(alpha * var(--ir-row-stripe-scale, 1)));
+  --ir-task-line: oklch(from var(--ir-task-alpha) l c h / calc(alpha * var(--ir-task-stripe-scale, 1)));
   --ir-wash: light-dark(
-    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) / var(--ir-row-opacity))),
-    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) / var(--ir-row-opacity))));
+    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))),
+    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))));
   --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);
 }

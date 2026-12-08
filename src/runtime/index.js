@@ -17,6 +17,7 @@ import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs"
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
 import { replyUsage } from "../adapters/reply-usage.mjs";
 import { replyFooters } from "./reply-usage.js";
+import { paintSidebar } from "./sidebar-appearance.js";
 import { createStreamTextSampler } from "./stream-text.js";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } from "./rows.js";
 import { commandNames, extensionChoices } from "./row-commands.js";
@@ -24,6 +25,8 @@ import { createRelations, selectedRelationHistory } from "./relations.js";
 import { element, control, icon, loadValue, shadowHost, boxOf } from "./controls.js";
 import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
+import { usageInspector } from "./usage-analysis.js";
+import { usageIndex } from "./usage-index.js";
 import { createComposer } from "./composer.js";
 import { createSettings, settingsStore } from "./settings.js";
 import { locale, localizeShadow, stopTranslations, t } from "./i18n.js";
@@ -88,10 +91,13 @@ export function install(page = window, desktop) {
   const idleRate = { value: 0, estimated: false };
   const recentQuotas = quotaCache(storage);
   let flags = settings.get();
+  const appearanceStyle = element(document, "style");
+  root.append(appearanceStyle);
   function syncRootSettings() {
     localizeShadow(document, flags.lang);
+    paintSidebar(appearanceStyle, flags);
     root.toggleAttribute("data-project-header-highlight", flags.projectHeaderHighlight === true);
-    root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
+    root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在系统浏览器中打开") : "";
     const value = (flags.turnFold === true ? "f" : "") + (flags.autoHistory === true ? "h" : "");
     const language = locale(document, flags.lang);
     if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
@@ -257,7 +263,44 @@ export function install(page = window, desktop) {
     return source ? (frame?.custom ?? []).filter(item => source.state === "ready" && item.revision === source.revision) : frame?.custom;
   }
   const pluginUpdates = pluginUpdateClient(page, desktop, render);
+  const usageLanguage = () => locale(document, flags.lang);
+  async function readUsage(ref, lifetime, options = {}) {
+    const usageOptions = { timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+      ...(!options.statistics && !options.outputFor && !options.toolItems && !options.compositionFor && { visuals:true }), ...options };
+    const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(options.history || options.compositionFor ? 30000 : 12000)]);
+    const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+    if (!ref.threadId || link?.environmentId !== ref.environmentId || (options.compositionFor && !link.view)) throw new Error("usage_unavailable");
+    const result = link.view ? (await link.view({ ...ref, detailOnly:true, usageAnalysis:true, usageOptions }, signal)).usageAnalysis :
+      await link.usage(ref, usageOptions, signal);
+    signal.throwIfAborted();
+    const usable = options.statistics ? Array.isArray(result?.buckets) : options.compositionFor ? result?.compositionFor === options.compositionFor :
+      options.toolItems ? Array.isArray(result?.sizes) : options.outputFor ?
+      result?.outputFor === options.outputFor && Array.isArray(result.evidence?.commands) : result?.scopeTotals;
+    if (!sameRef(ref, result) || !usable) throw new Error("usage_unavailable");
+    return result;
+  }
+  const inspector = usageInspector(document, { read:readUsage, lang:usageLanguage });
+  function inspectComposer(ref, options, valid) {
+    const generation = connectionGeneration(ref.environmentId);
+    const thread = threads.get(`${ref.environmentId}:${ref.threadId}`);
+    const project = frames.get(ref.environmentId)?.shell?.projects.find(p => p.id === thread?.projectId);
+    inspector.open({ ...options, ref, locate:runId => {
+      if (sameRef(current(), ref)) return checkpointNode(ref, runId);
+      const pane = sidePane(ref.threadId);
+      return pane?.querySelector(`[data-timeline-root] [data-run-id="${page.CSS.escape(runId)}"]`);
+    }, title:thread?.title, project:project?.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
+      valid:() => valid() && connectionGeneration(ref.environmentId) === generation });
+  }
+  const usage = { read:readUsage, inspect:inspector.open, lang:usageLanguage, index:usageIndex(page), scope() {
+    const environmentId = accountEnvironment(), frame = frames.get(environmentId);
+    const generation = connectionGeneration(environmentId);
+    const shell = frame?.connectionGeneration === generation ? frame?.shell : null;
+    return { generation, environmentId, sequence:shell?.sequence, partial:!shell || frame.shellSource !== "live" || frame.shellCropped || frame.shellOmitsIdleSubagents,
+      threads:shell?.threads ?? [], projects:shell?.projects ?? [] };
+  } };
   const center = createSettings(document, settings, {
+    previewAppearance: patch => paintSidebar(appearanceStyle, { ...flags, ...patch }),
+    usage,
     status: () => ({ desktopWindow, ...desktop?.status() }),
     accounts: () => {
       const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
@@ -286,6 +329,18 @@ export function install(page = window, desktop) {
       await watch?.pending;
     },
     refreshQuota, enableNotifications, notify,
+    async configureWakeup(target) {
+      if (!desktop || target.environmentId !== accountEnvironment() || target.generation !== connectionGeneration(target.environmentId)) {
+        throw new Error("quota_scope_changed");
+      }
+      try { return await desktop.request("quota-wakeup", target); }
+      finally {
+        refresh(true);
+        const watch = watches.get(target.environmentId);
+        if (watch?.dirty) await watch.pending;
+        await watch?.pending;
+      }
+    },
     pluginUpdates,
     setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
@@ -298,7 +353,8 @@ export function install(page = window, desktop) {
       finally { await desktop.wake?.(); refresh(true); }
     }
   });
-  const hud = createComposer(document, { refreshQuota, notify, updateVersion: () => updateOffer(pluginUpdates.status()),
+  const hud = createComposer(document, { refreshQuota, notify, lang:usageLanguage,
+    inspect:(ref, options) => inspectComposer(ref, options, () => sameRef(current(), ref)), updateVersion: () => updateOffer(pluginUpdates.status()),
     onOpen() {
       render();
       const ref = current(), generation = connectionGeneration(ref?.environmentId);
@@ -696,12 +752,16 @@ export function install(page = window, desktop) {
     if (watch.threadId !== ref.threadId || watch.draftId !== ref.draftId || watch.instanceId !== id || watch.model !== selected.model) refresh(true);
   }
   const followup = shadowHost(document, "followup");
-  const followupLabel = "在侧边聊天中提问";
+  const followupLabel = "在侧聊中提问";
+  const followupMenu = element(document, "div", "ir-followup-menu");
+  followupMenu.setAttribute("role", "toolbar");
+  followupMenu.setAttribute("aria-label", "选区操作");
   const followupButton = control(document, followupLabel, followupLabel, openFollowup);
-  followupButton.prepend(icon(document, "chat"));
+  followupButton.prepend(icon(document, "side-chat"));
   followupButton.classList.add("ir-followup");
   followup.host.hidden = true;
-  followup.shadow.append(followupButton); root.append(followup.host);
+  followupMenu.append(followupButton);
+  followup.shadow.append(followupMenu); root.append(followup.host);
   let quote, quoteNative, followupBusy, requestedSide, quoteFrame = 0, selectingPointer = false, selectingWithShift = false;
   const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
   const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
@@ -723,17 +783,25 @@ export function install(page = window, desktop) {
   function hideFollowup() {
     page.cancelAnimationFrame(quoteFrame); quoteFrame = 0;
     quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null;
-    if (!followup.host.hidden) {
-      followup.host.hidden = true;
-      followupButton.removeAttribute("style");
-    }
+    followup.host.hidden = true;
+    followupButton.removeAttribute("style");
+    followupMenu.removeAttribute("style");
+    followupMenu.removeAttribute("data-docked");
   }
   function positionQuote() {
     if (!quote) return;
     const rect = quote.range.getBoundingClientRect();
     if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= page.innerHeight) { hideFollowup(); return; }
-    const native = [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
-      .find(node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true }));
+    const visible = node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true });
+    // T3's selection toolbar owns the citation, including the link back to the source response.
+    const toolbar = [...document.querySelectorAll('[role="toolbar"].fixed')].find(node => visible(node) &&
+      node.querySelector('button svg:is(.lucide-messages-square, .lucide-quote)'));
+    if (toolbar?.querySelector("button svg.lucide-messages-square")) {
+      followup.host.hidden = true;
+      return;
+    }
+    const native = toolbar ?? [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
+      .find(node => visible(node) && page.getComputedStyle(node).position === "fixed");
     if (native !== quoteNative) {
       quoteResize.disconnect(); quoteMutation.disconnect();
       if (native) {
@@ -747,6 +815,7 @@ export function install(page = window, desktop) {
       return;
     }
     if (followup.host.hidden) followup.host.hidden = false;
+    followupMenu.toggleAttribute("data-docked", !!native);
     const style = followupButton.style;
     if (native) {
       const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
@@ -774,9 +843,16 @@ export function install(page = window, desktop) {
       }
       style.left = `${x}px`; style.top = `${Math.max(gap, y)}px`;
     } else {
-      const { offsetHeight: height, offsetWidth: width } = followupButton;
-      style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
-      style.top = (rect.top >= height + 12 ? rect.top - height - 6 : Math.min(page.innerHeight - height - 6, rect.bottom + 6)) + "px";
+      const bounds = quote.viewport.getBoundingClientRect();
+      const left = Math.max(0, bounds.left) + 8, right = Math.min(page.innerWidth, bounds.right) - 8;
+      const top = Math.max(0, bounds.top) + 8, bottom = Math.min(page.innerHeight, bounds.bottom) - 8;
+      if (rect.bottom <= top - 8 || rect.top >= bottom + 8 || rect.right <= left - 8 || rect.left >= right + 8) {
+        followup.host.hidden = true; return;
+      }
+      const { offsetHeight: height, offsetWidth: width } = followupMenu;
+      const above = rect.top - height - 6, below = rect.bottom + 6;
+      followupMenu.style.left = `${Math.max(left, Math.min(quote.anchor.getBoundingClientRect().left, right - width))}px`;
+      followupMenu.style.top = `${above >= top ? above : below + height <= bottom ? below : top}px`;
     }
   }
   function quoteAllowed(ref) {
@@ -800,7 +876,9 @@ export function install(page = window, desktop) {
     const box = range.getBoundingClientRect();
     if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
     const citeSource = start.closest("[data-assistant-citation-source]");
-    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end) };
+    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end),
+      anchor: start.closest("p, pre, [data-message-id]") ?? start,
+      viewport: start.closest("[data-assistant-citation-viewport], .messages-timeline-scroll") ?? timeline };
     positionQuote();
   }
   function scheduleFollowup() {
@@ -867,11 +945,14 @@ export function install(page = window, desktop) {
       if (pendingSideAction === request) pendingSideAction = null;
     }
   }
-  async function fillFollowup(ref, target, text) {
-    const deadline = Date.now() + 2500;
-    let requestedExpansion = false;
-    while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
-      const pane = sidePane(target);
+  async function fillFollowup(ref, target, text, valid) {
+    const deadline = Date.now() + 8000, key = `${ref.environmentId}:${target}`;
+    let requestedExpansion = false, arrived = false;
+    while (valid() && Date.now() <= deadline) {
+      const active = right.active(ref);
+      if (arrived && active !== key) return false;
+      arrived ||= active === key;
+      const pane = arrived ? sidePane(target) : null;
       const composer = pane?.querySelector(`[data-workspace-area="composer"], ${slots.composer}`) ?? pane;
       const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
         boxOf(node) && !node.closest("[inert]") && !node.disabled && !node.readOnly);
@@ -890,9 +971,11 @@ export function install(page = window, desktop) {
         } else {
           page.getSelection().selectAllChildren(input);
           page.getSelection().collapseToEnd();
-          if (!document.execCommand("insertText", false, separator + content)) notify("无法将引用填入侧栏输入框");
+          if (!document.execCommand("insertText", false, separator + content)) {
+            notify("无法将引用填入侧栏输入框"); return false;
+          }
         }
-        return;
+        return true;
       }
       const expand = pane?.querySelector('button[data-chat-composer-transition-prompt="true"]:enabled');
       if (!requestedExpansion && boxOf(expand)) {
@@ -901,31 +984,44 @@ export function install(page = window, desktop) {
       }
       await new Promise(resolve => page.setTimeout(resolve, 50));
     }
-    if (!disposed && flags.subagents && sameRef(ref, current())) notify("无法将引用填入侧栏输入框");
+    if (valid()) notify("无法将引用填入侧栏输入框");
+    return false;
   }
   async function openFollowup() {
     if (followupBusy || !quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
-    const { ref, text } = quote;
+    const { ref, text } = quote, revision = routeRevision;
+    const valid = () => !disposed && flags.subagents && sameRef(ref, current()) && routeRevision === revision;
     hideFollowup();
     page.getSelection().removeAllRanges();
     followupBusy = true;
     try {
-      const children = related.get(ref.environmentId + ":" + ref.threadId)?.chats;
-      const existing = children?.find(child => child.thread.relationshipToParent === "side_chat" && sidePane(child.thread.id));
-      const resumed = existing?.thread.id ?? (requestedSide && sameRef(requestedSide.ref, ref) &&
-        sidePane(requestedSide.target) ? requestedSide.target : undefined);
-      if (resumed) { await fillFollowup(ref, resumed, text); return; }
-      const target = page.crypto.randomUUID();
-      const options = { sideChat: true, targetThreadId: target,
-        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") };
-      if (!await forkChat(ref, options, () => !disposed && flags.subagents && sameRef(ref, current()))) return;
-      clearNotice(); refresh(true);
-      if (sameRef(ref, current()) && flags.subagents) {
-        requestedSide = { ref, target };
-        right.open(ref.environmentId, ref.threadId, target, false);
-        await fillFollowup(ref, target, text);
+      const active = right.active(ref);
+      const existing = active && threads.get(active);
+      let target = existing?.relationshipToParent === "side_chat" && existing.parentThreadId === ref.threadId &&
+        !existing.deletedAt && !existing.archivedAt ? existing.id : null;
+      if (!target && requestedSide && sameRef(requestedSide.ref, ref)) {
+        const key = `${ref.environmentId}:${requestedSide.target}`, previous = threads.get(key);
+        if (!previous?.deletedAt && !previous?.archivedAt && (requestedSide.pending || key === active)) target = requestedSide.target;
       }
-    } catch (error) { notify(error.message); }
+      if (!target) {
+        target = page.crypto.randomUUID();
+        if (!await forkChat(ref, { sideChat: true, targetThreadId: target,
+          title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") }, valid)) return;
+        refresh(true);
+      }
+      requestedSide = { ref, target, pending: true };
+      const selectedSide = right.active(ref), targetKey = `${ref.environmentId}:${target}`;
+      if (!valid() || (selectedSide !== active && selectedSide !== targetKey)) return;
+      clearNotice();
+      if (selectedSide !== targetKey || !sidePane(target)) {
+        const { status } = await right.open(ref.environmentId, ref.threadId, target, false, "quote");
+        if (status === "failed" && valid()) notify("侧聊已创建，右栏未能打开。再次选择文字可重试。");
+        if (status !== "opened" || !valid()) return;
+      }
+      requestedSide.pending = !await fillFollowup(ref, target, text, valid);
+    } catch (error) {
+      if (valid()) notify(error.code === "fork_no_checkpoint" ? "此会话还没有可分支的检查点，请等一轮完成后再试" : error.message);
+    }
     finally { followupBusy = false; }
   }
   const childQueue = [];
@@ -1020,7 +1116,9 @@ export function install(page = window, desktop) {
     if (!pane || document.hidden) return;
     const thread = threads.get(key);
     if (!sideView) {
-      const childHud = createComposer(document, { notify, settings: (button, tab) => center.open(button, tab),
+      const childHud = createComposer(document, { notify, lang:usageLanguage,
+        inspect:(target, options) => inspectComposer(ref, options, () => sameRef(target, ref) && sameRef(parent, current()) && right.active(parent) === key && !!sidePane(ref.threadId)),
+        settings: (button, tab) => center.open(button, tab),
         onOpen: render,
         refreshQuota(instanceId) {
           if (sideView?.key !== key || !sameRef(current(), parent)) return;
@@ -1045,7 +1143,7 @@ export function install(page = window, desktop) {
       sideView.probed = accountKey;
       void refreshQuota(model.instanceId, true, env);
     }
-    const childFrame = { ...frame, detail: entry.detail, detailSource: entry.retryAt ? "cached" : "live",
+    const childFrame = { ...frame, ref, detail: entry.detail, detailSource: entry.retryAt ? "cached" : "live",
       canRefreshDetail: !!generation || (!desktop && sameOrigin.verified(env)), detailPending: entry.pending };
     sideView.hud.mount(pane);
     sideView.hud.render(childFrame, model, null, { ...flags, hud: true, quota: true, cache: true, context: true, tps: false },
@@ -1148,11 +1246,12 @@ export function install(page = window, desktop) {
       const revision = JSON.stringify([connectionGeneration(ref.environmentId), visible.detail.sessionHistoryKey]);
       session = fullSession.select(key, revision, value => value)?.value;
     } else fullSession.clear();
-    hud.render(hudFrame,
+    hud.render({ ...hudFrame, ref },
       selected, tps, flags, !!desktop,
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
       chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
     syncSideUsage(ref);
+    inspector.sync();
     syncReplyFooters(ref, visible?.detail);
     center.sync();
     syncMenu();
@@ -1300,7 +1399,7 @@ export function install(page = window, desktop) {
   const localeObserver = new page.MutationObserver(() => {
     syncRootSettings();
     rememberAppearance();
-    if (flags.replyUsage) render();
+    render();
     if (quote) page.queueMicrotask(positionQuote);
   });
   localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
@@ -1374,7 +1473,7 @@ export function install(page = window, desktop) {
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => {
-    if (document.hidden) { stream.select(null); textTurn = sampledSecond = undefined; clock(false); }
+    if (document.hidden) { inspector.sync(); center.sync(); stream.select(null); textTurn = sampledSecond = undefined; clock(false); }
     else { render(); refresh(true); }
   });
   function dispose(event) {
@@ -1385,6 +1484,7 @@ export function install(page = window, desktop) {
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
     replyView?.dispose();
+    inspector.dispose();
     pluginUpdates.close();
     if (event?.type !== "irisrail:mode-change") desktop?.close();
     sameOrigin.close?.();

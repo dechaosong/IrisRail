@@ -150,6 +150,18 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
 
     await checkExternalHtml(page, origin, { environmentId, threadId: parent.id }, child.id, htmlFile, grants);
 
+    const fullWidth = { ...request, requestId: 2, fullWidth: true, panelOnly: false };
+    const mainReply = await nextReply(page, "irisrail:open-right-thread-result:v1");
+    assert.equal(await page.evaluate(detail => !document.dispatchEvent(new CustomEvent("irisrail:open-right-thread:v1",
+      { detail: JSON.stringify(detail), cancelable: true })), fullWidth), true);
+    assert.deepEqual(await mainReply(), { requestId: 2, status: "main", hostConfirms: false });
+    await page.waitForURL(url => url.pathname === `/${environmentId}/${child.id}`);
+    const panel = await findStore(page, "openFile");
+    const surfaces = await panel.evaluate((store, key) => store.getState().byThreadKey[key].surfaces, `${environmentId}:${parent.id}`);
+    assert.ok(surfaces.some(item => item.kind === "file" && item.relativePath === htmlFile.path));
+    assert.ok(!surfaces.some(item => item.kind === "thread" && item.threadId === child.id));
+    console.log("Release bridge: opening the child in main closed only its side tab and retained the file tab");
+
     const visits = await findStore(page, "markThreadUnread");
     const completedAt = "2026-01-02T00:00:00.000Z", key = `${environmentId}:${second.id}`;
     await page.evaluate(input => {
@@ -172,5 +184,19 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
     assert.equal(selection.persisted, false, "draft change precedes persistence");
     assert.deepEqual(selection.published, { draftId: selection.id, environmentId, instanceId: selection.provider, model: selection.model });
     console.log("Release bridge: in-memory unread timestamp and unpersisted draft model passed");
+
+    const editor = page.getByRole("textbox", { name: /New thread|新建会话|新会话/i });
+    const text = "Resume this project draft.";
+    await editor.fill(text);
+    const projectId = await drafts.evaluate((store, id) => store.getState().draftThreadsByThreadKey[id].projectId, selection.id);
+    await row.click();
+    await page.waitForURL(url => url.pathname === parentPath);
+    const openDraft = detail => page.evaluate(detail => !document.dispatchEvent(new CustomEvent("irisrail:open-draft:v1",
+      { detail: JSON.stringify(detail), cancelable: true })), detail);
+    assert.equal(await openDraft({ environmentId, threadId: parent.id, projectId: "missing-project" }), false);
+    assert.equal(await openDraft({ environmentId, threadId: parent.id, projectId }), true);
+    await page.waitForURL(url => url.pathname === `/draft/${selection.id}`);
+    await editor.filter({ hasText: text }).waitFor();
+    console.log("Release bridge: the matching project draft reopened with its unsent text");
   } finally { await context.close(); }
 }

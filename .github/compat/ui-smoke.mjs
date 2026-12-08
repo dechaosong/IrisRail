@@ -142,7 +142,9 @@ export async function checkInterface({ browser, origin, cookieForOrigin, environ
     const sideSetting = settings.locator('[role=tabpanel]:visible [data-setting="sideUsage"]');
     assert.ok(await sideSetting.evaluate(toggle => toggle.matches(":focus") && toggle.checkVisibility()));
     assert.equal(await sideSetting.evaluate(toggle => toggle.closest("[role=tabpanel]").id), "ir-modal-panel-0");
-    assert.equal(await settings.locator(".ir-related-settings [role=switch]").count(), 4);
+    assert.deepEqual(await settings.locator(".ir-related-settings [role=switch]").evaluateAll(
+      switches => switches.map(toggle => toggle.dataset.setting)),
+      ["subagents", "subtaskStripe", "subtaskTint", "sideChatColors", "sideChatUnread"]);
     assert.equal(new URL(page.url()).pathname, `/${environmentId}/${parent.id}`);
     console.log("Release UI: child quota beside the native model picker, separate parent quota, child details and direct settings focus passed");
   } finally { await context.close(); }

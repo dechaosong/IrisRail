@@ -88,7 +88,7 @@ export function revisions() {
 
 export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -145,6 +145,19 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         result = { environmentId: await session.pair(body.environmentId) };
         break;
       case "/v1/view": {
+        if (body.detailOnly === true && body.usageAnalysis === true) {
+          const disconnected = new AbortController();
+          const cancel = () => disconnected.abort();
+          response.once("close", cancel);
+          try { result = await session.view(body, undefined, AbortSignal.any([signal, disconnected.signal])); }
+          catch (error) {
+            if (response.destroyed || disconnected.signal.aborted) return;
+            if (!valid()) return unauthorized();
+            throw error;
+          } finally { response.off("close", cancel); }
+          if (response.destroyed || disconnected.signal.aborted) return;
+          break;
+        }
         const revoked = Promise.withResolvers();
         signal.addEventListener("abort", revoked.resolve, { once: true });
         const view = async () => {
@@ -164,6 +177,14 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         break;
       case "/v1/refresh-quota":
         result = await session.refreshQuota(body);
+        break;
+      case "/v1/quota-wakeup":
+        if (typeof body.enabled !== "boolean" || !["five", "week"].includes(body.window) || !["gemini", "claude-gpt"].includes(body.pool) ||
+            ![body.instanceId, body.environmentId, body.quotaScope, body.generation].every(id => typeof id === "string" && id.length > 0)) {
+          return send(400, '{"error":"invalid_wakeup_setting"}');
+        }
+        try { result = await session.configureWakeup(body); }
+        catch { return send(409, '{"error":"quota_wakeup_unavailable"}'); }
         break;
       case "/v1/thread-history":
         result = await session.history(body);

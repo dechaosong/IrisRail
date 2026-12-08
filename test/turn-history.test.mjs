@@ -162,3 +162,34 @@ test("after a native page starts at the header, paging continues without waiting
   a.publish({ historyCursor: "after-retry", loading: false }); ui.flush();
   assert.deepEqual(a.calls, [["earlier"]]);
 });
+
+test("a reader who returns to live follow before the prepend can follow that page again", () => {
+  for (const returnWhen of ["loading", "after-prepend", "still-reading"]) {
+    const a = pane("local", "a"), list = a.timeline.listRef.current;
+    let data = ["recent"], following = true, ends = 0;
+    list.getState = () => ({ data, isFollowingEnd: following });
+    list.scrollToEnd = () => { ends++; };
+    a.scroll.scrollTo = () => {};
+    a.timeline.liveFollowEnabled = a.listProps.maintainScrollAtEnd = true;
+    const ui = setup("h", a);
+    function fire(type, deltaY) {
+      const event = new Event(type);
+      Object.defineProperty(event, "target", { value: a.scroll });
+      if (deltaY !== undefined) Object.defineProperty(event, "deltaY", { value: deltaY });
+      ui.doc.dispatchEvent(event);
+    }
+    ui.flush();
+    assert.deepEqual(a.calls, [["earlier"]]);
+    fire("wheel", -100);
+    a.scroll.scrollTop = 500; following = false; fire("scroll");
+    if (returnWhen === "after-prepend") a.publish({ hasMoreHistory: false, historyCursor: null });
+    if (returnWhen !== "still-reading") {
+      a.scroll.scrollTop = 600; following = true; fire("scroll"); fire("wheel", 100);
+    }
+    data = ["older", "recent"];
+    a.publish({ hasMoreHistory: false, historyCursor: null });
+    ui.mutate([]); ui.flush();
+    assert.equal(ends, returnWhen === "loading" ? 1 : 0, returnWhen);
+    ui.lifetime.abort();
+  }
+});

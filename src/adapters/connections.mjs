@@ -1,5 +1,6 @@
 import { httpReader } from "./snapshots.mjs";
 import { applyConfig, createRpc } from "./rpc.mjs";
+import { readThreadUsage } from "./usage-analysis.mjs";
 
 export function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
@@ -25,7 +26,11 @@ export function sameOriginConnection(page, fetcher = page.fetch.bind(page), chan
     await siteEnvironment(signal);
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...httpReader(page.location.origin, fetcher), environmentId,
+    const reader = httpReader(page.location.origin, fetcher);
+    const turnItem = (threadId, itemId, signal) => transport().request("orchestration.getTurnItem", { threadId, itemId }, null, false, signal);
+    return { ...reader, environmentId, turnItem,
+      usage: (ref, options, signal) => ref?.environmentId === environmentId && ref?.threadId
+        ? readThreadUsage(reader, ref, options, turnItem, signal) : Promise.resolve(null),
       fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.verified = environmentId => identity === environmentId && !closed;

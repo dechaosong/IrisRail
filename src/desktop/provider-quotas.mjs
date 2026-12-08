@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { accountKey, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir } from "./quota-probes.mjs";
+import { accountKey, antigravityProfile, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir, withAntigravityWakeup } from "./quota-probes.mjs";
+import { createQuotaWakeup } from "./quota-wakeup.mjs";
 import { windowKind } from "../adapters/usage.mjs";
 import { hostResetCards, isAntigravity, quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
@@ -31,8 +33,11 @@ function planLabel(value) {
 
 function creditsOf(limits) {
   const credits = limits?.credits;
-  const balance = credits?.hasCredits ? number(credits.balance) : null;
-  return balance == null ? {} : { creditsBalance: Math.round(balance * 100) / 100 };
+  if (typeof credits?.balance === "string" && !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(credits.balance.trim())) return {};
+  const balance = number(credits?.balance);
+  if (balance == null || balance < 0 || credits.unlimited === true) return {};
+  if (credits.hasCredits !== true && !(credits.hasCredits === false && balance === 0)) return {};
+  return { creditsBalance: balance };
 }
 
 function codexResetCards(summary) {
@@ -59,6 +64,9 @@ export function codexQuota(provider, response, loopbackBridge = false, now = Dat
     return { status: "externalUsage", externalUsage };
   }
   const result = response?.limits;
+  if (provider.workspace && result?.accountId && provider.workspace !== result.accountId) {
+    return { status: "externalUsage", externalUsage };
+  }
   const limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits;
   const probed = [limits?.primary, limits?.secondary].flatMap(item => {
     const key = item && windowKind(item);
@@ -72,12 +80,22 @@ export function codexQuota(provider, response, loopbackBridge = false, now = Dat
   const cards = codexResetCards(summary);
   if (nativeFresh && cards.resetCredits === provider.credits?.resetCredits && cards.resetCreditExpiries?.length === 0 &&
       provider.credits?.resetCreditExpiries?.length) cards.resetCreditExpiries = provider.credits.resetCreditExpiries;
-  const credits = { ...creditsOf(limits), ...(nativeFresh && provider.credits), ...cards };
+  const sameAccount = provider.workspace ? provider.workspace === result?.accountId :
+    provider.account && provider.account === response?.account?.key;
+  // A legacy single-bucket response may omit limitId. In a multi-bucket
+  // response, require the Codex map key or an explicit Codex limitId.
+  const codexBucket = result?.rateLimitsByLimitId?.codex;
+  const single = result?.rateLimits;
+  const singleIsCodex = single?.limitId === "codex" || (!result?.rateLimitsByLimitId && single?.limitId == null);
+  const balanceLimits = codexBucket?.credits != null ? codexBucket : singleIsCodex ? single : undefined;
+  const verifiedBalance = sameAccount && (!balanceLimits?.limitId || balanceLimits.limitId === "codex") && creditsOf(balanceLimits);
+  const credits = { ...verifiedBalance, ...(nativeFresh && provider.credits), ...cards };
   if (windows.length || credits.creditsBalance != null || credits.resetCredits != null) return { status: "ready", plan, pools: { default: { windows } }, ...credits };
   return !loopbackBridge && provider.windows.length ? { status: "unavailable" } : { status: "externalUsage", externalUsage };
 }
 
-export function antigravityQuota(packet) {
+export function antigravityQuota(packet, strict = false) {
+  if (strict && (packet?.is_error || (packet?.status && packet.status !== "SUCCESS"))) throw new Error("Antigravity 配额读取失败");
   if (packet?.unauthenticated) return { status: "unauthenticated" };
   if (packet?.interactionRequired) return { status: "interactionRequired" };
   let usage = packet?.command?.data ?? packet?.structured_output ?? packet?.result ?? packet;
@@ -91,9 +109,12 @@ export function antigravityQuota(packet) {
     const fraction = number(bucket.remaining_fraction ?? bucket.remainingFraction);
     const remaining = fraction != null ? fraction * 100 : number(bucket.remaining_percentage ?? bucket.remainingPercent);
     if (remaining == null) continue;
+    const reset = bucket.reset_time ?? bucket.resetTime;
+    if (strict && (remaining < 0 || remaining > 100 ||
+        (reset != null && reset !== "" && !(typeof reset === "string" && Date.parse(reset) >= 0)))) continue;
     const key = match[1] === "gemini" ? "gemini" : "claude-gpt";
     const pool = pools[key] ??= { label: key === "gemini" ? "Gemini 模型" : "Claude / GPT 模型", windows: [] };
-    pool.windows.push(quotaWindow(match[2] === "weekly" ? "week" : "five", 100 - remaining, bucket.reset_time ?? bucket.resetTime));
+    pool.windows.push(quotaWindow(match[2] === "weekly" ? "week" : "five", 100 - remaining, reset));
   }
   if (!Object.keys(pools).length) throw new Error("Antigravity 未提供配额桶");
   return { status: "ready", pools };
@@ -105,14 +126,39 @@ function providerInfo(raw) {
     .map(({ id, label, kind, windowDurationMins, usedPercent, resetsAt, modelIds }) =>
       ({ id, label: safeLabel(label), kind, windowDurationMins, usedPercent, remainingPercent: 100 - usedPercent, resetsAt: resetAt(resetsAt), modelIds }));
   return { instanceId: raw.instanceId, driver, label: safeLabel(raw.displayName ?? raw.name) || (raw.instanceId === "codex" ? "Codex" : raw.instanceId),
-    account: accountKey(raw.auth?.email), plan: safeLabel(raw.auth?.label), auth: raw.auth?.status, type: raw.auth?.type,
+    account: accountKey(raw.auth?.email), workspace: driver === "codex" && raw.auth?.workspaceId,
+    plan: safeLabel(raw.auth?.label), auth: raw.auth?.status, type: raw.auth?.type,
     enabled: raw.enabled !== false, home: raw.runtimePaths?.homePath, shadowHome: raw.runtimePaths?.shadowHomePath,
-    windows, credits: { ...creditsOf(raw.usageLimits), ...hostResetCards(raw.usageLimits?.resetCredits ?? raw.usageLimits?.rateLimitResetCredits) },
+    windows, poolModelIds: isAntigravity(driver) ? nativePoolModelIds(windows) : undefined,
+    credits: { ...creditsOf(raw.usageLimits), ...hostResetCards(raw.usageLimits?.resetCredits ?? raw.usageLimits?.rateLimitResetCredits) },
     checkedAt: raw.usageLimits?.checkedAt };
 }
 
 const blocked = status => status === "unauthenticated" || status === "interactionRequired";
-const authentication = provider => [provider.driver, provider.auth, provider.type, provider.account, provider.enabled, provider.home, provider.shadowHome];
+const authentication = provider => [provider.driver, provider.auth, provider.type, provider.account, provider.enabled, provider.home, provider.shadowHome,
+  ...(provider.workspace ? [provider.workspace] : [])];
+
+function wakeupContext(provider, environmentId, stateDir) {
+  const file = join(antigravityProfile(provider.instanceId, stateDir), "antigravity-oauth-token");
+  const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  // File metadata only pins the displayed login across the click. ACP verifies the actual Google account.
+  if (!info?.isFile() || (process.platform !== "win32" && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o077n)))) return;
+  const stamp = [info.dev, info.ino, info.ctimeNs, info.size].map(String);
+  const scope = createHash("sha256").update(JSON.stringify([environmentId, provider.instanceId, authentication(provider), stamp])).digest("hex");
+  return { scope, expectedAccount: provider.account, poolModelIds: provider.poolModelIds };
+}
+
+function nativePoolModelIds(windows) {
+  const poolModelIds = {};
+  for (const item of windows) {
+    const match = /^(gemini|3p)-(weekly|5h)$/.exec(item.id);
+    if (!match || !Array.isArray(item.modelIds)) continue;
+    const pool = match[1] === "gemini" ? "gemini" : "claude-gpt";
+    const ids = item.modelIds.filter(id => typeof id === "string" && /^[a-z0-9][a-z0-9.-]{1,100}$/i.test(id));
+    poolModelIds[pool] = [...new Set([...(poolModelIds[pool] ?? []), ...ids])];
+  }
+  return poolModelIds;
+}
 
 const maxDiskAge = 7 * 86400000;
 const diskWrites = new Map();
@@ -161,12 +207,23 @@ function quotaDisk(file, now) {
 }
 
 export function createProviderQuotas({ environmentId, stateDir = t3StateDir, toolsDir = join(dirname(stateDir), "tools"), settingsReader = readRoutes,
-  codexProbe: probeCodex = codexProbe, antigravityProbe: probeAntigravity, now = Date.now, changed = () => {}, quotaCacheFile }) {
+  codexProbe: probeCodex = codexProbe, antigravityProbe: probeAntigravity, now = Date.now, changed = () => {}, quotaCacheFile,
+  wakeupFile, launchWakeupTask, wakeupProbe = !probeAntigravity && launchWakeupTask ? withAntigravityWakeup : undefined, setWakeupTimer, clearWakeupTimer }) {
   const providers = new Map(), entries = new Map(), refreshes = new Map(), probes = new Map();
   const lifetime = new AbortController();
   const routes = new Map();
   let reading, closed = false;
   const disk = quotaCacheFile && quotaDisk(quotaCacheFile, now);
+  const wake = wakeupFile && wakeupProbe && createQuotaWakeup({ file: wakeupFile, environmentId, now, changed, parse: packet => antigravityQuota(packet, true),
+    context: id => {
+      const provider = providers.get(id);
+      if (!provider) return;
+      try { return wakeupContext(provider, environmentId, stateDir); } catch { return; }
+    },
+    readQuota: (instanceId, signal) => antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal,
+      validate: packet => antigravityQuota(packet, true) }, probeAntigravity),
+    inspect: (options, visit) => wakeupProbe({ ...options, environmentId, stateDir, toolsDir, launchTask: launchWakeupTask }, visit),
+    setTimer: setWakeupTimer, clearTimer: clearWakeupTimer });
   async function sharedCodex(provider, route, signal) {
     const instanceId = provider.instanceId;
     const home = resolve(route.shadowHome || provider.shadowHome || route.home || provider.home || join(homedir(), ".codex"));
@@ -197,17 +254,23 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     let modified = false;
     if (event.type !== "providerStatusDeltas") {
       const ids = new Set(raw.map(item => item.instanceId));
-      for (const id of providers.keys()) if (!ids.has(id)) { discard(id); providers.delete(id); routes.delete(id); modified = true; }
+      for (const id of providers.keys()) if (!ids.has(id)) { wake?.sync(id, false); discard(id); providers.delete(id); routes.delete(id); modified = true; }
     }
     for (const item of raw) {
       const next = providerInfo(item), id = next.instanceId;
       const previous = providers.get(id);
       if (JSON.stringify(previous) === JSON.stringify(next)) continue;
-      if (!previous || JSON.stringify(authentication(previous)) !== JSON.stringify(authentication(next))) discard(id);
+      const authChanged = !previous || JSON.stringify(authentication(previous)) !== JSON.stringify(authentication(next));
+      if (authChanged) discard(id);
+      const eligible = isAntigravity(next.driver) && next.enabled && next.auth === "authenticated" &&
+        (!next.type || ["oauth-personal", "oauth-business"].includes(next.type));
+      const modelsChanged = JSON.stringify(previous?.poolModelIds) !== JSON.stringify(next.poolModelIds);
+      wake?.sync(id, eligible, authChanged || modelsChanged, next.account);
       if (previous?.driver !== next.driver) routes.delete(id);
       providers.set(id, next);
       modified = true;
     }
+    if (event.type === "snapshot") wake?.live(true);
     return modified;
   }
   function readRouting() {
@@ -235,11 +298,12 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const { instanceId, driver, label } = provider;
     const agy = isAntigravity(driver);
     const scoped = agy || driver === "codex";
-    const diskKey = (disk || scoped) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
+    const wakeScope = agy ? wake?.scope(instanceId) : undefined;
+    const diskKey = wakeScope || (disk || scoped) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
     const base = { instanceId, driver, label, ...(scoped && { quotaScope: diskKey }) };
     const codex = driver === "codex" && provider.enabled && provider.auth === "authenticated" && provider.type === "chatgpt";
     let entry = entries.get(instanceId);
-    const signature = JSON.stringify(route);
+    const signature = JSON.stringify([route, wakeScope]);
     if (entry && entry.signature !== signature) { discard(instanceId); entry = null; }
     const restricted = route?.proxy || ["apiKey", "customEndpoint"].includes(provider.type) || driver === "magpie" ? "proxy" :
       !provider.enabled || (provider.auth === "unauthenticated" && !agy) ? "unauthenticated" :
@@ -254,7 +318,13 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const nativeUntil = codex && provider.windows.length && native?.creditsBalance != null && nativeCardsComplete ? quotaFreshUntil(native) : 0;
     const nativeFresh = nativeUntil > now();
     const currentNative = native && (!entry?.value.checkedAt || Date.parse(native.checkedAt) > Date.parse(entry.value.checkedAt));
-    const load = agy ? signal => antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal, validate: antigravityQuota }, probeAntigravity) :
+    const load = agy ? signal => antigravityProbe({ environmentId, instanceId, toolsDir, stateDir, signal, validate(packet) {
+      const result = antigravityQuota(packet);
+      if (wakeScope && !signal.aborted && result.status === "ready") {
+        try { wake.observe(instanceId, wakeScope, packet); } catch { /* Ordinary quota display is independent of wakeup evidence. */ }
+      }
+      return result;
+    } }, probeAntigravity) :
       codex && (!nativeFresh || entry?.pending || force) ?
         async signal => {
           const response = await sharedCodex(provider, route, signal);
@@ -265,7 +335,7 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       native ?? { ...base, status: load ? "idle" : "unavailable" };
     if (!entry) {
       const cached = !loggedOut && load && disk?.get(diskKey, base.quotaScope, driver);
-      entry = { signature, value: cached ? { ...base, ...cached, status: "ready", stale: true } : fallback, expires: 0 };
+      entry = { signature, wakeScope, value: cached ? { ...base, ...cached, status: "ready", stale: true } : fallback, expires: 0 };
       entries.set(instanceId, entry);
     } else if (!entry.pending && (!entry.expires || !load) &&
         (entry.value.status === "idle" || (entry.value.status === "ready" && fallback.status === "ready" && (!codex || currentNative)))) {
@@ -322,20 +392,30 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const entry = prepare(provider, routeFor(provider), true, !ifStale && (!running || entries.get(id) !== current));
     await entry.pending;
     if (closed || (providers.get(id) !== provider && entries.get(id) !== entry) || entry.controller?.signal.aborted) throw new Error("账号配置已更换");
-    return entry.value;
+    if (wake?.scope(id) !== entry.wakeScope) throw new Error("账号配置已更换");
+    return entry.wakeScope ? wake.present(id, entry.value) : entry.value;
   }
   function snapshot(activeInstanceId, stale = false) {
     return closed ? {} : Object.fromEntries([...providers.values()].map(provider => {
-      const { value, pending, expires } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
+      const { value: raw, pending, expires, wakeScope } = prepare(provider, routeFor(provider), provider.instanceId === activeInstanceId);
+      const value = wakeScope ? wake.present(provider.instanceId, raw) : raw;
       if (value.status !== "ready") return [provider.instanceId, value];
-      const needsResetCardRead = provider.driver === "codex" && !pending && expires <= now() &&
+      const canReadCodex = provider.driver === "codex" && !pending && expires <= now();
+      const needsCreditsRead = canReadCodex && value.creditsBalance == null;
+      const needsResetCardRead = canReadCodex &&
         (value.resetCredits == null || (value.resetCreditExpiries?.length ?? 0) < value.resetCredits);
-      if (!stale && !pending && !needsResetCardRead) return [provider.instanceId, value];
+      if (!stale && !pending && !needsResetCardRead && !needsCreditsRead) return [provider.instanceId, value];
       return [provider.instanceId, { ...value, ...(stale || pending ? { stale: true } : {}),
+        ...(needsCreditsRead && { needsCreditsRead: true }),
         ...(pending && { refreshing: true }), ...(needsResetCardRead && { needsResetCardRead: true }) }];
     }));
   }
-  return { update, snapshot, readRouting, cacheReady: () => disk?.ready, flushCache: () => disk?.flush(), async view(activeInstanceId) {
+  return { update, snapshot, readRouting, setWakeupLive(live) { wake?.live(live === true); },
+    async configureWakeup(options) {
+      if (!wake) throw new Error("当前账号或模型池无法安全激活");
+      await wake.configure(options);
+      return snapshot()[options.instanceId];
+    }, cacheReady: () => disk?.ready, flushCache: () => disk?.flush(), async view(activeInstanceId) {
     await Promise.all([readRouting(), disk?.ready]);
     return snapshot(activeInstanceId);
   }, refresh(id, ifStale = false) {
@@ -344,5 +424,5 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       refreshes.set(id, task);
     }
     return refreshes.get(id);
-  }, close() { closed = true; lifetime.abort(); probes.clear(); for (const id of entries.keys()) discard(id); providers.clear(); } };
+  }, close() { closed = true; wake?.close(); lifetime.abort(); probes.clear(); for (const id of entries.keys()) discard(id); providers.clear(); } };
 }

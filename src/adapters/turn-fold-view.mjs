@@ -1,4 +1,5 @@
 import { hostComponents } from "./host-components.mjs";
+import { findHostAssets } from "./host-menu.mjs";
 import { turnProcessRows } from "./turn-process.mjs";
 
 export const turnViewEvent = "irisrail:turn-view:v1";
@@ -34,19 +35,26 @@ function timelineBinding(scroll) {
 }
 
 const sameRows = (a, b) => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
-function duration(run, en) {
-  const ms = value => typeof value?.epochMilliseconds === "number" ? value.epochMilliseconds : Date.parse(value);
-  const seconds = Math.round((ms(run.completedAt) - ms(run.startedAt)) / 1000);
-  if (!Number.isFinite(seconds) || seconds < 0) return "";
+function duration(elapsed, en) {
+  const seconds = Math.round(elapsed / 1000);
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
   return [hours && (en ? `${hours}h` : `${hours} 小时`), minutes && (en ? `${minutes}m` : `${minutes} 分`),
     (rest || seconds === 0) && (en ? `${rest}s` : `${rest} 秒`)].filter(Boolean).join(" ");
 }
 
-function foldLabel(control, en) {
-  const span = duration(control.run, en), failed = control.run.status === "failed";
-  if (en) return `${failed ? "Failed" : "Stopped"}${span ? ` after ${span}` : ""}`;
-  return `${failed ? "本轮失败" : "本轮已停止"}${span ? ` · 工作了 ${span}` : ""}`;
+const clockOptions = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" };
+const clocks = new Map();
+export function foldLabel({ run, elapsed, exact, end }, en) {
+  const failed = run.status === "failed", label = en ? (failed ? "Failed" : "Stopped") : (failed ? "本轮失败" : "本轮已停止");
+  if (elapsed !== undefined) {
+    const span = duration(elapsed, en);
+    if (exact) return en ? `${label} after ${span}` : `${label} · 工作了 ${span}`;
+    return en ? `${label} · visible interval ≈ ${span}` : `${label} · 可见区间约 ${span}`;
+  }
+  if (end === undefined) return `${label} · ${en ? "duration unknown" : "耗时未知"}`;
+  const locale = en ? "en-US" : "zh-CN";
+  if (!clocks.has(locale)) clocks.set(locale, new Intl.DateTimeFormat(locale, clockOptions));
+  return `${label}${en ? " at " : "于 "}${clocks.get(locale).format(end)}`;
 }
 
 export function bindTurnView(page, signal) {
@@ -54,8 +62,30 @@ export function bindTurnView(page, signal) {
   const style = doc.createElement("style");
   style.textContent = styleText;
   let frame, observer, fold = false, en = false, revision = 0;
+  let flushSync;
+  async function prepareCollapsedUpdates() {
+    // This audited T3 0.1.14 chunk exports the host's ReactDOM factory as i.
+    // Other builds keep the existing frame-based reconciliation.
+    const [url] = findHostAssets(page, /\/assets\/with-selector-CCfo26Df\.js$/);
+    if (!url) return;
+    try { flushSync = (await import(url)).i().flushSync; } catch {}
+  }
   function schedule() {
     if (!frame && !signal.aborted && fold) frame = page.requestAnimationFrame(render);
+  }
+  function onMutations() {
+    // New host data temporarily includes the hidden rows. Waiting another
+    // frame lets the virtual list paint and scroll through those rows.
+    if (flushSync && choices.size) {
+      for (const [scroll, pane] of panes) {
+        const list = pane.listRef.current;
+        if (pane.projected && scroll.isConnected && list?.getScrollableNode() === scroll && list.getState().data !== pane.rows) {
+          flushSync(render);
+          return;
+        }
+      }
+    }
+    schedule();
   }
   function restore(binding) {
     if (!binding) return;
@@ -80,6 +110,7 @@ export function bindTurnView(page, signal) {
     const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
     button.title = `${label} · ${action}`; button.setAttribute("aria-label", button.title);
     button.addEventListener("click", () => {
+      if (!info.collapsed && !flushSync) void prepareCollapsedUpdates();
       if (info.collapsed) choices.delete(info.choiceKey); else choices.add(info.choiceKey);
       if (!binding.props.isWorking || !binding.list.getState().isFollowingEnd) {
         binding.list.cancelScroll?.();
@@ -101,15 +132,16 @@ export function bindTurnView(page, signal) {
       visiblePanes.add(scroll);
       let pane = panes.get(scroll);
       if (pane?.dispatch !== dispatch || pane.identity !== state.identity) {
-        pane = { dispatch, identity: state.identity }; panes.set(scroll, pane);
+        pane = { dispatch, identity: state.identity, listRef: props.listRef }; panes.set(scroll, pane);
       }
       const inputs = [state.source, state.stable.byId, props.runs, props.timelineEntries, props.runningRunId,
-        props.latestRun?.runId, props.latestRun?.status, props.isWorking, props.syncing, props.detailBehindShell,
+        props.latestRun?.runId, props.latestRun?.status, props.latestRun?.startedAt, props.latestRun?.completedAt, props.isWorking, props.syncing, props.detailBehindShell,
         props.findExpanded, props.citationRequest, revision];
       if (!pane.inputs || inputs.some((v, i) => v !== pane.inputs[i])) {
         const source = state.source.map(row => state.stable.byId.get(row.id) ?? row);
         const projection = turnProcessRows(props, source, choices);
         const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
+        pane.projected = projection.rows !== source;
         pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
       }
       if (state.stable.result !== pane.rows) {
@@ -134,7 +166,7 @@ export function bindTurnView(page, signal) {
     revision++;
     if (fold) {
       if (!observer) {
-        observer = new page.MutationObserver(schedule);
+        observer = new page.MutationObserver(onMutations);
         observer.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true,
           attributeFilter: ["data-timeline-row-id", "aria-expanded", "data-streaming", "hidden"] });
         root.append(style);

@@ -141,12 +141,16 @@ test("Edge defaults to one quota window and fits five inline metrics at 28px and
   const detail = await page.evaluate(() => {
     const panel = ui("hud", '[role="dialog"]'), head = panel.querySelector("header"), gear = head.querySelector('[aria-label="打开设置"]');
     const rect = head.getBoundingClientRect(), button = gear.getBoundingClientRect();
-    return { open: panel.matches(":popover-open"), glass: getComputedStyle(panel).backdropFilter,
+    return { open: panel.matches(":popover-open"), surface: getComputedStyle(panel).backgroundColor,
+      themeSurface: getComputedStyle(document.documentElement).getPropertyValue("--popover").trim(),
+      blur: getComputedStyle(panel).backdropFilter, shadow: getComputedStyle(panel).boxShadow,
       topRight: Math.abs(rect.right - button.right) < 1 && Math.abs(rect.top - button.top) < 2,
       text: panel.textContent };
   });
   assert.ok(detail.open && detail.topRight);
-  assert.match(detail.glass, /blur\([1-9]/);
+  assert.equal(detail.blur, "none");
+  assert.match(detail.shadow, /rgba\(0, 0, 0, /);
+  assert.ok(detail.themeSurface && detail.surface !== "rgba(0, 0, 0, 0)");
   assert.match(detail.text, /35 \/ 100 tokens/);
   assert.match(detail.text, /剩余 59%/);
   assert.match(detail.text, /剩余 67%重置于/);
@@ -182,15 +186,16 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
   await page.press("Tab");
   assert.ok(await page.evaluate(() => ui("modal", "[data-setting=rowStripe]").matches(":focus")));
   await page.press("Tab");
+  assert.ok(await page.evaluate(() => ui("modal", "[data-strength=rowStripeStrength]").matches(":focus")));
+  await page.press("Tab");
   const status = switchFor("会话状态底色");
   assert.ok(await page.evaluate(status => ui("modal", status).matches(":focus"), status));
   await page.press(" ");
   assert.ok(await page.evaluate(status => ui("modal", status).getAttribute("aria-checked") === "false" &&
     !document.querySelector("#live").hasAttribute("data-irisrail-tint") && document.querySelector("#live").hasAttribute("data-irisrail-stripe"), status));
   await page.press("Escape");
-  await page.waitFor("设置焦点归还齿轮", gear => !ui("modal", "dialog").open && ui("hud", gear).matches(":focus"), gear);
-  await page.press("Escape");
-  assert.ok(await page.evaluate(() => ui("hud", ".ir-hud").matches(":focus")));
+  await page.waitFor("设置关闭后焦点归还底栏", () => !ui("modal", "dialog").open &&
+    !ui("hud", ".ir-detail").matches(":popover-open") && ui("hud", ".ir-hud").matches(":focus"));
 
   await page.click("#go-settings");
   await page.waitFor("外观页末尾设置卡", () => location.pathname === "/settings/appearance" &&
@@ -425,28 +430,28 @@ test("the settings grid carries the label and icon across a disabled cell and a 
 test("a one-column settings grid scrolls while a selected action stays under a stationary pointer", { timeout }, t => withChat(t, async page => {
   await sidebarSettings(page);
   const { start, end, before } = await page.evaluate(() => {
-    const dialog = ui("modal", "dialog"), grid = ui("modal", ".ir-quick-picks");
+    const dialog = ui("modal", "dialog"), grid = ui("modal", ".ir-quick-picks"), panel = grid.closest('[role="tabpanel"]');
     ui("modal", ".ir-sub-settings").style.width = "210px";
     dialog.style.maxHeight = "330px";
     grid.scrollIntoView({ block: "start" });
     const label = ui("modal", "[data-pick=archive] span").getBoundingClientRect();
     const x = label.x + 2;
-    return { start: [x, label.y + 3], end: [x, dialog.getBoundingClientRect().bottom - 6], before: dialog.scrollTop };
+    return { start: [x, label.y + 3], end: [x, panel.getBoundingClientRect().bottom - 6], before: panel.scrollTop };
   });
   await page.mouse("mousePressed", ...start);
   await page.mouse("mouseMoved", ...end);
   await page.waitFor("一列时自动滚动并保持抓取位置", (before, end) => {
     const label = ui("modal", "[data-pick=archive] span").getBoundingClientRect();
-    return ui("modal", "dialog").scrollTop > before + 50 && Math.abs(label.y + 3 - end[1]) < 1;
+    return ui("modal", '[role="tabpanel"]:not([hidden])').scrollTop > before + 50 && Math.abs(label.y + 3 - end[1]) < 1;
   }, before, end);
   await page.waitFor("滚动停在网格末尾", end => {
     const grid = ui("modal", ".ir-quick-picks"), gap = grid.getBoundingClientRect().bottom - end[1];
     return gap >= 0 && gap < 2 && Number(ui("modal", "[data-pick=archive]").parentElement.style.order) === grid.children.length - 1;
   }, end);
-  const atEnd = await page.evaluate(() => ui("modal", "dialog").scrollTop);
+  const atEnd = await page.evaluate(() => ui("modal", '[role="tabpanel"]:not([hidden])').scrollTop);
   await page.mouse("mouseReleased", ...end);
   assert.deepEqual(await page.evaluate(() => [JSON.parse(localStorage.getItem("irisrail.settings.v1")).menuLayout.at(-1),
-    ui("modal", "dialog").scrollTop]), ["archive", atEnd]);
+    ui("modal", '[role="tabpanel"]:not([hidden])').scrollTop]), ["archive", atEnd]);
 }, { paired: true }));
 
 test("the shortcut menu gives native snooze and settle buttons priority and filters commands independently of right-click", { timeout }, t => withChat(t, async page => {
@@ -790,6 +795,7 @@ test("drafts and unsent model switches change instance quotas and warning colors
     return [week.textContent, getComputedStyle(week.querySelector("b")).color, !!summary.querySelector('[data-part="five"]'), ui("modal", ".ir-other-list").textContent.includes("自定义网关")];
   }), ["周95%", "rgb(239, 68, 68)", false, true]);
   await page.click('[aria-label="剩余百分比"]', "modal"); await page.click('[aria-label="5h + 周"]', "modal"); await page.press("Escape");
+  await page.click(hud, "hud");
   assert.equal((await choose("sample-proxy", "gpt")).quotas[0][0], "周79%");
   const gateway = await choose("remote-gateway", "gpt");
   assert.deepEqual(gateway.quotas, []);
@@ -1004,7 +1010,7 @@ test("Edge tracks active instance demand and updates static context segments in 
     return { total: [...window.querySelectorAll("i")].reduce((sum, node) => sum + parseFloat(node.style.width), 0),
       percent: ui("hud", ".ir-context-used").textContent, legend: legend.innerText, description: legend.querySelector("[data-tone=system]").getAttribute("aria-label"),
       threshold: window.querySelector(".ir-threshold[data-kind=auto]").getAttribute("aria-label"), compact: !ui("hud", '[aria-label="填入 /compact"]').hidden,
-      model: ui("hud", ".ir-kv-list").textContent, spark: ui("hud", ".ir-spark-card").textContent,
+      model: ui("hud", ".ir-kv-list").textContent, spark: ui("hud", ".ir-spark-card").innerText.replace(/\s/g,""),
       motion: [getComputedStyle(contextFill).animationName, getComputedStyle(contextFill).transitionDuration, getComputedStyle(window, "::after").animationName] };
   });
   assert.ok(Math.abs(panel.total - 487623 * 100 / 1048576) < 0.0001);
@@ -1014,7 +1020,7 @@ test("Edge tracks active instance demand and updates static context segments in 
   assert.equal(panel.threshold, "自动压缩阈值 45%");
   assert.ok(panel.compact); assert.deepEqual(panel.motion, ["none", "0s", "none"]);
   assert.match(panel.model, /GPT-6.2 Sol \(Extra High\).*缓存命中/);
-  assert.match(panel.spark, /吞吐速率tok\/s近 5 秒速率0近 3 分钟均值0会话均值—.*近 3 分钟暂无输出记录/);
+  assert.match(panel.spark, /吞吐速率tok\/s近5秒速率0近3分钟均值0会话均值—.*近3分钟暂无输出记录/);
   const systemLegend = '.ir-legend-item[data-tone=system]';
   const gridTop = await page.evaluate(() => ui("hud", ".ir-token-grid").getBoundingClientRect().top);
   await page.hover(systemLegend, "hud");
@@ -1127,17 +1133,16 @@ test("Edge displays one quota state while the first desktop view loads, resolves
   await withChat(t, async (page, fixture) => {
     await started.promise;
     const quotaTab = '[role="tab"][aria-label="套餐配额"]';
-    const states = () => [
-      ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent,
-      ui("hud", ".ir-quota-card .ir-note")?.textContent,
-      ui("modal", ".ir-quota-empty .ir-setting-label")?.textContent
-    ];
     const expect = async label => {
       await page.waitFor(label, label => ui("hud", '.ir-hud [data-part="quota-status"]')?.textContent === label &&
-        ui("hud", ".ir-quota-card .ir-note")?.textContent === label && ui("modal", ".ir-quota-empty .ir-setting-label")?.textContent === label, label);
-      assert.deepEqual(await page.evaluate(states), [label, label, label]);
+        ui("modal", ".ir-quota-empty .ir-setting-label")?.textContent === label, label);
+      await page.press("Escape");
+      await page.click(hud, "hud");
+      await page.waitFor("matching quota in usage details", label => ui("hud", ".ir-quota-body .ir-note")?.innerText === label, label);
+      await page.click(gear, "hud");
     };
-    await page.click(hud, "hud"); await page.click(gear, "hud");
+    await page.click(hud, "hud");
+    await page.click(gear, "hud");
     await page.click(quotaTab, "modal");
     await expect("正在读取");
     for (const id of Object.keys(fixture.quotas)) delete fixture.quotas[id];
@@ -1160,8 +1165,10 @@ test("Edge displays one quota state while the first desktop view loads, resolves
       document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
     });
     await page.waitFor("配对失效时提供连接设置", () => ui("hud", '.ir-hud [data-part="quota-status"]').textContent === "需重新连接" &&
-      ui("hud", ".ir-quota-banner").innerText.includes("查看连接") && ui("modal", ".ir-quota-empty .ir-setting-label").textContent === "连接后即可读取账号额度");
+      ui("modal", ".ir-quota-empty .ir-setting-label").textContent === "连接后即可读取账号额度");
     await page.press("Escape");
+    await page.click(hud, "hud");
+    assert.ok(await page.evaluate(() => ui("hud", ".ir-quota-banner").innerText.includes("查看连接")));
     await page.click('[aria-label="查看连接"]', "hud");
     assert.equal(await page.evaluate(() => ui("modal", '[role="tab"][aria-selected="true"]').getAttribute("aria-label")), "本机连接");
   }, { paired: true, initialView });
@@ -2254,6 +2261,7 @@ test("Edge switches the quota fill and time marker together without duplicating 
   assert.match(remaining[4], /^重置于 \d+月\d+日 \d{2}:\d{2} · 预计本周期用不完，重置时约余 73%$/);
   await page.click(gear, "hud"); await page.click('[aria-label="套餐配额"]', "modal");
   await page.click('[aria-label="已用百分比"]', "modal"); await page.press("Escape");
+  await page.click(hud, "hud");
   const used = await page.evaluate(tick);
   assert.equal(used[0], "周额度已用 11%");
   assert.match(used[1], /本周期时间已过 40%/);
@@ -2513,7 +2521,12 @@ test("sidebar summaries survive navigation and only opening the target marks its
   await page.waitFor("英文显示三种计数且明细保留已读状态", () => linksFor().querySelector('[data-related="jobs"]').textContent ===
     "Subtasks 6 1 to approve 1 running 1 failed" && linksFor().querySelector('[data-focus="a:read-done"] .ir-rel-outcome').textContent === "Completed" &&
     linksFor().querySelector('[data-focus="a:read-done"] small').title === "Read");
-  await closeSettings(page);
+  // Let the dialog restore focus to the HUD before focusing a subtask.
+  await page.evaluate(() => {
+    ui("modal", "dialog").addEventListener("close", () => { window.settingsClosed = true; }, { once: true });
+  });
+  await page.press("Escape");
+  await page.waitFor("设置弹窗完成关闭", () => window.settingsClosed);
   await checkSummaryBaselines(page, [4, 2]);
   assert.ok(await page.evaluate(() => {
     const toggle = linksFor().querySelector('[data-related="jobs"]');
@@ -3148,8 +3161,8 @@ test("Edge measures only new assistant output in the main timeline, calibrates i
     return rate.title === hint && rate.getAttribute("aria-label") === `0 tok/s · ${hint}` &&
       ui("hud", ".ir-hud [data-part=tps]").title === hint;
   });
-  await page.hover('[data-spark-point="35"]', "hud");
-  await page.waitFor("悬停显示五秒区间速度", () => ui("hud", ".ir-spark-caption").textContent === "5–0 秒前 · 0 tok/s");
+  await page.waitFor("无样本时显示紧凑空态", () => ui("hud", ".ir-spark-empty").checkVisibility() &&
+    !ui("hud", ".ir-spark-plot").checkVisibility());
   const overviewCount = fixture.views.filter(view => !view.detailOnly).length;
   projection.providerThreads[0].contextUsage.usedTokens = 62;
   fixture.detail.snapshotSequence++;
@@ -3307,6 +3320,23 @@ test("selection actions appear once after a drag or keyboard selection finishes"
   await page.waitFor("清空选区关闭操作", () => !actionState()[0] && appearances === 3);
 }, { paired: true, rightPanel: true }));
 
+async function dragQuote(page, selector, text) {
+  const [start, end] = await page.evaluate((selector, text) => {
+    getSelection().removeAllRanges();
+    const node = document.querySelector(selector);
+    node.innerText = text;
+    node.scrollIntoView({ block: "nearest" });
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const boxes = [...range.getClientRects()];
+    const first = boxes[0], last = boxes.at(-1);
+    return [[first.left + 0.25, first.top + first.height / 2], [last.right - 0.25, last.top + last.height / 2]];
+  }, selector, text);
+  await page.mouse("mousePressed", ...start);
+  await page.mouse("mouseMoved", ...end);
+  await page.mouse("mouseReleased", ...end);
+}
+
 test("Edge quote creates a native Side Chat, fills its composer and groups it separately", { timeout }, t => withChat(t, async (page, fixture) => {
   const main = fixture.data.threads[0];
   fixture.control.command = command => {
@@ -3316,22 +3346,7 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
     fixture.data.snapshotSequence++;
     return true;
   };
-  const select = async (selector, text) => {
-    const [start, end] = await page.evaluate((selector, text) => {
-      const node = document.querySelector(selector);
-      node.innerText = text;
-      node.scrollIntoView({ block: "nearest" });
-      const range = document.createRange();
-      range.selectNodeContents(node);
-      const boxes = [...range.getClientRects()];
-      const first = boxes[0], last = boxes.at(-1);
-      return [[first.left + 0.25, first.top + first.height / 2], [last.right - 0.25, last.top + last.height / 2]];
-    }, selector, text);
-    await page.mouse("mousePressed", ...start);
-    await page.mouse("mouseMoved", ...end);
-    await page.mouse("mouseReleased", ...end);
-  };
-  await select("#live [data-sidebar-row] > span:first-child", "侧栏文字");
+  await dragQuote(page, "#live [data-sidebar-row] > span:first-child", "侧栏文字");
   assert.ok(await page.evaluate(() => document.querySelector('[data-irisrail-host="followup"]').hidden));
   await page.evaluate(() => {
     const cite = document.createElement("button");
@@ -3340,12 +3355,12 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
     cite.style.cssText = "position:fixed;display:inline-flex;align-items:center;left:420px;top:280px;height:31px;border-radius:12px;z-index:1234;background:#fff9;backdrop-filter:blur(14px);font:550 12px/16px system-ui;gap:4px;padding:2px 8px;box-shadow:0 2px 4px #0002";
     document.body.append(cite);
   });
-  await select("#timeline-sentinel p", "第一段引文\nSecond selected line");
+  await dragQuote(page, "#timeline-sentinel p", "第一段引文\nSecond selected line");
   const docked = (side, top) => {
     const native = document.querySelector("#native-cite"), follow = ui("followup", ".ir-followup");
     const a = native.getBoundingClientRect(), b = follow.getBoundingClientRect(), css = getComputedStyle(follow);
     const ref = getComputedStyle(native);
-    return follow.checkVisibility() && follow.textContent === "在侧边聊天中提问" && b.top === top && b.height === a.height &&
+    return follow.checkVisibility() && follow.textContent === "在侧聊中提问" && b.top === top && b.height === a.height &&
       ["fontSize", "fontFamily", "fontWeight", "columnGap", "padding", "boxShadow", "border"].every(key => css[key] === ref[key]) &&
       follow.querySelector("svg").getBoundingClientRect().width === native.querySelector("svg").getBoundingClientRect().width &&
       css.borderRadius === "12px" && css.zIndex === "1234" && css.backdropFilter === "blur(14px)" &&
@@ -3395,7 +3410,7 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
       expand.remove();
     }, { once: true });
   });
-  await select("#timeline-sentinel p", "追加引文");
+  await dragQuote(page, "#timeline-sentinel p", "追加引文");
   await page.waitFor("新选区可追加到侧聊", () => ui("followup", ".ir-followup").checkVisibility());
   await page.click(".ir-followup", "followup");
   await page.waitFor("复用已打开侧聊并追加到草稿末尾", () => {
@@ -3413,6 +3428,60 @@ test("Edge quote creates a native Side Chat, fills its composer and groups it se
   await page.press("Escape");
   await page.click(hud, "hud");
   assert.ok(await page.evaluate(() => !ui("hud", ".ir-child-usage")));
+}, { paired: true, rightPanel: true }));
+
+test("a native selection menu owns the action; fallback retries the created side chat and waits for its editor", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.evaluate(() => {
+    const text = document.querySelector("#timeline-sentinel p");
+    text.dataset.assistantCitationSource = "answer";
+    const bar = document.createElement("div");
+    bar.className = "fixed"; bar.setAttribute("role", "toolbar");
+    bar.style.cssText = "position:fixed;top:25px;left:380px";
+    bar.innerHTML = '<button aria-label="引用"><svg class="lucide-quote"></svg>引用</button><button><svg class="lucide-messages-square"></svg>在侧聊中提问</button>';
+    document.body.append(bar);
+  });
+  const selected = "一个有出处的段落";
+  await dragQuote(page, "#timeline-sentinel p", selected);
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  assert.deepEqual(await page.evaluate(() => [
+    document.querySelector('[role="toolbar"].fixed').checkVisibility(), ui("followup", "button").checkVisibility()
+  ]), [true, false]);
+
+  await page.evaluate(() => {
+    document.querySelector('[role="toolbar"].fixed').remove();
+    delete document.querySelector("#timeline-sentinel p").dataset.assistantCitationSource;
+    const getState = fixturePanel.getState.bind(fixturePanel);
+    window.openMode = "fail";
+    fixturePanel.getState = () => {
+      const state = getState(), open = state.openThread;
+      return { ...state, openThread(...args) {
+        if (openMode === "fail") throw Error("fixture: unavailable panel");
+        open(...args);
+        const input = document.querySelector("[data-side-chat-pane] textarea");
+        input.hidden = true;
+        input.value = "Existing side draft.";
+        setTimeout(() => { input.hidden = false; }, 2750);
+      } };
+    };
+  });
+  const text = "尝试打开右栏";
+  await dragQuote(page, "#timeline-sentinel p", text);
+  assert.equal(await page.evaluate(() => getSelection().toString()), text);
+  await page.waitFor("非引用区域出现侧聊按钮", () => ui("followup", "button").checkVisibility());
+  await page.click(".ir-followup", "followup");
+  await page.waitFor("创建与打开失败分别提示", () => ui("notices", ".ir-notice").textContent.includes("右栏未能打开"));
+  assert.equal(fixture.commands.length, 1);
+  const target = fixture.commands[0].targetThreadId;
+  await page.evaluate(() => { window.openMode = "retry"; });
+  await dragQuote(page, "#timeline-sentinel p", text);
+  await page.waitFor("可重试同一选文", () => ui("followup", "button").checkVisibility());
+  await page.evaluate(() => { const button = ui("followup", "button"); button.click(); button.click(); });
+  await page.waitFor("只给原来创建的侧聊追加引用", id => {
+    const input = document.querySelector(`[data-side-chat-pane="${id}"] textarea`);
+    return input?.value === "Existing side draft.\n\n> 尝试打开右栏\n\n" && input === document.activeElement;
+  }, target);
+  assert.equal(await page.evaluate(() => location.pathname), "/a/thread%3A1");
+  assert.equal(fixture.commands.length, 1);
 }, { paired: true, rightPanel: true }));
 
 test("Edge top toasts restart, pause on hover and replace an old undo action", { timeout }, t => withChat(t, async (page, fixture) => {
@@ -3505,6 +3574,7 @@ test("Edge puts the quota reading time after the plan and preserves it during re
       time.left >= name.right && time.top < name.bottom && time.bottom > name.top];
   }), ["0", checkedAt, true, true]);
   await page.click(gear, "hud"); await selectLanguage(page, "modal", "en"); await page.press("Escape");
+  await page.click(hud, "hud");
   await page.waitFor("英文点数时间", () => ui("hud", ".ir-quota-stamp").textContent === "Updated 2 minutes ago");
   await page.hover(".ir-legend-item[data-tone=system]", "hud");
   assert.match(await page.evaluate(() => ui("hud", ".ir-legend-item[data-tone=system]").getAttribute("aria-label")), /System and rules.*3\.1% of the context window.*Estimated from visible messages/);
@@ -3570,7 +3640,7 @@ test("Edge keeps token counts without a window capacity and credits without a re
       ui("hud", ".ir-quota-stamp").checkVisibility()];
   }, item);
   assert.match(reading[0], /\d/); assert.doesNotMatch(reading[0], /%/);
-  assert.doesNotMatch(reading[1], /占总窗口/); assert.deepEqual(reading.slice(2), ["19,632", false]);
+  assert.doesNotMatch(reading[1], /占总窗口/); assert.deepEqual(reading.slice(2), ["19,632.08", false]);
 }, { preferences: { context: true }, paired: true, large: true, composition: true }));
 
 test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload and fits usage cards in one view", { timeout }, t => withChat(t, async (page, fixture) => {
@@ -3599,7 +3669,7 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
   assert.ok(measured.noOverflow && measured.height <= 704, JSON.stringify(measured));
   assert.deepEqual(measured.heights, [measured.heights[0], measured.heights[0]]);
   assert.deepEqual(measured.widths, [measured.widths[0], measured.widths[0]]);
-  assert.equal(measured.spark, 96);
+  assert.equal(measured.spark, 0);
   assert.equal(measured.stats, 4);
   const refreshing = Promise.withResolvers();
   t.after(refreshing.resolve);
@@ -3655,18 +3725,18 @@ test("Edge waits for a scoped Antigravity reading across upgrade, old daemon res
   await page.waitFor("离线升级不展示旧余额", unconfirmed);
   await page.click(hud, "hud");
   await page.waitFor("卡内区分重连与未核实额度", () => ui("hud", ".ir-quota-banner").innerText === "正在重连本机 T3" &&
-    ui("hud", ".ir-quota-card .ir-note").textContent === "额度待确认");
+    ui("hud", ".ir-quota-body .ir-note").textContent === "额度待确认");
   const { quotaScope, ...legacy } = source;
   fixture.quotas[id] = legacy;
   await page.evaluate(() => { fixtureOffline = false; fixtureShellRevision++; document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")); });
   await page.waitFor("旧守护即使返回成功也不显示百分比", () => ui("hud", ".ir-quota-banner").hidden &&
-    ui("hud", ".ir-quota-card .ir-note")?.textContent === "额度待确认" && !ui("hud", ".ir-quota-window"));
+    ui("hud", ".ir-quota-body .ir-note")?.textContent === "额度待确认" && !ui("hud", ".ir-quota-window"));
   fixture.quotas[id] = { instanceId: id, driver: source.driver, quotaScope, status: "unavailable" };
   await page.evaluate(triggerRevision);
   await page.waitFor("首次可信读取失败时可重试", () => {
     const banner = ui("hud", ".ir-quota-banner"), retry = banner.querySelector('[aria-label="重试"]');
     return banner.querySelector("span").innerText === "本次额度读取失败" && retry.checkVisibility() && !retry.disabled &&
-      ui("hud", ".ir-quota-card .ir-note")?.textContent === "额度待确认" && !ui("hud", '.ir-hud [data-part="week"]');
+      ui("hud", ".ir-quota-body .ir-note")?.textContent === "额度待确认" && !ui("hud", '.ir-hud [data-part="week"]');
   });
   fixture.control.refreshQuota = () => { fixture.quotas[id] = { ...source, checkedAt: new Date().toISOString() }; };
   await page.click('[aria-label="重试"]', "hud");
@@ -3736,7 +3806,7 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
       sizes: [...sections, ...values].map(node => [getComputedStyle(node).fontSize, getComputedStyle(node).fontWeight]),
       actions: [...panel.querySelectorAll(".ir-detail-head button")].map(button => button.getAttribute("aria-label")),
       quotaCards: panel.querySelectorAll(".ir-quota-window").length, spark: panel.querySelector(".ir-spark")?.getBoundingClientRect().height,
-      noOverflow: panel.scrollHeight <= panel.clientHeight + 1, height: panel.offsetHeight };
+      noOverflow: panel.scrollHeight <= panel.clientHeight + 1, height: panel.offsetHeight, scrollHeight: panel.scrollHeight };
   });
   assert.deepEqual(layout.labels, ["当前模型", "缓存命中", "关联子任务（23）"]);
   assert.ok(layout.top[0] < layout.top[1] && layout.top[1] < layout.top[2]);
@@ -3744,7 +3814,7 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
   assert.ok(layout.sizes.every(([size, weight]) => size === "12.5px" && weight === "600"));
   assert.deepEqual(layout.actions, ["刷新配额", "打开设置"]);
   assert.equal(layout.quotaCards, 2);
-  assert.equal(layout.spark, 96);
+  assert.equal(layout.spark, 0);
   assert.ok(layout.noOverflow && layout.height <= 704, JSON.stringify(layout));
   assert.equal(peak, 4);
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId.startsWith("usage-")).length, 23);
@@ -3777,7 +3847,7 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
     ui("hud", '.ir-detail[aria-label="Usage details"]') && ui("hud", ".ir-hud").textContent.includes("Week"));
   assert.deepEqual(await page.evaluate(() => {
     const panel = ui("hud", ".ir-detail");
-    return [panel.querySelector(".ir-kv-list").previousElementSibling.innerText,
+    return [panel.querySelector('[data-usage-fold="overview"] .ir-metric-title strong').innerText,
       ...[...panel.querySelectorAll(".ir-kv-label")].map(node => node.textContent),
       ...[...panel.querySelectorAll(".ir-threshold")].map(node => node.getAttribute("aria-label"))];
   }), ["Conversation overview", "Current model", "Cache hit rate", "Compaction guide 65%", "Auto-compaction threshold 80%"]);

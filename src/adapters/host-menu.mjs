@@ -4,7 +4,21 @@ export const rowMenuEvents = {
 export const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-const hostApiAsset = /\/assets\/(?:toast|presentation)-[\w-]+\.js$/;
+// 0.1.15 main-BhaM5q58 imports BC from this exact chunk. Keep the minified
+// alias tied to its release asset instead of invoking arbitrary module exports.
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-DymrpUg7)\.js$/;
+const localApiExport = { toast: "S", presentation: "L", diffRendering: "BC" };
+const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
+
+function selectedLeaf(items, id) {
+  for (const item of items) {
+    if (item.disabled) continue;
+    if (item.children?.length) {
+      const child = selectedLeaf(item.children, id);
+      if (child) return child;
+    } else if (item.id === id) return item;
+  }
+}
 
 export function findHostAssets(page, pattern, candidates = [
   ...page.performance.getEntriesByType("resource").map(entry => entry.name),
@@ -35,8 +49,8 @@ export async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
       const bundle = await import(asset);
-      // readLocalApi moved from toast in 0.1.13 to presentation in 0.1.14.
-      const read = new URL(asset).pathname.includes("/presentation-") ? bundle.L : bundle.S;
+      const chunk = new URL(asset).pathname.split("/").pop().split("-")[0];
+      const read = bundle[localApiExport[chunk]];
       const api = read?.();
       if (typeof api?.contextMenu?.show === "function") return { api, asset };
     } catch {}
@@ -79,8 +93,8 @@ export function bindHostRowMenu(page, signal, externalBrowserMenus) {
         }
         if (!request) return original.call(this, items, ...args);
         const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
-        const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
-          detail: JSON.stringify({ requestId: request.requestId, ...data })
+        const report = (data, cancelable = false) => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          cancelable, detail: JSON.stringify({ requestId: request.requestId, ...data })
         }));
         if (request.personal && Array.isArray(request.choices)) {
           if (!single) { report({}); return null; }
@@ -97,19 +111,21 @@ export function bindHostRowMenu(page, signal, externalBrowserMenus) {
             }
           }
           try {
-            const result = await original.call(this, menuItems, ...args);
-            const selected = menuItems.find(item => item.id === result && !item.disabled);
+            const result = await original.call(this, menuItems, args[0], request.source ?? args[1]);
+            const selected = selectedLeaf(menuItems, result);
             const action = selected?.id.startsWith("irisrail-") ? selected.id.slice("irisrail-".length) : null;
-            if (!signal.aborted) report({ action });
-            return action || signal.aborted ? null : result;
+            // The originating row acknowledges the result while it is still mounted.
+            if (signal.aborted || report({ action }, true)) return null;
+            return action ? null : selected?.id ?? null;
           } catch (error) { report({}); throw error; }
         }
-        if (Object.hasOwn(shortcutIds, request.shortcut)) {
-          const item = single && items.find(item => shortcutIds[request.shortcut].includes(item.id) && !item.disabled);
+        if (Object.hasOwn(hostShortcutIds, request.shortcut)) {
+          const item = single && items.find(item => hostShortcutIds[request.shortcut].includes(item.id) && !item.disabled);
           report({ available: !!item });
           if (!item) return null;
           if (!item.children) return item.id;
-          return original.call(this, item.children, ...args);
+          const result = await original.call(this, item.children, args[0], request.source ?? args[1]);
+          return signal.aborted ? null : selectedLeaf(item.children, result)?.id ?? null;
         }
         const readOnly = items.some(item => item.id === "delete" && item.disabled);
         const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
@@ -131,7 +147,7 @@ export function bindHostRowMenu(page, signal, externalBrowserMenus) {
     if (!restore || event.defaultPrevented) return;
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
-    if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    if (!Array.isArray(request?.choices) && !Object.hasOwn(hostShortcutIds, request?.shortcut)) return;
     if (request.relation) {
       const { choices, position, source, requestId } = request;
       if (!Array.isArray(choices) || !Number.isFinite(position?.x) || !Number.isFinite(position.y)) return;

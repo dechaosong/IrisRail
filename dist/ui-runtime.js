@@ -112,7 +112,7 @@ return { composerKey, composerRoute, composerState, reasoningEffort, modelSlug, 
 modules["src/adapters/right-panel.mjs"] = (() => {
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 
-const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation)-[\w-]+\.js$/;
+const assetPattern = /\/assets\/(?:(?:rightPanelStore|issuePresentation)-[\w-]+|collapsible-DDFZ63O2)\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -203,7 +203,7 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly, stayOnParent }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -227,6 +227,7 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;
           };
+          if (stayOnParent && !atParent()) return "superseded";
           if (!atParent()) await navigate(parent, true);
           if (stale()) return "superseded";
           if (!atParent()) return "failed";
@@ -248,7 +249,21 @@ const rowMenuEvents = {
 const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-const hostApiAsset = /\/assets\/(?:toast|presentation)-[\w-]+\.js$/;
+// 0.1.15 main-BhaM5q58 imports BC from this exact chunk. Keep the minified
+// alias tied to its release asset instead of invoking arbitrary module exports.
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-DymrpUg7)\.js$/;
+const localApiExport = { toast: "S", presentation: "L", diffRendering: "BC" };
+const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
+
+function selectedLeaf(items, id) {
+  for (const item of items) {
+    if (item.disabled) continue;
+    if (item.children?.length) {
+      const child = selectedLeaf(item.children, id);
+      if (child) return child;
+    } else if (item.id === id) return item;
+  }
+}
 
 function findHostAssets(page, pattern, candidates = [
   ...page.performance.getEntriesByType("resource").map(entry => entry.name),
@@ -279,8 +294,8 @@ async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
       const bundle = await import(asset);
-      // readLocalApi moved from toast in 0.1.13 to presentation in 0.1.14.
-      const read = new URL(asset).pathname.includes("/presentation-") ? bundle.L : bundle.S;
+      const chunk = new URL(asset).pathname.split("/").pop().split("-")[0];
+      const read = bundle[localApiExport[chunk]];
       const api = read?.();
       if (typeof api?.contextMenu?.show === "function") return { api, asset };
     } catch {}
@@ -323,8 +338,8 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
         }
         if (!request) return original.call(this, items, ...args);
         const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
-        const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
-          detail: JSON.stringify({ requestId: request.requestId, ...data })
+        const report = (data, cancelable = false) => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          cancelable, detail: JSON.stringify({ requestId: request.requestId, ...data })
         }));
         if (request.personal && Array.isArray(request.choices)) {
           if (!single) { report({}); return null; }
@@ -341,19 +356,21 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
             }
           }
           try {
-            const result = await original.call(this, menuItems, ...args);
-            const selected = menuItems.find(item => item.id === result && !item.disabled);
+            const result = await original.call(this, menuItems, args[0], request.source ?? args[1]);
+            const selected = selectedLeaf(menuItems, result);
             const action = selected?.id.startsWith("irisrail-") ? selected.id.slice("irisrail-".length) : null;
-            if (!signal.aborted) report({ action });
-            return action || signal.aborted ? null : result;
+            // The originating row acknowledges the result while it is still mounted.
+            if (signal.aborted || report({ action }, true)) return null;
+            return action ? null : selected?.id ?? null;
           } catch (error) { report({}); throw error; }
         }
-        if (Object.hasOwn(shortcutIds, request.shortcut)) {
-          const item = single && items.find(item => shortcutIds[request.shortcut].includes(item.id) && !item.disabled);
+        if (Object.hasOwn(hostShortcutIds, request.shortcut)) {
+          const item = single && items.find(item => hostShortcutIds[request.shortcut].includes(item.id) && !item.disabled);
           report({ available: !!item });
           if (!item) return null;
           if (!item.children) return item.id;
-          return original.call(this, item.children, ...args);
+          const result = await original.call(this, item.children, args[0], request.source ?? args[1]);
+          return signal.aborted ? null : selectedLeaf(item.children, result)?.id ?? null;
         }
         const readOnly = items.some(item => item.id === "delete" && item.disabled);
         const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
@@ -375,7 +392,7 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
     if (!restore || event.defaultPrevented) return;
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
-    if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    if (!Array.isArray(request?.choices) && !Object.hasOwn(hostShortcutIds, request?.shortcut)) return;
     if (request.relation) {
       const { choices, position, source, requestId } = request;
       if (!Array.isArray(choices) || !Number.isFinite(position?.x) || !Number.isFinite(position.y)) return;
@@ -516,9 +533,10 @@ function subagentNavigation(page, notify) {
   function complete(requestId, status, hostConfirms = false) {
     if (requestId !== pending?.id) return;
     page.clearTimeout(pending.timeout);
-    pending.resolve({ status, hostConfirms });
+    const { resolve, quote } = pending;
     pending = null;
-    if (status === "failed") notify("T3 未能打开子任务");
+    resolve({ status, hostConfirms });
+    if (status === "failed" && !quote) notify("T3 未能打开子任务");
   }
   return {
     enable(enabled, render) {
@@ -555,9 +573,10 @@ function subagentNavigation(page, notify) {
     async open(environmentId, parentThreadId, childThreadId, fullWidth, sideAction) {
       if (!listeners) return { status: "superseded" };
       if (pending) complete(pending.id, "superseded");
+      const quote = sideAction === "quote";
       const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth,
-        panelOnly: !!sideAction, confirmDelete: sideAction === "delete" };
-      const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
+        panelOnly: !!sideAction, confirmDelete: sideAction === "delete", ...(quote && { stayOnParent: true }) };
+      const result = new Promise(resolve => { pending = { id: request.requestId, resolve, quote,
         timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
@@ -733,6 +752,12 @@ modules["src/adapters/usage.mjs"] = (() => {
 const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
   value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
 
+const creditNumber = new Intl.NumberFormat("en", { maximumFractionDigits: 2 });
+
+function formatCredits(balance) {
+  return balance > 0 && balance < 0.01 ? "<0.01" : creditNumber.format(balance);
+}
+
 function compactDuration(milliseconds) {
   if (milliseconds < 60000) return `${milliseconds / 1000} s`;
   const minutes = Number((milliseconds / 60000).toFixed(1));
@@ -830,7 +855,7 @@ function quotaPace(window, now, quotaMode = "remaining", stale = false, checkedA
   return { ...result, text: `${reset} · ${prediction}` };
 }
 
-return { compact, compactDuration, tokenBreakdown, windowKind, observed, resetTime, quotaPace };
+return { compact, formatCredits, compactDuration, tokenBreakdown, windowKind, observed, resetTime, quotaPace };
 })();
 modules["src/adapters/quota-cache.mjs"] = (() => {
 const quotaCacheKey = "irisrail.quotas.cache.v1";
@@ -1224,9 +1249,11 @@ function accountOverview(frame, managed, now = Date.now()) {
     return { ...base, pools, checkedAt, plan: account?.plan, creditsBalance: account?.creditsBalance,
       resetCredits: account?.resetCredits, resetCreditExpiries: account?.resetCreditExpiries,
       status: status ?? "ready", refreshable, quotaScope: account?.quotaScope,
+      ...(managed && agy && account?.wakeup && { wakeup: account.wakeup }),
       stale: !!account?.stale || readings.some(item => item.stale), refreshFailed: quotaReadFailed(account, driver),
       refreshing: !!account?.refreshing || status === "loading",
-      needsRefresh: refreshable && (status !== "ready" || account.stale || account.needsResetCardRead || !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
+      needsRefresh: refreshable && (status !== "ready" || account.stale || account.needsResetCardRead || account.needsCreditsRead ||
+        !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
   });
 }
 
@@ -1287,7 +1314,7 @@ function subscriptionView(frame, selection, managed = false, selectedPool) {
     five: windows.find(item => windowKind(item) === "five"), week: windows.find(item => windowKind(item) === "week") };
 }
 
-return { timeMs, sessionOutput, projectionMetrics, quotaWindows, quotaReadFailed, accountOverview, subscriptionView };
+return { timeMs, sessionOutput, compactThreshold, projectionMetrics, quotaWindows, quotaReadFailed, accountOverview, subscriptionView };
 })();
 modules["src/adapters/subagents.mjs"] = (() => {
 const { timeMs } = modules["src/adapters/metrics.mjs"];
@@ -1437,6 +1464,1610 @@ function subagentBadge(instanceId, providers = []) {
 
 return { groupSubagents, groupExecutionChildren, isDelegatedJob, groupUsageChildren, relationSource, groupRelations, subagentBadge };
 })();
+modules["src/adapters/usage-command-output.mjs"] = (() => {
+// The v2 command item records the command and its output, but has no file revision.
+// Compare the recorded text. Never run the command or open the reported file.
+const excerptLimit = 2400;
+
+function sameOpeningLines(left, right) {
+  let a = 0, b = 0, lines = 0;
+  while (a < left.length && b < right.length) {
+    const nextA = left.indexOf("\n", a), nextB = right.indexOf("\n", b);
+    const endA = nextA < 0 ? left.length : nextA - Number(left[nextA - 1] === "\r");
+    const endB = nextB < 0 ? right.length : nextB - Number(right[nextB - 1] === "\r");
+    if (endA - a !== endB - b || left.slice(a, endA) !== right.slice(b, endB)) break;
+    lines++;
+    if (nextA < 0 || nextB < 0) break;
+    a = nextA + 1;
+    b = nextB + 1;
+  }
+  return lines;
+}
+
+function prefix(text, limit) {
+  if (text.length <= limit) return text;
+  const lastUnit = text.charCodeAt(limit - 1);
+  return text.slice(0, lastUnit >= 0xd800 && lastUnit <= 0xdbff ? limit - 1 : limit);
+}
+
+function excerpt(record) {
+  const { row, item } = record;
+  const output = typeof item.output === "string" && !item.outputOmitted ? item.output : null;
+  return { run:row.run, turn:row.turn, command:prefix(item.input, 320), output:output === null ? null : prefix(output, excerptLimit),
+    clipped:output != null && output.length > excerptLimit };
+}
+
+function hasOutput(item) {
+  return typeof item?.output === "string" && !item.outputOmitted;
+}
+
+async function readRecordedItem(expected, readItem, signal) {
+  signal?.throwIfAborted();
+  const full = (await readItem(expected.threadId, expected.id, signal))?.item;
+  signal?.throwIfAborted();
+  return full && full.id === expected.id && full.threadId === expected.threadId && full.runId === expected.runId &&
+    full.providerTurnId === expected.providerTurnId && full.type === expected.type ? full : null;
+}
+
+function commandRecords(projection, owned, selected) {
+  if (!selected) return null;
+  const seen = new Set(), current = [], previous = new Map();
+  function visit(item) {
+    if (item?.type !== "command_execution" || !item.id || seen.has(item.id) || item.threadId !== projection.thread.id ||
+        typeof item.input !== "string" || !item.input.trim()) return;
+    const row = owned.get(item.providerTurnId);
+    if (!row || row.runId !== item.runId) return;
+    seen.add(item.id);
+    const record = { item, row };
+    if (row.id === selected.id) { current.push(record); return; }
+    if (row.stream !== selected.stream || row.nativeStream !== selected.nativeStream || row.turn == null ||
+        selected.turn == null || row.turn >= selected.turn || item.status !== "completed") return;
+    let prior = previous.get(item.input);
+    if (!prior) { prior = {}; previous.set(item.input, prior); }
+    for (const key of hasOutput(item) ? ["latest", "available"] : ["latest"]) {
+      const last = prior[key];
+      if (!last || row.turn > last.row.turn || (row.turn === last.row.turn && item.ordinal > last.item.ordinal)) prior[key] = record;
+    }
+  }
+  for (const item of projection.turnItems ?? []) visit(item);
+  for (const entry of projection.visibleTurnItems ?? []) {
+    if (entry.visibility === "local" && entry.sourceThreadId === projection.thread.id) visit(entry.item);
+  }
+  return {current, previous};
+}
+
+function rankedCommands(current) {
+  const bytes = new TextEncoder();
+  const ranked = current.map(record => {
+    const size = hasOutput(record.item) ? bytes.encode(record.item.output).byteLength : null;
+    return { record, size };
+  }).sort((a, b) => (b.size ?? -1) - (a.size ?? -1));
+  return ranked.slice(0,3);
+}
+
+function commandOutputs(records, ranked = records && rankedCommands(records.current)) {
+  if (!records) return null;
+  const {current, previous} = records;
+  return { count:current.length, available:current.filter(r => hasOutput(r.item)).length, commands:ranked.map(({ record, size }) => {
+    const prior = previous.get(record.item.input);
+    const before = hasOutput(prior?.latest?.item) ? prior.latest : prior?.available;
+    const comparable = before && size != null && record.item.status === "completed";
+    return { ...excerpt(record), size, ...(comparable && { previous:excerpt(before),
+      sameLines:sameOpeningLines(before.item.output, record.item.output) }) };
+  }) };
+}
+
+// Full T3 history can omit command bodies too. Request only this selection;
+// prioritize repeated commands, then recent ones, when the selection is large.
+async function readCommandOutputs(records, readItem, signal) {
+  if (!records) return null;
+  const {current, previous} = records;
+  async function hydrate(record) {
+    signal.throwIfAborted();
+    const {item} = record;
+    if (hasOutput(item)) return;
+    try {
+      const full = await readRecordedItem(item, readItem, signal);
+      if (hasOutput(full) && full.input === item.input) record.item = full;
+    } catch { signal.throwIfAborted(); }
+  }
+  const missing = current.filter(r => !hasOutput(r.item)).sort((a,b) =>
+    Number(previous.has(b.item.input)) - Number(previous.has(a.item.input)) || b.item.ordinal - a.item.ordinal);
+  for (const record of missing.slice(0,16)) await hydrate(record);
+  const ranked = rankedCommands(current);
+  const earlier = new Set(ranked.filter(r => r.size != null).map(r => previous.get(r.record.item.input)?.latest).filter(Boolean));
+  for (const record of earlier) await hydrate(record);
+  return commandOutputs(records, ranked);
+}
+
+return { readRecordedItem, commandRecords, commandOutputs, readCommandOutputs };
+})();
+modules["src/adapters/usage-history-stream.mjs"] = (() => {
+// Stream-project a T3 v2 full thread snapshot JSON into the minimal usage and
+// compaction fields needed for statistics, skipping message, command, diff and
+// reasoning bodies without allocating strings for them.
+const defaultHistoryByteLimit = 128 * 1024 * 1024;
+const defaultHistoryRecordLimit = 200000;
+
+const maxKeyRawChars = 128;
+const maxScalarRawChars = 65536;
+const maxSkipDepth = 4096;
+const maxModelsPerTurn = 64;
+
+const schemas = {
+  root: {
+    snapshotSequence: "scalar",
+    environmentId: "scalar",
+    historyCursor: "scalar",
+    hasMoreHistory: "scalar",
+    projection: { kind: "object", schema: "projection" }
+  },
+  projection: {
+    thread: { kind: "object", schema: "thread" },
+    runs: { kind: "array", item: { kind: "object", schema: "run" } },
+    attempts: { kind: "array", item: { kind: "object", schema: "attempt" } },
+    nodes: { kind: "array", item: { kind: "object", schema: "node" } },
+    providerTurns: { kind: "array", item: { kind: "object", schema: "providerTurn" } },
+    turnItems: { kind: "array", item: { kind: "object", schema: "turnItem" } },
+    visibleTurnItems: { kind: "array", item: { kind: "object", schema: "visibleTurnItem" } }
+  },
+  thread: { id: "scalar", lineage: { kind:"object", schema:"lineage" } },
+  lineage: { relationshipToParent:"scalar" },
+  run: {
+    id: "scalar",
+    threadId: "scalar",
+    ordinal: "scalar",
+    startedAt: "scalar",
+    providerThreadId: "scalar",
+    modelSelection: { kind: "object", schema: "modelSelection" }
+  },
+  modelSelection: { model: "scalar" },
+  attempt: {
+    id: "scalar",
+    runId: "scalar",
+    providerThreadId: "scalar",
+    providerTurnId: "scalar",
+    startedAt: "scalar",
+    completedAt: "scalar"
+  },
+  node: { id: "scalar", threadId: "scalar", runId: "scalar", kind:"scalar", providerThreadId:"scalar", providerTurnId:"scalar" },
+  providerTurn: {
+    id: "scalar",
+    nodeId: "scalar",
+    runId: "scalar",
+    runAttemptId: "scalar",
+    providerThreadId: "scalar",
+    ordinal: "scalar",
+    model: "scalar",
+    startedAt: "scalar",
+    completedAt: "scalar",
+    promptDropped: "scalar",
+    turnTokenUsage: { kind: "object", schema: "turnTokenUsage" }
+  },
+  turnTokenUsage: {
+    usageScope: "scalar",
+    usageStatus: "scalar",
+    inputTokens: "scalar",
+    outputTokens: "scalar",
+    cachedInputTokens: "scalar",
+    cacheCreationTokens: "scalar",
+    localCommand: "scalar",
+    models: { kind: "array", item: "scalar" }
+  },
+  turnItem: {
+    id: "scalar",
+    threadId: "scalar",
+    type: "scalar",
+    status: "scalar",
+    providerThreadId: "scalar",
+    providerTurnId: "scalar",
+    runId: "scalar",
+    completedAt: "scalar",
+    updatedAt: "scalar",
+    beforeTokenCount: "scalar",
+    afterTokenCount: "scalar"
+  },
+  visibleTurnItem: {
+    visibility: "scalar",
+    sourceThreadId: "scalar",
+    item: { kind: "object", schema: "turnItem" }
+  }
+};
+
+const isSpace = c => c === 32 || c === 9 || c === 10 || c === 13;
+const isDelim = c => isSpace(c) || c === 44 || c === 125 || c === 93;
+const isPrimStart = c => c === 45 || (c >= 48 && c <= 57) || c === 116 || c === 102 || c === 110;
+const isPrimChar = c =>
+  (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+  c === 43 || c === 45 || c === 46;
+
+function clampHistoryLimit(value, fallback) {
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, fallback) : fallback;
+}
+
+function createUsageSnapshotParser(ref, maxRecords) {
+  const root = {}, stack = [], skipOpen = [];
+  let done = false, strMode = null, strEscaped = false, strBuf = "", strOverflow = false;
+  let primMode = null, primBuf = "", retainedRecords = 0, limitReason = null;
+
+  function valueFinished() {
+    const frame = stack.at(-1);
+    if (frame) frame.expect = "comma_or_end";
+  }
+
+  function assignScalar(value) {
+    const frame = stack.at(-1);
+    if (frame.kind === "object") {
+      if (frame.key != null && Object.hasOwn(schemas[frame.schema], frame.key)) {
+        const spec = schemas[frame.schema][frame.key];
+        if (spec === "scalar" || value === null) frame.target[frame.key] = value;
+      }
+      frame.expect = "comma_or_end";
+    } else {
+      if (typeof value === "string" && frame.target.length < maxModelsPerTurn) frame.target.push(value);
+      frame.expect = "comma_or_end";
+    }
+  }
+
+  function keepElement(name, item) {
+    if (name === "turnItems") return item.type === "compaction" && item.status === "completed";
+    if (name === "visibleTurnItems") {
+      return item.visibility === "local" && item.item?.type === "compaction" &&
+        item.item.status === "completed" && (!ref?.threadId || item.sourceThreadId === ref.threadId);
+    }
+    if (name === "nodes") return Boolean(item.id && (item.runId || (item.kind === "root_turn" && item.providerTurnId)) &&
+      (!ref?.threadId || item.threadId === ref.threadId));
+    return true;
+  }
+
+  function closeFrame() {
+    const closed = stack.pop();
+    if (!stack.length) { done = true; return; }
+    const parent = stack.at(-1);
+    if (parent.kind === "object") {
+      if (closed.kind === "object" && closed.parentKey != null && closed.parentKey !== "projection") {
+        parent.target[closed.parentKey] = closed.target;
+      }
+      parent.expect = "comma_or_end";
+      return;
+    }
+    if (closed.kind === "object" && keepElement(parent.name, closed.target)) {
+      if (++retainedRecords > maxRecords) { limitReason = "max_records"; return; }
+      parent.target.push(closed.target);
+    }
+    parent.expect = "comma_or_end";
+  }
+
+  function write(text) {
+    let i = 0;
+    const len = text.length;
+    while (i < len && !limitReason) {
+      if (strMode !== null) {
+        if (strMode === "skip") {
+          while (i < len) {
+            const c = text.charCodeAt(i++);
+            if (strEscaped) { strEscaped = false; continue; }
+            if (c === 92) { strEscaped = true; continue; }
+            if (c === 34) {
+              strMode = null;
+              if (!skipOpen.length) valueFinished();
+              break;
+            }
+          }
+          continue;
+        }
+        const limit = strMode === "key" ? maxKeyRawChars : maxScalarRawChars;
+        const start = i;
+        let closed = false;
+        while (i < len) {
+          const c = text.charCodeAt(i++);
+          if (strEscaped) { strEscaped = false; continue; }
+          if (c === 92) { strEscaped = true; continue; }
+          if (c === 34) { closed = true; break; }
+        }
+        if (!strOverflow) {
+          const end = closed ? i - 1 : i;
+          if (strBuf.length + (end - start) > limit) { strOverflow = true; strBuf = ""; }
+          else if (end > start) strBuf += text.slice(start, end);
+        }
+        if (closed) {
+          const mode = strMode, raw = strBuf, overflow = strOverflow;
+          strMode = null; strBuf = ""; strOverflow = false;
+          if (mode === "key") {
+            const frame = stack.at(-1);
+            frame.key = overflow ? null : JSON.parse(raw + '"');
+            frame.expect = "colon";
+          } else {
+            const frame = stack.at(-1);
+            const fallback = frame.kind === "object" && frame.schema === "root" && frame.key === "historyCursor" ? "overflow" : null;
+            assignScalar(overflow ? fallback : JSON.parse(raw + '"'));
+          }
+        }
+        continue;
+      }
+      if (skipOpen.length) {
+        while (i < len) {
+          const c = text.charCodeAt(i++);
+          if (c === 34) { strMode = "skip"; strEscaped = false; break; }
+          if (c === 123) {
+            if (skipOpen.length >= maxSkipDepth) throw new SyntaxError("JSON nesting too deep");
+            skipOpen.push(125);
+          } else if (c === 91) {
+            if (skipOpen.length >= maxSkipDepth) throw new SyntaxError("JSON nesting too deep");
+            skipOpen.push(93);
+          } else if (c === 125 || c === 93) {
+            if (skipOpen.pop() !== c) throw new SyntaxError("Mismatched JSON bracket");
+            if (!skipOpen.length) { valueFinished(); break; }
+          }
+        }
+        continue;
+      }
+      if (primMode !== null) {
+        const start = i;
+        let ended = false;
+        while (i < len) {
+          const c = text.charCodeAt(i);
+          if (isDelim(c)) { ended = true; break; }
+          if (!isPrimChar(c)) throw new SyntaxError("Unexpected character in JSON primitive");
+          i++;
+        }
+        if (primMode === "capture") {
+          if (primBuf.length + (i - start) > 64) throw new SyntaxError("Invalid JSON primitive");
+          primBuf += text.slice(start, i);
+        }
+        if (ended) {
+          const mode = primMode, raw = primBuf;
+          primMode = null; primBuf = "";
+          if (mode === "capture") assignScalar(JSON.parse(raw));
+          else valueFinished();
+        }
+        continue;
+      }
+      while (i < len && isSpace(text.charCodeAt(i))) i++;
+      if (i >= len) break;
+      const c = text.charCodeAt(i);
+      if (done) throw new SyntaxError("Unexpected token after JSON root");
+      if (!stack.length) {
+        if (c !== 123) throw new SyntaxError("Expected JSON object");
+        i++;
+        stack.push({ kind: "object", schema: "root", expect: "key_or_end", key: null, target: root });
+        continue;
+      }
+      const frame = stack.at(-1);
+      if (frame.kind === "object") {
+        if (frame.expect === "key_or_end") {
+          if (c === 125) { i++; closeFrame(); continue; }
+          if (c === 34) { i++; strMode = "key"; strEscaped = false; strBuf = '"'; strOverflow = false; continue; }
+          throw new SyntaxError("Expected JSON object key");
+        }
+        if (frame.expect === "key") {
+          if (c === 34) { i++; strMode = "key"; strEscaped = false; strBuf = '"'; strOverflow = false; continue; }
+          throw new SyntaxError("Expected JSON object key");
+        }
+        if (frame.expect === "colon") {
+          if (c === 58) { i++; frame.expect = "value"; continue; }
+          throw new SyntaxError("Expected colon");
+        }
+        if (frame.expect === "comma_or_end") {
+          if (c === 44) { i++; frame.key = null; frame.expect = "key"; continue; }
+          if (c === 125) { i++; closeFrame(); continue; }
+          throw new SyntaxError("Expected comma or closing brace");
+        }
+        const spec = frame.key != null && Object.hasOwn(schemas[frame.schema], frame.key) ? schemas[frame.schema][frame.key] : null;
+        if (!spec) {
+          if (c === 123) { i++; skipOpen.push(125); }
+          else if (c === 91) { i++; skipOpen.push(93); }
+          else if (c === 34) { i++; strMode = "skip"; strEscaped = false; }
+          else if (isPrimStart(c)) { primMode = "skip"; }
+          else throw new SyntaxError("Unexpected JSON value");
+          continue;
+        }
+        if (spec === "scalar") {
+          if (c === 34) { i++; strMode = "value"; strEscaped = false; strBuf = '"'; strOverflow = false; }
+          else if (isPrimStart(c)) { primMode = "capture"; primBuf = ""; }
+          else if (c === 123) { i++; skipOpen.push(125); }
+          else if (c === 91) { i++; skipOpen.push(93); }
+          else throw new SyntaxError("Unexpected JSON scalar");
+          continue;
+        }
+        if (spec.kind === "object") {
+          if (c === 123) {
+            i++;
+            const target = {};
+            if (frame.key === "projection") frame.target.projection = target;
+            stack.push({ kind: "object", schema: spec.schema, expect: "key_or_end", key: null, target, parentKey: frame.key });
+          } else if (isPrimStart(c)) { primMode = "capture"; primBuf = ""; }
+          else if (c === 34) { i++; strMode = "skip"; strEscaped = false; }
+          else if (c === 91) { i++; skipOpen.push(93); }
+          else throw new SyntaxError("Unexpected JSON object value");
+          continue;
+        }
+        if (spec.kind === "array") {
+          if (c === 91) {
+            i++;
+            const target = [];
+            frame.target[frame.key] = target;
+            stack.push({ kind: "array", name: frame.key, item: spec.item, expect: "value_or_end", target });
+          } else if (isPrimStart(c)) { primMode = "capture"; primBuf = ""; }
+          else if (c === 34) { i++; strMode = "skip"; strEscaped = false; }
+          else if (c === 123) { i++; skipOpen.push(125); }
+          else throw new SyntaxError("Unexpected JSON array value");
+          continue;
+        }
+      } else {
+        if (frame.expect === "comma_or_end") {
+          if (c === 44) { i++; frame.expect = "value"; continue; }
+          if (c === 93) { i++; closeFrame(); continue; }
+          throw new SyntaxError("Expected comma or closing bracket");
+        }
+        if (frame.expect === "value_or_end" && c === 93) { i++; closeFrame(); continue; }
+        const spec = frame.item;
+        if (spec === "scalar") {
+          if (c === 34) { i++; strMode = "value"; strEscaped = false; strBuf = '"'; strOverflow = false; }
+          else if (isPrimStart(c)) { primMode = "capture"; primBuf = ""; }
+          else if (c === 123) { i++; skipOpen.push(125); }
+          else if (c === 91) { i++; skipOpen.push(93); }
+          else throw new SyntaxError("Unexpected JSON array scalar");
+          continue;
+        }
+        if (c === 123) {
+          i++;
+          stack.push({ kind: "object", schema: spec.schema, expect: "key_or_end", key: null, target: {}, parentKey: null });
+        } else if (c === 91) { i++; skipOpen.push(93); }
+        else if (c === 34) { i++; strMode = "skip"; strEscaped = false; }
+        else if (isPrimStart(c)) { primMode = "skip"; }
+        else throw new SyntaxError("Unexpected JSON array item");
+      }
+    }
+  }
+
+  return {
+    write,
+    get limitReason() { return limitReason; },
+    finish() {
+      if (!done || stack.length || skipOpen.length || strMode !== null || primMode !== null) {
+        throw new SyntaxError("Unexpected end of JSON input");
+      }
+      return root;
+    },
+    capped(reason) {
+      const projection = root.projection;
+      if (!ref?.threadId || projection?.thread?.id !== ref.threadId) return null;
+      if (ref.environmentId && root.environmentId && root.environmentId !== ref.environmentId) return null;
+      projection.runs ??= [];
+      projection.attempts ??= [];
+      projection.nodes ??= [];
+      projection.providerTurns ??= [];
+      projection.turnItems ??= [];
+      projection.visibleTurnItems ??= [];
+      return { ...root, truncated: true, limitReason: reason, hasMoreHistory: true };
+    }
+  };
+}
+
+async function streamUsageHistorySnapshot(response, ref, options = {}, signal) {
+  signal?.throwIfAborted();
+  const maxBytes = clampHistoryLimit(options.maxBytes, defaultHistoryByteLimit);
+  const maxRecords = clampHistoryLimit(options.maxRecords, defaultHistoryRecordLimit);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const parser = createUsageSnapshotParser(ref, maxRecords);
+  let bytesRead = 0, limitReason = null, streamEnded = false;
+  const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) { streamEnded = true; break; }
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      if (bytesRead + chunk.byteLength > maxBytes) {
+        const remaining = maxBytes - bytesRead;
+        if (remaining > 0) {
+          const text = decoder.decode(chunk.subarray(0, remaining), { stream: true });
+          if (text) parser.write(text);
+        }
+        bytesRead = maxBytes;
+        limitReason = parser.limitReason ?? "max_bytes";
+        break;
+      }
+      bytesRead += chunk.byteLength;
+      const text = decoder.decode(chunk, { stream: true });
+      if (text) parser.write(text);
+      if (parser.limitReason) { limitReason = parser.limitReason; break; }
+    }
+    signal?.throwIfAborted();
+    if (limitReason) return parser.capped(limitReason);
+    const tail = decoder.decode();
+    if (tail) parser.write(tail);
+    if (parser.limitReason) return parser.capped(parser.limitReason);
+    return parser.finish();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    if (!streamEnded) await reader.cancel().catch(() => {});
+    reader.releaseLock?.();
+  }
+}
+
+return { defaultHistoryByteLimit, defaultHistoryRecordLimit, clampHistoryLimit, streamUsageHistorySnapshot };
+})();
+modules["src/adapters/usage-file-reads.mjs"] = (() => {
+const readers = new Set(["read", "readfile", "notebookread", "open_file", "read_file", "view_file", "view_image",
+  "get_file_contents", "read_text_file", "read_multiple_files"]);
+
+function isFileReadTool(name) {
+  return typeof name === "string" && readers.has(name.trim().toLowerCase().split(/__|\./).at(-1));
+}
+
+// Recognize simple file reads from the recorded command, including T3's
+// quoted shell wrapper. No command is run and no referenced path is opened.
+function isFileReadCommand(command) {
+  if (typeof command !== "string") return false;
+  const text = command.trim();
+  const wrapped = /^(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh)\s+-l?c\s+(['"])(.*)\1$/.exec(text);
+  const body = wrapped ? wrapped[2] : text;
+  if (/[|;&><`$\n\r\\]/.test(body)) return false;
+  const words = body.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? [];
+  const [program, ...args] = words.map(word => word.replace(/^(['"])(.*)\1$/, "$2"));
+  if (program === "sed") {
+    if (args.shift() !== "-n" || !/^\d+(?:,\d+)?p$/.test(args.shift() ?? "")) return false;
+  } else if (program === "head" || program === "tail") {
+    if (args[0] === "-n" || args[0] === "-c") {
+      args.shift();
+      if (!/^\d+$/.test(args.shift() ?? "")) return false;
+    } else if (/^-\d+$/.test(args[0])) args.shift();
+  } else if (program !== "cat") return false;
+  if (args[0] === "--") args.shift();
+  return args.length > 0 && args.every(path => path.length > 0 && !path.startsWith("-"));
+}
+
+return { isFileReadTool, isFileReadCommand };
+})();
+modules["src/adapters/usage-turn-evidence.mjs"] = (() => {
+const { compactThreshold } = modules["src/adapters/metrics.mjs"];
+const { readRecordedItem } = modules["src/adapters/usage-command-output.mjs"];
+const { isFileReadCommand, isFileReadTool } = modules["src/adapters/usage-file-reads.mjs"];
+
+const nonnegative = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+const date = value => typeof value === "string" ? Date.parse(value) : NaN;
+const bytes = new TextEncoder();
+const truncationMarker = "\n… output truncated for transport";
+const unfinishedStatuses = new Set(["idle", "pending", "running", "waiting"]);
+const passiveTypes = new Set(["checkpoint", "fork", "system_notice", "handoff", "feedback_request", "thread_created"]);
+const appliedOutputs = new WeakMap();
+const toolSizeBatch = 16;
+
+const isFinished = item => !unfinishedStatuses.has(item.status);
+const nativeKeyOf = turn => turn?.nativeThreadRef?.nativeId ? JSON.stringify([turn.nativeThreadRef.driver, turn.nativeThreadRef.nativeId]) : null;
+
+function stripTruncation(text) {
+  return text.endsWith(truncationMarker)
+    ? { text:text.slice(0, -truncationMarker.length), truncated:true }
+    : { text, truncated:false };
+}
+
+function fileChangeOutput(item) {
+  if (typeof item.diffStr === "string" && item.diffStr.trim()) return stripTruncation(item.diffStr);
+  const parts = [item.oldStr, item.newStr].filter(value => typeof value === "string" && value.length);
+  if (parts.length) {
+    let truncated = false;
+    const clean = parts.map(part => {
+      const stripped = stripTruncation(part);
+      truncated ||= stripped.truncated;
+      return stripped.text;
+    });
+    return { text:clean.join("\n"), truncated };
+  }
+  return typeof item.diffStr === "string" ? { text:item.diffStr, truncated:false } : null;
+}
+
+function toolOutput(item) {
+  let output, label, fileChange = null;
+  switch (item.type) {
+    case "command_execution": output = item.output; label = item.input; break;
+    case "dynamic_tool":
+    case "mcp_tool_call": output = item.output ?? item.result; label = item.toolName ?? item.name; break;
+    case "file_change": fileChange = fileChangeOutput(item); label = item.fileName; break;
+    case "file_search": output = item.results; label = item.pattern; break;
+    case "web_search": output = item.results; label = item.patterns?.join(" "); break;
+    default: return null;
+  }
+  const labelText = String(label || item.title || item.type).slice(0, 160);
+  if (item.outputOmitted) return { text:null, truncated:false, label:labelText };
+  if (item.type === "file_change") {
+    return { text:fileChange?.text ?? null, truncated:fileChange?.truncated ?? false, label:labelText };
+  }
+  if (output == null) return { text:null, truncated:false, label:labelText };
+  if (typeof output === "string") {
+    const stripped = stripTruncation(output);
+    return { text:stripped.text, truncated:stripped.truncated, label:labelText };
+  }
+  return { text:JSON.stringify(output), truncated:false, label:labelText };
+}
+
+function returnsFileText(item) {
+  return item.type === "command_execution" ? isFileReadCommand(item.input) :
+    (item.type === "dynamic_tool" || item.type === "mcp_tool_call") && isFileReadTool(item.toolName ?? item.name);
+}
+
+// The wire snapshot omits bodies. Return only their measured sizes, display
+// labels and non-body ordering metadata, keeping originals out of UI and index.
+async function readToolSizes(ref, candidates, readItem, signal) {
+  const sizes = [], failed = [], seen = new Set();
+  for (const candidate of candidates.slice(0, toolSizeBatch)) {
+    const { id, turnId, runId, type } = candidate ?? {};
+    if (!id || !turnId || (runId !== null && !runId) || !type || seen.has(id)) continue;
+    seen.add(id);
+    try {
+      const item = await readRecordedItem({ id, threadId:ref.threadId, providerTurnId:turnId, runId, type }, readItem, signal);
+      const output = item && toolOutput(item);
+      if (output?.text != null) {
+        const at = date(item.completedAt ?? item.updatedAt);
+        const ordinal = nonnegative(item.ordinal);
+        sizes.push({
+          id,
+          label:output.label,
+          bytes:bytes.encode(output.text).byteLength,
+          characters:output.text.length,
+          fileOutput:returnsFileText(item),
+          ...(Number.isFinite(at) && { at }),
+          ...(ordinal != null && { ordinal }),
+          ...(output.truncated && { truncated:true })
+        });
+      }
+    } catch {
+      signal?.throwIfAborted();
+      failed.push(id);
+    }
+  }
+  return { threadId:ref.threadId, environmentId:ref.environmentId, sizes, failed };
+}
+
+function comparePosition(a, b) {
+  const aFinite = Number.isFinite(a.at), bFinite = Number.isFinite(b.at);
+  if (aFinite && bFinite && a.at !== b.at) return a.at - b.at;
+  if (a.turnId != null && b.turnId != null && a.turnId === b.turnId) {
+    if (a.ordinal != null && b.ordinal != null && a.ordinal !== b.ordinal) return a.ordinal - b.ordinal;
+    return 0;
+  }
+  if (a.turnOrder != null && b.turnOrder != null && a.turnOrder !== b.turnOrder) return a.turnOrder - b.turnOrder;
+  return 0;
+}
+
+function isAfterReset(entry, reset) {
+  if (!reset) return true;
+  if (!Number.isFinite(reset.at)) {
+    if (entry.turnOrder != null && reset.turnOrder != null) return entry.turnOrder > reset.turnOrder;
+    return false;
+  }
+  if (entry.at > reset.at) return true;
+  if (entry.at < reset.at) return false;
+  if (entry.turnId != null && reset.turnId != null && entry.turnId === reset.turnId) {
+    return entry.ordinal != null && reset.ordinal != null && entry.ordinal > reset.ordinal;
+  }
+  if (entry.turnOrder != null && reset.turnOrder != null && entry.turnOrder !== reset.turnOrder) {
+    return entry.turnOrder > reset.turnOrder;
+  }
+  return false;
+}
+
+function isBeforeBoundary(entry, bound, targetItemId = null, targetMessageId = null) {
+  if (targetItemId != null && entry.itemId === targetItemId) return false;
+  if (targetMessageId != null && entry.messageId === targetMessageId) return false;
+  if (entry.turnOrder != null && bound.turnOrder != null && entry.turnOrder > bound.turnOrder) return false;
+  if (entry.at > bound.at) return false;
+  if (bound.basis === "turn_start") {
+    if (entry.turnId != null && entry.turnId === bound.turnId) return entry.kind === "dialogue" && entry.role === "user";
+    return true;
+  }
+  if (entry.at < bound.at) {
+    if (entry.turnId != null && entry.turnId === bound.turnId && entry.ordinal != null && bound.ordinal != null) {
+      return entry.ordinal < bound.ordinal;
+    }
+    return true;
+  }
+  if (entry.turnId != null && entry.turnId === bound.turnId) {
+    if (entry.ordinal != null && bound.ordinal != null) return entry.ordinal < bound.ordinal;
+    return entry.kind === "dialogue" && entry.role === "user" && entry.starter === true;
+  }
+  if (entry.turnOrder != null && bound.turnOrder != null) return entry.turnOrder < bound.turnOrder;
+  return false;
+}
+
+function estimateComposition(row) {
+  const { dialogue, tool, fileCharacters = 0 } = row.visibleInput;
+  const known = Math.ceil((dialogue + tool) / 4);
+  if (!known || !row.lastInput) return;
+  const used = Math.min(known, row.lastInput), chat = Math.round(used * dialogue / (dialogue + tool));
+  const toolTokens = used - chat;
+  const files = tool && fileCharacters ? Math.round(toolTokens * fileCharacters / tool) : 0;
+  row.composition = { system:null, dialogue:chat, ...(files > 0 && {files}), tool:toolTokens-files, other:row.lastInput-used };
+}
+
+function toolWindowEntry(item, measured) {
+  const at = Number.isFinite(measured?.at) ? measured.at : (Number.isFinite(item?.at) ? item.at : NaN);
+  const ordinal = nonnegative(measured?.ordinal) ?? nonnegative(item?.ordinal);
+  return {
+    kind:"tool",
+    itemId:item?.id ?? null,
+    messageId:null,
+    turnId:item?.turnId ?? null,
+    turnOrder:nonnegative(item?.turn),
+    ordinal,
+    at
+  };
+}
+
+function rowResetOf(input) {
+  const hasAt = Number.isFinite(input.since);
+  const sinceTurn = nonnegative(input.sinceTurn);
+  if (!hasAt && sinceTurn == null) return null;
+  return {
+    at:hasAt ? input.since : NaN,
+    turnId:input.sinceTurnId ?? null,
+    turnOrder:sinceTurn,
+    ordinal:nonnegative(input.sinceOrdinal)
+  };
+}
+
+function rowBoundOf(input) {
+  return {
+    basis:input.basis ?? "turn_start",
+    at:input.at,
+    turnId:input.turnId ?? null,
+    turnOrder:nonnegative(input.turn),
+    ordinal:nonnegative(input.ordinal)
+  };
+}
+
+function toolMatchesRowInput(row, item, measured) {
+  const input = row?.visibleInput;
+  if (!input || !item || input.group !== item.group) return false;
+  const entry = toolWindowEntry(item, measured);
+  if (!Number.isFinite(entry.at)) return false;
+  if (item.id != null && appliedOutputs.get(input)?.has(item.id)) return false;
+  return isAfterReset(entry, rowResetOf(input)) && isBeforeBoundary(entry, rowBoundOf(input));
+}
+
+function pendingToolsForRow(row, ...lists) {
+  const result = [], seen = new Set();
+  for (const list of lists) {
+    for (const item of list ?? []) {
+      if (!item?.id || seen.has(item.id)) continue;
+      if (toolMatchesRowInput(row, item)) {
+        seen.add(item.id);
+        result.push(item);
+      }
+    }
+  }
+  return result;
+}
+
+// A fetched output may help explain a later request (or this turn's confirmed
+// final request). Apply its length once only to matching stream windows after
+// the preceding compaction and strictly before the target request boundary.
+function includeReadToolOutput(rows, item, characters, measured) {
+  if (!item || !Number.isSafeInteger(characters) || characters < 0) return;
+  const entry = toolWindowEntry(item, measured);
+  const initialEntry = Number.isFinite(item.at) ? toolWindowEntry(item) : null;
+  if (!Number.isFinite(entry.at) && !initialEntry) return;
+  for (const row of rows) {
+    const input = row?.visibleInput;
+    if (!input || input.group !== item.group) continue;
+    let applied = appliedOutputs.get(input);
+    if (item.id != null && applied?.has(item.id)) continue;
+    const reset = rowResetOf(input), bound = rowBoundOf(input);
+    const matchedInitially = !!initialEntry && isAfterReset(initialEntry, reset) && isBeforeBoundary(initialEntry, bound);
+    const matches = Number.isFinite(entry.at) && isAfterReset(entry, reset) && isBeforeBoundary(entry, bound);
+    if (!matches && !matchedInitially) continue;
+    if (item.id != null) {
+      if (!applied) { applied = new Set(); appliedOutputs.set(input, applied); }
+      applied.add(item.id);
+    }
+    if (matchedInitially && Number.isSafeInteger(input.omittedTools) && input.omittedTools > 0) {
+      input.omittedTools--;
+      if (row.inputBoundary && Number.isSafeInteger(row.inputBoundary.omittedTools) && row.inputBoundary.omittedTools > 0) {
+        row.inputBoundary.omittedTools--;
+      }
+    }
+    if (!matches) continue;
+    if (characters > 0) input.tool += characters;
+    if (characters > 0 && (measured?.fileOutput ?? item.fileOutput)) input.fileCharacters = (input.fileCharacters ?? 0) + characters;
+    if (measured?.truncated || item.truncated) {
+      input.truncatedTools = (input.truncatedTools ?? 0) + 1;
+      if (row.inputBoundary) row.inputBoundary.truncatedTools = input.truncatedTools;
+    }
+    if (characters > 0) estimateComposition(row);
+  }
+}
+
+function classifyResetAgainstTarget(reset, target) {
+  if (reset.turnOrder != null && target.turnOrder != null && reset.turnOrder > target.turnOrder) return "later_turn";
+  if (!Number.isFinite(reset.at)) {
+    if (reset.turnId != null && reset.turnId === target.turnId) return "ambiguous";
+    if (reset.turnOrder != null && target.turnOrder != null && reset.turnOrder < target.turnOrder) return "before";
+    return "ambiguous";
+  }
+  if (reset.at < target.at) {
+    if (reset.turnId != null && reset.turnId === target.turnId && reset.ordinal != null && target.ordinal != null && reset.ordinal > target.ordinal) {
+      return "after";
+    }
+    return "before";
+  }
+  if (reset.at > target.at) return "after";
+  if (reset.turnId != null && reset.turnId === target.turnId) {
+    if (reset.ordinal != null && target.ordinal != null) return reset.ordinal < target.ordinal ? "before" : "after";
+    return "ambiguous";
+  }
+  if (reset.turnOrder != null && target.turnOrder != null && reset.turnOrder !== target.turnOrder) {
+    return reset.turnOrder < target.turnOrder ? "before" : "later_turn";
+  }
+  return "ambiguous";
+}
+
+function hasActivityAfterTarget(turnItems, runSteers, target, boundaryAt, usageAt) {
+  if (target.ordinal != null && target.deferredLastOrdinal != null && target.deferredLastOrdinal > target.ordinal) return true;
+  for (const other of turnItems) {
+    if (other.id === target.id) continue;
+    if (target.ordinal != null && other.deferredLastOrdinal != null && other.deferredLastOrdinal > target.ordinal) return true;
+    if (passiveTypes.has(other.type) || other.type === "compaction") continue;
+    if (other.type === "assistant_message" && other.delivery === "async") continue;
+    if (other.type === "user_message" && other.status === "cancelled") continue;
+    if (target.ordinal != null && other.ordinal != null && other.ordinal > target.ordinal) return true;
+    if (Number.isFinite(other.startedAt) && other.startedAt > boundaryAt && other.startedAt <= usageAt) return true;
+    if (other.type === "reasoning") {
+      if (other.ordinal == null && !Number.isFinite(other.startedAt) &&
+          Number.isFinite(other.at) && other.at > boundaryAt && other.at <= usageAt) return true;
+      continue;
+    }
+    if (!isFinished(other) && other.type !== "subagent") {
+      const provedEarlier = (other.ordinal != null && target.ordinal != null && other.ordinal < target.ordinal) ||
+        (Number.isFinite(other.startedAt) && other.startedAt < boundaryAt);
+      if (!provedEarlier) return true;
+    }
+    if (Number.isFinite(other.at) && other.at > boundaryAt && other.at <= usageAt) return true;
+  }
+  for (const steer of runSteers) {
+    if (steer.status === "cancelled") continue;
+    if (Number.isFinite(steer.at) && steer.at > boundaryAt && steer.at <= usageAt) return true;
+  }
+  return false;
+}
+
+function assistantOrderTime(item, messageById) {
+  if (Number.isFinite(item.startedAt)) return item.startedAt;
+  const created = item.messageId ? date(messageById.get(item.messageId)?.createdAt) : NaN;
+  if (Number.isFinite(created)) return created;
+  return item.at;
+}
+
+function resolveTargetBoundary(row, turn, turnStart, usageAt, streamResets, turnItems, runSteers, messageById) {
+  if (!Number.isFinite(usageAt)) return { ok:false, reason:"missing_receipt_time" };
+  const assistants = turnItems.filter(item => item.type === "assistant_message" && item.delivery !== "async");
+  if (!assistants.length) return { ok:false, reason:"no_final_answer" };
+  const allOrdinal = assistants.every(item => item.ordinal != null);
+  const rank = item => {
+    const orderAt = assistantOrderTime(item, messageById);
+    return {
+      item,
+      orderAt,
+      t1:Number.isFinite(orderAt) ? orderAt : Infinity,
+      t2:Number.isFinite(item.at) ? item.at : Infinity,
+      isFinal:item.phase === "final_answer" ? 1 : 0
+    };
+  };
+  const ranked = assistants.map(rank).sort((a, b) =>
+    (allOrdinal && a.item.ordinal !== b.item.ordinal ? a.item.ordinal - b.item.ordinal : 0) ||
+    (a.t1 !== b.t1 ? a.t1 - b.t1 : 0) ||
+    (a.t2 !== b.t2 ? a.t2 - b.t2 : 0) ||
+    (a.isFinal - b.isFinal) ||
+    String(a.item.id).localeCompare(String(b.item.id))
+  );
+  const last = ranked.at(-1), target = last.item;
+  const earlier = ranked.slice(0, -1);
+  const hasEarlierFinal = earlier.some(({ item }) => item.phase === "final_answer" && item.status === "completed" && !item.streaming);
+  if (target.status !== "completed" || target.streaming) {
+    return { ok:false, reason:hasEarlierFinal ? "activity_after_final" : "no_final_answer" };
+  }
+  if (target.phase === "commentary" || target.phase === "partial_answer") {
+    return { ok:false, reason:hasEarlierFinal ? "activity_after_final" : "no_final_answer" };
+  }
+  if (target.phase !== "final_answer" && turn.status !== "completed") {
+    return { ok:false, reason:"no_final_answer" };
+  }
+  for (const prev of earlier) {
+    const other = prev.item;
+    if (other.streaming || !isFinished(other)) return { ok:false, reason:"activity_after_final" };
+    if (other.ordinal != null && target.ordinal != null) {
+      if (other.ordinal >= target.ordinal) return { ok:false, reason:"activity_after_final" };
+      continue;
+    }
+    if (!Number.isFinite(prev.orderAt) || !Number.isFinite(last.orderAt) || prev.orderAt > last.orderAt) {
+      return { ok:false, reason:"activity_after_final" };
+    }
+    if (prev.orderAt === last.orderAt) {
+      const commentaryBeforeFinal = target.phase === "final_answer" &&
+        (other.phase === "commentary" || other.phase === "partial_answer") &&
+        other.status === "completed" && (!Number.isFinite(other.at) || other.at <= last.orderAt);
+      if (!commentaryBeforeFinal) return { ok:false, reason:"activity_after_final" };
+    }
+  }
+  const message = target.messageId ? messageById.get(target.messageId) : undefined;
+  if (message && (message.role !== "assistant" || message.streaming === true || message.runId !== row.runId ||
+      (message.nodeId && target.nodeId && message.nodeId !== target.nodeId))) {
+    return { ok:false, reason:"no_final_answer" };
+  }
+  const hasItemStart = Number.isFinite(target.startedAt);
+  const msgCreatedAt = message ? date(message.createdAt) : NaN;
+  const hasMsgCreate = Number.isFinite(msgCreatedAt);
+  if (!hasItemStart && !hasMsgCreate) return { ok:false, reason:"missing_boundary_time" };
+  const boundaryAt = hasItemStart ? target.startedAt : msgCreatedAt;
+  const source = hasItemStart
+    ? (target.phase === "final_answer" ? "final_answer_started_at" : "final_message_started_at")
+    : "final_message_created_at";
+  if (boundaryAt > usageAt) return { ok:false, reason:"boundary_after_receipt" };
+  if ((Number.isFinite(turnStart) && boundaryAt < turnStart) ||
+      (Number.isFinite(target.completedAt) && boundaryAt > target.completedAt)) {
+    return { ok:false, reason:"invalid_boundary_time" };
+  }
+  const targetPos = { at:boundaryAt, turnId:row.id, turnOrder:row.turn, ordinal:target.ordinal };
+  let latestReset = null;
+  for (const ev of streamResets) {
+    if (Number.isFinite(ev.at) && ev.at > usageAt) continue;
+    const rel = classifyResetAgainstTarget(ev, targetPos);
+    if (rel === "later_turn") continue;
+    if (rel === "after" || rel === "ambiguous") return { ok:false, reason:"compaction_after_boundary" };
+    if (!latestReset || comparePosition(ev, latestReset) >= 0) latestReset = ev;
+  }
+  if (hasActivityAfterTarget(turnItems, runSteers, target, boundaryAt, usageAt)) {
+    return { ok:false, reason:"activity_after_final" };
+  }
+  return {
+    ok:true,
+    basis:"final_request",
+    source,
+    at:boundaryAt,
+    ordinal:target.ordinal,
+    targetItemId:target.id,
+    targetMessageId:target.messageId,
+    reset:latestReset
+  };
+}
+
+// Inspected-session evidence only. No command text, tool output or prompt is
+// needed to populate the all-session statistics index.
+function addTurnEvidence(projection, data, owned, selected) {
+  const threadId = projection.thread.id, turns = new Map(projection.providerTurns.map(t => [t.id, t]));
+  const groups = new Map(), resets = new Map(), turnItemsByRow = new Map(), runSteersByRun = new Map();
+  const ranking = [], pending = [], pendingById = new Map();
+  let total = 0, measured = 0;
+  const messageById = new Map((projection.messages ?? []).filter(m => m.threadId === threadId).map(m => [m.id, m]));
+  const nodeById = new Map((projection.nodes ?? []).filter(n => n.threadId === threadId).map(n => [n.id, n]));
+  const runById = new Map(projection.runs.filter(r => r.threadId === threadId).map(r => [r.id, r]));
+  const firstAttemptTurnByRun = new Map();
+  for (const attempt of projection.attempts ?? []) {
+    if (attempt?.runId && !firstAttemptTurnByRun.has(attempt.runId)) firstAttemptTurnByRun.set(attempt.runId, attempt.providerTurnId);
+  }
+  const rowsByRun = new Map();
+  for (const row of owned.values()) {
+    if (!row?.runId) continue;
+    if (!rowsByRun.has(row.runId)) rowsByRun.set(row.runId, []);
+    rowsByRun.get(row.runId).push(row);
+  }
+  for (const list of rowsByRun.values()) {
+    list.sort((a, b) => (a.turn ?? Infinity) - (b.turn ?? Infinity) || (a.at ?? 0) - (b.at ?? 0));
+  }
+  function groupOf(row) {
+    const key = JSON.stringify([row.stream, row.nativeStream, row.model]);
+    if (!groups.has(key)) {
+      groups.set(key, { id:groups.size, provider:turns.get(row.id)?.providerThreadId, nativeStream:row.nativeStream ?? null, records:[], omitted:[] });
+    }
+    return groups.get(key);
+  }
+  const itemIds = new Set(), messageIds = new Set();
+  function resolveTurnlessUserRow(item, when) {
+    const candidates = (rowsByRun.get(item.runId) ?? []).filter(row =>
+      !item.providerThreadId || turns.get(row.id)?.providerThreadId === item.providerThreadId);
+    if (!candidates.length) return null;
+    const isSteer = item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer";
+    if (isSteer && Number.isFinite(when)) {
+      let best = null;
+      for (const row of candidates) {
+        const start = date(turns.get(row.id)?.startedAt);
+        if (Number.isFinite(start) && start <= when) best = row;
+      }
+      return best ?? candidates[0];
+    }
+    const firstId = firstAttemptTurnByRun.get(item.runId);
+    return candidates.find(row => row.id === firstId) ?? candidates[0];
+  }
+  function visit(item) {
+    if (!item?.id || item.threadId !== threadId || itemIds.has(item.id)) return;
+    itemIds.add(item.id);
+    const at = date(item.completedAt ?? item.updatedAt);
+    const ordinal = nonnegative(item.ordinal);
+    if (item.type === "compaction") {
+      if (item.status === "completed") {
+        const turn = turns.get(item.providerTurnId);
+        const provider = item.providerThreadId ?? turn?.providerThreadId;
+        const sameTurn = !!(turn && (!item.providerThreadId || turn.providerThreadId === item.providerThreadId));
+        if (provider && (Number.isFinite(at) || sameTurn)) {
+          if (!resets.has(provider)) resets.set(provider, []);
+          resets.get(provider).push({
+            id:item.id,
+            at,
+            turnId:sameTurn ? item.providerTurnId : null,
+            turnOrder:sameTurn ? nonnegative(turn.ordinal) : null,
+            ordinal,
+            nativeKey:sameTurn ? nativeKeyOf(turn) : null
+          });
+        }
+      }
+      return;
+    }
+    const message = item.messageId ? messageById.get(item.messageId) : undefined;
+    const isSteer = item.type === "user_message" && (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
+    const userWhen = item.type === "user_message" ? date(message?.createdAt ?? item.startedAt ?? item.updatedAt) : NaN;
+    let row = owned.get(item.providerTurnId);
+    let turnlessUser = false;
+    if (!row && item.type === "user_message" && item.providerTurnId == null && item.runId != null) {
+      row = resolveTurnlessUserRow(item, userWhen);
+      turnlessUser = !!row;
+      if (isSteer && item.status !== "cancelled" && Number.isFinite(userWhen)) {
+        if (!runSteersByRun.has(item.runId)) runSteersByRun.set(item.runId, []);
+        runSteersByRun.get(item.runId).push({
+          id:item.id,
+          at:userWhen,
+          providerThreadId:item.providerThreadId ?? null,
+          status:item.status
+        });
+      }
+    }
+    if (!row || row.runId !== item.runId || (item.providerThreadId && item.providerThreadId !== turns.get(row.id)?.providerThreadId)) return;
+    if (!turnlessUser) {
+      if (!turnItemsByRow.has(row.id)) turnItemsByRow.set(row.id, []);
+      turnItemsByRow.get(row.id).push({
+        id:item.id,
+        type:item.type,
+        status:item.status,
+        ordinal,
+        startedAt:date(item.startedAt),
+        completedAt:date(item.completedAt),
+        at:item.type === "user_message" ? userWhen : at,
+        deferredLastOrdinal:nonnegative(item.deferredWork?.lastOrdinal),
+        phase:item.phase ?? null,
+        delivery:item.delivery ?? null,
+        streaming:item.streaming === true,
+        messageId:item.messageId ?? null,
+        nodeId:item.nodeId ?? null
+      });
+    }
+    const group = groupOf(row);
+    if (item.type === "user_message" || item.type === "assistant_message") {
+      if (item.type === "user_message" && item.status === "cancelled") return;
+      const text = item.text || message?.text;
+      const dedupeId = item.messageId ?? item.id;
+      if (messageIds.has(dedupeId)) return;
+      const when = item.type === "user_message" ? userWhen : date(item.completedAt ?? item.updatedAt ?? item.startedAt);
+      if (typeof text === "string" && text.length && Number.isFinite(when)) {
+        messageIds.add(dedupeId);
+        const starter = item.type === "user_message" && !isSteer;
+        group.records.push({
+          kind:"dialogue",
+          role:item.type === "user_message" ? "user" : "assistant",
+          starter,
+          itemId:item.id,
+          messageId:item.messageId ?? null,
+          turnId:row.id,
+          turnOrder:row.turn,
+          ordinal:turnlessUser ? null : ordinal,
+          at:when,
+          size:text.length
+        });
+      }
+      return;
+    }
+    const output = toolOutput(item);
+    if (!output) return;
+    const { text, truncated, label } = output;
+    const finished = isFinished(item);
+    const fileOutput = returnsFileText(item);
+    const needsBody = text == null || (item.type === "file_change" && truncated);
+    if (!needsBody && text && Number.isFinite(at) && finished) {
+      group.records.push({
+        kind:"tool", fileOutput,
+        itemId:item.id,
+        messageId:null,
+        turnId:row.id,
+        turnOrder:row.turn,
+        ordinal,
+        at,
+        size:text.length
+      });
+    }
+    const point = { turnId:row.id, runId:row.runId, run:row.run, turn:row.turn };
+    const canFetchBody = needsBody && finished && (item.outputOmitted || item.type === "file_change");
+    const candidate = canFetchBody
+      ? { id:item.id, type:item.type, group:group.id, at:Number.isFinite(at) ? at : null, ordinal, ...(fileOutput && {fileOutput}), ...point }
+      : null;
+    if (candidate) group.omitted.push(candidate);
+    if (selected && !selected.has(row.id)) return;
+    total++;
+    if (needsBody) {
+      if (candidate) {
+        pending.push(candidate);
+        pendingById.set(candidate.id, candidate);
+      }
+      return;
+    }
+    measured++;
+    if (!text) return;
+    const length = bytes.encode(text).byteLength;
+    if (ranking.length === 3 && length <= ranking[2].bytes) return;
+    ranking.push({ ...point, label, bytes:length });
+    ranking.sort((a, b) => b.bytes - a.bytes);
+    ranking.length = Math.min(3, ranking.length);
+  }
+  // Full objects, when present, precede reduced visible overlays for the same item.
+  for (const item of projection.turnItems ?? []) visit(item);
+  for (const entry of projection.visibleTurnItems ?? []) {
+    if (entry.visibility === "local" && entry.sourceThreadId === threadId) visit(entry.item);
+  }
+  for (const message of messageById.values()) {
+    if (message.role !== "assistant" || !message.nodeId) continue;
+    const node = nodeById.get(message.nodeId);
+    if (!node || node.kind !== "assistant_message") continue;
+    const row = owned.get(node.providerTurnId);
+    if (!row || node.runId !== row.runId || message.runId !== row.runId ||
+        node.providerThreadId !== turns.get(row.id)?.providerThreadId) continue;
+    const list = turnItemsByRow.get(row.id);
+    if (list?.some(item => item.type === "assistant_message" && (item.messageId === message.id || item.nodeId === message.nodeId))) continue;
+    const targetList = list ?? [];
+    if (!list) turnItemsByRow.set(row.id, targetList);
+    targetList.push({
+      id:`msg:${message.id}`,
+      type:"assistant_message",
+      status:node.status === "completed" && message.streaming !== true ? "completed" : (message.streaming === true ? "running" : node.status),
+      ordinal:null,
+      startedAt:NaN,
+      completedAt:date(node.completedAt),
+      at:date(node.completedAt ?? message.updatedAt ?? message.createdAt),
+      deferredLastOrdinal:null,
+      phase:null,
+      delivery:null,
+      streaming:message.streaming === true,
+      messageId:message.id,
+      nodeId:message.nodeId
+    });
+  }
+  for (const row of owned.values()) {
+    if (!row) continue;
+    const run = runById.get(row.runId);
+    const starter = messageById.get(run?.userMessageId);
+    if (starter && !messageIds.has(starter.id) && starter.role === "user" && starter.text && starter.runId === row.runId) {
+      const at = date(starter.createdAt);
+      const firstId = firstAttemptTurnByRun.get(run.id);
+      const starterRowId = firstId && owned.get(firstId)?.runId === run.id ? firstId : rowsByRun.get(run.id)?.[0]?.id;
+      if (Number.isFinite(at) && row.id === starterRowId) {
+        groupOf(row).records.push({
+          kind:"dialogue",
+          role:"user",
+          starter:true,
+          itemId:null,
+          messageId:starter.id,
+          turnId:row.id,
+          turnOrder:row.turn,
+          ordinal:null,
+          at,
+          size:starter.text.length
+        });
+        messageIds.add(starter.id);
+      }
+    }
+  }
+  const requested = new Set(data.rows.map(r => r.id));
+  const earlierPending = [], earlierPendingIds = new Set();
+  for (const row of owned.values()) {
+    if (!row || !requested.has(row.id)) continue;
+    const turn = turns.get(row.id), last = turn.tokenUsage;
+    row.lastInput = nonnegative(last?.inputTokens);
+    row.lastCached = nonnegative(last?.cachedInputTokens);
+    if (row.lastCached > row.lastInput || row.lastInput == null) row.lastCached = null;
+    const limit = compactThreshold(last?.autoCompactThreshold, row.max);
+    if (limit != null) row.autoCompactThreshold = limit;
+    if (row.lastInput == null) continue;
+
+    // A model turn can contain multiple API requests. Use the confirmed final
+    // request boundary when available, falling back to turn start only when no
+    // compaction occurred during the turn.
+    const turnStart = date(turn.startedAt), usageAt = date(last?.updatedAt), completedAt = date(turn.completedAt);
+    const readAt = Number.isFinite(usageAt) ? usageAt : completedAt;
+    const rowNativeKey = nativeKeyOf(turn);
+    const streamResets = (resets.get(turn.providerThreadId) ?? []).filter(ev =>
+      ev.nativeKey == null || rowNativeKey == null || ev.nativeKey === rowNativeKey);
+    const resetDuringTurn = streamResets.some(ev => {
+      if (ev.turnOrder != null && row.turn != null && ev.turnOrder > row.turn) return false;
+      if (ev.turnId === row.id) return !Number.isFinite(ev.at) || !Number.isFinite(readAt) || ev.at <= readAt;
+      return Number.isFinite(ev.at) && Number.isFinite(turnStart) && Number.isFinite(readAt) && turnStart < ev.at && ev.at <= readAt;
+    });
+    const runSteers = (runSteersByRun.get(row.runId) ?? []).filter(steer =>
+      !steer.providerThreadId || steer.providerThreadId === turn.providerThreadId);
+    const resolved = resolveTargetBoundary(row, turn, turnStart, usageAt, streamResets, turnItemsByRow.get(row.id) ?? [], runSteers, messageById);
+    const compactedDuringTurn = resetDuringTurn || resolved.reason === "compaction_after_boundary";
+
+    let window = null;
+    if (resolved.ok) {
+      window = { ...resolved, compactedDuringTurn, fallbackReason:null };
+    } else if (!compactedDuringTurn && Number.isFinite(turnStart)) {
+      let latestReset = null;
+      for (const ev of streamResets) {
+        if (ev.turnId === row.id) continue;
+        if (ev.turnOrder != null && row.turn != null && ev.turnOrder >= row.turn) continue;
+        if (Number.isFinite(ev.at) && ev.at > turnStart) continue;
+        if (!Number.isFinite(ev.at) && !(ev.turnOrder != null && row.turn != null && ev.turnOrder < row.turn)) continue;
+        if (!latestReset || comparePosition(ev, latestReset) >= 0) latestReset = ev;
+      }
+      window = {
+        basis:"turn_start",
+        source:"turn_started_at",
+        at:turnStart,
+        ordinal:null,
+        targetItemId:null,
+        targetMessageId:null,
+        reset:latestReset,
+        compactedDuringTurn:false,
+        fallbackReason:resolved.reason
+      };
+    } else {
+      row.inputBoundary = {
+        status:"unavailable",
+        basis:null,
+        compactedDuringTurn,
+        reason:compactedDuringTurn ? "compacted_during_turn" : "missing_turn_start",
+        detail:resolved.reason
+      };
+      continue;
+    }
+
+    const group = groupOf(row);
+    const bound = { basis:window.basis, at:window.at, turnId:row.id, turnOrder:row.turn, ordinal:window.ordinal };
+    let dialogue = 0, tool = 0, fileCharacters = 0, omittedTools = 0;
+    for (const entry of group.records) {
+      if (!isAfterReset(entry, window.reset) || !isBeforeBoundary(entry, bound, window.targetItemId, window.targetMessageId)) continue;
+      if (entry.kind === "dialogue") dialogue += entry.size;
+      else if (entry.kind === "tool") {
+        tool += entry.size;
+        if (entry.fileOutput) fileCharacters += entry.size;
+      }
+    }
+    for (const candidate of group.omitted) {
+      if (!Number.isFinite(candidate.at)) continue;
+      const entry = toolWindowEntry(candidate);
+      if (!isAfterReset(entry, window.reset) || !isBeforeBoundary(entry, bound)) continue;
+      omittedTools++;
+      if (!pendingById.has(candidate.id) && !earlierPendingIds.has(candidate.id)) {
+        earlierPendingIds.add(candidate.id);
+        earlierPending.push(candidate);
+      }
+    }
+    const sinceAt = Number.isFinite(window.reset?.at) ? window.reset.at : null;
+    row.visibleInput = {
+      group:group.id,
+      basis:window.basis,
+      boundarySource:window.source,
+      compactedDuringTurn:window.compactedDuringTurn,
+      at:window.at,
+      since:sinceAt,
+      turnId:row.id,
+      turn:row.turn,
+      ordinal:window.ordinal,
+      sinceTurnId:window.reset?.turnId ?? null,
+      sinceTurn:window.reset?.turnOrder ?? null,
+      sinceOrdinal:window.reset?.ordinal ?? null,
+      dialogue,
+      tool,
+      ...(fileCharacters && {fileCharacters}),
+      omittedTools,
+      ...(window.fallbackReason && { fallbackReason:window.fallbackReason })
+    };
+    row.inputBoundary = {
+      status:"ready",
+      basis:window.basis,
+      source:window.source,
+      at:window.at,
+      since:sinceAt,
+      compactedDuringTurn:window.compactedDuringTurn,
+      omittedTools,
+      ...(window.fallbackReason && { fallbackReason:window.fallbackReason })
+    };
+    estimateComposition(row);
+  }
+  const active = projection.thread.activeProviderThreadId;
+  const context = projection.providerThreads?.find(p => p.id === active)?.contextUsage;
+  if (data.current) {
+    const last = data.rows.findLast(row => turns.get(row.id)?.providerThreadId === active && row.autoCompactThreshold != null);
+    const threshold = last?.autoCompactThreshold ?? compactThreshold(context?.autoCompactThreshold, data.current.max);
+    if (threshold != null) data.current.autoCompactThreshold = threshold;
+  }
+  data.topTools = ranking;
+  data.topToolCoverage = { measured, total };
+  data.pendingToolOutputs = pending.reverse();
+  if (earlierPending.length) data.earlierPendingToolOutputs = earlierPending.reverse();
+  data.topToolsPartial = !!(data.cropped || data.deferred || measured < total);
+  return data;
+}
+
+return { toolSizeBatch, readToolSizes, toolMatchesRowInput, pendingToolsForRow, includeReadToolOutput, addTurnEvidence };
+})();
+modules["src/adapters/usage-analysis.mjs"] = (() => {
+const { commandRecords, commandOutputs, readCommandOutputs } = modules["src/adapters/usage-command-output.mjs"];
+const { streamUsageHistorySnapshot } = modules["src/adapters/usage-history-stream.mjs"];
+const { addTurnEvidence, readToolSizes } = modules["src/adapters/usage-turn-evidence.mjs"];
+
+// T3 v2 thread projection. A provider turn can have usage even when
+// its run failed or never produced a final assistant message.
+const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+const stamp = value => typeof value === "string" && Number.isFinite(Date.parse(value)) ? Date.parse(value) : null;
+// Provider-reported names may contain spaces. They are display text here.
+const modelName = value => typeof value === "string" ? value.trim() || null : null;
+const toolKinds = new Set(["command_execution", "mcp_tool_call", "dynamic_tool", "file_change", "file_search", "web_search"]);
+const maxRows = 200;
+
+function receiptTotals(rows) {
+  const full = rows.filter(row => row.complete);
+  const cache = full.filter(row => row.cached != null);
+  const add = (list, key) => list.length ? list.reduce((n, row) => n + row[key], 0) : null;
+  const cacheInput = add(cache, "input"), cached = add(cache, "cached");
+  return { calls: rows.length, full: full.length, input: add(full, "input"), output: add(full, "output"),
+    cached, cacheCalls: cache.length, cacheInput, rate: cacheInput ? 100 * cached / cacheInput : null,
+    written: full.every(row => row.written != null) ? add(full, "written") : null };
+}
+
+// Combine disjoint date/model buckets. Unknown cache writes on any full
+// receipt make the combined write count unknown as well.
+function combineReceiptTotals(parts) {
+  const sum = key => parts.reduce((n, part) => n + (part[key] ?? 0), 0);
+  const full = sum("full"), cacheCalls = sum("cacheCalls");
+  const cacheInput = cacheCalls ? sum("cacheInput") : null, cached = cacheCalls ? sum("cached") : null;
+  return { calls:sum("calls"), full, input:full ? sum("input") : null, output:full ? sum("output") : null,
+    cached, cacheCalls, cacheInput, rate:cacheInput ? 100 * cached / cacheInput : null,
+    written:full && parts.every(p => !p.full || p.written != null) ? sum("written") : null };
+}
+
+// Dates belong to the viewing window, including when the paired daemon projects them.
+function usageDays(timeZone) {
+  const format = new Intl.DateTimeFormat("sv-SE", { timeZone, year:"numeric", month:"2-digit", day:"2-digit" });
+  return at => at == null ? "" : format.format(at);
+}
+
+function statistics(rows, events, dayOf) {
+  const buckets = new Map();
+  function bucket(record) {
+    const day = dayOf(record.at), model = record.model, key = JSON.stringify([day, model]);
+    if (!buckets.has(key)) buckets.set(key, { day, model, rows:[], events:0 });
+    return buckets.get(key);
+  }
+  for (const row of rows) bucket(row).rows.push(row);
+  for (const event of events) bucket(event).events++;
+  return [...buckets.values()].map(({ day, model, rows, events }) => ({ day, model, events, ...receiptTotals(rows) }));
+}
+
+function adjacentUsageTurns(prev, next) {
+  if (!prev || !next || prev.stream == null || prev.stream !== next.stream ||
+      prev.turn == null || next.turn !== prev.turn + 1 || prev.mixedModels || next.mixedModels) return false;
+  if (prev.at != null && next.at != null && prev.at > next.at) return false;
+  if (prev.nativeStream != null && next.nativeStream != null && prev.nativeStream !== next.nativeStream) return false;
+  if (prev.model != null && next.model != null) return prev.model === next.model;
+  if (prev.requestedModel != null && next.requestedModel != null) return prev.requestedModel === next.requestedModel;
+  const left = prev.model ?? prev.requestedModel, right = next.model ?? next.requestedModel;
+  return left == null || right == null || left === right;
+}
+
+function selectDetails(rows, scoped) {
+  const byStream = new Map();
+  for (const row of rows) {
+    if (row.stream == null || row.turn == null) continue;
+    if (!byStream.has(row.stream)) byStream.set(row.stream, new Map());
+    const turns = byStream.get(row.stream);
+    turns.set(row.turn, turns.has(row.turn) ? null : row);
+  }
+  let best;
+  for (const row of rows) {
+    const turns = byStream.get(row.stream), prior = turns?.get(row.turn - 1);
+    if (turns?.get(row.turn) === row && adjacentUsageTurns(prior, row) && prior.used != null && row.used != null) {
+      row.delta = row.used - prior.used;
+      if (row.delta > 0 && (!best || row.delta >= best.delta)) best = row;
+    }
+  }
+  const inputRow = scoped && !best && (rows.findLast(r => r.input > 0) ?? rows.findLast(r => r.input != null));
+  const selected = (scoped && best) || inputRow || rows.at(-1);
+  const detail = rows.slice(-maxRows);
+  if (selected && !detail.includes(selected)) detail.splice(0, 1, selected);
+  return { selectedId:selected?.id ?? null, selectedBy:scoped && best ? "growth" : inputRow ? "input" : null, rows:detail };
+}
+
+function turnRow(turn, run) {
+  const r = turn.turnTokenUsage, measured = r?.usageScope === "main_agent" && ["complete", "partial"].includes(r.usageStatus);
+  const input = measured ? count(r.inputTokens) : null, output = measured ? count(r.outputTokens) : null;
+  const cached = measured ? count(r.cachedInputTokens) : null, written = measured ? count(r.cacheCreationTokens) : null;
+  const models = Array.isArray(r?.models) ? [...new Set(r.models.map(modelName).filter(Boolean))] : [];
+  return { id: turn.id, runId: run?.id ?? null, run: run?.ordinal ?? null, turn: count(turn.ordinal), at: stamp(turn.completedAt ?? turn.startedAt),
+    requestedModel: modelName(run?.modelSelection?.model),
+    model: models.length > 1 ? null : models[0] ?? modelName(turn.model),
+    ...(models.length > 1 && { mixedModels: true }),
+    complete: measured && r.usageStatus === "complete" && input != null && output != null, input, output,
+    cached: cached != null && cached <= input && input != null ? cached : null,
+    written: written != null && input != null && written + (cached ?? 0) <= input ? written : null,
+    used: count(turn.tokenUsage?.usedTokens), max: count(turn.tokenUsage?.maxTokens), tools: {} };
+}
+
+function analyzeSnapshot(snapshot, ref, totalsOnly, options = {}, wantCommands = false) {
+  const p = snapshot?.projection, thread = p?.thread;
+  if (!ref?.threadId || thread?.id !== ref.threadId ||
+      (ref.environmentId && snapshot.environmentId && snapshot.environmentId !== ref.environmentId) || !Array.isArray(p.providerTurns) || !Array.isArray(p.runs)) return null;
+  const runs = new Map(p.runs.filter(r => r.threadId === ref.threadId).map(r => [r.id, r]));
+  const nodes = new Map((p.nodes ?? []).filter(n => n.threadId === ref.threadId).map(n => [n.id, n]));
+  const attempts = (p.attempts ?? []).filter(a => runs.has(a.runId));
+  const byAttempt = new Map(attempts.map(a => [a.id, a])), byTurn = new Map(attempts.map(a => [a.providerTurnId, a]));
+  const active = thread.activeProviderThreadId;
+  const provider = (p.providerThreads ?? []).find(v => v.id === active && (!v.appThreadId || v.appThreadId === ref.threadId));
+  const owned = new Map(), seenAttempts = new Set(), rows = [], events = [], itemsSeen = new Set();
+  const nativeStreams = new Map(), streams = new Map(), observedRuns = new Set();
+  const streamOf = id => {
+    if (!id) return null;
+    if (!streams.has(id)) streams.set(id, streams.size);
+    return streams.get(id);
+  };
+  let current = null, deferred = false;
+  function windowReading(usage, at) {
+    if (count(usage?.usedTokens) == null || current && (at == null || current.at > at)) return;
+    current = { used: usage.usedTokens, max: count(usage.maxTokens) || count(provider?.contextUsage?.maxTokens), at, compacted: false };
+  }
+  // The provider row can change for unrelated reasons. A dated turn reading
+  // or completed compaction takes precedence over this undated fallback.
+  windowReading(provider?.contextUsage, null);
+  for (const turn of p.providerTurns) {
+    const attempt = byAttempt.get(turn.runAttemptId) ?? byTurn.get(turn.id);
+    const node = nodes.get(turn.nodeId);
+    const run = runs.get(attempt?.runId ?? node?.runId ?? turn.runId);
+    // Provider-created child sessions record their own model turns without a T3
+    // run. The local root node identifies both the provider thread and turn.
+    const childTurn = !run && !attempt && turn.runAttemptId == null && turn.runId == null &&
+      thread.lineage?.relationshipToParent === "subagent" && node?.kind === "root_turn" && node.runId === null &&
+      node.providerTurnId === turn.id && node.providerThreadId === turn.providerThreadId;
+    if (!turn.providerThreadId || owned.has(turn.id) || !(childTurn || (run && turn.providerThreadId === (attempt?.providerThreadId ?? run.providerThreadId)))) continue;
+    if (run) observedRuns.add(run.id);
+    if (attempt) seenAttempts.add(attempt.id);
+    owned.set(turn.id, null);
+    if (turn.promptDropped || turn.turnTokenUsage?.localCommand || (turn.turnTokenUsage?.usageScope && turn.turnTokenUsage.usageScope !== "main_agent")) continue;
+    if (turn.providerThreadId === active) windowReading(turn.tokenUsage, stamp(turn.tokenUsage?.updatedAt));
+    const row = turnRow(turn, run);
+    row.stream = streamOf(turn.providerThreadId);
+    const native = turn.nativeThreadRef;
+    if (native?.nativeId) {
+      const key = JSON.stringify([native.driver, native.nativeId]);
+      if (!nativeStreams.has(key)) nativeStreams.set(key, nativeStreams.size);
+      row.nativeStream = nativeStreams.get(key);
+    }
+    rows.push(row); owned.set(turn.id, row);
+  }
+  if (options.outputFor && !totalsOnly && !options.statistics) {
+    const records = commandRecords(p, owned, owned.get(options.outputFor));
+    if (wantCommands) return records;
+    return { environmentId:ref.environmentId, threadId:ref.threadId, outputFor:options.outputFor,
+      evidence:commandOutputs(records) };
+  }
+  for (const attempt of attempts) {
+    if (!seenAttempts.has(attempt.id) && (attempt.providerTurnId || attempt.startedAt)) {
+      const run = runs.get(attempt.runId);
+      observedRuns.add(run.id);
+      rows.push(turnRow({ id: attempt.providerTurnId ?? attempt.id, startedAt: attempt.startedAt, completedAt: attempt.completedAt }, run));
+    }
+  }
+  const truncated = snapshot.truncated === true;
+  const missingItems = !totalsOnly && !Array.isArray(p.turnItems) && !Array.isArray(p.visibleTurnItems);
+  const cropped = truncated || missingItems || !!snapshot.historyCursor || (snapshot.hasMoreHistory ?? !options.history) ||
+    (runs.size > 0 && [...runs.values()].every(r => r.ordinal > 1));
+  const missingRuns = [...runs.values()].filter(r => r.startedAt != null && !observedRuns.has(r.id)).length;
+  const totals = receiptTotals(rows);
+  if (totalsOnly) return { ...totals, cropped, missingRuns };
+  function itemEvidence(item) {
+    if (!item?.id || itemsSeen.has(item.id) || item.threadId !== ref.threadId) return;
+    itemsSeen.add(item.id);
+    deferred ||= !!item.deferredWork;
+    const row = owned.get(item.providerTurnId);
+    if (row && item.deferredWork) row.deferred = true;
+    if (row && toolKinds.has(item.type)) row.tools[item.type] = (row.tools[item.type] ?? 0) + 1;
+    if (item.type !== "compaction" || item.status !== "completed") return;
+    const at = stamp(item.completedAt ?? item.updatedAt), after = count(item.afterTokenCount);
+    events.push({ at, stream: streamOf(item.providerThreadId), run: runs.get(item.runId)?.ordinal ?? null, model: row?.model ?? null,
+      before: count(item.beforeTokenCount), after });
+    if (active && active === item.providerThreadId && at != null && (!current || current.at == null || at > current.at)) {
+      current = { used: after, max: current?.max ?? count(provider?.contextUsage?.maxTokens), at, compacted: true };
+    }
+  }
+  for (const { item, visibility, sourceThreadId } of p.visibleTurnItems ?? []) {
+    if (visibility === "local" && sourceThreadId === ref.threadId) itemEvidence(item);
+  }
+  for (const item of p.turnItems ?? []) itemEvidence(item);
+  if (!current && thread.forkedFrom?.type === "run") {
+    const origin = thread.forkedFrom, instance = thread.modelSelection?.instanceId ?? thread.providerInstanceId;
+    const transfer = p.contextTransfers?.find(t => t.type === "fork" && t.sourceThreadId === origin.threadId && t.targetThreadId === ref.threadId &&
+      t.sourcePoint?.runId === origin.runId && t.resolution?.strategy === "native_fork" && ["resolved_native", "consumed"].includes(t.status) &&
+      (!t.targetProviderInstanceId || t.targetProviderInstanceId === instance) && (!t.sourceProviderInstanceId || t.sourceProviderInstanceId === instance));
+    windowReading(transfer?.sourceTokenUsage, stamp(transfer?.sourceTokenUsage?.updatedAt));
+    if (current) current.inherited = true;
+  }
+  events.sort((a, b) => a.at - b.at);
+  const sequence = count(snapshot.snapshotSequence);
+  const coverage = {
+    missingRuns, environmentId:ref.environmentId, threadId:ref.threadId, cropped,
+    ...(sequence != null && { snapshotSequence: sequence }),
+    ...(truncated && { truncated: true, ...(typeof snapshot.limitReason === "string" && { limitReason: snapshot.limitReason }) })
+  };
+  const dayOf = usageDays(options.timeZone);
+  if (options.statistics) return { ...coverage, buckets:statistics(rows, events, dayOf) };
+  const scope = options.scope;
+  function matches(record) {
+    const day = dayOf(record.at);
+    return (!scope.from || day >= scope.from) && (!scope.to || (day && day <= scope.to)) &&
+      (!scope.model || (record.model ?? "?") === scope.model);
+  }
+  const hasRunlessTurns = rows.some(row => row.run == null);
+  rows.sort((a, b) => (hasRunlessTurns ? 0 : a.run - b.run) || (a.at ?? 0) - (b.at ?? 0) || a.turn - b.turn);
+  const selectedRows = scope ? rows.filter(matches) : rows, selectedEvents = scope ? events.filter(matches) : events;
+  const data = { ...coverage, title:thread.title, current, deferred, totals, scopeTotals:scope ? receiptTotals(selectedRows) : totals,
+    ...selectDetails(selectedRows, !!scope), eventCount:selectedEvents.length, events:selectedEvents.slice(-maxRows) };
+  return options.visuals ? addTurnEvidence(p, data, owned, scope && new Set(selectedRows.map(r => r.id))) : data;
+}
+
+function snapshotReceiptTotals(snapshot, threadId) {
+  return analyzeSnapshot(snapshot, { threadId }, true);
+}
+
+function projectUsage(snapshot, ref, options = {}) {
+  return ref?.environmentId ? analyzeSnapshot(snapshot, ref, false, options) : null;
+}
+
+async function readUsageProjection(snapshot, ref, options, readItem, signal) {
+  if (!options.outputFor || options.statistics) return projectUsage(snapshot, ref, options);
+  const records = analyzeSnapshot(snapshot, ref, false, options, true);
+  const evidence = await readCommandOutputs(records, readItem, signal);
+  return { environmentId:ref.environmentId, threadId:ref.threadId, outputFor:options.outputFor, evidence };
+}
+
+async function readUsageHistoryStatistics(response, ref, options = {}, signal) {
+  if (signal?.aborted) {
+    await response?.body?.cancel?.(signal.reason).catch(() => {});
+    signal.throwIfAborted();
+  }
+  const effective = { ...options, statistics: true, history: true };
+  const snapshot = typeof response?.body?.getReader === "function"
+    ? await streamUsageHistorySnapshot(response, ref, effective, signal)
+    : await response.json();
+  signal?.throwIfAborted();
+  return projectUsage(snapshot, ref, effective);
+}
+
+async function readThreadUsage(reader, ref, options = {}, readItem, signal) {
+  signal?.throwIfAborted();
+  if (!options.statistics && Array.isArray(options.toolItems)) return readToolSizes(ref, options.toolItems, readItem, signal);
+  const history = options.history === true;
+  const effective = { ...options, history };
+  if (effective.statistics && history && typeof reader.historyResponse === "function") {
+    const response = await reader.historyResponse(ref.threadId, signal);
+    return readUsageHistoryStatistics(response, ref, effective, signal);
+  }
+  const snapshot = await (history ? reader.history(ref.threadId, signal) : reader.detail(ref.threadId, signal));
+  signal?.throwIfAborted();
+  const data = await readUsageProjection(snapshot, ref, effective, readItem, signal);
+  if (data && options.visuals && !options.statistics && !options.outputFor) reader.rememberInputs?.(snapshot, ref, data);
+  return data;
+}
+
+return { receiptTotals, combineReceiptTotals, adjacentUsageTurns, snapshotReceiptTotals, projectUsage, readUsageProjection, readUsageHistoryStatistics, readThreadUsage };
+})();
 modules["src/adapters/reply-usage.mjs"] = (() => {
 const { timeMs } = modules["src/adapters/metrics.mjs"];
 
@@ -1571,7 +3202,16 @@ function awaitControl(page, find, container) {
 
 async function nativeRowAction(page, button, matches, stillCurrent) {
   if (!button || !stillCurrent()) return false;
-  const doc = page.document, menuSelector = '[data-context-menu="true"][role="menu"]';
+  const id = matches === archiveLabel ? "archive" : matches === unreadLabel ? "unread" : null;
+  return runRowShortcut(page, button, id, button, matches, stillCurrent);
+}
+
+async function clickDomMenuItem(page, button, matches, stillCurrent) {
+  // Electron's popup is outside the DOM. Replaying a right-click there would
+  // leave the full native menu open with no way for the DOM fallback to select.
+  const doc = page.document;
+  if (page.location.protocol === "t3code:" || doc.documentElement.dataset.irisrailHostEnv) return false;
+  const menuSelector = '[data-context-menu="true"][role="menu"]';
   const existing = new Set(doc.querySelectorAll(menuSelector));
   const rect = button.getBoundingClientRect();
   button.dispatchEvent(new page.MouseEvent("contextmenu", {
@@ -1585,7 +3225,10 @@ async function nativeRowAction(page, button, matches, stillCurrent) {
       if (item) return item;
     }
   }, doc.body);
-  if (!item?.isConnected || !stillCurrent()) return false;
+  if (!item) return false;
+  // T3 enables its Web menu click handler on the first frame after mounting.
+  await new Promise(resolve => page.requestAnimationFrame(resolve));
+  if (!item.isConnected || !stillCurrent()) return false;
   item.click();
   return true;
 }
@@ -1617,15 +3260,19 @@ function showRelationMenu(page, choices, position, source, signal, finish) {
   }));
 }
 
-function showRowShortcuts(page, target, anchor, choices, signal, finish) {
+function showRowShortcuts(page, target, anchor, choices, signal, finish, source = "mouse") {
   const document = page.document, requestId = page.crypto.randomUUID();
   if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
-    detail: JSON.stringify({ requestId, personal: true, choices }), cancelable: true
+    detail: JSON.stringify({ requestId, personal: true, choices, source }), cancelable: true
   }))) return false;
+  const row = target.closest("li[data-thread-item]"), key = row?.dataset.threadItem;
   document.addEventListener(rowMenuEvents.result, event => {
     let result;
     try { result = JSON.parse(event.detail); } catch { return; }
-    if (result?.requestId === requestId) finish(result.action);
+    if (result?.requestId !== requestId) return;
+    const current = row?.isConnected && row.contains(target) && row.dataset.threadItem === key && !target.closest("[inert]");
+    if (current) event.preventDefault();
+    finish(current ? result.action : null);
   }, { signal });
   target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
     clientX: Math.round(anchor.left), clientY: Math.round(anchor.bottom) }));
@@ -1634,6 +3281,10 @@ function showRowShortcuts(page, target, anchor, choices, signal, finish) {
 
 async function nativeRowShortcut(page, target, id, anchor, stillCurrent) {
   if (!target || !Object.hasOwn(nativeShortcutText, id) || !stillCurrent()) return false;
+  return runRowShortcut(page, target, id, anchor, text => nativeShortcutText[id].test(text.trim()), stillCurrent);
+}
+
+async function runRowShortcut(page, target, id, anchor, matches, stillCurrent) {
   const document = page.document, requestId = page.crypto.randomUUID(), listeners = new AbortController();
   const receipt = new Promise(resolve => {
     document.addEventListener(rowMenuEvents.result, event => {
@@ -1643,9 +3294,10 @@ async function nativeRowShortcut(page, target, id, anchor, stillCurrent) {
     }, { signal: listeners.signal });
   });
   try {
-    if (document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
-      detail: JSON.stringify({ requestId, shortcut: id }), cancelable: true
-    }))) return nativeRowAction(page, target, text => nativeShortcutText[id].test(text.trim()), stillCurrent);
+    const source = anchor?.matches(":focus-visible") ? "keyboard" : "mouse";
+    if (!id || document.dispatchEvent(new page.CustomEvent(rowMenuEvents.prepare, {
+      detail: JSON.stringify({ requestId, shortcut: id, source }), cancelable: true
+    }))) return clickDomMenuItem(page, target, matches, stillCurrent);
     const box = (anchor ?? target).getBoundingClientRect();
     target.dispatchEvent(new page.MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2,
       clientX: Math.round(box.left), clientY: Math.round(box.bottom) }));
@@ -1778,6 +3430,7 @@ return { archiveLabel, unreadLabel, paletteBinding, nativeRowAction, showRelatio
 modules["src/adapters/snapshots.mjs"] = (() => {
 const { hostResetCards, retainQuotas, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
 const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
+const { snapshotReceiptTotals } = modules["src/adapters/usage-analysis.mjs"];
 const { replyUsageRevision } = modules["src/adapters/reply-usage.mjs"];
 const { projectionMetrics, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
@@ -1804,6 +3457,8 @@ function rowData(thread) {
     providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
     ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
       { executorInstanceId: thread.providerInstanceId }),
+    ...(Number.isSafeInteger(thread.itemCount) && thread.itemCount >= 0 && { itemCount: thread.itemCount }),
+    ...(thread.activeProviderThreadId !== undefined && { activeProviderThreadId: thread.activeProviderThreadId }),
     creationSource: thread.creationSource,
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
@@ -1907,7 +3562,7 @@ function threadData(snapshot, threadId) {
   ]);
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    replyUsageRevision: replyUsageRevision(projection),
+    receiptTotals: snapshotReceiptTotals(snapshot, threadId), replyUsageRevision: replyUsageRevision(projection),
     ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
     ...(side && { sideReply: latestSideReply(projection) }),
     ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
@@ -1994,20 +3649,27 @@ function httpReader(origin, fetcher, authorize = {}) {
     return response;
   }
   const get = async (path, signal) => (await request(path, signal)).json();
+  async function historyResponse(id, signal) {
+    const suffix = `/threads/${encodeURIComponent(id)}`;
+    try {
+      const response = await request("/api/orchestration" + suffix, signal);
+      if (!/^text\/html\b/i.test(response.headers.get("content-type"))) return response;
+      await response.body?.cancel();
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+    const fallback = await request("/api/orchestration/v2" + suffix, signal);
+    if (/^text\/html\b/i.test(fallback.headers.get("content-type"))) {
+      await fallback.body?.cancel();
+      throw new SyntaxError("T3 返回了 HTML 而非会话历史 JSON");
+    }
+    return fallback;
+  }
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
-    async history(id, signal) {
-      const suffix = `/threads/${encodeURIComponent(id)}`;
-      try {
-        const response = await request("/api/orchestration" + suffix, signal);
-        if (!/^text\/html\b/i.test(response.headers.get("content-type"))) return response.json();
-        await response.body?.cancel();
-      } catch (error) {
-        if (error.status !== 404) throw error;
-      }
-      return get("/api/orchestration/v2" + suffix, signal);
-    },
+    historyResponse,
+    history: async (id, signal) => (await historyResponse(id, signal)).json(),
     detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
@@ -2381,6 +4043,7 @@ return { applyConfig, createRpc };
 modules["src/adapters/connections.mjs"] = (() => {
 const { httpReader } = modules["src/adapters/snapshots.mjs"];
 const { applyConfig, createRpc } = modules["src/adapters/rpc.mjs"];
+const { readThreadUsage } = modules["src/adapters/usage-analysis.mjs"];
 
 function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
   let identity, rpc, live, stream, lastAttempt = -Infinity, closed = false;
@@ -2406,7 +4069,11 @@ function sameOriginConnection(page, fetcher = page.fetch.bind(page), changed) {
     await siteEnvironment(signal);
     if (identity !== environmentId) return null;
     subscribe();
-    return { ...httpReader(page.location.origin, fetcher), environmentId,
+    const reader = httpReader(page.location.origin, fetcher);
+    const turnItem = (threadId, itemId, signal) => transport().request("orchestration.getTurnItem", { threadId, itemId }, null, false, signal);
+    return { ...reader, environmentId, turnItem,
+      usage: (ref, options, signal) => ref?.environmentId === environmentId && ref?.threadId
+        ? readThreadUsage(reader, ref, options, turnItem, signal) : Promise.resolve(null),
       fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };
   };
   resolve.verified = environmentId => identity === environmentId && !closed;
@@ -2706,6 +4373,40 @@ function entryItem(entry, threadId) {
   return localItem(entry?.projectedItem ?? entry?.entry?.projectedItem, threadId);
 }
 
+// T3 supplies Effect DateTime.Utc on projected items/runs and ISO strings on summaries/messages.
+function timestamp(value) {
+  if (typeof value === "string") {
+    // Date.parse silently rolls February 30 into March, and accepts local dates.
+    const day = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1];
+    if (!day) return;
+    const ms = Date.parse(value), midnight = Date.parse(`${day}T00:00:00Z`);
+    if (Number.isFinite(ms) && Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day)) return ms;
+  } else {
+    const ms = value?.epochMilliseconds;
+    if (Number.isSafeInteger(ms) && Math.abs(ms) <= 8.64e15) return ms;
+  }
+}
+
+function terminalStatus(item) {
+  if (item.type === "error" && item.parentItemId === null && item.status === "failed" &&
+      !item.id?.startsWith("turn-item:runtime-request-delivery-failure:")) return "failed";
+  if (item.type === "run_interrupt_result" && ["completed", "interrupted", "cancelled"].includes(item.status)) return "interrupted";
+}
+
+// With no attempt/node metadata after paging, T3's provider failure ID still identifies
+// its terminal row (including numbered Codex retry episodes). Other parentless errors
+// can be ordinary request delivery failures on the same run.
+function providerFailureItem(item) {
+  if (!item.providerTurnId || typeof item.id !== "string") return false;
+  const native = /^turn-item:provider:[^:]+:native-item:([^:]+)$/.exec(item.id)?.[1];
+  const key = encodeURIComponent(`terminal-failure:${item.providerTurnId}`);
+  return native === key || (native?.startsWith(key) && /^%3A\d+$/.test(native.slice(key.length)));
+}
+
+function matchesStop(status, eventStatus) {
+  return status === eventStatus || (status === "cancelled" && eventStatus === "interrupted");
+}
+
 // Older pages contain items without their run record. A root failure can carry
 // retry counts too; the item's status distinguishes an exhausted retry from a
 // recovered one. A later final reply or a superseded attempt owns no failure.
@@ -2714,23 +4415,57 @@ function stoppedRuns(props, source, threadId) {
   const latest = props.latestRun;
   if (latest?.runId && !known.has(latest.runId)) known.set(latest.runId, { ...latest, threadId, id: latest.runId });
   const unavailable = new Set(source.filter(row => row.kind === "turn-fold").map(row => row.runId));
-  const historical = new Map();
+  const attempts = new Map(), historical = new Map(), terminal = new Map(), visibleStarts = new Map();
+  for (const entry of props.timelineEntries) {
+    const { attempt } = entry, item = entryItem(entry, threadId);
+    if (attempt && item?.runId && item.runId === attempt.runId && attempt.attemptOrdinal > (attempts.get(item.runId)?.attemptOrdinal ?? 0)) {
+      attempts.set(item.runId, attempt);
+    }
+  }
   for (const entry of props.timelineEntries) {
     const item = entryItem(entry, threadId);
-    if (!item?.runId || entry.attempt?.status === "superseded") continue;
-    if (entry.message?.streaming) unavailable.add(item.runId);
-    if (known.has(item.runId)) continue;
-    if (item.type === "error" && item.parentItemId === null && item.status === "failed") historical.set(item.runId, "failed");
-    else if (item.type === "run_interrupt_result" && ["completed", "interrupted", "cancelled"].includes(item.status)) historical.set(item.runId, "interrupted");
-    else if (item.type === "assistant_message" && item.phase === "final_answer" && item.delivery !== "async" &&
-        item.status === "completed") historical.delete(item.runId);
+    if (!item?.runId) continue;
+    const id = item.runId, run = known.get(id), attempt = attempts.get(id);
+    if (entry.attempt && (entry.attempt.status === "superseded" || entry.attempt.runId !== id ||
+        (attempt && entry.attempt.id !== attempt.id) || (run?.activeAttemptId && entry.attempt.id !== run.activeAttemptId))) continue;
+    if (entry.message?.streaming) unavailable.add(id);
+    if (run && !stopped.has(run.status)) continue;
+    if (!visibleStarts.has(id) && (tools.has(item.type) ||
+        (item.type === "assistant_message" && item.phase === "commentary" && item.delivery !== "async"))) {
+      const start = timestamp(item.startedAt) ?? timestamp(entry.createdAt);
+      if (start !== undefined) visibleStarts.set(id, start);
+    }
+    const status = terminalStatus(item);
+    if (status) {
+      if (attempt && !matchesStop(attempt.status, status)) continue;
+      const linkedAttempt = entry.attempt ?? (item.nodeId && item.nodeId === attempt?.rootNodeId ? attempt : undefined);
+      if (run?.activeAttemptId && linkedAttempt && run.activeAttemptId !== linkedAttempt.id) continue;
+      const rootNode = linkedAttempt?.rootNodeId ?? run?.rootNodeId;
+      if (rootNode && item.nodeId !== rootNode) continue;
+      historical.set(id, status);
+      if (item.type === "run_interrupt_result" || providerFailureItem(item) ||
+          (item.nodeId && item.nodeId === rootNode)) {
+        terminal.set(id, { status, at: timestamp(linkedAttempt?.completedAt) ?? timestamp(item.completedAt) });
+      }
+    } else if (item.type === "assistant_message" && item.phase === "final_answer" && item.delivery !== "async" && item.status === "completed") {
+      historical.delete(id);
+      terminal.delete(id);
+    }
   }
-  for (const [id, status] of historical) known.set(id, { id, threadId, status });
+  for (const [id, status] of historical) if (!known.has(id)) known.set(id, { id, threadId, status });
   const groups = new Map();
   for (const run of known.values()) {
     if (stopped.has(run.status) && !unavailable.has(run.id) && run.id !== props.runningRunId &&
         !(run.id === latest?.runId && (props.isWorking || latest.status !== run.status))) {
-      groups.set(run.id, { run, hide: new Set(), partial: new Map() });
+      const summary = latest?.runId === run.id ? latest : undefined;
+      const started = timestamp(run.startedAt) ?? timestamp(summary?.startedAt);
+      const completed = timestamp(run.completedAt) ?? timestamp(summary?.completedAt);
+      const attempt = attempts.get(run.id), marker = terminal.get(run.id);
+      const attemptEnd = attempt && run.activeAttemptId === attempt.id && matchesStop(run.status, attempt.status)
+        ? timestamp(attempt.completedAt) : undefined;
+      const end = completed ?? attemptEnd ?? (marker && matchesStop(run.status, marker.status) ? marker.at : undefined);
+      groups.set(run.id, { run, started, end, exact: started !== undefined && completed !== undefined,
+        visibleStart: visibleStarts.get(run.id), hide: new Set(), partial: new Map() });
     }
   }
   return groups;
@@ -2778,10 +4513,15 @@ function turnProcessRows(props, source, choices) {
     }
   }
   const hidden = new Set(), replacements = new Map();
-  for (const { run, prompt, hide, partial } of groups.values()) {
+  for (const { run, prompt, hide, partial, started, end, exact, visibleStart } of groups.values()) {
     if (!prompt || (!hide.size && !partial.size)) continue;
     const choiceKey = JSON.stringify([scope, run.id]), collapsed = choices.has(choiceKey);
-    controls.set(prompt.id, { run, choiceKey, collapsed });
+    // A queued prompt can predate all work. Only a regular turn-start message can
+    // bound a visible interval in the absence of a run start or visible activity.
+    const promptStart = prompt.message.inputIntent === "turn_start" ? timestamp(prompt.message.createdAt) : undefined;
+    const start = started ?? visibleStart ?? promptStart;
+    const elapsed = end !== undefined && start !== undefined && end >= start ? end - start : undefined;
+    controls.set(prompt.id, { run, choiceKey, collapsed, elapsed, exact, end });
     if (collapsed) {
       for (const id of hide) hidden.add(id);
       for (const [id, row] of partial) replacements.set(id, row);
@@ -2795,6 +4535,7 @@ return { turnProcessRows };
 })();
 modules["src/adapters/turn-fold-view.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
+const { findHostAssets } = modules["src/adapters/host-menu.mjs"];
 const { turnProcessRows } = modules["src/adapters/turn-process.mjs"];
 
 const turnViewEvent = "irisrail:turn-view:v1";
@@ -2830,19 +4571,26 @@ function timelineBinding(scroll) {
 }
 
 const sameRows = (a, b) => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
-function duration(run, en) {
-  const ms = value => typeof value?.epochMilliseconds === "number" ? value.epochMilliseconds : Date.parse(value);
-  const seconds = Math.round((ms(run.completedAt) - ms(run.startedAt)) / 1000);
-  if (!Number.isFinite(seconds) || seconds < 0) return "";
+function duration(elapsed, en) {
+  const seconds = Math.round(elapsed / 1000);
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
   return [hours && (en ? `${hours}h` : `${hours} 小时`), minutes && (en ? `${minutes}m` : `${minutes} 分`),
     (rest || seconds === 0) && (en ? `${rest}s` : `${rest} 秒`)].filter(Boolean).join(" ");
 }
 
-function foldLabel(control, en) {
-  const span = duration(control.run, en), failed = control.run.status === "failed";
-  if (en) return `${failed ? "Failed" : "Stopped"}${span ? ` after ${span}` : ""}`;
-  return `${failed ? "本轮失败" : "本轮已停止"}${span ? ` · 工作了 ${span}` : ""}`;
+const clockOptions = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" };
+const clocks = new Map();
+function foldLabel({ run, elapsed, exact, end }, en) {
+  const failed = run.status === "failed", label = en ? (failed ? "Failed" : "Stopped") : (failed ? "本轮失败" : "本轮已停止");
+  if (elapsed !== undefined) {
+    const span = duration(elapsed, en);
+    if (exact) return en ? `${label} after ${span}` : `${label} · 工作了 ${span}`;
+    return en ? `${label} · visible interval ≈ ${span}` : `${label} · 可见区间约 ${span}`;
+  }
+  if (end === undefined) return `${label} · ${en ? "duration unknown" : "耗时未知"}`;
+  const locale = en ? "en-US" : "zh-CN";
+  if (!clocks.has(locale)) clocks.set(locale, new Intl.DateTimeFormat(locale, clockOptions));
+  return `${label}${en ? " at " : "于 "}${clocks.get(locale).format(end)}`;
 }
 
 function bindTurnView(page, signal) {
@@ -2850,8 +4598,30 @@ function bindTurnView(page, signal) {
   const style = doc.createElement("style");
   style.textContent = styleText;
   let frame, observer, fold = false, en = false, revision = 0;
+  let flushSync;
+  async function prepareCollapsedUpdates() {
+    // This audited T3 0.1.14 chunk exports the host's ReactDOM factory as i.
+    // Other builds keep the existing frame-based reconciliation.
+    const [url] = findHostAssets(page, /\/assets\/with-selector-CCfo26Df\.js$/);
+    if (!url) return;
+    try { flushSync = (await import(url)).i().flushSync; } catch {}
+  }
   function schedule() {
     if (!frame && !signal.aborted && fold) frame = page.requestAnimationFrame(render);
+  }
+  function onMutations() {
+    // New host data temporarily includes the hidden rows. Waiting another
+    // frame lets the virtual list paint and scroll through those rows.
+    if (flushSync && choices.size) {
+      for (const [scroll, pane] of panes) {
+        const list = pane.listRef.current;
+        if (pane.projected && scroll.isConnected && list?.getScrollableNode() === scroll && list.getState().data !== pane.rows) {
+          flushSync(render);
+          return;
+        }
+      }
+    }
+    schedule();
   }
   function restore(binding) {
     if (!binding) return;
@@ -2876,6 +4646,7 @@ function bindTurnView(page, signal) {
     const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
     button.title = `${label} · ${action}`; button.setAttribute("aria-label", button.title);
     button.addEventListener("click", () => {
+      if (!info.collapsed && !flushSync) void prepareCollapsedUpdates();
       if (info.collapsed) choices.delete(info.choiceKey); else choices.add(info.choiceKey);
       if (!binding.props.isWorking || !binding.list.getState().isFollowingEnd) {
         binding.list.cancelScroll?.();
@@ -2897,15 +4668,16 @@ function bindTurnView(page, signal) {
       visiblePanes.add(scroll);
       let pane = panes.get(scroll);
       if (pane?.dispatch !== dispatch || pane.identity !== state.identity) {
-        pane = { dispatch, identity: state.identity }; panes.set(scroll, pane);
+        pane = { dispatch, identity: state.identity, listRef: props.listRef }; panes.set(scroll, pane);
       }
       const inputs = [state.source, state.stable.byId, props.runs, props.timelineEntries, props.runningRunId,
-        props.latestRun?.runId, props.latestRun?.status, props.isWorking, props.syncing, props.detailBehindShell,
+        props.latestRun?.runId, props.latestRun?.status, props.latestRun?.startedAt, props.latestRun?.completedAt, props.isWorking, props.syncing, props.detailBehindShell,
         props.findExpanded, props.citationRequest, revision];
       if (!pane.inputs || inputs.some((v, i) => v !== pane.inputs[i])) {
         const source = state.source.map(row => state.stable.byId.get(row.id) ?? row);
         const projection = turnProcessRows(props, source, choices);
         const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
+        pane.projected = projection.rows !== source;
         pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
       }
       if (state.stable.result !== pane.rows) {
@@ -2930,7 +4702,7 @@ function bindTurnView(page, signal) {
     revision++;
     if (fold) {
       if (!observer) {
-        observer = new page.MutationObserver(schedule);
+        observer = new page.MutationObserver(onMutations);
         observer.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true,
           attributeFilter: ["data-timeline-row-id", "aria-expanded", "data-streaming", "hidden"] });
         root.append(style);
@@ -2948,7 +4720,7 @@ function bindTurnView(page, signal) {
   configure();
 }
 
-return { turnViewEvent, bindTurnView };
+return { turnViewEvent, foldLabel, bindTurnView };
 })();
 modules["src/adapters/turn-history.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
@@ -2956,6 +4728,7 @@ const { turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
 
 const timelineSelector = ".messages-timeline-scroll";
 const surfaceSelector = `${timelineSelector},[data-thread-find-bar],[data-side-chat-pane]`;
+const atBottom = scroll => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
 
 // T3 0.1.14 keeps a committed display identity on ThreadTimeline, and the
 // actual target of its history callbacks in threadDetailRef. During a switch
@@ -3003,7 +4776,7 @@ function bindAutoHistory(page, signal) {
     const list = timeline.listRef.current, state = list.getState();
     if (state.data === follow.data || (meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) return;
     thread.follow = null;
-    if (list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
+    if (follow.interrupted || list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
         !state.isFollowingEnd || timeline.findExpanded || timeline.citationRequest) return;
     // A smooth follow through a large prepend can paint old turns for several
     // frames. Settle the just-committed list before paint, with the same end
@@ -3065,7 +4838,7 @@ function bindAutoHistory(page, signal) {
       // A newly reused list may have rows well before T3 has restored this
       // visit. LegendList returns a measurement only after its initial scroll
       // and data transition finish. hold:false reads it without anchoring.
-      const nearBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+      const nearBottom = atBottom(scroll);
       if (!listProps?.maintainVisibleContentPosition || !list.anchorVisibleContent({ hold: false }) ||
           (thread.positionedOn !== scroll && expectsEnd && (!following || !nearBottom))) {
         waitingForCommit = true;
@@ -3080,7 +4853,7 @@ function bindAutoHistory(page, signal) {
       // must leave retry to the native button. A manual success advances the
       // cursor and wakes this subscription, even for an unmounted seam.
       thread.positionedOn = scroll;
-      thread.follow = following && nearBottom ? { scroll, list, cursor, data: state.data } : null;
+      thread.follow = following && nearBottom ? { scroll, list, cursor, read, data: state.data } : null;
       thread.attempted.add(request);
       if (gap) Promise.resolve(load(gap.seamItemId)).catch(() => {});
       else load();
@@ -3124,10 +4897,28 @@ function bindAutoHistory(page, signal) {
     }
     schedule();
   }
-  doc.addEventListener("scroll", () => { if (waitingForCommit) schedule(); }, { capture: true, passive: true, signal });
+  doc.addEventListener("scroll", event => {
+    if (waitingForCommit) schedule();
+    for (const { follow } of threads.values()) {
+      if (!follow?.interrupted || follow.scroll !== event.target) continue;
+      if (!atBottom(follow.scroll)) follow.sawAway = true;
+      else if (follow.sawAway && follow.list.getState().isFollowingEnd) {
+        // A reader can return to live follow while the page is in flight.
+        // A scroll caused by the prepend itself must not re-arm it.
+        const meta = follow.read();
+        if ((meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) follow.interrupted = false;
+      }
+    }
+  }, { capture: true, passive: true, signal });
   function releaseFollow(event) {
     const scroll = event.target.closest?.(timelineSelector);
-    for (const thread of threads.values()) if (scroll && thread.follow?.scroll === scroll) thread.follow = null;
+    for (const { follow } of threads.values()) {
+      if (!scroll || follow?.scroll !== scroll) continue;
+      const away = !atBottom(scroll);
+      if (event.type === "wheel" && event.deltaY > 0 && !away && follow.list.getState().isFollowingEnd) continue;
+      follow.interrupted = true;
+      follow.sawAway = away;
+    }
   }
   for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
     doc.addEventListener(type, releaseFollow, { capture: true, passive: true, signal });
@@ -3208,10 +4999,24 @@ return { notificationPermission, requestNotificationPermission, showNotification
 })();
 modules["src/runtime/i18n.js"] = (() => {
 const english = {
+  "重置后激活额度窗口": "Activate quota windows after reset", "7 天": "7 days",
+  "窗口到期后，本机会用所选模型池的额度发送一个简短任务。任务会出现在左栏，同时到期只发送一次。": "When a window resets, this device sends a short task using the selected model pool’s quota. The task appears in the sidebar. One task covers simultaneous resets.",
+  "正在保存…": "Saving…",
+  "等待窗口到期": "Waiting for the window to expire", "窗口已由正常使用激活": "Activated by regular use",
+  "任务已发送，等待新的截止时间": "Task sent, waiting for the new reset time", "已读到新的截止时间": "New reset time confirmed",
+  "发送结果待确认，本次不再重发": "Delivery unconfirmed, no repeat for this reset", "未保存，请刷新此账号后重试。": "Could not save. Refresh this account and try again.",
+  "会话底色深浅": "Conversation tint", "会话亮条亮度": "Conversation bar brightness",
+  "子任务底色深浅": "Subtask tint", "子任务亮条亮度": "Subtask bar brightness",
+  "项目标题底色深浅": "Project tint", "项目标题颜色": "Project color",
+  "恢复默认": "Reset",
+  "暖灰": "Warm gray", "蓝灰": "Slate blue", "青灰": "Sage", "自选颜色": "Custom color",
+  "为项目名添加底色。收起时颜色更淡。": "Tint project headers. Collapsed folders use a fainter tint.",
+  "侧聊与分支也显示状态色": "Tint side chats and branches",
+  "侧聊与分支有状态时，沿用子任务的底色和亮条设置。": "Use the subtask background and bar settings for side chats and branches with a status.",
   "突出显示项目标题": "Highlight project headers",
   "在项目分组视图中，用暖石灰底色和半粗体标出项目名。收起时底色更淡。": "Give project folders a warm gray background and a semibold name. Collapsed folders use a fainter tint.",
-  "正文与浏览器标签": "Message links and browser tabs", "在外部浏览器中打开": "Open in external browser",
-  "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。": "Right-click an HTML file, web link, or right-panel tab to open it in your default browser.",
+  "HTML 文件与浏览器标签": "HTML files and browser tabs", "在系统浏览器中打开": "Open in system browser",
+  "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。": "Right-click an HTML file in a message, or a web page or HTML tab in the right pane, to open it in your default browser.",
   "未能在外部浏览器中打开": "Could not open in the external browser",
   "会话过程": "Turn details",
   "允许折叠失败或停止的回合": "Allow collapsing failed or stopped turns",
@@ -3398,7 +5203,8 @@ const english = {
   "运行中": "Running", "等待审批": "Approval needed", "等待输入": "Input needed", "需刷新鉴权": "Authentication required",
   "完成未读": "Completed and unread", "失败": "Failed", "空闲": "Idle",
   "未命名子任务": "Untitled subtask", "收起较早项": "Hide older items", "侧聊": "Side", "侧边聊天": "Side chat",
-  "在侧边聊天中提问": "Ask in side chat", "无法将引用填入侧栏输入框": "Could not insert the quote in the side chat",
+  "在侧聊中提问": "Ask in side chat", "选区操作": "Selection actions", "无法将引用填入侧栏输入框": "Could not insert the quote in the side chat",
+  "侧聊已创建，右栏未能打开。再次选择文字可重试。": "Side chat created. Select the text again to retry opening the side panel.",
   "在主视图中打开": "Open in main view", "添加到对话": "Add to chat", "发送首条侧聊消息后可用": "Available after the first side chat message",
   "此侧聊暂时无法添加到对话": "This side chat cannot be added right now",
   "删除侧聊": "Delete side chat", "这会永久清除它的对话记录。": "This permanently clears its conversation history.",
@@ -3606,7 +5412,7 @@ function shadowHost(document, kind) {
   const shadow = host.attachShadow({ mode: "open" });
   if (!sheets.has(document)) {
     const sheet = new document.defaultView.CSSStyleSheet();
-    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host(:is([data-irisrail-host=hud], [data-irisrail-host=side-hud])) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-context-icon]) .ir-hud:not(.ir-probe) [data-part=context] b { display: none; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail { width: min(440px, calc(100vw - 20px)); max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto; }\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-metric-title > .ir-button { margin-inline-start: auto; }\n.ir-metric-title > .ir-button:not([hidden]) + .ir-source { margin-inline-start: 0; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; margin: 6px 0 7px; font-variant-numeric: tabular-nums; }\n.ir-context-used { display: inline-flex; align-items: baseline; gap: 7px; }\n.ir-reading-label { color: var(--ir-dim); font-size: 11.5px; font-weight: 400; line-height: 1.45; }\n.ir-reading { color: var(--foreground); font-size: 16px; font-weight: 540; line-height: 1.2; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }\n.ir-percent-sign { font-size: .79em; padding-inline-start: 1px; }\n.ir-metric-value { margin-inline-start: auto; text-align: end; color: var(--ir-dim); font-size: 11px; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-heading { display: flex; flex-wrap: wrap; align-items: baseline; min-width: 0; gap: 1px 7px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; margin-top: 6px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback, .ir-quota-stamp { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px 5px; margin: 8px 0 0; }\n.ir-token-grid > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; background: var(--ir-soft); padding: 5px 8px; border-radius: 6px; }\n.ir-token-grid dt { color: var(--ir-dim); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }\n.ir-token-grid dd, .ir-credit-line dd { margin: 0; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--ir-glass); box-shadow: var(--ir-highlight), 0 4px 18px var(--ir-shadow); backdrop-filter: blur(12px); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-preset { display: flex; align-items: center; gap: 8px; width: fit-content; color: var(--ir-dim); font-size: 12px; }\n.ir-preset-field { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 26px; padding: 3px 8px;\n  border: 1px solid var(--ir-line); border-radius: 6px; background: var(--popover); color: var(--foreground); }\n.ir-preset-field svg { width: 12px; height: 12px; color: var(--ir-dim); }\n.ir-preset-field select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font: inherit; }\n.ir-preset-field:has(select:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-tabs { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-settings-page { border: 0; border-radius: 0; overflow: visible; min-width: 0; }\n.ir-settings-page h3 { font-size: 13px; line-height: 1.4; font-weight: 600; margin: 0; }\n.ir-settings-page .ir-section-title { margin: 14px 0 6px; }\n.ir-settings-page > .ir-section-title:first-child { margin-top: 0; }\n.ir-setting-section, .ir-settings-drawer, .ir-accounts:not(:empty), .ir-accounts + .ir-figures {\n  border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }\n.ir-activation .ir-feedback:empty { display: none; }\n.ir-recovery { font-size: 11px; color: var(--ir-dim); margin: 0 16px 12px; }\n.ir-recovery summary { width: fit-content; cursor: pointer; }\n.ir-recovery code { color: var(--foreground); overflow-wrap: anywhere; user-select: all; }\n.ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button,\n.ir-source-form button, .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }\n.ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }\n.ir-page-head, .ir-quota-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 9px; }\n.ir-quota-tools { margin-top: 10px; }\n.ir-quota-tools .ir-pills { max-width: 100%; border-radius: 8px; }\n.ir-quota-tools [aria-pressed=true] { background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); color: var(--foreground); }\n.ir-reset-option { display: inline-flex; align-items: center; gap: 7px; margin-inline-start: auto; min-height: 26px;\n  font-size: 12px; color: var(--ir-dim); cursor: pointer; }\n.ir-accounts:not(:empty) { border-radius: 9px 9px 0 0; }\n.ir-account { display: grid; align-items: center; grid-template-columns: minmax(0,.72fr) minmax(0,1fr); gap: 8px 15px; padding: 10px 12px; font-size: 12px; }\n.ir-account + .ir-account { border-top: 1px solid var(--ir-line); }\n.ir-account-identity { min-width: 0; }\n.ir-account-name { flex-wrap: wrap; gap: 2px 6px; }\n.ir-account .ir-icon { width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; }\n.ir-account :is(.ir-account-stamp,.ir-account-status,td small) { color: var(--ir-dim); font-size: 10px; }\n.ir-account-status[data-warning=true] { color: var(--destructive, #ba5147); }\n.ir-account table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; font-size: 12px; }\n.ir-account :is(td,th) { text-align: start; vertical-align: top; overflow-wrap: anywhere; padding: 3px; font-weight: 450; }\n.ir-account thead th { font-size: 10px; color: var(--ir-dim); }\n.ir-account-meter { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }\n.ir-account-meter > :first-child { min-width: 4.7ch; font-weight: 550; }\n.ir-account-track { flex: 1 1 25px; max-width: 35px; height: 3px; border-radius: 2px; background: var(--ir-soft); overflow: hidden; }\n.ir-account-track i { display: block; height: 100%; background: var(--ir-dim); }\n.ir-account-meter[data-tone=low] i { background: #d39b36; }\n.ir-account-meter[data-tone=critical] i { background: #d36a62; }\n.ir-account-meter[data-tone=stale] { color: var(--ir-dim); }\n.ir-account td small { display: block; }\n.ir-account .ir-reset-cards { font-weight: 550; font-variant-numeric: tabular-nums; }\n.ir-account:has(.ir-card-expiries) .ir-account-identity { align-self: start; }\n.ir-card-expiries { display: grid; gap: 3px; margin-block: -2px 2px; padding-inline-start: 8px;\n  border-inline-start: 1px solid var(--ir-line); font-size: 11px; line-height: 1.45; color: var(--ir-dim); }\n.ir-expiry-heading { font-size: 10px; }\n.ir-card-expiries ul { display: grid; gap: 2px; list-style: none; margin: 0; padding: 0; }\n.ir-card-expiries time { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 6px; font-variant-numeric: tabular-nums; }\n.ir-card-expiries time > :first-child { color: var(--foreground); }\n.ir-account-reset { display: flex; align-items: baseline; gap: 3px; margin-top: 2px; color: var(--ir-dim);\n  font-size: 10px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-account-reset svg { align-self: center; width: 10px; height: 10px; }\n.ir-accounts + .ir-figures { color: var(--ir-dim); padding: 7px 12px; font-size: 11px; border-top: 0; border-radius: 0 0 9px 9px; }\n.ir-settings-drawer { margin-top: 10px; }\n.ir-settings-drawer summary { padding: 9px 12px; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }\n.ir-settings-drawer > summary small { margin-inline-start: 9px; }\n.ir-other-list { margin: 0; padding: 0 12px 8px; list-style: none; }\n.ir-other-list li { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere; }\n.ir-source-body { display: grid; gap: 8px; padding: 0 12px 12px; font-size: 12px; }\n.ir-source-actions { display: flex; flex-wrap: wrap; gap: 6px; }\n.ir-format-help summary { padding: 0; color: var(--ir-dim); }\n.ir-format-help p { margin: 5px 0 0; }\n.ir-grant-count { display: inline-block; margin-inline-start: 7px; color: var(--ir-dim); font-size: 11px; }\n.ir-enable-steps { padding: 0 16px 12px; }\n@container ir-settings (max-width: 27rem) {\n  .ir-account { grid-template-columns: minmax(0,1fr); }\n  .ir-account-track { max-width: 45px; }\n  .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }\n}\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.ir-source-form input { flex: 1 1 12rem; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { font-size: 13px; overflow-wrap: anywhere; }\n.ir-connection { display: grid; gap: 12px; }\n.ir-connection > .ir-section-title { margin: 0; }\n.ir-pairing { min-width: 0; padding: 12px 16px; border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-pairing .ir-section-title { margin: 0 0 3px; }\n.ir-pairing dl { margin: 0; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(48%); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field:last-child { padding-bottom: 0; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: auto; }\n.ir-modal::backdrop { background: color-mix(in srgb, var(--foreground) 18%, transparent); backdrop-filter: blur(3px); }\n.ir-modal > .ir-icon { position: absolute; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; z-index: 1; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }\n.ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }\n.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-pick-cell { position: relative; min-width: 0; }\n.ir-pick-cell:has(> [data-dragging])::before { content: \"\"; position: absolute; inset: 0; border-radius: 6px;\n  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }\n.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }\n.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }\n.ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);\n  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n.ir-export { width: min(360px, calc(100vw - 24px)); margin: auto; padding: 16px; border: 1px solid var(--ir-line);\n  border-radius: 12px; background: var(--popover); color: var(--foreground); box-shadow: var(--ir-surface-shadow); }\n.ir-export::backdrop { background: #0005; }\n.ir-export h2 { margin: 0 0 12px; font: 600 15px/1.4 var(--font-sans, system-ui, sans-serif); }\n.ir-export-file { overflow-wrap: anywhere; }\n.ir-export p { margin: 5px 0 16px; color: var(--ir-dim); font-size: 12px; }\n.ir-export-actions { display: flex; justify-content: flex-end; gap: 6px; }\n.ir-export-actions button { padding: 5px 10px; border: 1px solid var(--ir-line); }\n.ir-export-actions button:last-child { background: var(--primary); color: var(--primary-foreground, var(--background)); }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup { position: fixed; z-index: 900; display: inline-flex; align-items: center; justify-content: center; gap: 4px;\n  padding: 3px 8px; border: 1px solid var(--ir-line); border-radius: 999px; background-color: var(--ir-cite-bg, var(--ir-glass));\n  backdrop-filter: blur(12px); box-shadow: var(--ir-highlight), 0 1px 3px var(--ir-shadow); font-size: 12px; font-weight: 500;\n  white-space: nowrap; }\n.ir-followup:not(:disabled):hover { background-color: color-mix(in srgb, var(--foreground) 7%, var(--ir-cite-bg, var(--ir-glass))); }\n.ir-followup svg { width: var(--ir-cite-icon-width, 14px); height: var(--ir-cite-icon-height, 14px); stroke-width: var(--ir-cite-icon-stroke, 2); }\n\n.ir-detail:has(.ir-spark-card:not([hidden])) { max-height: min(calc(100dvh - 16px), 740px); }\n.ir-detail:has(.ir-spark-card:not([hidden])) .ir-metric-section { padding-block: 8px; }\n.ir-detail:has(.ir-spark-card:not([hidden])) .ir-metric-section:last-child { padding-bottom: 0; }\n.ir-spark-card { --ir-curve: light-dark(#277b68, #63c5aa); }\n.ir-spark-card .ir-rate-unit { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; }\n.ir-spark-card .ir-metric-title .ir-icon { margin-inline-start: 0; width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; background: transparent; }\n.ir-spark-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px 10px; margin: 8px 0 10px; }\n.ir-spark-stats > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; }\n.ir-spark-stats dt { overflow-wrap: anywhere; }\n.ir-spark-stats dd { margin: 0; }\n.ir-session-rate dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 5px; }\n.ir-rate-coverage { font-size: 10.5px; font-weight: 400; letter-spacing: normal; white-space: nowrap; color: var(--ir-dim); }\n.ir-rate-coverage:empty { display: none; }\n.ir-current-rate [data-live] { color: var(--ir-curve); }\n.ir-reading[data-missing] { color: var(--ir-dim); font-weight: 450; }\n.ir-spark-foot { color: var(--ir-dim); font-size: 10px; }\n.ir-rate-help { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--ir-line); font-size: 11px; color: var(--ir-dim); }\n.ir-rate-help p { margin: 3px 0; }\n.ir-rate-formula { font-variant-numeric: tabular-nums; }\n.ir-rate-formula:empty { display: none; }\n.ir-spark-grid { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 1px 5px; }\n.ir-spark, .ir-spark-plot, .ir-spark-axis { height: 96px; }\n.ir-spark-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: end; }\n.ir-spark-time { display: flex; justify-content: space-between; grid-column: 2; }\n.ir-spark-axis, .ir-spark-time { color: var(--ir-dim); font: 400 10px/1.1 var(--font-sans, system-ui, sans-serif); font-variant-numeric: tabular-nums; }\n.ir-spark-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--ir-dim); font-size: 11px; }\n.ir-spark-plot { position: relative; min-width: 0; cursor: crosshair; }\n.ir-spark-plot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-spark { width: 100%; color: var(--ir-curve); }\n.ir-spark-line, .ir-spark-mean, .ir-spark-gridline, .ir-spark-guide { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.7; stroke-linejoin: round; }\n.ir-spark-gridline { stroke: var(--ir-line); stroke-dasharray: 2 4; }\n.ir-spark-mean, .ir-spark-guide { stroke: var(--ir-dim); stroke-dasharray: 4 3; }\n.ir-spark-guide { stroke-dasharray: 2 3; }\n.ir-spark-foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; margin-top: 4px; }\n.ir-spark-caption { margin-inline-start: auto; font-size: inherit; }\n.ir-spark-key::before { content: \"\"; display: inline-block; width: 11px; margin-inline-end: 3px; vertical-align: middle; border-top: 2px solid var(--ir-curve); }\n.ir-mean-key::before { border-top: 1px dashed var(--ir-dim); }\n.ir-spark-card[data-idle=true] { --ir-curve: var(--ir-dim); }\n.ir-spark-card[data-idle=true] .ir-spark-axis { justify-content: end; }\n.ir-spark-card[data-idle=true] :is(.ir-mean-key, .ir-spark-mean, .ir-spark-gridline, .ir-spark-axis span:not(:last-child)) { display: none; }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; min-width: 0; flex-wrap: wrap; row-gap: 2px; }\n.ir-language { flex: none; flex-wrap: nowrap; border-radius: 7px; gap: 1px; padding: 2px; }\n.ir-language button { border-radius: 5px; padding: 3px 6px; font-size: 11px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n@container ir-settings (max-width: 22rem) {\n  .ir-settings-top .ir-settings-head { padding-inline-start: 10px; column-gap: 4px; }\n  .ir-settings-head > svg:first-child { width: 20px; height: 20px; }\n  .ir-settings-head .ir-version { padding-inline: 4px; }\n}\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;\n  flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout > button { padding: 3px 8px; background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n\n.ir-update-chip, .ir-update-link { display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: var(--primary); }\n.ir-update-chip { padding: 2px 8px; min-height: 25px; border-radius: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; background: color-mix(in srgb, var(--primary) 10%, transparent); }\n.ir-update-chip svg:last-child { width: 10px; transform: rotate(-90deg); }\n.ir-updates { container-type: inline-size; }\n.ir-updates > .ir-section-title { margin: 0 0 6px; }\n.ir-update-check, .ir-update-links { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; }\n.ir-update-check .ir-setting-hint { min-width: 0; overflow-wrap: anywhere; }\n.ir-update-check .ir-update-link { margin-inline-start: auto; }\n.ir-update-link { padding: 3px; font-size: 11px; text-decoration: none; }\n.ir-update-brief { padding: 12px 16px 8px; border-radius: inherit; border-end-start-radius: 0; border-end-end-radius: 0; background: var(--ir-soft); }\n[data-offer=true] > .ir-update-brief { background: color-mix(in srgb, var(--primary) 8%, transparent); }\n.ir-update-top { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }\n.ir-update-glyph { display: grid; place-items: center; height: 32px; border-radius: 8px; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-update-glyph svg { width: 18px; height: 18px; }\n.ir-update-top { overflow-wrap: anywhere; }\n.ir-update-top p { margin: 3px 0 0; }\n.ir-update-apply { min-height: 30px; padding: 4px 12px; border-radius: 7px; color: var(--primary-foreground); background: var(--primary); font-weight: 600; }\n.ir-update-apply:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 85%, var(--foreground)); }\n.ir-update-summary, .ir-update-notes, .ir-update-guide { overflow-wrap: anywhere; font-size: 12px; margin: 9px 0 0; }\n.ir-update-notes p { white-space: pre-wrap; max-height: 12em; overflow: auto; }\n.ir-update-brief + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n@container (max-width: 380px) { .ir-update-glyph { display: none; } .ir-update-top { grid-template-columns: minmax(0,1fr) auto; } }\n@container (max-width: 255px) { .ir-update-top { grid-template-columns: 1fr; } .ir-update-apply { justify-self: start; } }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n  --ir-wash-light: initial; --ir-wash-dark: initial; --ir-task-line: initial;\n  --ir-rel-ink: light-dark(color-mix(in srgb, var(--foreground) 55%, var(--ir-dim)), var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-links:has(.ir-rel-list) { display: grid; grid-template-columns: minmax(0, 1fr); padding-inline-end: 8px; }\n.ir-rel-links .ir-rel-list { margin-inline: 4px 0; }\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }\n.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }\n.ir-rel-count::before {\n  content: \"\"; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;\n  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);\n}\n[aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }\n.ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }\n.ir-rel-badge { color: color-mix(in srgb, var(--ir-state) 60%, var(--foreground)); font-weight: 500; font-variant-numeric: tabular-nums; }\n.ir-rel-status { color: var(--ir-dim); }\n.ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 45%, var(--ir-rel-ink)); }\n[data-group=history] .ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 30%, var(--ir-rel-ink)); }\n.ir-rel-list { min-inline-size: 0; margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-menu { border-radius: 10px; background: var(--ir-glass); backdrop-filter: blur(18px); }\n.ir-rel-menu hr { margin: 3px 5px; border: 0; border-top: 1px solid var(--ir-line); }\n.ir-rel-menu [data-action=delete] { color: var(--destructive, #c74943); }\n.ir-rel-item { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) max-content; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 1px 4px; border-block: 2px solid transparent; border-radius: 6px; }\n.ir-rel-item:is([aria-current=true],:hover,:focus-visible) { background-color: var(--sidebar-row-hover, var(--ir-soft)); }\n:host([data-irisrail-host=relation-links]) .ir-rel-item[aria-current=true]:not([data-group=chats]) {\n  --ir-wash-weight: .55;\n  background-color: var(--sidebar-row-active, var(--ir-soft));\n  box-shadow: inset 0 0 0 1px light-dark(color-mix(in srgb, var(--sidebar-border, var(--border)) 70%, transparent), transparent);\n}\n:host([data-task-tint]) .ir-rel-item[data-status] {\n  background-image: var(--ir-state-gradient);\n  background-clip: padding-box;\n}\n:host([data-task-stripe]) .ir-rel-item[data-status]::before {\n  content: \"\"; position: absolute; pointer-events: none; inset: 3px auto 3px 0; width: 2px;\n  border-radius: 2px; background: var(--ir-task-line, var(--ir-state));\n}\n.ir-rel-item[data-group=chats] { grid-template-columns: 20px minmax(0, 1fr) 10px; }\n.ir-reply-dot { justify-self: center; width: 6px; height: 6px; border-radius: 50%; background: var(--color-emerald-500, #10b981); }\n:is([data-unread-reply], [data-group=results], [data-group=failure]) .ir-rel-title { font-weight: 600; }\n.ir-rel-mark { display: inline-grid; place-items: center; position: relative; flex: 0 0 20px; height: 18px; }\n.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }\n.ir-rel-item[data-group=chats] .ir-rel-mark svg { width: 14px; height: 14px; }\n.ir-rel-mark[data-brand]::before { content: \"\"; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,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\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }\n.ir-rel-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding-inline: 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"],[data-status=\"completed\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\nli[data-irisrail-state=\"waiting-approval\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"waiting-approval\"] {\n  --ir-wash-light: .086; --ir-wash-dark: .066;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n}\nli[data-irisrail-state=\"running\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"running\"] {\n  --ir-wash-light: .095; --ir-wash-dark: .100;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));\n}\nli[data-irisrail-state=\"failed\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"failed\"] {\n  --ir-wash-light: .090; --ir-wash-dark: .078;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));\n}\nli[data-irisrail-state=\"completed-unread\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status=\"completed-unread\"],[data-status=\"completed\"]) {\n  --ir-wash-light: .088; --ir-wash-dark: .072;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));\n}\nli[data-irisrail-state=\"idle\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"idle\"] {\n  --ir-wash-light: .085; --ir-wash-dark: .055;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));\n}\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-wash-weight: 1;\n  --ir-row-opacity: 1;\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n");
+    sheet.replaceSync(":host {\n  color: var(--foreground); font: 400 13px/1.45 var(--font-sans, system-ui, sans-serif);\n  --ir-line: color-mix(in srgb, var(--border) 78%, transparent); --ir-dim: var(--muted-foreground);\n  --ir-soft: color-mix(in srgb, var(--foreground) 6%, transparent);\n  --ir-glass: color-mix(in srgb, var(--popover) 88%, transparent);\n  --ir-shadow: color-mix(in srgb, var(--foreground) 15%, transparent);\n  --ir-highlight: inset 0 1px 0 color-mix(in srgb, var(--foreground) 7%, transparent);\n  --ir-surface-shadow: var(--ir-highlight), 0 3px 8px var(--ir-shadow), 0 14px 36px color-mix(in srgb, var(--foreground) 9%, transparent);\n  --ir-ease: 150ms cubic-bezier(.22, 1, .36, 1);\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden], :host([hidden]) { display: none !important; }\nbutton, input { font: inherit; color: inherit; }\nbutton { cursor: pointer; background: transparent; border: 0; padding: 0; }\nbutton:disabled { cursor: default; opacity: .42; }\nbutton:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\nbutton:not(:disabled):where(:not(.ir-wakeup .ir-switch)):hover { background: var(--sidebar-row-hover, var(--ir-soft)); }\n.ir-button { border-radius: 6px; }\n.ir-icon { display: inline-grid; place-items: center; height: 22px; width: 22px; flex: 0 0 22px; color: var(--ir-dim); }\n.ir-icon:not(:disabled):hover { color: var(--foreground); }\nsvg { display: block; flex: none; }\n:host(:is([data-irisrail-host=hud], [data-irisrail-host=side-hud])) { flex: 0 0 auto; display: inline-flex; align-items: center; min-width: 0; }\n:host([data-context-icon]) .ir-hud:not(.ir-probe) [data-part=context] b { display: none; }\n:host([data-collapsed=true]) { display: contents; }\n.ir-hud { display: inline-flex; height: 28px; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 999px; white-space: nowrap; font-size: 12px; line-height: 1; transition: background var(--ir-ease); }\n.ir-hud:hover, .ir-hud[aria-expanded=true] { background: var(--ir-soft); }\n.ir-probe { position: fixed; inset: 0 auto auto 0; width: max-content; visibility: hidden; pointer-events: none; }\n.ir-part { display: inline-flex; align-items: center; gap: 3px; }\n.ir-part[data-part=context] { gap: 4px; }\n.ir-label { font-weight: 450; color: color-mix(in srgb, var(--foreground) 52%, transparent); }\n.ir-part b { font-weight: 600; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--foreground) 92%, transparent); }\n[data-warning=low] b { color: #f59e0b; }\n[data-warning=critical] b { color: #ef4444; }\n.ir-part:is([data-part=tps], [data-part=quota-status]) .ir-label { display: none; }\n.ir-dot-sep { margin-inline: 2px; opacity: .27; }\n.ir-track { stroke: color-mix(in srgb, var(--foreground) 16%, transparent); }\n.ir-detail, .ir-modal, .ir-row-menu {\n  margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);\n  background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;\n}\n.ir-detail, .ir-modal {\n  background: var(--popover); color: var(--popover-foreground, var(--foreground));\n  border-color: var(--border); border-radius: 10px; backdrop-filter: none;\n  box-shadow: 0 2px 6px rgb(0 0 0 / .14);\n}\n.ir-detail {\n  --ir-panel-width: min(var(--ir-panel-max-width, 440px), calc(100vw - 20px));\n  width: var(--ir-panel-width);\n  left: clamp(8px, calc(var(--ir-anchor-right, 100vw) - var(--ir-panel-width)), calc(100vw - var(--ir-panel-width) - 8px));\n  max-height: min(86dvh, 700px); padding: 15px 18px; overflow: auto;\n}\n.ir-detail-head, .ir-metric-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.ir-metric-title strong, .ir-kv-value { font-size: 12.5px; font-weight: 600; color: var(--foreground); }\n.ir-metric-title > .ir-source { margin-inline-start: auto; }\n.ir-metric-title > .ir-button { margin-inline-start: auto; }\n.ir-metric-title > .ir-button:not([hidden]) + .ir-source { margin-inline-start: 0; }\n.ir-detail-head { font-size: 15px; }\n.ir-detail-head .ir-icon { border-radius: 8px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-detail-head strong { margin-inline-end: auto; }\n.ir-detail-head [aria-busy=true] svg, .ir-account .ir-icon[aria-busy=true] svg, .ir-page-head [aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n@keyframes ir-refresh { to { transform: rotate(360deg); } }\n.ir-metric-title .ir-button, .ir-account .ir-button { padding: 2px 6px; border-radius: 4px; background: var(--ir-soft); font-size: 11px; }\n.ir-quota-line { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }\n.ir-metric-section { padding: 11px 0; border-top: 1px solid var(--ir-line); }\n.ir-detail-head + div { margin-top: 6px; }\n.ir-context-title { justify-content:flex-start; }\n.ir-metric-title.ir-context-title > .ir-source { margin-inline-start:0; }\n.ir-usage-caption { display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin-top:8px; font-size:12px; }\n.ir-usage-caption + .ir-token-grid { margin-top:4px; }\n.ir-detail [data-usage-entry] { display:flex; align-items:center; width:100%; min-height:32px; gap:6px; padding:3px 0; text-align:start; font-size:12.5px; }\n.ir-detail [data-usage-entry] span { flex:1; font-weight:600; }\n.ir-detail [data-usage-entry=session] { margin-top:5px; }\n.ir-detail [data-usage-entry] svg, .ir-fold-toggle svg { width:14px; height:14px; color:var(--ir-dim); transform:rotate(-90deg); }\n.ir-usage-footer { border-top:1px solid var(--ir-line); padding-top:5px; }\n[data-usage-fold] > .ir-metric-title { position:relative; min-height:24px; gap:6px; border-radius:5px; }\n.ir-fold-toggle { display:grid; place-items:center; flex:none; margin-inline-start:auto; border-radius:inherit; }\n.ir-fold-toggle::after { content:\"\"; position:absolute; inset:0; border-radius:5px; }\n.ir-fold-toggle:focus-visible { outline:0; }\n.ir-fold-toggle:focus-visible::after { outline:2px solid var(--ring); outline-offset:1px; }\n[data-usage-fold] > .ir-metric-title:has(.ir-fold-toggle:hover) { background:var(--sidebar-row-hover,var(--ir-soft)); }\n.ir-fold-toggle[aria-expanded=true] svg { transform:none; }\n.ir-fold-reading { margin-inline-start:auto; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }\n.ir-metric-title:has(:is(.ir-source,.ir-icon,.ir-fold-reading):not([hidden])) .ir-fold-toggle { margin-inline-start:0; }\n[data-usage-fold][data-collapsed] :is(.ir-rate-unit,.ir-metric-title .ir-icon,.ir-quota-stamp,.ir-metric-title .ir-source) { display:none; }\n.ir-metric-title .ir-icon { position:relative; z-index:1; }\n.ir-metric-section:last-child { padding-bottom: 0; }\n.ir-source, .ir-version { border-radius: 100px; padding: 1px 7px; color: var(--ir-dim); background: var(--ir-soft); font-size: 10px; font-weight: 500; }\n.ir-source[data-tone=rich] { color: #10b981; background: color-mix(in srgb, #10b981 15%, transparent); }\n.ir-source[data-tone=ok] { color: #3b82f6; background: color-mix(in srgb, #3b82f6 15%, transparent); }\n.ir-source[data-tone=low] { color: #f59e0b; background: color-mix(in srgb, #f59e0b 16%, transparent); }\n.ir-source[data-tone=critical] { color: #ef4444; background: color-mix(in srgb, #ef4444 16%, transparent); }\n.ir-context-totals { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; margin: 6px 0 7px; font-variant-numeric: tabular-nums; }\n.ir-context-used { display: inline-flex; align-items: baseline; gap: 7px; }\n.ir-reading-label { color: var(--ir-dim); font-size: 11.5px; font-weight: 400; line-height: 1.45; }\n.ir-reading { color: var(--foreground); font-size: 16px; font-weight: 540; line-height: 1.2; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }\n.ir-percent-sign { font-size: .79em; padding-inline-start: 1px; }\n.ir-metric-value { margin-inline-start: auto; text-align: end; color: var(--ir-dim); font-size: 11px; }\n.ir-bar { display: flex; height: 7px; position: relative; overflow: hidden; background: var(--ir-soft);\n  border-radius: 99px; margin: 5px 0 4px; box-shadow: inset 0 1px 3px var(--ir-shadow); }\n.ir-time-tick { position: absolute; inset-block: 0; width: 2px; z-index: 1; transform: translateX(-50%);\n  background: var(--foreground); box-shadow: 0 0 0 1px color-mix(in srgb, var(--popover) 65%, transparent); }\n.ir-context-bar { height: 9px; margin: 5px 0; overflow: visible; }\n.ir-bar i { display: block; flex: none; background: var(--ir-segment, var(--primary)); }\n.ir-context-bar i[data-active=true] { box-shadow: inset -1px 0 0 color-mix(in srgb, var(--popover) 60%, transparent); }\n.ir-context-bar i:nth-child(1 of [data-active=true]) { border-start-start-radius: 99px; border-end-start-radius: 99px; }\n.ir-thresholds { position: absolute; inset: 0; z-index: 3; pointer-events: none; }\n.ir-threshold { position: absolute; inset-block: -2px; width: 7px; transform: translateX(-50%); pointer-events: auto; }\n.ir-threshold::before { content: \"\"; position: absolute; inset-block: 1px; inset-inline-start: 50%;\n  border-inline-start: 1.5px dashed color-mix(in srgb, var(--foreground) 42%, transparent); }\n.ir-threshold[data-kind=auto]::before { border-inline-start-style: solid; border-inline-start-color: #f43f5e; }\n[data-tone=system] { --ir-segment: #6366f1; }\n[data-tone=dialogue], [data-tone=input] { --ir-segment: #3b82f6; }\n[data-tone=tools] { --ir-segment: #06b6d4; }\n[data-tone=reasoning], [data-tone=output] { --ir-segment: #f59e0b; }\n[data-tone=cached] { --ir-segment: #38bdf8; }\n[data-tone=compacted] { --ir-segment: #10b981; }\n[data-focus-tone] .ir-context-bar i[data-active=true]:not([data-focused]) { opacity: .27; }\n[data-focus-tone] .ir-legend-item:not([data-focused]) { opacity: .72; }\n.ir-context-bar i[data-active=true][data-focused] { box-shadow: inset 0 0 0 1px var(--foreground); }\n.ir-bar [data-tone=low] { --ir-segment: #f59e0b; }\n.ir-bar [data-tone=critical] { --ir-segment: #ef4444; }\n.ir-context-legend { display: flex; flex-wrap: wrap; gap: 4px; color: var(--ir-dim); font-size: 11px; }\n.ir-legend-number { display: inline-grid; font-variant-numeric: tabular-nums; }\n.ir-legend-number > span { grid-area: 1 / 1; }\n.ir-legend-share, .ir-legend-item[data-focused] .ir-legend-number:has(.ir-legend-share:not(:empty)) > :first-child { visibility: hidden; }\n.ir-legend-item[data-focused] .ir-legend-share { visibility: visible; }\n.ir-legend-item { display: inline-flex; align-items: center; gap: 4px; padding: 1px 5px; border-radius: 999px;\n  cursor: default; }\n.ir-legend-item[data-focused] { background: color-mix(in srgb, var(--ir-segment, var(--primary)) 16%, transparent); color: var(--foreground); }\n.ir-legend-item:focus-visible, .ir-threshold:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }\n.ir-legend-item i { width: 7px; height: 7px; border-radius: 50%; background: var(--ir-segment, var(--primary)); }\n.ir-kv-list { display: grid; gap: 6px; margin: 6px 0 0; }\n.ir-kv-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.ir-kv-label { color: var(--ir-dim); font-size: 12.5px; font-weight: 450; flex: none; }\n.ir-kv-value { min-width: 0; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-kv-sub { color: var(--ir-dim); font-size: 11px; font-weight: 450; }\n.ir-quota-card .ir-metric-title { flex-wrap: nowrap; gap: 6px; }\n.ir-quota-heading { display: flex; flex-wrap: wrap; align-items: baseline; min-width: 0; gap: 1px 7px; }\n.ir-quota-card .ir-metric-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.ir-quota-card .ir-metric-title .ir-source { flex-shrink: 0; margin-left: auto; }\n.ir-quota-card .ir-pool-tabs { display: flex; width: max-content; flex-wrap: nowrap; padding: 2px; margin-top: 6px; }\n.ir-quota-pace { display: block; color: var(--ir-dim); font-size: 11px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-quota-pace[data-tone=low] { color: color-mix(in srgb, #f59e0b 55%, var(--foreground)); }\n.ir-quota-pace[data-tone=critical] { color: color-mix(in srgb, #ef4444 74%, var(--foreground)); }\n.ir-quota-card .ir-pool-tabs button { padding: 2px 6px; font-size: 11px; white-space: nowrap; }\n.ir-quota-body > .ir-note { display: block; margin-top: 4px; }\n.ir-note, .ir-feedback, .ir-quota-stamp { color: var(--ir-dim); font-size: 11px; }\n.ir-token-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px 5px; margin: 8px 0 0; }\n.ir-token-grid > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; background: var(--ir-soft); padding: 5px 8px; border-radius: 6px; }\n.ir-token-grid dt { color: var(--ir-dim); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; }\n.ir-token-grid dd, .ir-credit-line dd { margin: 0; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }\n:host([data-irisrail-host=settings]) { display: block; margin-block: 16px; }\n:host([data-irisrail-host=modal]), :host([data-irisrail-host=notices]) { display: contents; }\n.ir-settings { overflow: hidden; container: ir-settings / inline-size; border: 1px solid var(--ir-line); border-radius: 14px;\n  background: var(--popover); }\n.ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }\n.ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }\n.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }\n.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }\n.ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }\n.ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }\n.ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }\n.ir-pills [aria-checked=true], .ir-tabs [aria-selected=true] { color: var(--foreground); background: var(--popover); box-shadow: 0 1px 3px var(--ir-shadow); font-weight: 600; }\n.ir-preset { display: flex; align-items: center; gap: 8px; width: fit-content; color: var(--ir-dim); font-size: 12px; }\n.ir-preset-field { position: relative; display: inline-flex; align-items: center; gap: 8px; min-height: 26px; padding: 3px 8px;\n  border: 1px solid var(--ir-line); border-radius: 6px; background: var(--popover); color: var(--foreground); }\n.ir-preset-field svg { width: 12px; height: 12px; color: var(--ir-dim); }\n.ir-preset-field select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font: inherit; }\n.ir-preset-field:has(select:focus-visible) { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-tabs { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); border-radius: 9px; }\n@media (max-width: 520px) { .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); } }\n.ir-tabs button { border-radius: 7px; padding: 6px 3px; transition: background var(--ir-ease), color var(--ir-ease); }\n.ir-tabs [aria-selected=true] { box-shadow: var(--ir-highlight), 0 1px 4px var(--ir-shadow); }\n.ir-group { border: 1px solid var(--ir-line); border-radius: 12px; overflow: hidden; }\n.ir-setting-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 13px 16px; }\n.ir-setting-row + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-sub-settings { margin: 0 16px 14px; container: ir-picks / inline-size; }\n.ir-sub-settings + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n.ir-setting-label { font-size: 13px; font-weight: 500; }\n.ir-setting-copy { display: grid; flex: 1 1 160px; gap: 2px; }\n.ir-setting-hint { color: var(--ir-dim); font-size: 11px; }\n.ir-appearance-detail { margin: -3px 16px 10px; min-width: 0; font-size: 11px; color: var(--ir-dim); }\n.ir-appearance-detail + .ir-setting-row { border-top: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent); }\n.ir-appearance-line, .ir-appearance-range, .ir-project-palette, .ir-project-picker { display: flex; align-items: center; gap: 8px; }\n.ir-appearance-line { flex-wrap: wrap; }\n.ir-appearance-range { min-width: 0; flex: 1 1 160px; }\n.ir-appearance-range span, .ir-appearance-reset { white-space: nowrap; }\n.ir-appearance-range input { flex: 1; min-width: 36px; height: 20px; accent-color: var(--primary); cursor: pointer; }\n.ir-appearance-range output { min-width: 4ch; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-appearance-reset { padding: 2px; text-decoration: underline; text-underline-offset: 2px; }\n.ir-appearance-reset:disabled { opacity: .45; cursor: default; }\n.ir-project-palette { flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }\n.ir-project-palette :is(button,label) { display: inline-flex; align-items: center; gap: 4px; border: 1px solid transparent; border-radius: 5px; padding: 2px 5px; color: inherit; cursor: pointer; }\n.ir-project-palette :is([aria-pressed=true], [data-custom]) { border-color: var(--ir-line); background: var(--ir-soft); color: var(--foreground); }\n.ir-project-palette button::before { content: \"\"; width: 10px; height: 10px; border-radius: 50%; background: var(--ir-swatch); }\n.ir-project-picker input { appearance: auto; padding: 0; width: 18px; height: 18px; cursor: pointer; }\n.ir-settings-page { border: 0; border-radius: 0; overflow: visible; min-width: 0; }\n.ir-settings-page h3 { font-size: 13px; line-height: 1.4; font-weight: 600; margin: 0; }\n.ir-settings-page .ir-section-title { margin: 14px 0 6px; }\n.ir-settings-page > .ir-section-title:first-child { margin-top: 0; }\n.ir-setting-section, .ir-settings-drawer, .ir-accounts:not(:empty), .ir-accounts + .ir-figures {\n  border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }\n.ir-activation .ir-feedback:empty { display: none; }\n.ir-recovery { font-size: 11px; color: var(--ir-dim); margin: 0 16px 12px; }\n.ir-recovery summary { width: fit-content; cursor: pointer; }\n.ir-recovery code { color: var(--foreground); overflow-wrap: anywhere; user-select: all; }\n.ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button,\n.ir-source-form button, .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }\n.ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }\n.ir-page-head, .ir-quota-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 9px; }\n.ir-quota-tools { margin-top: 10px; }\n.ir-quota-tools .ir-pills { max-width: 100%; border-radius: 8px; }\n.ir-quota-tools [aria-pressed=true] { background: var(--popover); box-shadow: 0 0 0 1px var(--ir-line); color: var(--foreground); }\n.ir-reset-option { display: inline-flex; align-items: center; gap: 7px; margin-inline-start: auto; min-height: 26px;\n  font-size: 12px; color: var(--ir-dim); cursor: pointer; }\n.ir-accounts:not(:empty) { border-radius: 9px 9px 0 0; }\n.ir-account { display: grid; align-items: center; grid-template-columns: minmax(0,.72fr) minmax(0,1fr); gap: 8px 15px; padding: 10px 12px; font-size: 12px; }\n.ir-account + .ir-account { border-top: 1px solid var(--ir-line); }\n.ir-account-identity { min-width: 0; }\n.ir-account-name { flex-wrap: wrap; gap: 2px 6px; }\n.ir-account .ir-icon { width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; }\n.ir-account :is(.ir-account-stamp,.ir-account-status,td small) { color: var(--ir-dim); font-size: 10px; }\n.ir-account-status[data-warning=true] { color: var(--destructive, #ba5147); }\n.ir-account table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; font-size: 12px; }\n.ir-wakeup { grid-column: 1 / -1; min-width: 0; border-top: 1px solid var(--ir-line); }\n.ir-wakeup summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 2px;\n  list-style: none; cursor: pointer; color: var(--foreground); border-radius: 4px; }\n.ir-wakeup summary::-webkit-details-marker { display: none; }\n.ir-wakeup summary:is(:hover,:focus-visible) { background: var(--ir-soft); }\n.ir-wakeup summary:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }\n.ir-wakeup summary svg { color: var(--ir-dim); transform: rotate(-90deg); }\n.ir-wakeup[open] summary svg { transform: none; }\n.ir-wakeup p { margin: 0 0 8px; overflow-wrap: anywhere; }\n.ir-wakeup-pools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 8px; }\n.ir-wakeup fieldset { min-width: 0; margin: 0; padding: 2px 10px 6px; border: 1px solid var(--ir-line); border-radius: 8px; }\n.ir-wakeup legend { padding: 0 4px; font-weight: 550; }\n.ir-wakeup-options { display: grid; }\n.ir-wakeup-options .ir-reset-option { justify-content: space-between; min-height: 30px; margin: 0; color: var(--foreground); }\n.ir-wakeup-options .ir-switch { flex: none; }\n.ir-wakeup-options .ir-switch[aria-checked=false] span { background: light-dark(var(--background), var(--ir-dim)); }\n.ir-wakeup-options [aria-disabled=true] { cursor: wait; }\n.ir-wakeup fieldset > small { display: block; overflow-wrap: anywhere; }\n.ir-wakeup output { display: block; margin-top: 6px; }\n.ir-wakeup output[data-warning=true] { color: var(--destructive, var(--foreground)); }\n.ir-wakeup output:empty { display: none; }\n.ir-account :is(td,th) { text-align: start; vertical-align: top; overflow-wrap: anywhere; padding: 3px; font-weight: 450; }\n.ir-account thead th { font-size: 10px; color: var(--ir-dim); }\n.ir-account-meter { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }\n.ir-account-meter > :first-child { min-width: 4.7ch; font-weight: 550; }\n.ir-account-track { flex: 1 1 25px; max-width: 35px; height: 3px; border-radius: 2px; background: var(--ir-soft); overflow: hidden; }\n.ir-account-track i { display: block; height: 100%; background: var(--ir-dim); }\n.ir-account-meter[data-tone=low] i { background: #d39b36; }\n.ir-account-meter[data-tone=critical] i { background: #d36a62; }\n.ir-account-meter[data-tone=stale] { color: var(--ir-dim); }\n.ir-account td small { display: block; }\n.ir-account .ir-reset-cards { font-weight: 550; font-variant-numeric: tabular-nums; }\n.ir-account:has(.ir-card-expiries) .ir-account-identity { align-self: start; }\n.ir-card-expiries { display: grid; gap: 3px; margin-block: -2px 2px; padding-inline-start: 8px;\n  border-inline-start: 1px solid var(--ir-line); font-size: 11px; line-height: 1.45; color: var(--ir-dim); }\n.ir-expiry-heading { font-size: 10px; }\n.ir-card-expiries ul { display: grid; gap: 2px; list-style: none; margin: 0; padding: 0; }\n.ir-card-expiries time { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 6px; font-variant-numeric: tabular-nums; }\n.ir-card-expiries time > :first-child { color: var(--foreground); }\n.ir-account-reset { display: flex; align-items: baseline; gap: 3px; margin-top: 2px; color: var(--ir-dim);\n  font-size: 10px; line-height: 1.35; font-variant-numeric: tabular-nums; }\n.ir-account-reset svg { align-self: center; width: 10px; height: 10px; }\n.ir-accounts + .ir-figures { color: var(--ir-dim); padding: 7px 12px; font-size: 11px; border-top: 0; border-radius: 0 0 9px 9px; }\n.ir-settings-drawer { margin-top: 10px; }\n.ir-settings-drawer summary { padding: 9px 12px; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }\n.ir-settings-drawer > summary small { margin-inline-start: 9px; }\n.ir-other-list { margin: 0; padding: 0 12px 8px; list-style: none; }\n.ir-other-list li { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; overflow-wrap: anywhere; }\n.ir-source-body { display: grid; gap: 8px; padding: 0 12px 12px; font-size: 12px; }\n.ir-source-actions { display: flex; flex-wrap: wrap; gap: 6px; }\n.ir-format-help summary { padding: 0; color: var(--ir-dim); }\n.ir-format-help p { margin: 5px 0 0; }\n.ir-grant-count { display: inline-block; margin-inline-start: 7px; color: var(--ir-dim); font-size: 11px; }\n.ir-enable-steps { padding: 0 16px 12px; }\n@container ir-settings (max-width: 27rem) {\n  .ir-account { grid-template-columns: minmax(0,1fr); }\n  .ir-account-track { max-width: 45px; }\n  .ir-tabs { grid-template-columns: repeat(3,minmax(0,1fr)); }\n}\n.ir-switch { width: 34px; height: 19px; border-radius: 100px; background: color-mix(in srgb, var(--foreground) 20%, var(--background)); padding: 2px; transition: background var(--ir-ease); }\n.ir-switch span { display: block; width: 15px; height: 15px; border-radius: 50%; background: var(--background); box-shadow: 0 1px 3px var(--ir-shadow); transition: transform var(--ir-ease); }\n.ir-switch[aria-checked=true] { background: var(--primary); }\n.ir-switch[aria-checked=true] span { background: var(--primary-foreground,var(--background)); transform: translateX(15px); }\n.ir-source-form input { border: 1px solid var(--border); border-radius: 6px; background: var(--background); padding: 5px 8px; min-width: 0; max-width: 100%; }\n.ir-source-form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.ir-source-form input { flex: 1 1 12rem; }\n.ir-feedback:not(:empty) { display: block; padding: 4px 16px 10px; }\n.ir-service-state { font-size: 13px; overflow-wrap: anywhere; }\n.ir-connection { display: grid; gap: 12px; }\n.ir-connection > .ir-section-title { margin: 0; }\n.ir-pairing { min-width: 0; padding: 12px 16px; border: 1px solid var(--ir-line); border-radius: 9px; }\n.ir-pairing .ir-section-title { margin: 0 0 3px; }\n.ir-pairing dl { margin: 0; }\n.ir-audit-field { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(48%); gap: 2px 10px; padding-block: 8px; overflow-wrap: anywhere; }\n.ir-audit-field:last-child { padding-bottom: 0; }\n.ir-audit-field + .ir-audit-field { border-block-start: 1px solid var(--ir-line); }\n.ir-audit-field dt { font-size: 12px; font-weight: 550; }\n.ir-audit-field dd { margin: 0; }\n.ir-audit-field .ir-setting-hint { grid-column: 1 / -1; }\n.ir-audit-value { font-size: 12px; text-align: end; font-variant-numeric: tabular-nums; }\n.ir-service-state::before { content: \"\"; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--ir-dim); opacity: .55; }\n.ir-service-state:is([data-state=ready],[data-state=connected])::before { background: #10b981; opacity: 1; }\n.ir-service-state:is([data-state=connecting],[data-state=loading],[data-state=waiting],[data-state=waiting-window],[data-state=dock])::before { background: #f59e0b; opacity: 1; }\n.ir-service-state:is([data-state=failed],[data-state=offline],[data-state=reconnect],[data-state=unavailable],[data-state=prompt-failed])::before { background: #ef4444; opacity: 1; }\n.ir-modal { inset: 0; margin: auto; padding: 0; width: min(580px, calc(100vw - 24px)); max-height: min(82dvh, 700px); overflow: clip; }\n.ir-modal[open], .ir-modal .ir-settings, .ir-modal .ir-settings-body { display: flex; flex-direction: column; min-height: 0; }\n.ir-modal .ir-settings-top, .ir-modal .ir-tabs, .ir-modal .ir-settings-body > .ir-preset { flex: none; }\n.ir-modal .ir-settings-body { padding-bottom: 0; }\n.ir-modal .ir-settings-page { margin-inline: -14px; padding: 0 14px 14px; }\n.ir-modal .ir-settings-page, .ir-modal > [data-irisrail-host=\"usage-analysis\"] {\n  min-height: 0; overflow-y: auto; overscroll-behavior: contain;\n  scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--foreground) 30%, transparent) transparent;\n}\n.ir-modal .ir-settings-page:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }\n@media (forced-colors: active) {\n  .ir-modal .ir-settings-page, .ir-modal > [data-irisrail-host=\"usage-analysis\"] { scrollbar-color: auto; }\n}\n.ir-modal::backdrop { background: rgb(0 0 0 / .18); }\n.ir-modal > .ir-icon { position: absolute; z-index: 1; inset: 15px 12px auto auto; }\n.ir-modal .ir-settings { border: 0; background: transparent; box-shadow: none; backdrop-filter: none; }\n.ir-elapsed { font-size: 10px; color: var(--ir-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }\n:host([data-irisrail-host=row]) { display: none; align-items: center; align-self: center; height: 0; flex: 0 0 auto; margin-inline-start: auto; z-index: 1; }\n:host([data-irisrail-host=row]):host-context([data-sidebar-row]:is(:hover,:focus-within)), :host([data-irisrail-host=row][data-open]) { display: inline-flex; }\n@media (hover: none) { :host([data-irisrail-host=row]) { display: inline-flex; } }\n.ir-row-actions, .ir-action-strip { display: inline-flex; align-items: center; gap: 1px; }\n.ir-action-strip:not(:has(> :not([hidden]))) { display: none; }\n.ir-row-actions .ir-icon { width: 21px; height: 21px; flex-basis: 21px; border-radius: 4px; }\n.ir-row-actions .ir-icon svg { width: 13px; height: 13px; }\n.ir-row-menu { min-width: min(176px, calc(100vw - 8px)); max-height: calc(100dvh - 8px); max-width: calc(100vw - 8px);\n  padding: 4px; overflow: auto; border-radius: 7px; background: var(--popover); }\n.ir-row-menu button { display: block; width: 100%; padding: 5px 9px; border-radius: 4px; text-align: start; }\n.ir-row-menu button:focus-visible { outline-offset: -2px; background: var(--ir-soft); }\n.ir-row-menu [data-command=customize] { margin-block-start: 3px; border-top: 1px solid var(--ir-line); border-radius: 0; }\n.ir-row-menu [aria-haspopup=menu]::after { content: \"›\"; float: inline-end; color: var(--ir-dim); }\n.ir-pick-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }\n.ir-pick-bar output { margin-inline-start: auto; font-variant-numeric: tabular-nums; color: var(--ir-dim); font-size: 12px; }\n.ir-pick-bar output::before { content: attr(aria-label); margin-inline-end: 4px; }\n.ir-pick-hint { color: var(--ir-dim); font-size: 11px; margin: 0 0 7px; }\n.ir-quick-picks { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }\n@container ir-picks (max-width: 489px) { .ir-quick-picks { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 359px) { .ir-quick-picks { grid-template-columns: repeat(2, minmax(0, 1fr)); } }\n@container ir-picks (max-width: 234px) { .ir-quick-picks { grid-template-columns: minmax(0, 1fr); } }\n.ir-pick-cell { position: relative; min-width: 0; }\n.ir-pick-cell:has(> [data-dragging])::before { content: \"\"; position: absolute; inset: 0; border-radius: 6px;\n  border: 1px dashed color-mix(in srgb, var(--primary) 55%, var(--ir-line)); background: var(--ir-soft); }\n.ir-quick-picks button { position: relative; display: flex; width: 100%; align-items: center; gap: 4px; height: 29px; padding: 0 6px;\n  border: 1px solid var(--ir-line); font-size: 12px; text-align: start; }\n.ir-quick-picks button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.ir-pick-grip { display: none; width: 10px; height: 13px; margin-inline-start: auto; opacity: .65; stroke-width: 3; }\n.ir-quick-picks [aria-pressed=true] .ir-pick-grip { display: block; }\n.ir-quick-picks button[aria-pressed=true] { cursor: grab; touch-action: none; user-select: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 8%, transparent);\n  border-color: color-mix(in srgb, var(--primary) 45%, var(--ir-line)); }\n.ir-quick-picks button[data-dragging] { z-index: 2; cursor: grabbing; box-shadow: 0 3px 10px var(--ir-shadow);\n  background: color-mix(in srgb, var(--primary) 10%, var(--popover)); }\n.ir-notice { position: fixed; z-index: 901; inset: 52px auto auto 50%; transform: translateX(-50%); margin: 0; padding: 8px 12px;\n  max-width: calc(100vw - 24px); border: 1px solid var(--ir-line); border-radius: 10px; color: var(--foreground); background: var(--ir-glass);\n  backdrop-filter: blur(14px); box-shadow: var(--ir-surface-shadow); }\n.ir-notice button { padding: 2px 5px; }\n.ir-export { width: min(360px, calc(100vw - 24px)); margin: auto; padding: 16px; border: 1px solid var(--ir-line);\n  border-radius: 12px; background: var(--popover); color: var(--foreground); box-shadow: var(--ir-surface-shadow); }\n.ir-export::backdrop { background: #0005; }\n.ir-export h2 { margin: 0 0 12px; font: 600 15px/1.4 var(--font-sans, system-ui, sans-serif); }\n.ir-export-file { overflow-wrap: anywhere; }\n.ir-export p { margin: 5px 0 16px; color: var(--ir-dim); font-size: 12px; }\n.ir-export-actions { display: flex; justify-content: flex-end; gap: 6px; }\n.ir-export-actions button { padding: 5px 10px; border: 1px solid var(--ir-line); }\n.ir-export-actions button:last-child { background: var(--primary); color: var(--primary-foreground, var(--background)); }\n@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }\n\n.ir-notice[data-pulse=\"0\"] { animation: ir-notice-in 180ms ease-out; }\n.ir-notice[data-pulse=\"1\"] { animation: ir-notice-repeat 180ms ease-out; }\n@keyframes ir-notice-in { from { opacity: .67; translate: 0 -3px; } }\n@keyframes ir-notice-repeat { from { opacity: .67; translate: 0 -3px; } }\n.ir-tooltip { position: fixed; inset: auto; margin: 0; width: max-content; max-width: calc(100vw - 8px);\n  padding: 3px 7px; border: 1px solid var(--ir-line); border-radius: 6px; pointer-events: none;\n  background: color-mix(in srgb, #171717 92%, var(--popover)); color: #fff; box-shadow: 0 2px 8px #0005; font-size: 11px; }\n.ir-followup-menu { position: fixed; z-index: 50; display: flex; padding: 4px;\n  color: var(--popover-foreground, var(--foreground)); background: var(--popover); border: 1px solid var(--border);\n  border-radius: var(--radius-lg, 8px); box-shadow: 0 10px 15px -3px #0000001a, 0 4px 6px -4px #0000001a; }\n.ir-followup { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 9px; height: 28px;\n  border: 1px solid transparent; border-radius: var(--control-radius, 8px); background-color: var(--ir-cite-bg, transparent);\n  font: 500 14px/20px var(--font-sans, system-ui, sans-serif); white-space: nowrap; }\n.ir-followup svg { width: var(--ir-cite-icon-width, 16px); height: var(--ir-cite-icon-height, 16px); margin-inline: -2px;\n  color: var(--muted-foreground); stroke-width: var(--ir-cite-icon-stroke, 1.75); }\n.ir-followup-menu[data-docked] { display: contents; }\n.ir-followup-menu[data-docked] .ir-followup { position: fixed; }\n@media (max-width: 639px) {\n  .ir-followup { height: 32px; font-size: 16px; line-height: 24px; }\n  .ir-followup svg { width: var(--ir-cite-icon-width, 18px); height: var(--ir-cite-icon-height, 18px); }\n}\n\n.ir-usage-detail { max-height: calc(100dvh - 16px); padding-block: 12px; }\n.ir-usage-detail .ir-metric-section { padding-block: 7px; }\n.ir-usage-column { min-width: 0; }\n@media (max-height: 820px) {\n  .ir-usage-detail {\n    --ir-plot-height: clamp(48px, calc(40dvh - 223px), 88px);\n    padding-block: 8px;\n    & .ir-metric-section { padding-block: 4px; }\n    & [data-usage-fold] > .ir-metric-title { min-height: 22px; }\n    & .ir-usage-caption, & [data-usage-entry=\"session\"] { margin-top: 3px; }\n    & .ir-token-grid { margin-top: 2px; }\n    & .ir-token-grid > div { padding-block: 3px; }\n    & .ir-kv-list { gap: 3px; margin-top: 4px; }\n    & .ir-spark-stats { margin-block: 4px 5px; }\n    & .ir-usage-footer { padding-top: 2px; }\n  }\n}\n/* Keep the usual width until the expanded readings would overflow the viewport. */\n.ir-usage-detail[data-wide] {\n  --ir-panel-max-width: 760px;\n  & .ir-usage-sections { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); column-gap: 14px; align-items: start; }\n  & .ir-usage-footer { grid-column: 1 / -1; }\n}\n@media (max-width: 590px) {\n  .ir-usage-detail[data-wide] {\n    padding-inline: 10px;\n    & .ir-usage-sections { column-gap: 10px; }\n    & .ir-quota-window { padding: 4px 7px; }\n    & .ir-quota-windows { gap: 4px; }\n  }\n}\n.ir-spark-card { --ir-curve: light-dark(#277b68, #63c5aa); }\n.ir-spark-card .ir-rate-unit { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; }\n.ir-spark-card .ir-metric-title .ir-icon { margin-inline-start: 0; width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; background: transparent; }\n.ir-spark-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px 10px; margin: 8px 0 10px; }\n.ir-spark-stats > div { display: grid; grid-template-rows: subgrid; grid-row: span 2; min-width: 0; }\n.ir-spark-stats dt { overflow-wrap: anywhere; }\n.ir-spark-stats dd { margin: 0; }\n.ir-session-rate dd { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 5px; }\n.ir-rate-coverage { font-size: 10.5px; font-weight: 400; letter-spacing: normal; white-space: nowrap; color: var(--ir-dim); }\n.ir-rate-coverage:empty { display: none; }\n.ir-current-rate [data-live] { color: var(--ir-curve); }\n.ir-reading[data-missing] { color: var(--ir-dim); font-weight: 450; }\n.ir-spark-foot { color: var(--ir-dim); font-size: 10px; }\n.ir-rate-help { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--ir-line); font-size: 11px; color: var(--ir-dim); }\n.ir-rate-help p { margin: 3px 0; }\n.ir-rate-formula { font-variant-numeric: tabular-nums; }\n.ir-rate-formula:empty { display: none; }\n.ir-spark-grid { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 1px 5px; }\n.ir-spark, .ir-spark-plot, .ir-spark-axis { height: var(--ir-plot-height, 96px); }\n.ir-spark-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: end; }\n.ir-spark-time { display: flex; justify-content: space-between; grid-column: 2; }\n.ir-spark-axis, .ir-spark-time { color: var(--ir-dim); font: 400 10px/1.1 var(--font-sans, system-ui, sans-serif); font-variant-numeric: tabular-nums; }\n.ir-spark-empty { margin: 3px 0 1px; color: var(--ir-dim); font-size: 11px; }\n.ir-spark-plot { position: relative; min-width: 0; cursor: crosshair; }\n.ir-spark-plot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }\n.ir-spark { width: 100%; color: var(--ir-curve); }\n.ir-spark-line, .ir-spark-mean, .ir-spark-gridline, .ir-spark-guide { fill: none; stroke: currentColor; vector-effect: non-scaling-stroke; }\n.ir-spark-line { stroke-width: 1.7; stroke-linejoin: round; }\n.ir-spark-gridline { stroke: var(--ir-line); stroke-dasharray: 2 4; }\n.ir-spark-mean, .ir-spark-guide { stroke: var(--ir-dim); stroke-dasharray: 4 3; }\n.ir-spark-guide { stroke-dasharray: 2 3; }\n.ir-spark-foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px; margin-top: 4px; }\n.ir-spark-caption { margin-inline-start: auto; font-size: inherit; }\n.ir-spark-key::before { content: \"\"; display: inline-block; width: 11px; margin-inline-end: 3px; vertical-align: middle; border-top: 2px solid var(--ir-curve); }\n.ir-mean-key::before { border-top: 1px dashed var(--ir-dim); }\n\n.ir-quota-windows { display: grid; gap: 10px; margin-block: 6px 2px; }\n.ir-quota-windows[data-dual=true] { grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }\n.ir-quota-window { min-width: 0; padding: 7px 12px; border-radius: 8px; background: var(--ir-soft); }\n.ir-quota-window .ir-note { display: block; }\n.ir-quota-window .ir-bar { margin-block: 4px; }\n.ir-quota-banner { display: flex; justify-content: space-between; align-items: center; gap: 6px;\n  margin-block: 8px; padding: 5px 8px; border-radius: 6px; background: var(--ir-soft); font-size: 11px; color: var(--ir-dim); }\n.ir-quota-banner[data-failed=true] { background: color-mix(in srgb, #f59e0b 15%, transparent);\n  color: color-mix(in srgb, #b46a04 65%, var(--foreground)); }\n.ir-quota-banner button { flex: none; padding: 2px 5px; color: inherit; text-decoration: underline; }\n.ir-stale-dot { width: 5px; height: 5px; margin-inline-start: 2px; border-radius: 50%; background: #f59e0b; }\n.ir-settings-top { display: flex; align-items: center; padding-inline-end: 14px; }\n.ir-settings-top .ir-settings-head { flex: 1; width: auto; min-width: 0; flex-wrap: wrap; row-gap: 2px; }\n.ir-settings-top > .ir-preset { margin-inline-end:10px; }\n@container ir-settings (max-width:27rem) {\n  .ir-settings-top:has(> .ir-preset) { display:grid; grid-template-columns:minmax(0,1fr) auto; }\n  .ir-settings-top > .ir-preset { grid-area:2 / 1 / 3 / -1; margin:0 0 8px 14px; }\n  .ir-settings-top:has(> .ir-preset) .ir-language { grid-area:1 / 2; }\n}\n.ir-language { flex: none; flex-wrap: nowrap; border-radius: 7px; gap: 1px; padding: 2px; }\n.ir-language button { border-radius: 5px; padding: 3px 6px; font-size: 11px; }\n.ir-modal .ir-settings-top { padding-inline-end: 42px; }\n.ir-modal .ir-settings-top .ir-settings-head { padding-inline-end: 8px; }\n@container ir-settings (max-width: 22rem) {\n  .ir-settings-top .ir-settings-head { padding-inline-start: 10px; column-gap: 4px; }\n  .ir-settings-head > svg:first-child { width: 20px; height: 20px; }\n  .ir-settings-head .ir-version { padding-inline: 4px; }\n}\n.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }\n.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }\n.ir-host-maintenance button[aria-busy=true] { opacity: .82; }\n.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }\n.ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;\n  flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;\n  overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }\n.ir-host-callout > button { padding: 3px 8px; background: var(--ir-soft); }\n.ir-host-callout[data-tone=success] { background: color-mix(in srgb, #10b981 16%, var(--popover)); }\n.ir-host-callout[data-tone=warning] { background: color-mix(in srgb, #f59e0b 18%, var(--popover)); }\n\n.ir-update-chip, .ir-update-link { display: inline-flex; align-items: center; justify-content: center; gap: 5px; color: var(--primary); }\n.ir-update-chip { padding: 2px 8px; min-height: 25px; border-radius: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; background: color-mix(in srgb, var(--primary) 10%, transparent); }\n.ir-update-chip svg:last-child { width: 10px; transform: rotate(-90deg); }\n.ir-updates { container-type: inline-size; }\n.ir-updates > .ir-section-title { margin: 0 0 6px; }\n.ir-update-check, .ir-update-links { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; }\n.ir-update-check .ir-setting-hint { min-width: 0; overflow-wrap: anywhere; }\n.ir-update-check .ir-update-link { margin-inline-start: auto; }\n.ir-update-link { padding: 3px; font-size: 11px; text-decoration: none; }\n.ir-update-brief { padding: 12px 16px 8px; border-radius: inherit; border-end-start-radius: 0; border-end-end-radius: 0; background: var(--ir-soft); }\n[data-offer=true] > .ir-update-brief { background: color-mix(in srgb, var(--primary) 8%, transparent); }\n.ir-update-top { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; }\n.ir-update-glyph { display: grid; place-items: center; height: 32px; border-radius: 8px; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); }\n.ir-update-glyph svg { width: 18px; height: 18px; }\n.ir-update-top { overflow-wrap: anywhere; }\n.ir-update-top p { margin: 3px 0 0; }\n.ir-update-apply { min-height: 30px; padding: 4px 12px; border-radius: 7px; color: var(--primary-foreground); background: var(--primary); font-weight: 600; }\n.ir-update-apply:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 85%, var(--foreground)); }\n.ir-update-summary, .ir-update-notes, .ir-update-guide { overflow-wrap: anywhere; font-size: 12px; margin: 9px 0 0; }\n.ir-update-notes p { white-space: pre-wrap; max-height: 12em; overflow: auto; }\n.ir-update-brief + .ir-setting-row { border-top: 1px solid var(--ir-line); }\n@container (max-width: 380px) { .ir-update-glyph { display: none; } .ir-update-top { grid-template-columns: minmax(0,1fr) auto; } }\n@container (max-width: 255px) { .ir-update-top { grid-template-columns: 1fr; } .ir-update-apply { justify-self: start; } }\n:host([data-irisrail-host=relation-links]), :host([data-irisrail-host=task-preview]) {\n  display: block; min-width: 0; font: 400 12px/1.45 var(--font-sans, system-ui, sans-serif);\n  color: var(--secondary-label, var(--ir-dim));\n  --ir-wash-light: initial; --ir-wash-dark: initial; --ir-task-line: initial;\n  --ir-row-alpha: initial; --ir-task-alpha: initial;\n  --ir-rel-ink: light-dark(color-mix(in srgb, var(--foreground) 55%, var(--ir-dim)), var(--ir-dim));\n}\n.ir-rel-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px;\n  padding: 0 6px 2px var(--sidebar-row-content-inset, 9px); }\n.ir-rel-links:has(.ir-rel-list) { display: grid; grid-template-columns: minmax(0, 1fr); padding-inline-end: 8px; }\n.ir-rel-links .ir-rel-list { margin-inline: var(--ir-folder-list-indent, 4px) 0; }\n/* Folder rows in T3 use ps-9. Align the disclosure chevron to that title and\n   the child bar to the disclosure text, without indenting the composer list. */\n:host([data-irisrail-host=relation-links]) .ir-rel-links {\n  padding-inline-start: var(--ir-folder-content-inset, var(--sidebar-row-content-inset, 9px));\n}\n.ir-rel-link { border-radius: 4px; padding: 2px 3px; text-align: start; overflow-wrap: anywhere; }\n.ir-rel-links .ir-rel-link, .ir-preview-toggle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 8px; max-width: 100%; min-height: 21px; }\n.ir-rel-count { position: relative; padding-inline-start: 14px; white-space: nowrap; margin-inline-end: 2px; }\n.ir-rel-count::before {\n  content: \"\"; position: absolute; inset-inline-start: 2px; top: 50%; width: 5px; height: 5px;\n  border: solid currentColor; border-width: 0 1.3px 1.3px 0; translate: 0 -50%; transform: rotate(-45deg);\n}\n[aria-expanded=true] > .ir-rel-count::before { transform: rotate(45deg); }\n.ir-rel-badge, .ir-rel-status { font-size: 11px; white-space: nowrap; }\n.ir-rel-badge { color: color-mix(in srgb, var(--ir-state) 60%, var(--foreground)); font-weight: 500; font-variant-numeric: tabular-nums; }\n.ir-rel-status { color: var(--ir-dim); }\n.ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 45%, var(--ir-rel-ink)); }\n[data-group=history] .ir-rel-outcome { color: color-mix(in srgb, var(--ir-state) 30%, var(--ir-rel-ink)); }\n.ir-rel-list { min-inline-size: 0; margin: 1px 6px 5px var(--sidebar-row-content-inset, 12px); padding-inline-start: 5px; border-inline-start: 1px solid var(--ir-line); }\n.ir-rel-entry:not([data-history]) + .ir-rel-entry[data-history] { border-top: 1px solid var(--ir-line); margin-top: 3px; padding-top: 2px; }\n.ir-rel-entry { display: flex; align-items: center; min-width: 0; }\n.ir-rel-menu { border-radius: 10px; background: var(--ir-glass); backdrop-filter: blur(18px); }\n.ir-rel-menu hr { margin: 3px 5px; border: 0; border-top: 1px solid var(--ir-line); }\n.ir-rel-menu [data-action=delete] { color: var(--destructive, #c74943); }\n.ir-rel-item { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr) max-content; align-items: center; gap: 6px; text-align: start; width: 100%; min-width: 0;\n  min-height: 26px; padding: 1px 4px; border-block: 2px solid transparent; border-radius: 6px; }\n.ir-rel-item:is([aria-current=true],:hover,:focus-visible) { background-color: var(--sidebar-row-hover, var(--ir-soft)); }\n:host([data-irisrail-host=relation-links]) .ir-rel-item[aria-current=true]:is(:not([data-group=chats]),[data-status]) {\n  --ir-wash-weight: .55;\n  background-color: var(--sidebar-row-active, var(--ir-soft));\n  box-shadow: inset 0 0 0 1px light-dark(color-mix(in srgb, var(--sidebar-border, var(--border)) 70%, transparent), transparent);\n}\n:host([data-task-tint]) .ir-rel-item[data-status] {\n  --ir-tint-scale: var(--ir-task-tint-scale, 1);\n  background-image: var(--ir-state-gradient);\n  background-clip: padding-box;\n}\n:host([data-task-stripe]) .ir-rel-item[data-status]::before {\n  content: \"\"; position: absolute; pointer-events: none; inset: 3px auto 3px 0; width: 2px;\n  border-radius: 2px; background: var(--ir-task-line, oklch(from var(--ir-state) l c h / min(1, var(--ir-task-stripe-scale, 1))));\n}\n.ir-rel-item[data-group=chats] { grid-template-columns: 20px minmax(0, 1fr) 10px; }\n.ir-reply-dot { justify-self: center; width: 6px; height: 6px; border-radius: 50%; background: var(--color-emerald-500, #10b981); }\n:is([data-unread-reply], [data-group=results], [data-group=failure]) .ir-rel-title { font-weight: 600; }\n.ir-rel-mark { display: inline-grid; place-items: center; position: relative; flex: 0 0 20px; height: 18px; }\n.ir-rel-mark svg, .ir-rel-mark[data-brand]::before { width: 1em; height: 1em; }\n.ir-rel-item[data-group=chats] .ir-rel-mark svg { width: 14px; height: 14px; }\n.ir-rel-mark[data-brand]::before { content: \"\"; background: center / contain no-repeat; }\n.ir-rel-mark[data-brand=codex]::before { background-color: var(--foreground); mask: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjEwMCAxMDAgNDExIDQxMSI+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNMjUyLjc5NCAxMDguODAyQzI4OS4xOTEgOTkuMDQ4NCAzMjYuMjY1IDExMC4zMDUgMzUxLjE0OCAxMzUuMTM1QzM4NS4xMTMgMTI2LjA3MiA0MjIuODUgMTM0Ljg2MiA0NDkuNDkyIDE2MS41MDVDNDc2LjEzNiAxODguMTQ5IDQ4NC45MjUgMjI1Ljg4OCA0NzUuODYyIDI1OS44NVYyNTkuODU0QzUwMC42OTYgMjg0LjczNSA1MTEuOTUgMzIxLjgxIDUwMi4xOTggMzU4LjIwN0M0OTIuNDQ3IDM5NC42MDIgNDY0LjE2MSA0MjEuMDg0IDQzMC4yMTUgNDMwLjIxN0M0MjEuMDgzIDQ2NC4xNjIgMzk0LjYwMyA0OTIuNDQ4IDM1OC4yMDYgNTAyLjE5OUMzMjEuODEyIDUxMS45NTEgMjg0LjczNCA1MDAuNjkzIDI1OS44NTIgNDc1Ljg2NEMyMjUuODg3IDQ4NC45MjcgMTg4LjE1IDQ3Ni4xMzcgMTYxLjUwNyA0NDkuNDk1QzEzNC44NjQgNDIyLjg1MSAxMjYuMDczIDM4NS4xMTEgMTM1LjEzNiAzNTEuMTQ5QzExMC4zMDQgMzI2LjI2NiA5OS4wNDk2IDI4OS4xOTIgMTA4LjgwMSAyNTIuNzk1QzExOC41NTIgMjE2LjQgMTQ2Ljg0IDE4OS45MTggMTgwLjc4NCAxODAuNzg1QzE4OS45MTcgMTQ2Ljg0MSAyMTYuMzk2IDExOC41NTMgMjUyLjc5NCAxMDguODAyWk0zNzQuMjkyIDQwNy4xNDVDMzc0LjI5MiA0MTEuMjcxIDM3Mi4wOTIgNDE1LjA4NiAzNjguNTE3IDQxNy4xNDhMMjgzLjcyMyA0NjYuMTAyQzMwMi40ODcgNDgwLjU4NSAzMjcuNTU1IDQ4Ni40NTkgMzUyLjIxNyA0NzkuODUyQzM4Ni45OTcgNDcwLjUzMiA0MTAuMDY4IDQzOS4zMTIgNDEwLjU1NSA0MDUuMDA2VjMxNy43MTdDNDEwLjU1NSAzMTUuMDggNDA5LjEyNSAzMTIuNjIxIDQwNi44NDMgMzExLjMwM0wzNzQuMjkyIDI5Mi41MDlWNDA3LjE0NVpNMjUxLjg2OCA0MTUuODk3QzI0OC4yOTYgNDE3Ljk1OSAyNDMuODkzIDQxNy45NTkgMjQwLjMxNyA0MTUuODk3TDE1NS41MjYgMzY2Ljk0MkMxNTIuMzY2IDM5MC40MzYgMTU5LjgxMSA0MTUuMDggMTc3Ljg2NiA0MzMuMTM2SDE3Ny44NjNDMjAzLjMyNSA0NTguNTk0IDI0MS44OTYgNDYyLjk2MiAyNzEuODUgNDQ2LjIzMkwzNDcuNDQ5IDQwMi41ODZDMzQ5LjczNSA0MDEuMjY4IDM1MS4xNDggMzk4LjggMzUxLjE0OCAzOTYuMTYzVjM1OC41NzlMMjUxLjg2OCA0MTUuODk3Wk0zNjguNjAyIDIyMC42MjhDMzY2LjMxOSAyMTkuMzA5IDM2My40NzQgMjE5LjMxOCAzNjEuMTkxIDIyMC42MzdMMzI4LjY0MSAyMzkuNDMxTDQyNy45MjEgMjk2Ljc0OUM0MzEuNDk2IDI5OC44MTEgNDMzLjY5NyAzMDIuNjI3IDQzMy42OTcgMzA2Ljc1MlY0MDQuNjYxQzQ1NS42MjIgMzk1LjY1NCA0NzMuMjQ0IDM3Ni44ODEgNDc5Ljg1MSAzNTIuMjE4QzQ4OS4xNjkgMzE3LjQ0MiA0NzMuNjY4IDI4MS44NSA0NDQuMjAxIDI2NC4yNzRMMzY4LjYwMiAyMjAuNjI4Wk0xNzcuMzAzIDIwNi4zNEMxNTUuMzc3IDIxNS4zNDggMTM3Ljc1NiAyMzQuMTIyIDEzMS4xNDggMjU4Ljc4M0MxMjEuODMyIDI5My41NjEgMTM3LjMzMSAzMjkuMTUzIDE2Ni43OTkgMzQ2LjcyN0wyNDIuMzk4IDM5MC4zNzNDMjQ0LjY4IDM5MS42OTIgMjQ3LjUyNSAzOTEuNjg0IDI0OS44MDcgMzkwLjM2NkwyODIuMzU3IDM3MS41NzJMMTgzLjA3OCAzMTQuMjUzQzE3OS41MDQgMzEyLjE4OSAxNzcuMzAzIDMwOC4zNzUgMTc3LjMwMyAzMDQuMjUxVjIwNi4zNFpNMjU5Ljg0OSAyNzkuMTQ1VjMzMS44NThMMzA1LjUgMzU4LjIxM0wzNTEuMTUgMzMxLjg1OFYyNzkuMTQ1TDMwNS41IDI1Mi43ODlMMjU5Ljg0OSAyNzkuMTQ1Wk0zMjcuMjc2IDE0NC45QzMwOC41MTIgMTMwLjQxOCAyODMuNDQ1IDEyNC41NDMgMjU4Ljc4MiAxMzEuMTVDMjI0LjAwMiAxNDAuNDcxIDIwMC45MzEgMTcxLjY5MSAyMDAuNDQ1IDIwNS45OTVWMjkzLjI4NkMyMDAuNDQ1IDI5NS45MjMgMjAxLjg3NSAyOTguMzgxIDIwNC4xNTggMjk5LjdMMjM2LjcwNyAzMTguNDkzVjIwMy44NTZDMjM2LjcwNyAxOTkuNzMxIDIzOC45MDkgMTk1LjkxNiAyNDIuNDgzIDE5My44NTNMMzI3LjI3NiAxNDQuOVpNNDMzLjEzNyAxNzcuODY3QzQwNy42NzUgMTUyLjQwNyAzNjkuMTAzIDE0OC4wMzggMzM5LjE0OSAxNjQuNzY5TDI2My41NSAyMDguNDE1QzI2MS4yNjUgMjA5LjczNCAyNTkuODUyIDIxMi4yMDIgMjU5Ljg1MiAyMTQuODM4VjI1Mi40MjNMMzU5LjEzMiAxOTUuMTA1QzM2Mi43MDMgMTkzLjA0MSAzNjcuMTA4IDE5My4wNDEgMzcwLjY4MiAxOTUuMTA1TDQ1NS40NzMgMjQ0LjA2QzQ1OC42MzUgMjIwLjU2NyA0NTEuMTg5IDE5NS45MjIgNDMzLjEzNSAxNzcuODY3SDQzMy4xMzdaIi8+PC9zdmc+Cg==\") center / contain no-repeat; }\n.ir-rel-mark[data-brand=antigravity]::before { background-image: url(\"data:image/png;base64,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\"); }\n.ir-rel-mark[data-brand=claude]::before { background-image: url(\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU3Ij48cGF0aCBmaWxsPSIjZDk3NzU3IiBkPSJtNTAuMjI4IDE3MC4zMjEgNTAuMzU3LTI4LjI1Ny44NDMtMi40NjMtLjg0My0xLjM2MWgtMi40NjJsLTguNDI2LS41MTgtMjguNzc1LS43NzgtMjQuOTUyLTEuMDM3LTI0LjE3NS0xLjI5Ni02LjA5Mi0xLjI5N0wwIDEyNS43OTZsLjU4My0zLjc1OSA1LjEyLTMuNDM0IDcuMzI0LjY0OCAxNi4yMDIgMS4xMDEgMjQuMzA0IDEuNjg1IDE3LjYyOSAxLjAzNyAyNi4xMTggMi43MjJoNC4xNDhsLjU4My0xLjY4NS0xLjQyNi0xLjAzNy0xLjEwMS0xLjAzNy0yNS4xNDctMTcuMDQ1LTI3LjIyLTE4LjAxNy0xNC4yNTgtMTAuMzctNy43MTMtNS4yNS0zLjg4OC00LjkyNS0xLjY4NS0xMC43NTggNy03LjcxMyA5LjM5Ny42NDkgMi4zOTguNjQ4IDkuNTI3IDcuMzIzIDIwLjM1IDE1Ljc1TDk0LjgxNyA5MS45bDMuODg5IDMuMjQgMS41NTUtMS4xMDIuMTk1LS43NzctMS43NS0yLjkxNy0xNC40NTMtMjYuMTE4LTE1LjQyNS0yNi41NzItNi44Ny0xMS4wMTgtMS44MTQtNi42MWMtLjY0OC0yLjcyMy0xLjEwMi00Ljk5MS0xLjEwMi03Ljc3OGw3Ljk3Mi0xMC44MjNMNzEuNDIgMCA4Mi4wNSAxLjQyNmw0LjQ3MiAzLjg4OCA2LjYxIDE1LjEwMSAxMC42OTQgMjMuNzg2IDE2LjU5MSAzMi4zNCA0Ljg2MSA5LjU5MiAyLjU5MiA4Ljg3OS45NzMgMi43MjJoMS42ODV2LTEuNTU2bDEuMzYtMTguMjExIDIuNTI4LTIyLjM2IDIuNDYzLTI4Ljc3Ni44NDMtOC4xIDQuMDE4LTkuNzIyIDcuOTcxLTUuMjUgNi4yMjIgMi45ODEgNS4xMiA3LjMyNC0uNzEzIDQuNzMtMy4wNDYgMTkuNzY4LTUuOTYyIDMwLjk4LTMuODg5IDIwLjczOWgyLjI2OGwyLjU5My0yLjU5MyAxMC40OTktMTMuOTM0IDE3LjYyOC0yMi4wMzYgNy43NzgtOC43NDkgOS4wNzMtOS42NTcgNS44MzMtNC42MDFoMTEuMDE4bDguMSAxMi4wNTUtMy42MjggMTIuNDQzLTExLjM0MiAxNC4zODgtOS4zOTggMTIuMTg0LTEzLjQ4IDE4LjE0Ny04LjQyNiAxNC41MTguNzc4IDEuMTY2IDIuMDEtLjE5NCAzMC40Ni02LjQ4MSAxNi40NjItMi45ODIgMTkuNjM3LTMuMzcgOC44OCA0LjE0OC45NzEgNC4yMTMtMy41IDguNjItMjAuOTk4IDUuMTg0LTI0LjYyOCA0LjkyNi0zNi42ODIgOC42ODUtLjQ1NC4zMjQuNTE5LjY0OCAxNi41MjYgMS41NTUgNy4wNjUuMzg5aDE3LjMwNGwzMi4yMSAyLjM5OCA4LjQyNiA1LjU3NCA1LjA1NSA2LjgwNS0uODQzIDUuMTg0LTEyLjk2MiA2LjYxMS0xNy40OTgtNC4xNDgtNDAuODMtOS43MjEtMTQtMy41aC0xLjk0NHYxLjE2N2wxMS42NjYgMTEuNDA2IDIxLjM4NyAxOS4zMTQgMjYuNzY3IDI0Ljg4NyAxLjM2IDYuMTU3LTMuNDM0IDQuODYtMy42My0uNTE4LTIzLjUyNi0xNy42OTMtOS4wNzMtNy45NzItMjAuNTQ1LTE3LjMwNGgtMS4zNnYxLjgxNGw0LjczIDYuOTM1IDI1LjAxNyAzNy41OSAxLjI5NiAxMS41MzYtMS44MTQgMy43Ni02LjQ4MSAyLjI2OC03LjEzLTEuMjk3LTE0LjY0Ny0yMC41NDQtMTUuMS0yMy4xMzgtMTIuMTg1LTIwLjczOS0xLjQ5Ljg0My03LjE5NCA3Ny40NDgtMy4zNyAzLjk1My03Ljc3OCAyLjk4MS02LjQ4LTQuOTI1LTMuNDM2LTcuOTcyIDMuNDM1LTE1Ljc0OSA0LjE0OC0yMC41NDQgMy4zNy0xNi4zMzMgMy4wNDYtMjAuMjg1IDEuODE1LTYuNzQtLjEzLS40NTQtMS40OS4xOTQtMTUuMjk1IDIwLjk5OS0yMy4yNjcgMzEuNDMzLTE4LjQwNiAxOS43MDItNC40MDcgMS43NS03LjY0OC0zLjk1NC43MTMtNy4wNjQgNC4yNzctNi4yODYgMjUuNDctMzIuNDA1IDE1LjM2LTIwLjA5MiA5LjkxNy0xMS42LS4wNjUtMS42ODZoLS41ODNMNDQuMDcgMTk4LjEyNWwtMTIuMDU1IDEuNTU1LTUuMTg1LTQuODYuNjQ4LTcuOTcyIDIuNDYzLTIuNTkzIDIwLjM1LTEzLjk5OS0uMDY0LjA2NVoiLz48L3N2Zz4K\"); }\n.ir-provider-initials { position: absolute; inset-inline-end: 0; bottom: 0; border-radius: 3px; padding: 0 1px;\n  color: var(--foreground); background: var(--popover); box-shadow: 0 0 0 .5px var(--ir-line); font: 650 7px/8px system-ui, sans-serif; }\n.ir-rel-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--foreground); }\n[data-history] .ir-rel-title { color: inherit; }\n.ir-rel-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }\n.ir-rel-detail { min-width: 0; padding: 4px 5px 7px 25px; overflow-wrap: anywhere; user-select: text; cursor: auto; }\n.ir-rel-detail h3 { margin: 5px 0 1px; font: inherit; font-weight: 550; color: var(--foreground); }\n.ir-rel-detail p { margin: 2px 0; }\n.ir-rel-detail-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px; margin-top: 3px; }\n.ir-rel-detail .ir-rel-link { padding-inline: 0; text-decoration: underline; text-underline-offset: 2px; }\n.ir-rel-source code { display: block; font-size: 11px; }\n:host([data-irisrail-host=task-preview]) { margin: 0 0 5px; }\n.ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }\n.ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }\n.ir-preview-list .ir-rel-item { min-height: 23px; padding-inline: 8px; }\n:is([data-irisrail-state=\"waiting-approval\"],[data-status=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"],[data-status=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"],[data-status=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"],[data-status=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"],[data-status=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"],[data-status=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"],[data-status=\"completed-unread\"],[data-status=\"completed\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"],[data-status=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\nli[data-irisrail-state=\"waiting-approval\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"waiting-approval\"] {\n  --ir-wash-light: .086; --ir-wash-dark: .066;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n  --ir-task-alpha: var(--ir-row-alpha);\n}\nli[data-irisrail-state=\"running\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"running\"] {\n  --ir-wash-light: .095; --ir-wash-dark: .100;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));\n}\nli[data-irisrail-state=\"failed\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"failed\"] {\n  --ir-wash-light: .090; --ir-wash-dark: .078;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));\n}\nli[data-irisrail-state=\"completed-unread\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status=\"completed-unread\"],[data-status=\"completed\"]) {\n  --ir-wash-light: .088; --ir-wash-dark: .072;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));\n}\nli[data-irisrail-state=\"idle\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"idle\"] {\n  --ir-wash-light: .085; --ir-wash-dark: .055;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));\n}\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-wash-weight: 1;\n  --ir-row-opacity: 1;\n  --ir-row-line: oklch(from var(--ir-row-alpha) l c h / calc(alpha * var(--ir-row-stripe-scale, 1)));\n  --ir-task-line: oklch(from var(--ir-task-alpha) l c h / calc(alpha * var(--ir-task-stripe-scale, 1)));\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n");
     sheets.set(document, sheet);
   }
   shadow.adoptedStyleSheets = [sheets.get(document)];
@@ -3615,12 +5421,16 @@ function shadowHost(document, kind) {
 }
 
 const paths = {
+  panel: "M3 4h18v16H3z M15 4v16",
+  trend: "M3 4v16h18 M6 15l4-5 4 2 5-7",
+  chart: "M3 20h18 M6 16v-5 M12 16V5 M18 16V8",
   info: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6m0-10v.2",
   globe: "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M2 12h20M12 2c5 5 5 15 0 20-5-5-5-15 0-20Z",
   trash: "M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 6l1 14h10l1-14M10 10v6m4-6v6",
   branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   export: "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4",
   chat: "M20 11a7 7 0 0 1-7 7H8l-4 3v-6a7 7 0 0 1 6-11h3a7 7 0 0 1 7 7ZM9 11h.01m4 0h.01m4 0h.01",
+  "side-chat": "M16 10a2 2 0 0 1-2 2H6.83a2 2 0 0 0-1.42.59l-2.2 2.2A.71.71 0 0 1 2 14.29V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z M20 9a2 2 0 0 1 2 2v10.29a.71.71 0 0 1-1.21.5l-2.2-2.2a2 2 0 0 0-1.42-.59H10a2 2 0 0 1-2-2v-1",
   archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
   rename: "m14 5 5 5 M4 20l4-1L20 7l-4-4L4 15z",
   pin: "m9 3 10 6-2 1-3 5 1 3-10-6 3-1 3-6z M8 14l-4 7",
@@ -3719,6 +5529,19 @@ function boxOf(node) {
   return box.width > 0 && box.height > 0 ? box : null;
 }
 
+function positionUsagePopover(panel, anchor) {
+  if (!panel.matches(":popover-open")) return;
+  const page = panel.ownerDocument.defaultView, box = boxOf(anchor);
+  const { height } = panel.getBoundingClientRect();
+  const maxTop = page.innerHeight - height - 8;
+  // The composer can hide its HUD when the viewport narrows. Keep the open
+  // panel at its last visible position while the anchor is absent.
+  const above = box ? box.top - height - 6 : (parseFloat(panel.style.top) || maxTop);
+  const top = box && above < 8 ? box.bottom + 6 : above;
+  if (box) panel.style.setProperty("--ir-anchor-right", `${box.right}px`);
+  panel.style.top = `${Math.max(8, Math.min(maxTop, top))}px`;
+}
+
 function dragScrolling(start, place, { boundary, range } = {}) {
   const page = start.ownerDocument.defaultView;
   let scroll, point, frame;
@@ -3787,7 +5610,7 @@ function statusLabel(status, request) {
   return status === "waiting-approval" && request?.kind === "auth_refresh" ? "需刷新鉴权" : statusLabels[status];
 }
 
-return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, dragScrolling, featureLabels, statusLabels, statusLabel };
+return { element, control, shadowHost, svgNode, icon, tooltip, iconButton, loadValue, boxOf, positionUsagePopover, dragScrolling, featureLabels, statusLabels, statusLabel };
 })();
 modules["src/runtime/reply-usage.js"] = (() => {
 const { compact, compactDuration } = modules["src/adapters/usage.mjs"];
@@ -3942,6 +5765,117 @@ function replyFooters(page, root, read, changed) {
 }
 
 return { replyFooters };
+})();
+modules["src/runtime/sidebar-appearance.js"] = (() => {
+const { control, element } = modules["src/runtime/controls.js"];
+
+const appearanceDefaults = {
+  rowTintStrength: 100, rowStripeStrength: 100, taskTintStrength: 100, taskStripeStrength: 100,
+  projectTintStrength: 100, projectColor: "warm", sideChatColors: false
+};
+
+const ranges = {
+  status: ["rowTintStrength", "会话底色深浅"], rowStripe: ["rowStripeStrength", "会话亮条亮度"],
+  subtaskTint: ["taskTintStrength", "子任务底色深浅"], subtaskStripe: ["taskStripeStrength", "子任务亮条亮度"],
+  projectHeaderHighlight: ["projectTintStrength", "项目标题底色深浅"]
+};
+const swatches = [["warm", "暖灰", "#93867b"], ["#788897", "蓝灰", "#788897"], ["#798b83", "青灰", "#798b83"]];
+
+function normalizeAppearance(settings) {
+  for (const [key] of Object.values(ranges)) {
+    const value = settings[key];
+    settings[key] = Number.isFinite(value) ? Math.min(175, Math.max(25, Math.round(value / 5) * 5)) : 100;
+  }
+  settings.projectColor = /^#[0-9a-f]{6}$/i.test(settings.projectColor) ? settings.projectColor.toLowerCase() : "warm";
+  settings.sideChatColors = settings.sideChatColors === true;
+  return settings;
+}
+
+function projectFill(color, strength, expanded) {
+  const warm = expanded ? "light-dark(#ece9e6, #24211f)" : "light-dark(#f3f1ef, #1a1817)";
+  const toned = lightness => `oklch(from ${color} ${lightness} min(c, .085) h)`;
+  const base = color === "warm" ? warm : `light-dark(${toned(expanded ? ".91" : ".95")},${toned(expanded ? ".31" : ".25")})`;
+  if (strength === 100) return base;
+  if (strength < 100) return `color-mix(in srgb, ${base} ${strength}%, var(--sidebar, var(--background, Canvas)))`;
+  return `color-mix(in srgb, ${base}, var(--foreground, CanvasText) ${(strength - 100) / 4}%)`;
+}
+
+// The sidebar and the relation shadow hosts are siblings of the plugin root.
+// Keep overrides in its removable stylesheet so all of them inherit the same preferences.
+function paintSidebar(style, settings) {
+  const declarations = [];
+  for (const [key, name] of [["rowTintStrength", "row-tint"], ["rowStripeStrength", "row-stripe"],
+    ["taskTintStrength", "task-tint"], ["taskStripeStrength", "task-stripe"]]) {
+    if (settings[key] !== 100) declarations.push(`--ir-${name}-scale:${settings[key] / 100}`);
+  }
+  if (settings.projectColor !== "warm" || settings.projectTintStrength !== 100) {
+    for (const [state, expanded] of [["open", true], ["closed", false]]) {
+      declarations.push(`--ir-project-${state}:${projectFill(settings.projectColor, settings.projectTintStrength, expanded)}`);
+    }
+  }
+  const rules = declarations.length ? `body{${declarations.join(";")}}` : "";
+  if (style.textContent !== rules) style.textContent = rules;
+}
+
+function appearanceControl(parent, enabled, store, preview, syncers) {
+  const document = parent.ownerDocument, [key, label] = ranges[enabled];
+  const project = enabled === "projectHeaderHighlight";
+  const box = element(document, "div", "ir-appearance-detail");
+  const range = element(document, "input"), output = element(document, "output");
+  range.type = "range"; range.min = "25"; range.max = "175"; range.step = "5";
+  range.dataset.strength = key; range.setAttribute("aria-label", label);
+  const rangeLabel = element(document, "label", "ir-appearance-range");
+  rangeLabel.append(element(document, "span", "", label), range, output);
+  const reset = control(document, "恢复默认", "恢复默认", () => store.set(project ? { [key]: 100, projectColor: "warm" } : { [key]: 100 }));
+  reset.className = "ir-appearance-reset";
+  const line = element(document, "div", "ir-appearance-line");
+  line.append(rangeLabel, reset);
+  const selectColor = color => store.set({ projectColor: color });
+  let colorInput, swatchButtons;
+  if (project) {
+    const palette = element(document, "div", "ir-project-palette");
+    palette.setAttribute("role", "group"); palette.setAttribute("aria-label", "项目标题颜色");
+    swatchButtons = swatches.map(([value, name, sample]) => {
+      const button = control(document, name, name, () => selectColor(value));
+      button.style.setProperty("--ir-swatch", sample);
+      button.dataset.color = value; palette.append(button); return button;
+    });
+    const picker = element(document, "label", "ir-project-picker");
+    colorInput = element(document, "input"); colorInput.type = "color"; colorInput.setAttribute("aria-label", "自选颜色");
+    // A native color picker can emit input before the user cancels it.
+    colorInput.addEventListener("change", () => selectColor(colorInput.value));
+    picker.append(colorInput, element(document, "span", "", "自选颜色")); palette.append(picker); box.append(palette);
+  }
+  const readout = value => { output.textContent = `${value}%`; range.setAttribute("aria-valuetext", `${value}%`); };
+  range.addEventListener("input", () => { readout(range.valueAsNumber); preview({ [key]: range.valueAsNumber }); });
+  range.addEventListener("change", () => store.set({ [key]: range.valueAsNumber }));
+  range.addEventListener("pointercancel", () => {
+    const saved = store.get()[key];
+    range.value = String(saved);
+    readout(saved);
+    preview({});
+  });
+  box.append(line); parent.append(box);
+  syncers.push(flags => {
+    box.hidden = !flags[enabled];
+    // Keep a live drag intact if an unrelated host reading refreshes the settings.
+    if (box.getRootNode().activeElement !== range || range.dataset.saved !== String(flags[key])) {
+      if (range.value !== String(flags[key])) range.value = String(flags[key]);
+      if (output.textContent !== `${flags[key]}%`) readout(flags[key]);
+    }
+    range.dataset.saved = String(flags[key]);
+    reset.disabled = flags[key] === 100 && (!project || flags.projectColor === "warm");
+    if (!project) return;
+    const color = flags.projectColor;
+    const selected = swatches.find(([value]) => value === color);
+    for (const button of swatchButtons) button.setAttribute("aria-pressed", String(button.dataset.color === color));
+    if (box.getRootNode().activeElement !== colorInput || colorInput.dataset.saved !== color) colorInput.value = selected?.[2] ?? color;
+    colorInput.dataset.saved = color;
+    colorInput.parentElement.toggleAttribute("data-custom", !selected);
+  });
+}
+
+return { appearanceDefaults, normalizeAppearance, paintSidebar, appearanceControl };
 })();
 modules["src/runtime/stream-text.js"] = (() => {
 const { textTokenEstimate } = modules["src/adapters/throughput.mjs"];
@@ -4206,6 +6140,7 @@ function rowSection(parent, thread, prefs) {
 
 function domStatus(row, surface, time, status, feedback, authority) {
   const key = row.dataset.threadItem, previous = feedback.get(key);
+  const waiting = row.querySelector('[data-sidebar-row] span.text-muted-foreground > svg.lucide-circle-dot-dashed');
   const badge = surface?.querySelector('svg.lucide-shield-question-mark') ? "waiting-approval" :
     surface?.querySelector('svg.lucide-message-circle-question-mark, .bg-indigo-500, .bg-violet-500') ? "waiting-input" :
     surface?.querySelector('svg.text-success-foreground, .text-success-foreground svg, .bg-emerald-500') ? "completed-unread" : null;
@@ -4216,6 +6151,7 @@ function domStatus(row, surface, time, status, feedback, authority) {
   if (["waiting-approval", "waiting-input", "failed", "thread-wait"].includes(status) ||
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
+  if (waiting && !["waiting-approval", "waiting-input", "failed", "blocked"].includes(status)) return "thread-wait";
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 
@@ -4253,6 +6189,8 @@ function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment
       const authority = authorityFor(key, thread, event);
       status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
     }
+    if ((!status || ["idle", "running", "completed-unread"].includes(status)) &&
+        button?.querySelector("span.text-muted-foreground > svg.lucide-circle-dot-dashed")) status = "thread-wait";
     if ((!status || status === "idle") && button?.querySelector('[data-testid^="sidebar-draft-indicator-"]')) status = "draft";
     setRowAppearance(row, flags, status);
     const card = button?.matches(cardKind), folder = button?.matches(folderKind);
@@ -4607,7 +6545,7 @@ function rowTools(document, act, startDrag) {
     const strip = element(document, "div", "ir-action-strip");
     const menu = element(document, "div", "ir-row-menu");
     menu.popover = "auto"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "更多会话操作");
-    const more = iconButton(document, "more", "更多会话操作", () => {
+    const more = iconButton(document, "more", "更多会话操作", event => {
       if (openEntry === entry) { closeMenu(true); return; }
       closeMenu(); fit(entry);
       const anchor = more.getBoundingClientRect();
@@ -4615,9 +6553,11 @@ function rowTools(document, act, startDrag) {
       openEntry = entry; host.dataset.open = ""; more.setAttribute("aria-expanded", "true");
       entry.menuEvents = new AbortController();
       const choices = menuChoices(entry).map(([id, label, disabled]) => [id, t(document, label), disabled]);
+      more.focus({ preventScroll: true });
+      const source = event.detail === 0 ? "keyboard" : "mouse";
       if (showRowShortcuts(page, target, anchor, choices, entry.menuEvents.signal, id => {
         closeMenu(); if (id && entry.model.applicable(id)) void act(id, row, entry.key, more);
-      })) return;
+      }, source)) return;
       syncMenu(entry); menu.showPopover();
       menu.style.left = Math.max(4, Math.min(page.innerWidth - menu.offsetWidth - 4, anchor.right - menu.offsetWidth)) + "px";
       menu.style.top = Math.max(4, anchor.bottom + menu.offsetHeight + 4 <= page.innerHeight ? anchor.bottom + 3 : anchor.top - menu.offsetHeight - 3) + "px";
@@ -5006,14 +6946,17 @@ function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, 
   }
   function itemViews(parentKey, kind, withBadges = true) {
     const views = (groups.get(parentKey)?.[kind] ?? []).map(({ key, thread }) => {
-      const status = kind === "jobs" ? rowStatus(thread) : null;
-      const group = status && taskGroup(thread, seenResult(key, thread), status);
+      const job = kind === "jobs";
+      const status = job || flags.sideChatColors ? rowStatus(thread) : null;
+      const group = job ? taskGroup(thread, seenResult(key, thread), status) : null;
       const badge = withBadges && group ? executor(key, thread) : null;
       const label = group ? taskLabel(thread, group) : null;
       const rank = taskRank(thread, group);
       const tone = rank === "results" || rank === "history" ? "completed" : status;
+      const accent = job ? { review: "waiting-approval", running: "running", results: "completed", failure: "failed", other: "thread-wait" }[rank] :
+        status === "idle" ? null : status;
       return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),
-        accent: { review: "waiting-approval", running: "running", results: "completed", failure: "failed" }[rank],
+        accent,
         unreadReply: kind === "chats" && flags.sideChatUnread && sideReads.unread(key, thread, replies.get(key), key === activeChild || key === routeKey),
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
@@ -5474,6 +7417,2021 @@ function notificationTracker(deliver) {
 
 return { notificationTracker };
 })();
+modules["src/runtime/usage-trend.js"] = (() => {
+const { compact } = modules["src/adapters/usage.mjs"];
+const { adjacentUsageTurns } = modules["src/adapters/usage-analysis.mjs"];
+const { element, control, svgNode } = modules["src/runtime/controls.js"];
+
+function niceTop(peak) {
+  const unit = 10 ** Math.floor(Math.log10(peak || 1));
+  return ([1, 2, 4, 5, 8, 10].find(n => n * unit >= peak) ?? 10) * unit;
+}
+
+function associateEvents(recent, events) {
+  const gaps = new Map();
+  if (!recent.length || !Array.isArray(events) || !events.length) return gaps;
+  const dated = events.map((event, index) => ({ event, index }))
+    .filter(({ event }) => event && event.at != null && event.stream != null)
+    .sort((a, b) => a.event.at - b.event.at || a.index - b.index);
+  for (const item of dated) {
+    const { event } = item;
+    let beforePos = -1, afterPos = -1;
+    for (let i = 0; i < recent.length; i++) {
+      const r = recent[i];
+      if (r.stream !== event.stream || r.at == null) continue;
+      if (r.at < event.at) {
+        beforePos = i;
+      } else if (r.at === event.at) {
+        const looksAfter = event.after != null && r.used === event.after && event.before !== r.used;
+        if (looksAfter) {
+          afterPos = i;
+          break;
+        }
+        beforePos = i;
+      } else {
+        afterPos = i;
+        break;
+      }
+    }
+    if (beforePos < 0) continue;
+    let targetGap = -1;
+    if (afterPos >= 0) {
+      if (afterPos === beforePos + 1 && recent[beforePos].at <= recent[afterPos].at) {
+        targetGap = beforePos;
+      }
+    } else if (beforePos === recent.length - 1) {
+      targetGap = beforePos;
+    }
+    if (targetGap < 0) continue;
+    if (!gaps.has(targetGap)) {
+      gaps.set(targetGap, { key: `event:${item.index}`, left: recent[targetGap], right: recent[targetGap + 1], entries: [] });
+    }
+    gaps.get(targetGap).entries.push(item);
+  }
+  return gaps;
+}
+
+function formatClock(at, lang, multiDay) {
+  if (at == null) return "";
+  const date = new Date(at);
+  if (multiDay) {
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  }
+  return new Intl.DateTimeFormat(lang, { hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+}
+
+// Turns own the x axis. Compactions annotate the intervals between observations.
+function usageTrend(document, rows, options) {
+  const {
+    cache = false,
+    requestSeries = false,
+    events = [],
+    max = null,
+    autoCompactThreshold = null,
+    selected,
+    selectedGroup = null,
+    choose,
+    chooseGroup,
+    selectOnArrow = false,
+    label,
+    lang
+  } = options;
+  const l = (zh, en) => lang === "en" ? en : zh;
+  const el = (tag, cls, text) => element(document, tag, cls, text);
+  const num = n => n == null ? "—" : n.toLocaleString(lang);
+  const rateText = n => n == null ? "—" : `${Number(n.toFixed(1))}%`;
+  const inputOf = r => requestSeries ? r.lastInput : r.input;
+  const cachedOf = r => requestSeries ? r.lastCached : r.cached;
+  const valueOf = cache
+    ? r => cachedOf(r) != null && inputOf(r) > 0 ? 100 * cachedOf(r) / inputOf(r) : null
+    : r => r.used;
+
+  const recent = rows.slice(-32);
+  if (!recent.length) return null;
+  const groups = associateEvents(recent, events);
+  const knownValues = recent.map(valueOf).filter(Number.isFinite);
+  if (!cache) {
+    for (const group of groups.values()) {
+      if (!group.right) continue;
+      for (const { event } of group.entries) {
+        if (event.before != null) knownValues.push(event.before);
+        if (event.after != null) knownValues.push(event.after);
+      }
+    }
+  }
+  if (!knownValues.length) return null;
+
+  let capacity = null;
+  let top = 100;
+  if (!cache) {
+    const peak = Math.max(...knownValues);
+    const rowMaxes = new Set(recent.map(r => r.max).filter(n => Number.isFinite(n) && n > 0));
+    if (rowMaxes.size === 1) capacity = [...rowMaxes][0];
+    else if (rowMaxes.size === 0 && Number.isFinite(max) && max > 0) capacity = max;
+    top = capacity != null ? (peak <= capacity ? capacity : niceTop(peak)) : niceTop(peak);
+  }
+
+  const autoPct = !cache && capacity != null && Number.isFinite(autoCompactThreshold) && autoCompactThreshold > 0 && autoCompactThreshold <= 100
+    ? autoCompactThreshold
+    : null;
+
+  const formatY = n => cache ? `${Number(n.toFixed(1))}%` : n === 0 ? "0" : compact(n);
+  const plot = el("div", "ir-trend");
+  if (cache) plot.classList.add("ir-cache-trend");
+  plot.dataset.metric = cache ? "hit" : "used";
+  plot.dataset.capacityScale = cache ? "percent" : (capacity != null ? "capacity" : "peak");
+
+  const axis = el("div", "ir-trend-y");
+  axis.setAttribute("aria-hidden", "true");
+  for (const n of [top, top / 2, 0]) axis.append(el("span", "", formatY(n)));
+
+  const grid = el("div", "ir-usage-bars");
+  grid.style.setProperty("--ir-point-width", `${100 / recent.length}%`);
+  grid.style.setProperty("--ir-gap-width", `${100 / Math.max(1, recent.length - 1)}%`);
+  if (recent.length > 8) plot.classList.add("ir-trend-dense");
+  grid.setAttribute("role", "group");
+  grid.setAttribute("aria-label", cache
+    ? l("缓存命中率趋势，可用左右方向键切换", "Cache hit trend, use arrow keys to move")
+    : l("上下文占用趋势，可用左右方向键切换", "Context usage trend, use arrow keys to move"));
+
+  const svg = svgNode(document, "svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": true });
+  for (const y of [0, 50, 100]) svg.append(svgNode(document, "line", { class: "ir-trend-grid", x1: 0, x2: 100, y1: y, y2: y }));
+
+  const refOverlay = [];
+  if (!cache && capacity != null) {
+    const refs = [];
+    const sameAsAuto = autoPct != null && Math.abs(autoPct - 65) < 0.05;
+    if (!sameAsAuto) {
+      refs.push({ kind: "65", pct: 65, text: l("65% 参考", "65% ref") });
+    }
+    if (autoPct != null) {
+      refs.push({ kind: "auto", pct: autoPct, text: `${Number(autoPct.toFixed(1))}% ${l("自动", "auto")}` });
+    }
+    const closeTogether = refs.length === 2 && Math.abs(refs[0].pct - refs[1].pct) < 10;
+    for (const ref of refs) {
+      const val = capacity * ref.pct / 100;
+      if (val > top) continue;
+      const y = 100 - 100 * val / top;
+      svg.append(svgNode(document, "line", {
+        class: `ir-trend-ref${ref.kind === "auto" ? " ir-trend-ref-auto" : ""}`,
+        "data-reference": ref.kind,
+        x1: 0, x2: 100, y1: y, y2: y
+      }));
+      const tag = el("span", `ir-trend-ref-label${ref.kind === "auto" ? " ir-trend-ref-label-auto" : ""}`, ref.text);
+      tag.dataset.reference = ref.kind;
+      tag.setAttribute("aria-hidden", "true");
+      tag.style.top = `${Math.max(8, Math.min(92, y))}%`;
+      if (closeTogether && ref.kind === "65") tag.classList.add("ir-trend-ref-right");
+      refOverlay.push(tag);
+    }
+  }
+
+  const areaGroup = svgNode(document, "g", { class: "ir-trend-areas" });
+  const guideGroup = svgNode(document, "g", { class: "ir-trend-guides" });
+  const lineGroup = svgNode(document, "g", { class: "ir-trend-lines" });
+  svg.append(areaGroup, guideGroup, lineGroup);
+  grid.append(svg);
+  for (const tag of refOverlay) grid.append(tag);
+
+  const xAt = i => recent.length === 1 ? 50 : 100 * i / (recent.length - 1);
+  const yAt = value => 100 - 100 * Math.max(0, Math.min(top, value)) / top;
+  const positions = recent.map((row, i) => {
+    const value = valueOf(row);
+    return value == null ? null : { x: xAt(i), y: yAt(value) };
+  });
+  const points = [];
+  let selectedDeltaCoord = null, tailButton = null;
+  let hasRail = false, hasMissing = false, hasDashed = false;
+
+  function connect(a, b, dashed, active = false) {
+    if (!a || !b) return;
+    if (dashed) hasDashed = true;
+    else areaGroup.append(svgNode(document, "polygon", {
+      class: "ir-trend-area", points: `${a.x},100 ${a.x},${a.y} ${b.x},${b.y} ${b.x},100`
+    }));
+    lineGroup.append(svgNode(document, "line", {
+      class: `ir-trend-line${dashed ? " ir-trend-unmeasured" : ""}${active ? " ir-trend-line-active" : ""}`,
+      x1: a.x, y1: a.y, x2: b.x, y2: b.y
+    }));
+  }
+
+  function measuredDiamond(x, value) {
+    const marker = el("i", "ir-trend-measured");
+    marker.setAttribute("aria-hidden", "true");
+    marker.style.left = `${x}%`;
+    marker.style.top = `${yAt(value)}%`;
+    grid.append(marker);
+  }
+
+  function drawInterval(i, group) {
+    const left = recent[i], right = recent[i + 1];
+    const continuous = adjacentUsageTurns(left, right);
+    const active = !selectedGroup && right.id === selected;
+    if (cache || !group) {
+      if (continuous) connect(positions[i], positions[i + 1], false, active);
+      return;
+    }
+    // A reported before/after pair has two measured y values at one event.
+    // A time alone only tells us that the path between the readings is unknown.
+    const comparable = continuous && group.entries.every(({ event }) => event.model == null ||
+      ((left.model == null || left.model === event.model) && (right.model == null || right.model === event.model)));
+    let anchor = positions[i], unmeasured = false;
+    group.entries.forEach(({ event }, j) => {
+      const x = xAt(i) + (xAt(i + 1) - xAt(i)) * (j + 1) / (group.entries.length + 1);
+      const before = event.before == null ? null : { x, y: yAt(event.before) };
+      const after = event.after == null ? null : { x, y: yAt(event.after) };
+      if (before || after) {
+        if (comparable) connect(anchor, before ?? after, unmeasured || !before);
+        if (before && after) {
+          lineGroup.append(svgNode(document, "line", {
+            class: `ir-trend-compact-drop${selectedGroup === group.key ? " ir-trend-compact-drop-active" : ""}`,
+            x1: x, x2: x, y1: before.y, y2: after.y
+          }));
+          measuredDiamond(x, event.before);
+        }
+        if (group.entries.length > 1) measuredDiamond(x, event.after ?? event.before);
+        anchor = after ?? before;
+      }
+      unmeasured = !after;
+    });
+    if (comparable) connect(anchor, positions[i + 1], unmeasured, active);
+  }
+
+  function addTurn(row, i) {
+    const value = valueOf(row), pos = positions[i];
+    if (!pos && !cache) return;
+    const isSelected = !selectedGroup && row.id === selected;
+    let reading;
+    if (value == null) {
+      hasMissing = true;
+      reading = inputOf(row) === 0 ? l("输入为 0，无命中率", "Input is 0") : l("缓存未记录", "Cache not recorded");
+    } else {
+      reading = cache ? `${rateText(value)} (${num(cachedOf(row))} / ${num(inputOf(row))})`
+        : `${num(value)} tokens${row.delta != null ? ` (${row.delta > 0 ? "+" : ""}${num(row.delta)})` : ""}`;
+    }
+    const point = control(document, "", `${label(row)} · ${reading}`, () => choose(row));
+    point.classList.add("ir-point");
+    point.dataset.pointKind = "turn";
+    point.dataset.pointId = point.dataset.turnId = row.id;
+    point.setAttribute("aria-pressed", String(isSelected));
+    point.style.left = `${xAt(i)}%`;
+    point.style.top = `${pos?.y ?? 100}%`;
+    if (!pos) {
+      point.classList.add("ir-point-missing");
+      point.dataset.missing = "true";
+    }
+    grid.append(point);
+    points.push(point);
+    if (!cache && isSelected && row.delta) selectedDeltaCoord = { ...pos, delta: row.delta };
+  }
+
+  function addGroup(group, i) {
+    const { entries, left, right, key } = group;
+    const range = right ? `#${left.turn} → #${right.turn}` : l(`第 ${left.turn} 回合之后`, `After turn ${left.turn}`);
+    const quantity = l(`${entries.length} 次压缩`, `${entries.length} compaction${entries.length === 1 ? "" : "s"}`);
+    const isSelected = selectedGroup === key;
+    const point = control(document, "", `${range} · ${quantity}`, () => chooseGroup(group));
+    point.dataset.pointKind = "compaction";
+    point.dataset.pointId = point.dataset.eventKey = key;
+    point.dataset.eventCount = String(entries.length);
+    point.setAttribute("aria-expanded", String(isSelected));
+    point.setAttribute("aria-pressed", String(isSelected));
+    if (entries.length === 1) point.dataset.eventIndex = String(entries[0].index);
+    points.push(point);
+    if (!right) {
+      point.classList.add("ir-trend-tail");
+      point.textContent = `${range} · ${quantity}`;
+      point.dataset.positioned = "after";
+      tailButton = point;
+      return;
+    }
+    const x = (xAt(i) + xAt(i + 1)) / 2;
+    const measured = !cache && entries.length === 1 ? entries[0].event.after ?? entries[0].event.before : null;
+    point.classList.add("ir-point", "ir-point-compact");
+    point.style.left = `${x}%`;
+    if (measured != null || isSelected) {
+      guideGroup.append(svgNode(document, "line", {
+        class: `ir-trend-compact-guide${isSelected ? " ir-trend-compact-guide-active" : ""}`,
+        x1: x, x2: x, y1: 0, y2: 100
+      }));
+    }
+    if (measured != null) {
+      point.style.top = `${yAt(measured)}%`;
+      point.dataset.positioned = "axis";
+    } else {
+      hasRail = true;
+      point.style.top = "calc(100% + 12px)";
+      point.dataset.positioned = "rail";
+      if (entries.length > 1) point.append(el("span", "ir-compaction-count", `×${entries.length}`));
+    }
+    grid.append(point);
+  }
+
+  for (let i = 0; i < recent.length; i++) {
+    addTurn(recent[i], i);
+    const group = groups.get(i);
+    if (i + 1 < recent.length) drawInterval(i, group);
+    if (group) addGroup(group, i);
+  }
+
+  if (selectedDeltaCoord) {
+    const { x, y, delta } = selectedDeltaCoord;
+    const sign = delta > 0 ? "+" : "−";
+    const text = `${sign}${compact(Math.abs(delta))}`;
+    const badge = el("span", "ir-trend-delta", text);
+    badge.setAttribute("aria-hidden", "true");
+    badge.style.left = `${x}%`;
+    badge.style.top = `${y}%`;
+    if (x < 22) badge.dataset.align = "start";
+    else if (x > 78) badge.dataset.align = "end";
+    else badge.dataset.align = "center";
+    if (y <= 24) badge.dataset.place = "below";
+    // Keep interactive point buttons as the trailing children so button:last-child always matches.
+    grid.insertBefore(badge, points[0] ?? null);
+  }
+
+  if (hasRail) plot.classList.add("ir-trend-has-rail");
+  plot.dataset.hasCompactions = String(groups.size > 0);
+  plot.dataset.hasDashed = String(hasDashed);
+  plot.dataset.hasMissing = String(hasMissing);
+  plot.dataset.hasAutoThreshold = String(autoPct != null);
+
+  // One tab stop enters the chart. Arrows move across plotted points; Enter activates.
+  const active = points.find(b => b.getAttribute("aria-pressed") === "true") ?? points.at(-1);
+  for (const point of points) point.tabIndex = point === active ? 0 : -1;
+  plot.addEventListener("keydown", event => {
+    const i = points.indexOf(event.target);
+    if (i < 0) return;
+    const pos = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: points.length - 1 }[event.key];
+    if (pos == null) return;
+    event.preventDefault();
+    const next = points[Math.max(0, Math.min(points.length - 1, pos))];
+    if (next === event.target) return;
+    event.target.tabIndex = -1;
+    next.tabIndex = 0;
+    if (selectOnArrow) next.click();
+    else next.focus();
+  });
+
+  const times = recent.map(row => row.at).filter(t => t != null);
+  const multiDay = new Set(times.map(t => new Date(t).toDateString())).size > 1;
+  const ticks = el("div", "ir-trend-x");
+  const tickCount = Math.min(5, recent.length);
+  for (let n = 0; n < tickCount; n++) {
+    const i = tickCount === 1 ? 0 : Math.round(n * (recent.length - 1) / (tickCount - 1));
+    const row = recent[i], text = el("span", "", `#${row.turn ?? "—"}`);
+    text.style.left = `${xAt(i)}%`;
+    if (tickCount > 1) {
+      if (i === 0) text.dataset.edge = "start";
+      else if (i === recent.length - 1) text.dataset.edge = "end";
+    }
+    if (row.at != null) text.append(el("small", "", formatClock(row.at, lang, multiDay)));
+    ticks.append(text);
+  }
+  plot.append(axis, grid, ticks);
+  if (tailButton) plot.append(tailButton);
+  return plot;
+}
+
+return { usageTrend };
+})();
+modules["src/runtime/usage-analysis.js"] = (() => {
+const { compact } = modules["src/adapters/usage.mjs"];
+const { includeReadToolOutput, toolMatchesRowInput, toolSizeBatch } = modules["src/adapters/usage-turn-evidence.mjs"];
+const { usageTrend } = modules["src/runtime/usage-trend.js"];
+const { element, control, icon, shadowHost, positionUsagePopover } = modules["src/runtime/controls.js"];
+
+const usageWords = { "查看会话分析": "View session analysis", "所有会话用量": "All session usage", "用量统计": "Usage statistics", "快照用量": "Snapshot usage" };
+
+const usageStyle = `
+.ir-analysis {
+  --ir-system: #7374f4; --ir-dialogue: #4382f0; --ir-tools: #06adc7; --ir-other: #797c83;
+  --ir-definitions: #b084d8; --ir-skills: #d59c41; --ir-memory: #c97d94; --ir-files: #49a781; --ir-agents: #c47c51;
+  --ir-reason: #edaa3e; --ir-cache: #41b7de; --ir-good: #36b991;
+  --ir-threshold: light-dark(#af5068, #df899d);
+  --ir-accent: var(--ring, var(--primary, #4382f0));
+  min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+}
+.ir-analysis h2,.ir-analysis h3,.ir-analysis p { margin:0 }
+.ir-analysis h2 { font-size:15px; line-height:1.4; font-weight:620 }
+.ir-analysis h3 { font-size:12.5px; line-height:1.45; font-weight:630 }
+.ir-analysis section { display:grid; gap:7px; margin-top:10px; padding-top:11px; border-top:1px solid var(--ir-line) }
+.ir-analysis .ir-note { display:block; margin:0; color:var(--ir-dim); font-size:11.5px; line-height:1.45 }
+.ir-analysis .ir-usage-controls { display:flex; flex-wrap:wrap; align-items:center; gap:6px }
+.ir-analysis :is(button,select) { max-width:100%; min-width:0; font:inherit; color:inherit }
+.ir-analysis button { border:0; border-radius:6px; padding:4px 8px; background:var(--ir-soft); font-size:12px }
+.ir-analysis select { border:1px solid var(--ir-line); border-radius:6px; background:var(--popover); padding:4px 7px }
+.ir-analysis :is(button,select):focus-visible { outline:2px solid var(--ring); outline-offset:1px }
+.ir-analysis .ir-usage-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); align-items:stretch; gap:2px; padding:3px; margin:10px 0; background:var(--ir-soft); border-radius:8px }
+.ir-analysis .ir-usage-tabs button { background:transparent; color:var(--ir-dim); line-height:1.25; min-height:27px; padding:4px; border-radius:6px }
+.ir-analysis .ir-usage-tabs button[aria-pressed=true] { background:var(--popover); color:var(--foreground); font-weight:600; box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--foreground) 10%,transparent),0 1px 3px var(--ir-shadow) }
+.ir-analysis .ir-usage-values { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; margin:0 }
+.ir-usage-values div { background:var(--ir-soft); border-radius:6px; padding:6px 8px; min-width:0 }
+.ir-usage-values dt { color:var(--ir-dim); font-size:10.5px }
+.ir-usage-values dd { margin:0; font-weight:580; font-size:14px; line-height:1.35 }
+.ir-analysis .ir-usage-filter { display:grid; flex:1 1 95px; min-width:0; gap:3px; font-size:12px }
+.ir-analysis section>button { justify-self:start }
+.ir-analysis .ir-heading-line,.ir-analysis .ir-window-line,.ir-analysis .ir-request-heading,.ir-analysis .ir-pane-footer { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.ir-analysis .ir-heading-line { flex-wrap:wrap; gap:4px 8px }
+.ir-detail.ir-analysis-dialog { --ir-panel-max-width:500px; max-height:min(80dvh,640px); overscroll-behavior:contain; container:ir-inspector / inline-size }
+.ir-analysis-dialog:not([popover]) { position:static; width:100%; max-height:none; overflow:visible; border:0; border-radius:0; box-shadow:none; background:transparent }
+.ir-analysis-dialog:not([popover]) .ir-pane-head .ir-heading-line { padding-inline-end:32px }
+.ir-analysis-dialog .ir-pane-head { display:grid; gap:5px }
+.ir-analysis .ir-pane-head .ir-heading-line { justify-content:flex-start; gap:6px; flex-wrap:nowrap }
+.ir-analysis .ir-session-title { font-size:12px; color:var(--ir-dim); line-height:1.4 }
+.ir-analysis .ir-pane-meta { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:3px 9px }
+.ir-analysis .ir-icon-action { display:inline-grid; place-items:center; flex:none; width:28px; height:28px; padding:4px; background:transparent; color:var(--ir-dim) }
+.ir-analysis .ir-window-section { margin:0; padding:0; border:0; gap:5px }
+.ir-analysis .ir-window-line { flex-wrap:wrap; justify-content:flex-start; align-items:baseline; gap:5px 7px; font-size:12px }
+.ir-analysis .ir-window-pct { font-size:14px; font-weight:640; letter-spacing:-.02em }
+.ir-window-line .ir-window-last { margin-inline-start:auto }
+.ir-analysis .ir-window-meter { position:relative; height:6px; background:var(--ir-soft); border-radius:99px; overflow:visible }
+.ir-analysis .ir-window-meter i { display:block; height:100%; border-radius:99px; background:var(--ir-dialogue) }
+.ir-analysis .ir-meter-ref,.ir-analysis .ir-meter-auto { position:absolute; top:-1px; bottom:-1px; pointer-events:none }
+.ir-analysis .ir-meter-ref { border-inline-start:1px dashed color-mix(in srgb,var(--ir-dim) 82%,transparent) }
+.ir-analysis .ir-meter-auto { width:1.5px; background:var(--ir-threshold) }
+.ir-analysis .ir-trend-legend { display:inline-flex; flex-wrap:wrap; align-items:center; gap:3px 9px; color:var(--ir-dim); font-size:11px }
+.ir-analysis .ir-trend-legend span { display:inline-flex; align-items:center; gap:4px; white-space:nowrap }
+.ir-analysis .ir-dot { width:7px; height:7px; flex:none; display:inline-block; border-radius:50%; background:var(--tone,var(--ir-dim)) }
+.ir-analysis .ir-dot-diamond { border-radius:1px; transform:rotate(45deg) }
+.ir-analysis .ir-dot-dash { width:14px; height:0; border-radius:0; border-top:2px dashed var(--tone); background:transparent }
+.ir-analysis .ir-dot-free { background:transparent; box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ir-dim) 55%,var(--ir-line)) }
+.ir-analysis .ir-dot-missing { border-radius:1.5px; background:transparent; border:1.5px dashed var(--ir-dim) }
+.ir-analysis .ir-trend { --trace:var(--ir-dialogue); display:grid; grid-template-columns:max-content minmax(0,1fr); gap:6px 8px; padding:16px 15px 6px 9px; border-radius:9px; border:1px solid var(--ir-line); background:color-mix(in srgb,var(--background) 62%,var(--popover)); overflow:hidden }
+.ir-analysis .ir-cache-trend { --trace:var(--ir-cache) }
+.ir-trend-y { display:flex; flex-direction:column; justify-content:space-between; text-align:end; color:var(--ir-dim); font-size:10px; height:124px; line-height:1 }
+.ir-trend-y span:first-child { transform:translateY(-4px) }
+.ir-trend-y span:last-child { transform:translateY(4px) }
+.ir-trend-x { grid-column:2; position:relative; height:25px; margin:2px 5px 0; color:var(--ir-dim); font-size:10px; line-height:1.25 }
+.ir-trend-x span { position:absolute; top:0; transform:translateX(-50%); white-space:nowrap; text-align:center }
+.ir-trend-x span[data-edge=start] { transform:none; text-align:start }
+.ir-trend-x span[data-edge=end] { transform:translateX(-100%); text-align:end }
+.ir-trend-x small { display:block; font:inherit }
+.ir-analysis .ir-trend-has-rail .ir-trend-x { margin-top:22px }
+.ir-analysis .ir-usage-bars { position:relative; height:124px; min-width:0; margin:0 5px }
+.ir-usage-bars svg { display:block; width:100%; height:100%; overflow:visible }
+.ir-trend-grid,.ir-trend-line,.ir-trend-line-active,.ir-trend-ref,.ir-trend-compact-guide,.ir-trend-compact-drop { vector-effect:non-scaling-stroke; fill:none }
+.ir-trend-grid { stroke:var(--ir-line); stroke-width:1 }
+.ir-trend-ref { stroke:var(--ir-dim); stroke-width:1; stroke-dasharray:3 4; opacity:.55 }
+.ir-trend-ref-auto { stroke:var(--ir-threshold); stroke-dasharray:1.5 3.5; opacity:.75 }
+.ir-trend-compact-guide { stroke:var(--ir-reason); stroke-width:1; stroke-dasharray:2.5 3.5; opacity:.5 }
+.ir-trend-compact-guide-active { stroke-width:1.5; opacity:.9 }
+.ir-trend-compact-drop { stroke:var(--ir-reason); stroke-width:1.8; stroke-dasharray:4 3 }
+.ir-trend-compact-drop-active { stroke-width:3 }
+.ir-trend-line { stroke:var(--trace); stroke-width:1.8; stroke-linejoin:round; stroke-linecap:round }
+.ir-trend-line-active { stroke:var(--trace); stroke-width:3.2; stroke-linecap:round }
+.ir-trend-unmeasured { stroke-dasharray:4 4 }
+.ir-trend-measured { position:absolute; width:6px; height:6px; border:1px solid var(--ir-reason); background:var(--popover); transform:translate(-50%,-50%) rotate(45deg); pointer-events:none }
+.ir-trend-area { fill:color-mix(in srgb,var(--trace) 11%,transparent) }
+.ir-analysis .ir-trend-ref-label { position:absolute; left:3px; transform:translateY(-50%); padding:0 4px; border-radius:3px; background:color-mix(in srgb,var(--background) 62%,var(--popover)); color:var(--ir-dim); font-size:9.5px; line-height:1.25; white-space:nowrap; pointer-events:none }
+.ir-analysis .ir-trend-ref-label-auto { color:var(--ir-threshold) }
+.ir-analysis .ir-trend-ref-right { left:auto; right:3px }
+.ir-analysis .ir-trend-delta { position:absolute; z-index:2; padding:1px 5px; border-radius:4px; background:var(--popover); color:var(--foreground); border:1px solid color-mix(in srgb,var(--ir-line) 85%,transparent); font-size:10px; font-weight:620; line-height:1.3; white-space:nowrap; pointer-events:none; transform:translate(-50%,calc(-100% - 9px)) }
+.ir-analysis .ir-trend-delta[data-align=start] { transform:translate(0,calc(-100% - 9px)) }
+.ir-analysis .ir-trend-delta[data-align=end] { transform:translate(-100%,calc(-100% - 9px)) }
+.ir-analysis .ir-trend-delta[data-place=below] { transform:translate(-50%,10px) }
+.ir-analysis .ir-trend-delta[data-place=below][data-align=start] { transform:translate(0,10px) }
+.ir-analysis .ir-trend-delta[data-place=below][data-align=end] { transform:translate(-100%,10px) }
+.ir-analysis .ir-usage-bars button { position:absolute; z-index:1; display:grid; place-items:center; width:clamp(12px,var(--ir-point-width),26px); height:26px; transform:translate(-50%,-50%); padding:0; border:0; border-radius:50%; background:transparent; color:var(--trace) }
+.ir-usage-bars button::after { content:""; width:6px; height:6px; border-radius:50%; border:1.5px solid currentColor; background:var(--popover) }
+.ir-analysis .ir-usage-bars button.ir-point-compact { color:var(--ir-reason) }
+.ir-analysis .ir-usage-bars button.ir-point-compact::after { width:6.5px; height:6.5px; border-radius:1px; transform:rotate(45deg) }
+.ir-analysis .ir-point-compact[data-positioned=rail] { display:flex; justify-content:center; align-items:center; gap:4px; padding:0 3px; width:max-content; min-width:min(22px,var(--ir-gap-width)); max-width:var(--ir-gap-width); height:20px; border-radius:5px }
+.ir-point-compact[data-positioned=rail]::after { order:-1; flex:none }
+.ir-compaction-count { font-size:10px; line-height:1; white-space:nowrap }
+.ir-trend-dense .ir-compaction-count { display:none }
+.ir-analysis .ir-trend-tail { grid-column:2; justify-self:end; padding:2px 4px; background:transparent; color:var(--ir-dim); font-size:10.5px }
+.ir-analysis .ir-usage-bars button.ir-point-missing { color:var(--ir-dim) }
+.ir-analysis .ir-usage-bars button.ir-point-missing::after { width:6px; height:6px; border-radius:1.5px; border-style:dashed }
+.ir-analysis .ir-usage-bars button:is(:hover,:focus-visible) { background:color-mix(in srgb,currentColor 18%,transparent) }
+.ir-analysis .ir-usage-bars button:focus-visible { outline:1.5px solid currentColor; outline-offset:0 }
+.ir-analysis .ir-usage-bars button[aria-pressed=true] { z-index:2; background:color-mix(in srgb,currentColor 24%,transparent) }
+.ir-analysis .ir-usage-bars button[aria-pressed=true]::after { background:currentColor }
+.ir-analysis .ir-ranked { display:flex; align-items:center; flex-wrap:wrap; gap:4px; color:var(--ir-dim); font-size:11.5px }
+.ir-analysis .ir-ranked button { padding:3px 7px; color:var(--foreground); font-size:11.5px }
+.ir-analysis .ir-ranked button[aria-pressed=true] { color:var(--ir-accent); background:color-mix(in srgb,var(--ir-accent) 13%,var(--popover)); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ir-accent) 45%,var(--ir-line)); font-weight:560 }
+.ir-analysis .ir-inspected-request { display:grid; gap:4px; padding-inline-start:9px; border-inline-start:2px solid color-mix(in srgb,var(--ir-dialogue) 70%,var(--ir-line)) }
+.ir-analysis .ir-request-heading { flex-wrap:wrap; font-size:12px }
+.ir-analysis .ir-change-head { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; gap:4px 10px }
+.ir-analysis .ir-change-delta { font-size:14px; font-weight:640; color:var(--foreground); white-space:nowrap }
+.ir-analysis .ir-change-delta small { font-size:11px; font-weight:450; color:var(--ir-dim) }
+.ir-analysis .ir-text-action { display:inline-flex; align-items:center; gap:4px; color:var(--ir-accent); padding:3px 0; background:transparent; font-weight:560; text-align:start }
+.ir-text-action svg { width:13px; color:currentColor; transform:rotate(-90deg) }
+.ir-analysis .ir-pane-footer .ir-text-action { color:var(--foreground) }
+.ir-analysis .ir-pane-footer .ir-text-action svg { color:var(--ir-dim) }
+.ir-analysis .ir-anatomy { display:grid; grid-template-columns:minmax(0,1fr) minmax(140px,1fr); gap:12px; align-items:center; margin-top:2px }
+.ir-analysis .ir-cell-wrap { display:grid; gap:5px; min-width:0 }
+.ir-analysis .ir-cell-grid { display:grid; grid-template-columns:repeat(10,minmax(0,1fr)); gap:2px; max-width:176px }
+.ir-analysis .ir-cell-grid > i { display:flex; min-width:0; height:6px; border-radius:2px; overflow:hidden }
+.ir-analysis .ir-cell-grid [data-segment] { background-color:var(--cell,transparent) }
+.ir-analysis .ir-cell-grid i > span { flex-basis:0; min-width:1px }
+.ir-analysis .ir-cell-grid [data-segment="free"] { box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ir-dim) 52%,var(--ir-line)) }
+.ir-analysis .ir-cell-key { display:grid; gap:3px; margin:0; font-size:11px }
+.ir-analysis .ir-cell-key>div { display:flex; align-items:center; justify-content:space-between; gap:6px; min-width:0 }
+.ir-analysis .ir-cell-key dt { display:inline-flex; align-items:center; gap:5px; color:var(--ir-dim); min-width:0 }
+.ir-analysis .ir-cell-key dd { margin:0; font-weight:550; color:var(--foreground); white-space:nowrap }
+.ir-analysis .ir-cell-key .ir-dot-missing { box-sizing:border-box; border-width:1px }
+.ir-analysis .ir-cell-key .ir-dot-zero { visibility:hidden }
+.ir-analysis .ir-top-tool-list { display:grid; border-top:1px solid var(--ir-line) }
+.ir-analysis .ir-top-tool-row { display:flex; align-items:center; gap:4px; min-width:0; border-bottom:1px solid var(--ir-line) }
+.ir-analysis .ir-tool-evidence,.ir-analysis .ir-tool-evidence-static { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:6px; align-items:center; flex:1; min-width:0; text-align:start; min-height:29px; padding:4px; border-radius:5px; background:transparent; font-size:11.5px }
+.ir-analysis .ir-tool-evidence-static { grid-template-columns:minmax(0,1fr) auto }
+.ir-analysis .ir-tool-evidence[aria-current=true] { background:color-mix(in srgb,var(--ir-accent) 10%,transparent) }
+.ir-analysis .ir-tool-label { display:flex; align-items:baseline; gap:4px; min-width:0 }
+.ir-analysis .ir-tool-turn { color:var(--ir-dim); font-size:11px; white-space:nowrap; flex:none }
+.ir-analysis .ir-tool-label code { font:.94em var(--font-mono,ui-monospace,monospace); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--foreground) }
+.ir-analysis .ir-tool-bytes { color:var(--ir-dim); font-size:11.5px; white-space:nowrap }
+.ir-analysis .ir-tool-chevron { width:12px; height:12px; color:var(--ir-dim); transform:rotate(-90deg) }
+.ir-analysis .ir-tool-locate { flex:none; padding:3px 6px; font-size:11px; color:var(--ir-accent); background:transparent; white-space:nowrap }
+.ir-analysis .ir-cache-selected { display:grid; gap:6px; padding:8px 10px; border-radius:8px; border:1px solid var(--ir-line); background:color-mix(in srgb,var(--background) 42%,var(--popover)) }
+.ir-compaction-times { display:grid; gap:3px; list-style:none; margin:0; padding:0; max-height:11rem; overflow:auto }
+.ir-compaction-times li { display:flex; justify-content:space-between; flex-wrap:wrap; gap:1px 8px; font-size:11.5px; font-variant-numeric:tabular-nums }
+.ir-analysis .ir-cache-facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin:0 }
+.ir-analysis .ir-cache-facts>div { background:var(--ir-soft); border-radius:6px; padding:6px 8px; min-width:0 }
+.ir-analysis .ir-cache-facts dt { color:var(--ir-dim); font-size:10.5px }
+.ir-analysis .ir-cache-facts dd { margin:0; font-size:13.5px; font-weight:600; line-height:1.35; overflow-wrap:anywhere }
+.ir-analysis .ir-cache-facts .ir-cache-rate-val { color:var(--ir-cache) }
+.ir-analysis .ir-event-list { list-style:none; margin:0; padding:0; display:grid; gap:6px }
+.ir-analysis .ir-event-list>li { display:grid; gap:5px; padding:8px 10px; border:1px solid var(--ir-line); border-radius:8px; font-size:12px; background:color-mix(in srgb,var(--background) 35%,var(--popover)) }
+.ir-analysis .ir-event-list>li[data-selected=true] { border-color:color-mix(in srgb,var(--ir-reason) 70%,var(--ir-line)); background:color-mix(in srgb,var(--ir-reason) 8%,var(--popover)) }
+.ir-analysis .ir-event-head { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:2px 10px }
+.ir-analysis .ir-bar-compare { display:grid; grid-template-columns:46px minmax(48px,1fr) 52px; gap:8px; align-items:center; font-size:11.5px }
+.ir-analysis .ir-bar-compare strong { text-align:end; white-space:nowrap }
+.ir-analysis .ir-sliver { display:flex; height:6px; border-radius:5px; overflow:hidden; background:var(--ir-soft) }
+.ir-analysis .ir-sliver i { display:block; height:100%; border-radius:inherit }
+.ir-analysis .ir-observations { display:grid; grid-template-columns:repeat(auto-fit,minmax(76px,1fr)); gap:5px }
+.ir-analysis .ir-observations button { display:grid; gap:1px; padding:5px 7px; border-radius:6px; background:var(--ir-soft); text-align:start }
+.ir-analysis .ir-observations small,.ir-analysis .ir-observations span { color:var(--ir-dim); font-size:10px; line-height:1.3 }
+.ir-analysis .ir-observations strong { font-size:13px; font-weight:620; color:var(--foreground) }
+.ir-analysis .ir-callout { border-inline-start:2px solid var(--ir-reason); padding:6px 8px; border-radius:0 6px 6px 0; background:color-mix(in srgb,var(--ir-reason) 9%,var(--popover)); font-size:11.5px; color:var(--foreground) }
+.ir-analysis .ir-pane-footer { margin-top:14px; padding-top:8px; border-top:1px solid var(--ir-line) }
+.ir-analysis .ir-stepper { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px }
+.ir-stepper label { max-width:100% }
+.ir-analysis .ir-stepper .ir-usage-filter { display:flex; align-items:center; gap:6px; flex-wrap:wrap; color:var(--ir-dim) }
+.ir-analysis .ir-stepper select { color:var(--foreground) }
+.ir-analysis .ir-turn-facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px 16px; margin:0; padding:8px 10px; border-radius:7px; background:var(--ir-soft) }
+.ir-turn-facts div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px }
+.ir-turn-facts dt { color:var(--ir-dim); font-size:11.5px }
+.ir-turn-facts dd { margin:0; font-size:12px; font-weight:600 }
+.ir-analysis .ir-output-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr)); gap:8px }
+.ir-analysis .ir-output-pair figure { min-width:0; margin:0 }
+.ir-analysis .ir-output-pair pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.45 ui-monospace,monospace; max-height:14rem; overflow:auto; padding:8px; border-radius:6px; background:var(--ir-soft); margin:4px 0 }
+@container ir-inspector (max-width:380px) {
+  .ir-analysis .ir-usage-values { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .ir-analysis .ir-usage-tabs button { font-size:11px }
+}
+@container ir-inspector (max-width:350px) {
+  .ir-analysis .ir-anatomy { grid-template-columns:1fr; gap:8px }
+  .ir-analysis .ir-cell-grid { max-width:190px }
+  .ir-analysis .ir-cache-facts,.ir-analysis .ir-turn-facts { grid-template-columns:1fr }
+}
+`;
+
+function validTokens(n) {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function validNonNegInt(n) {
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function normalizeNativeUsage(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.source !== "antigravity") return null;
+  const input = validNonNegInt(raw.input);
+  if (input == null) return null;
+  const cached = raw.cached == null ? null : validNonNegInt(raw.cached);
+  if (raw.cached != null && (cached == null || cached > input)) return null;
+  const output = raw.output == null ? null : validNonNegInt(raw.output);
+  if (raw.output != null && output == null) return null;
+  const modelReplies = raw.modelReplies == null ? null : validNonNegInt(raw.modelReplies);
+  if (raw.modelReplies != null && modelReplies == null) return null;
+  const checkpoints = raw.checkpoints == null ? 0 : validNonNegInt(raw.checkpoints);
+  if (checkpoints == null) return null;
+  const checkpointInput = raw.checkpointInput == null ? null : validNonNegInt(raw.checkpointInput);
+  if (raw.checkpointInput != null && checkpointInput == null) return null;
+  const checkpointCached = raw.checkpointCached == null ? null : validNonNegInt(raw.checkpointCached);
+  if (raw.checkpointCached != null && (checkpointCached == null || (checkpointInput != null && checkpointCached > checkpointInput))) return null;
+  const checkpointOutput = raw.checkpointOutput == null ? null : validNonNegInt(raw.checkpointOutput);
+  if (raw.checkpointOutput != null && checkpointOutput == null) return null;
+  return {
+    source: "antigravity",
+    input,
+    cached,
+    output,
+    windowTokens: validNonNegInt(raw.windowTokens) || null,
+    modelReplies,
+    checkpoints,
+    checkpointInput,
+    checkpointCached,
+    checkpointOutput
+  };
+}
+
+function formatBytes(n, lang) {
+  if (n == null || !Number.isFinite(n) || n < 0) return "—";
+  if (n >= 1024 * 1024) return `${Number((n / (1024 * 1024)).toFixed(1))} MB`;
+  if (n >= 1024) return `${Number((n / 1024).toFixed(1))} KB`;
+  return lang === "en" ? `${n.toLocaleString(lang)} B` : `${n.toLocaleString(lang)} 字节`;
+}
+
+function legendDot(document, cls, tone, text) {
+  const span = element(document, "span");
+  const dot = element(document, "i", `ir-dot${cls ? ` ${cls}` : ""}`);
+  if (tone) dot.style.setProperty("--tone", tone);
+  span.append(dot, document.createTextNode(text));
+  return span;
+}
+
+function compositionGrid(document, parts, total) {
+  const grid = element(document, "div", "ir-cell-grid");
+  grid.setAttribute("aria-hidden", "true");
+  let tokens = 0;
+  const visible = parts.filter(part => part.share > 0);
+  const ranges = visible.map((part, index) => {
+    const start = 100 * tokens / total;
+    tokens += part.share;
+    const end = index === visible.length - 1 ? 100 : 100 * tokens / total;
+    return { part, start, end };
+  });
+  // Each cell covers [i, i+1) percent. Only a category boundary needs extra DOM.
+  for (let i = 0; i < 100; i++) {
+    const cell = element(document, "i");
+    const slices = ranges.filter(({start, end}) => start < i + 1 && end > i);
+    if (slices.length > 1) cell.dataset.segment = "mixed";
+    for (const {part, start, end} of slices) {
+      const piece = slices.length === 1 ? cell : element(document, "span");
+      piece.dataset.segment = part.key;
+      if (part.color) piece.style.setProperty("--cell", part.color);
+      if (piece !== cell) {
+        piece.style.flexGrow = String(100 * (Math.min(end, i + 1) - Math.max(start, i)));
+        cell.append(piece);
+      }
+    }
+    grid.append(cell);
+  }
+  return grid;
+}
+
+function usageUI(document, lang) {
+  const l = (zh, en) => lang === "en" ? en : zh;
+  const el = (tag, cls, text) => element(document, tag, cls, text);
+  const num = n => n == null ? "—" : n.toLocaleString(lang);
+  const rate = n => n == null ? "—" : `${Number(n.toFixed(1))}%`;
+  const note = text => el("p", "ir-note", text);
+  const button = (text, run) => control(document, text, text, run);
+  function section(parent, title) {
+    const node = el("section");
+    if (title) node.append(el("h3", "", title));
+    parent.append(node);
+    return node;
+  }
+  function figures(parent, pairs, cls = "ir-usage-values") {
+    const dl = el("dl", cls);
+    for (const [name, value, title, valueCls] of pairs) {
+      const cell = el("div"), reading = el("dd", valueCls ?? "", value);
+      if (title) reading.title = title;
+      cell.append(el("dt", "", name), reading);
+      dl.append(cell);
+    }
+    parent.append(dl);
+  }
+  function totals(parent, a) {
+    const fields = [[l("总输入", "Total input"), a.input], [l("缓存读取", "Cache read"), a.cached],
+      [l("缓存写入", "Cache write"), a.written], [l("输出", "Output"), a.output]];
+    figures(parent, fields.map(([key, n]) => [key, n >= 100000 ? compact(n) : num(n), num(n)]));
+    const coverage = note(l(`完整回执 ${a.full} / ${a.calls} · 加权缓存命中 ${rate(a.rate)}`,
+      `Complete receipts ${a.full} / ${a.calls} · Weighted cache hit ${rate(a.rate)}`));
+    coverage.title = l(`按有缓存字段的 ${a.cacheCalls} 条完整回执的输入量加权。`, `Weighted by input across ${a.cacheCalls} complete receipts with cache counts.`);
+    parent.append(coverage);
+  }
+  function picker(parent, label, options, value, change) {
+    const wrap = el("label", "ir-usage-filter", label), select = el("select");
+    select.setAttribute("aria-label", label);
+    for (const [id, text] of options) {
+      const opt = el("option", "", text);
+      opt.value = id;
+      select.append(opt);
+    }
+    select.value = value;
+    select.addEventListener("change", () => change(select.value));
+    wrap.append(select);
+    parent.append(wrap);
+    return select;
+  }
+  return { l, el, num, rate, note, button, section, figures, totals, picker };
+}
+
+function usageInspector(document, actions) {
+  const { host, shadow } = shadowHost(document, "usage-analysis");
+  const dialog = element(document, "section", "ir-detail ir-analysis-dialog ir-analysis");
+  dialog.popover = "manual";
+  dialog.translate = false;
+  dialog.setAttribute("role", "dialog");
+  shadow.append(element(document, "style", "", usageStyle), dialog);
+  let view;
+  function place() { if (view && !view.settingsCard) positionUsagePopover(dialog, view.anchor()); }
+  const resize = new document.defaultView.ResizeObserver(place);
+  function cssEscape(value) {
+    return document.defaultView.CSS.escape(String(value));
+  }
+  function stopToolRead(v) {
+    v?.toolRequest?.controller.abort();
+    if (v) v.toolRequest = null;
+  }
+  function stopComposition(v) {
+    v?.inputRequest?.controller.abort();
+    if (v) v.inputRequest = null;
+  }
+  async function readComposition(v, row) {
+    if (!row?.localInputKey || Object.hasOwn(row, "localComposition") || v.controller || v.inputRequest?.row === row) return;
+    stopComposition(v);
+    const controller = new AbortController(), data = v.data;
+    const pending = { row, controller };
+    v.inputRequest = pending;
+    let composition = null, nativeUsage = null;
+    try {
+      const reply = await actions.read(v.ref, controller.signal, { compositionFor:row.id, localInputKey:row.localInputKey });
+      if (reply?.compositionFor == null || reply.compositionFor === row.id) {
+        composition = reply?.composition && typeof reply.composition === "object" && !Array.isArray(reply.composition)
+          ? reply.composition : null;
+        nativeUsage = normalizeNativeUsage(reply?.nativeUsage);
+      }
+    } catch { /* The T3 estimate remains available when local evidence is unavailable. */ }
+    if (view !== v || v.data !== data || v.inputRequest !== pending || controller.signal.aborted || !v.valid()) return;
+    v.inputRequest = null;
+    row.localComposition = composition;
+    row.localNativeUsage = nativeUsage;
+    if (composition && v.toolRequest?.row === row) stopToolRead(v);
+    if (v.tab === 1 && v.data?.rows[v.index] === row) refreshToolSections(v);
+  }
+  function finish(restore = true) {
+    const last = view;
+    view = null;
+    last?.listeners.abort();
+    last?.controller?.abort();
+    last?.outputRequest?.abort();
+    stopComposition(last);
+    stopToolRead(last);
+    resize.disconnect();
+    if (dialog.matches(":popover-open")) dialog.hidePopover();
+    dialog.replaceChildren();
+    host.remove();
+    last?.restoreSettings?.();
+    if (restore && last?.valid()) last.back();
+  }
+  async function load(v, history = v.history) {
+    const previous = v.data?.rows[v.index]?.id;
+    v.controller?.abort();
+    v.outputRequest?.abort();
+    stopComposition(v);
+    stopToolRead(v);
+    v.outputRequest = null;
+    v.output = null;
+    v.selectedGroup = null;
+    const work = new AbortController();
+    v.controller = work;
+    v.error = false;
+    render();
+    try {
+      const data = await actions.read(v.ref, work.signal, { history, scope: v.scope, visuals: true });
+      if (view !== v || work.signal.aborted) return;
+      if (!v.data && v.fromStats && !data.rows.length && data.events.length) v.tab = 2;
+      v.data = data;
+      v.toolQueue = new Map();
+      for (const item of data.pendingToolOutputs ?? []) v.toolQueue.set(item.id, { item, ranked:true });
+      for (const item of data.earlierPendingToolOutputs ?? []) {
+        if (!v.toolQueue.has(item.id)) v.toolQueue.set(item.id, { item, ranked:false });
+      }
+      v.startedInputs = new Set();
+      v.rankingStarted = false;
+      v.history = history;
+      const kept = (!v.fromStats || v.picked) && data.rows.find(r => r.id === previous);
+      v.index = Math.max(0, data.rows.findIndex(r => r.id === (kept?.id ?? data.selectedId)));
+    } catch {
+      if (view !== v || work.signal.aborted) return;
+      v.error = true;
+    }
+    v.controller = null;
+    if (!v.valid()) { finish(false); return; }
+    render();
+  }
+  async function loadOutput(v, row) {
+    v.outputRequest?.abort();
+    const request = new AbortController();
+    v.outputRequest = request;
+    v.output = { id: row.id };
+    render("output");
+    try {
+      const result = await actions.read(v.ref, request.signal, { history: true, outputFor: row.id });
+      if (!request.signal.aborted) v.output = { id: row.id, data: result.evidence };
+    } catch {
+      if (!request.signal.aborted) v.output = { id: row.id, failed: true };
+    }
+    if (view !== v || request.signal.aborted) return;
+    v.outputRequest = null;
+    if (v.valid()) render("output");
+  }
+  function toolQueueFor(v, row) {
+    const entries = [...v.toolQueue.values()].filter(({item, ranked}) => row ? toolMatchesRowInput(row, item) : ranked);
+    const unread = entries.filter(entry => !entry.failed);
+    return { entries: unread.length ? unread : entries, retry:entries.length > 0 && !unread.length };
+  }
+  function refreshToolSections(v) {
+    v.refreshNativeUsage?.();
+    v.refreshComposition?.();
+    v.refreshRanking?.();
+    place();
+  }
+  async function loadToolSizes(v, row, firstBatchOnly = false) {
+    if (view !== v || v.tab !== 1 || v.controller || v.toolRequest || !v.valid() || (row && row !== v.data.rows[v.index])) return;
+    const queue = toolQueueFor(v, row).entries;
+    const entries = firstBatchOnly ? queue.slice(0, toolSizeBatch) : queue;
+    if (!entries.length) return;
+    const request = { controller:new AbortController(), row }, data = v.data;
+    v.toolRequest = request;
+    if (row) v.startedInputs.add(row.id);
+    else v.rankingStarted = true;
+    refreshToolSections(v);
+    let offset = 0;
+    try {
+      while (offset < entries.length) {
+        const batch = entries.slice(offset, offset + toolSizeBatch);
+        const result = await actions.read(v.ref, request.controller.signal, { toolItems:batch.map(entry => entry.item) });
+        if (request.controller.signal.aborted || !v.valid() || data !== v.data) return;
+        const sizes = new Map(result.sizes.map(item => [item.id, item]));
+        const failed = new Set(result.failed);
+        for (const entry of batch) {
+          const { item, ranked } = entry;
+          const measured = sizes.get(item.id);
+          if (failed.has(item.id)) { entry.failed = true; continue; }
+          v.toolQueue.delete(item.id);
+          if (!measured) continue;
+          includeReadToolOutput(data.rows, item, measured.characters, measured);
+          if (ranked) {
+            data.topToolCoverage.measured++;
+            if (measured.bytes > 0) data.topTools.push({ ...item, label:measured.label, bytes:measured.bytes });
+          }
+        }
+        offset += batch.length;
+        data.topTools.sort((a,b) => b.bytes - a.bytes);
+        data.topTools.length = Math.min(3, data.topTools.length);
+        data.topToolsPartial = data.cropped || data.deferred || data.topToolCoverage.measured < data.topToolCoverage.total;
+        if (offset < entries.length) refreshToolSections(v);
+      }
+    } catch {
+      if (!request.controller.signal.aborted) {
+        for (const entry of entries.slice(offset, offset + toolSizeBatch)) entry.failed = true;
+      }
+    } finally {
+      if (v.toolRequest === request) {
+        v.toolRequest = null;
+        if (view === v && v.valid()) refreshToolSections(v);
+      }
+    }
+  }
+  function render(focus) {
+    const v = view;
+    if (!v) return;
+    const { l, el, num, rate, note, button, section, figures, totals, picker } = usageUI(document, actions.lang());
+    v.lang = actions.lang();
+    const data = v.data;
+    if (v.inputRequest && (v.tab !== 1 || v.inputRequest.row !== data?.rows[v.index])) stopComposition(v);
+    if (v.toolRequest?.row && v.toolRequest.row !== data?.rows[v.index]) stopToolRead(v);
+    v.refreshNativeUsage = null;
+    v.refreshComposition = null;
+    v.refreshRanking = null;
+    const head = el("header", "ir-pane-head"), heading = el("div", "ir-heading-line");
+    const back = button(v.fromStats ? l("返回用量统计", "Back to usage statistics") : l("返回用量明细", "Back to usage details"), () => finish());
+    const backIcon = icon(document, "chevron");
+    backIcon.style.transform = "rotate(90deg)";
+    back.classList.add("ir-icon-action");
+    back.replaceChildren(backIcon);
+    heading.append(back, el("h2", "", l("会话分析", "Session analysis")));
+    head.append(heading, el("p", "ir-session-title", [v.title || data?.title || l("当前会话", "Current session"), v.project].filter(Boolean).join(" · ")));
+    if (v.scope) {
+      const { from, to, model } = v.scope;
+      const dates = !from ? l("全部日期", "All dates") : from === to ? from : `${from} — ${to}`;
+      const name = model === "?" ? l("未知或多个模型", "Unknown or mixed") : model || l("全部模型", "All models");
+      head.append(note(`${l("所选范围（本地日期）", "Selection (local dates)")} · ${dates} · ${name}`));
+    }
+    dialog.setAttribute("aria-label", l("会话分析", "Session analysis"));
+    dialog.replaceChildren(head);
+    if (!data) {
+      const status = note(v.error ? l("无法读取此环境的会话用量。", "Session usage is unavailable in this environment.") : l("正在读取会话用量…", "Reading session usage…"));
+      status.setAttribute("role", "status");
+      dialog.append(status);
+      if (v.error) dialog.append(button(l("重试", "Retry"), () => load(v)));
+      place();
+      back.focus({ preventScroll: true });
+      return;
+    }
+    const current = data.current, rows = data.rows, row = rows[v.index];
+    const autoThreshold = Number.isFinite(current?.autoCompactThreshold) && current.autoCompactThreshold > 0 && current.autoCompactThreshold <= 100
+      ? current.autoCompactThreshold : null;
+    const meta = el("div", "ir-pane-meta");
+    const latestModel = rows.at(-1)?.model;
+    if (latestModel && !v.scope) meta.append(note(latestModel));
+    const counts = note(l(`${data.scopeTotals.calls} 个模型回合 · ${data.eventCount} 次压缩`, `${data.scopeTotals.calls} model turns · ${data.eventCount} compactions`));
+    counts.title = l("T3 按模型回合汇总用量。一次回合内可以多次调用模型。", "T3 reports usage per model turn. A turn can contain multiple model calls.");
+    meta.append(counts);
+    head.append(meta);
+    const tabNames = [l("概览", "Overview"), l("回合与工具", "Turns & tools"), l("缓存与压缩", "Cache & compaction")];
+    const bar = el("div", "ir-usage-tabs");
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", l("会话分析视图", "Session analysis views"));
+    function closeOutput() { v.outputRequest?.abort(); v.outputRequest = null; v.output = null; }
+    tabNames.forEach((name, index) => {
+      const item = button(name, () => {
+        closeOutput();
+        if (index !== 1) stopToolRead(v);
+        if (index !== 2) v.selectedGroup = null;
+        v.tab = index;
+        render("tab");
+      });
+      item.setAttribute("aria-pressed", String(v.tab === index));
+      bar.append(item);
+    });
+    dialog.append(bar);
+    if (v.controller) {
+      const status = note(l("正在读取会话用量…", "Reading session usage…"));
+      status.setAttribute("role", "status");
+      dialog.append(status, button(l("取消读取", "Cancel reading"), () => { v.controller.abort(); v.controller = null; render(); }));
+    } else {
+      if (v.error) dialog.append(note(l("此次读取失败，仍显示上次读到的用量。", "Read failed. Showing the last available usage.")));
+      if (data.cropped || (data.deferred && !v.history)) {
+        const history = el("div", "ir-usage-controls");
+        history.append(note(v.history ? l("宿主返回的历史仍缺少早期回合。", "Earlier turns are still missing from the returned history.") :
+          data.cropped ? l("当前显示近期快照，早期回合可能未计入。", "Recent snapshot. Earlier turns may be missing.") :
+          l("近期快照省略了部分工具记录。", "Some tool records were omitted from the recent snapshot.")));
+        if (!v.history) history.append(button(l("加载完整历史", "Load full history"), () => load(v, true)));
+        dialog.append(history);
+      }
+    }
+    if (rows.length < data.scopeTotals.calls || data.events.length < data.eventCount) {
+      dialog.append(note(l(`明细显示 ${rows.length} / ${data.scopeTotals.calls} 个模型回合、${data.events.length} / ${data.eventCount} 次压缩。累计包含所有已读取记录。`,
+        `Details show ${rows.length} / ${data.scopeTotals.calls} model turns and ${data.events.length} / ${data.eventCount} compactions. Totals include all records read.`)));
+    }
+    if (data.missingRuns) dialog.append(note(l(`另有 ${data.missingRuns} 轮已开始，但缺少对应的模型回合记录。`, `${data.missingRuns} additional runs have started but have no associated model turns.`)));
+
+    const labels = [l("窗口占用", "Window used"), l("输入", "Input"), l("缓存读取", "Cache read"), l("缓存写入", "Cache write"), l("输出", "Output")];
+    const turnLabel = r => r.run == null ? l(`模型回合 ${num(r.turn)}`, `Model turn ${num(r.turn)}`) :
+      l(`第 ${num(r.run)} 轮 · 模型回合 ${num(r.turn)}`, `Run ${num(r.run)} · Model turn ${num(r.turn)}`);
+    const short = n => n == null ? "—" : compact(n);
+    const when = ms => ms == null ? "—" : new Date(ms).toLocaleString(v.lang);
+    const signed = delta => `${delta > 0 ? "+" : ""}${num(delta)} tokens`;
+    const signedCompact = delta => delta == null ? "—" : `${delta > 0 ? "+" : delta < 0 ? "−" : ""}${compact(Math.abs(delta))}`;
+    const requestSeries = rows.some(r => r.lastInput > 0 && r.lastCached != null);
+    const cacheFields = r => requestSeries ? [r?.lastCached, r?.lastInput] : [r?.cached, r?.input];
+    const hitOf = r => {
+      const [cached, input] = cacheFields(r);
+      return cached != null && input > 0 ? 100 * cached / input : null;
+    };
+
+    function inspectRow(r) {
+      closeOutput();
+      v.index = rows.indexOf(r);
+      v.picked = true;
+      v.selectedGroup = null;
+      v.tab = 1;
+      render("picker");
+    }
+    function selectRowInOverview(r) {
+      closeOutput();
+      v.index = rows.indexOf(r);
+      v.picked = true;
+      v.selectedGroup = null;
+      render({ kind: "ranked", id: r.id });
+    }
+    function selectRowInCache(r) {
+      closeOutput();
+      v.index = rows.indexOf(r);
+      v.picked = true;
+      v.selectedGroup = null;
+      render({ kind: "point", id: r.id });
+    }
+    function selectCompactions(group) {
+      closeOutput();
+      v.selectedGroup = v.selectedGroup?.key === group.key ? null : group;
+      render({ kind: "point", id: group.key });
+    }
+
+    function compactionDetails(group) {
+      const { left, right, entries } = group, count = entries.length;
+      const card = el("div", "ir-cache-selected");
+      card.dataset.selectedKind = "compaction";
+      const range = right ? `#${left.turn} → #${right.turn}` : l(`第 ${left.turn} 回合之后`, `After turn ${left.turn}`);
+      const head = el("div", "ir-request-heading");
+      head.append(el("strong", "", l(`${count} 次压缩`, `${count} compaction${count === 1 ? "" : "s"}`)), note(range));
+      const times = el("ol", "ir-compaction-times");
+      const hasCounts = entries.some(({ event }) => event.before != null || event.after != null);
+      for (const { event } of entries) {
+        const item = el("li"), time = el("time", "", when(event.at));
+        time.dateTime = new Date(event.at).toISOString();
+        item.append(time);
+        const values = [];
+        if (event.before != null) values.push(l(`压缩前 ${num(event.before)}`, `Before ${num(event.before)}`));
+        if (event.after != null) values.push(l(`压缩后 ${num(event.after)}`, `After ${num(event.after)}`));
+        if (values.length) item.append(note(`${values.join(" → ")} tokens`));
+        else if (hasCounts) item.append(note(l("仅记录时间", "Time only")));
+        times.append(item);
+      }
+      card.append(head, times);
+      if (!hasCounts) card.append(note(l("T3 未提供压缩前后的 token 数。", "T3 did not report before or after token counts.")));
+      if (count === 1) {
+        const { event, index } = entries[0], adj = adjacentCacheTurns(event, index);
+        if (adj && hitOf(adj.prior) != null && hitOf(adj.firstAfter) != null) {
+          card.append(note(l(`相邻模型回合缓存命中 ${rate(hitOf(adj.prior))} → ${rate(hitOf(adj.firstAfter))}`,
+            `Adjacent model turn cache hit ${rate(hitOf(adj.prior))} → ${rate(hitOf(adj.firstAfter))}`)));
+        }
+      }
+      return card;
+    }
+
+    function adjacentCacheTurns(event, eventIndex) {
+      if (v.scope || rows.length !== data.scopeTotals.calls || event.stream == null || event.at == null) return null;
+      const nearby = rows.filter(r => r.stream === event.stream && r.at != null).sort((a, b) => a.at - b.at);
+      const prior = nearby.findLast(r => r.at < event.at);
+      const nextEvent = data.events.slice(eventIndex + 1).find(e => e.stream === event.stream && e.at != null && e.at > event.at);
+      const afterList = nearby.filter(r => r.at > event.at && (!nextEvent || r.at < nextEvent.at));
+      const firstAfter = afterList[0] ?? null;
+      const latestAfter = afterList.length > 1 ? afterList.at(-1) : null;
+      return { prior, firstAfter, latestAfter };
+    }
+
+    // Both views measure the same T3 items. A single queue preserves completed
+    // measurements when the user changes turn, stops a read, or opens the ranking.
+    function outputReadControl(parent, row) {
+      const { entries, retry } = toolQueueFor(v, row);
+      const reading = v.toolRequest && v.toolRequest.row === row;
+      if (!entries.length && !reading) return;
+      const started = row ? v.startedInputs.has(row.id) : v.rankingStarted;
+      const name = reading ? l("停止读取", "Stop reading") : retry ? l("重试读取工具输出", "Retry tool outputs") :
+        started ? l("继续读取工具输出", "Resume reading outputs") :
+        row ? l("补读本次请求的工具输出", "Read tool outputs for this request") : l("读取工具输出", "Read tool outputs");
+      const read = button(name, () => {
+        if (reading) {
+          stopToolRead(v);
+          v.autoToolsPaused = true;
+          refreshToolSections(v);
+        }
+        else void loadToolSizes(v, row);
+      });
+      read.disabled = Boolean(v.controller || (v.toolRequest && !reading));
+      read.classList.add("ir-text-action");
+      if (row) read.dataset.inputRead = "";
+      else read.dataset.rankingFocus = "load";
+      parent.append(read);
+      const auto = row ? !row.localInputKey || Object.hasOwn(row, "localComposition") : entries.length <= toolSizeBatch;
+      if (auto && !v.autoToolsPaused && !started && !retry && !read.disabled && !reading) {
+        queueMicrotask(() => { if (read.isConnected) void loadToolSizes(v, row, true); });
+      }
+    }
+
+    function renderNativeUsage(parent, r, previous) {
+      const nativeUsage = r.localNativeUsage ?? normalizeNativeUsage(r.nativeUsage);
+      const hadFocus = previous?.contains(shadow.activeElement);
+      let next = null;
+      if (nativeUsage) {
+        next = el("section", "ir-native-usage");
+        next.dataset.source = nativeUsage.source;
+        const head = el("div", "ir-heading-line");
+        head.append(el("h3", "", l("最后一次模型回复", "Last model reply")));
+        const tag = nativeUsage.modelReplies > 0
+          ? l(`Antigravity 原生 · 共 ${num(nativeUsage.modelReplies)} 次回复`,
+              `Antigravity native · ${num(nativeUsage.modelReplies)} ${nativeUsage.modelReplies === 1 ? "reply" : "replies"}`)
+          : l("Antigravity 原生", "Antigravity native");
+        head.append(note(tag));
+        next.append(head);
+
+        const nativeHit = nativeUsage.cached != null && nativeUsage.input > 0
+          ? 100 * nativeUsage.cached / nativeUsage.input : null;
+        const cachedTitle = nativeUsage.cached == null
+          ? l("未记录缓存读取量", "Cache read count unavailable")
+          : nativeHit != null
+          ? l(`占本次回复输入的 ${rate(nativeHit)}（输入已包含缓存读取）`, `${rate(nativeHit)} of reply input (included in input)`)
+          : l("本次回复输入已包含缓存读取", "Included in reply input");
+        figures(next, [
+          [l("回复输入", "Reply input"), num(nativeUsage.input), l(`总输入 ${num(nativeUsage.input)} tokens（含缓存读取）`, `Total input ${num(nativeUsage.input)} tokens (includes cache read)`)],
+          [l("其中缓存读取", "Cache read (included)"), num(nativeUsage.cached), cachedTitle],
+          [l("回复输出", "Reply output"), num(nativeUsage.output), nativeUsage.output != null ? `${num(nativeUsage.output)} tokens` : ""],
+          [l("回复缓存命中", "Reply cache hit"), rate(nativeHit), nativeHit != null ? `${num(nativeUsage.cached)} / ${num(nativeUsage.input)} tokens` : ""]
+        ], "ir-turn-facts");
+
+        next.append(note(l(
+          "来自 Antigravity 本机记录，仅统计本回合最后一次模型回复（输入含缓存读取），与上方回合累计分开展示。",
+          "From local Antigravity records for the last model reply only (input includes cache read), shown separately from the turn totals above."
+        )));
+
+        if (nativeUsage.checkpoints > 0) {
+          const cpParts = [];
+          if (nativeUsage.checkpointInput != null && nativeUsage.checkpointCached != null) {
+            cpParts.push(l(
+              `累计输入 ${num(nativeUsage.checkpointInput)}（其中缓存读取 ${num(nativeUsage.checkpointCached)}）`,
+              `total input ${num(nativeUsage.checkpointInput)} (cache read ${num(nativeUsage.checkpointCached)})`
+            ));
+          } else if (nativeUsage.checkpointInput != null) {
+            cpParts.push(l(`累计输入 ${num(nativeUsage.checkpointInput)}`, `total input ${num(nativeUsage.checkpointInput)}`));
+          } else if (nativeUsage.checkpointCached != null) {
+            cpParts.push(l(`缓存读取 ${num(nativeUsage.checkpointCached)}`, `cache read ${num(nativeUsage.checkpointCached)}`));
+          }
+          if (nativeUsage.checkpointOutput != null) {
+            cpParts.push(l(`累计输出 ${num(nativeUsage.checkpointOutput)}`, `output ${num(nativeUsage.checkpointOutput)}`));
+          }
+          const cpNote = note(cpParts.length
+            ? l(`本回合包含 ${num(nativeUsage.checkpoints)} 个检查点，检查点${cpParts.join("，")} tokens。`,
+                `This turn includes ${num(nativeUsage.checkpoints)} checkpoint${nativeUsage.checkpoints === 1 ? "" : "s"}: checkpoint ${cpParts.join(", ")} tokens.`)
+            : l(`本回合包含 ${num(nativeUsage.checkpoints)} 个检查点。`,
+                `This turn includes ${num(nativeUsage.checkpoints)} checkpoint${nativeUsage.checkpoints === 1 ? "" : "s"}.`));
+          cpNote.classList.add("ir-native-checkpoints");
+          cpNote.dataset.checkpoints = String(nativeUsage.checkpoints);
+          next.append(cpNote);
+        }
+      }
+
+      if (previous?.isConnected) {
+        if (next) previous.replaceWith(next);
+        else previous.remove();
+      } else if (next) {
+        const compNode = parent.querySelector(".ir-composition");
+        if (compNode) compNode.before(next);
+        else parent.append(next);
+      }
+
+      v.refreshNativeUsage = () => {
+        if (next?.isConnected) renderNativeUsage(parent, r, next);
+        else if (parent.isConnected && v.tab === 1 && v.data?.rows[v.index] === r) renderNativeUsage(parent, r, null);
+      };
+
+      if (hadFocus && next) {
+        next.tabIndex = -1;
+        next.focus({ preventScroll: true });
+      }
+    }
+
+    function renderComposition(parent, r, previous) {
+      const compSec = el("section", "ir-composition");
+      const hadFocus = previous?.contains(shadow.activeElement);
+      if (previous) previous.replaceWith(compSec);
+      else parent.append(compSec);
+      v.refreshComposition = () => { if (compSec.isConnected) renderComposition(parent, r, compSec); };
+      const compHead = el("div", "ir-heading-line");
+      compHead.append(el("h3", "", l("本次请求的输入构成", "Request input composition")));
+      const rowCap = Number.isFinite(r.max) && r.max > 0 ? r.max : null;
+      const fallbackCap = !rowCap && Number.isFinite(current?.max) && current.max > 0 &&
+        rows.every(item => !item.max || item.max === current.max) &&
+        (!r.model || !rows.at(-1)?.model || r.model === rows.at(-1).model)
+        ? current.max : null;
+      const nativeUsage = r.localNativeUsage ?? normalizeNativeUsage(r.nativeUsage);
+      const cap = rowCap ?? nativeUsage?.windowTokens ?? fallbackCap;
+      const comp = r.localComposition ?? ((!nativeUsage || nativeUsage.input === r.lastInput) ? r.composition : null);
+      const detailed = comp?.source === "magpie" || comp?.source === "codex";
+      const agyComp = comp?.source === "antigravity";
+      const nativeInput = validTokens(nativeUsage?.input);
+      const t3Input = validTokens(r.lastInput);
+      const compInput = agyComp ? (nativeInput ?? t3Input) : (t3Input ?? nativeInput);
+      const inputFromNative = compInput != null && (agyComp ? nativeInput != null : t3Input == null);
+      const readingLocal = v.inputRequest?.row === r;
+
+      if (compInput == null) {
+        compSec.dataset.mode = "degraded";
+        compSec.dataset.source = "t3";
+        if (readingLocal) compSec.dataset.loading = "true";
+        compSec.append(compHead, note(r.input != null
+          ? l(`T3 记录了本回合累计输入 ${num(r.input)} tokens，未单列最后一次请求的输入量。`,
+            `T3 recorded ${num(r.input)} input tokens across this turn. The last request’s input count is unavailable.`)
+          : l("T3 未提供本次请求的输入量。", "T3 did not report input for this request.")));
+        if (readingLocal) {
+          compSec.append(note(l("正在读取本机原生记录…", "Reading local native records…")));
+        }
+        return;
+      }
+
+      compSec.dataset.source = detailed ? comp.source : (agyComp || inputFromNative) ? "antigravity" : "t3";
+      function finishComposition() {
+        if (!detailed && !agyComp && compInput > 0) outputReadControl(compSec, r);
+        if (hadFocus) {
+          compSec.tabIndex = -1;
+          (compSec.querySelector("[data-input-read]:enabled") ?? compSec).focus({preventScroll:true});
+        }
+      }
+      const sys = validTokens(comp?.system);
+      const fields = [
+        ["system", detailed || agyComp ? l("系统提示", "System prompt") : l("系统与规则", "System & rules"), "--ir-system", sys],
+        ["definitions", l("工具定义", "Tool definitions"), "--ir-definitions", validTokens(comp?.definitions)],
+        ["skills", l("技能清单", "Skill list"), "--ir-skills", validTokens(comp?.skills)],
+        ["memory", agyComp ? l("规则与指令", "Rules & instructions") : l("记忆与指令文件", "Memory & instructions"), "--ir-memory", validTokens(comp?.memory)],
+        ["agents", l("子 Agent 说明", "Subagent descriptions"), "--ir-agents", validTokens(comp?.agents)],
+        ["dialogue", detailed || agyComp ? l("对话与工具调用", "Dialogue & tool calls") : l("对话", "Dialogue"), "--ir-dialogue", validTokens(comp?.dialogue)],
+        ["files", detailed ? l("文件与图像", "Files & images") : l("文件读取", "File reads"), "--ir-files", validTokens(comp?.files)],
+        ["tool", detailed || agyComp || comp?.files > 0 ? l("其他工具输出", "Other tool output") : l("工具输出", "Tool output"), "--ir-tools", validTokens(comp?.tool)]
+      ];
+      const attributedSum = fields.reduce((sum, field) => sum + (field[3] ?? 0), 0);
+      const hasAttributed = attributedSum > 0;
+      const withinWindow = cap != null && compInput <= cap;
+
+      if (compInput === 0 && cap == null) {
+        compSec.dataset.mode = "degraded";
+        compHead.append(note("0 tokens"));
+        compSec.append(compHead, note(inputFromNative
+          ? l("Antigravity 本机记录显示最后一次模型回复输入为 0 tokens，且缺少模型窗口容量。",
+            "Local Antigravity records reported 0 input tokens for the last model reply, and window capacity is unavailable.")
+          : l("该模型回合输入为 0 tokens，且缺少模型窗口容量。", "Input is 0 tokens and window capacity is unavailable.")));
+        return;
+      }
+      if (!hasAttributed && !withinWindow) {
+        compSec.dataset.mode = "degraded";
+        compHead.append(note(cap ? `${short(compInput)} / ${short(cap)} tokens` : `${short(compInput)} tokens`));
+        compSec.append(compHead, note(cap
+          ? (inputFromNative
+            ? l(`最后一次模型回复输入 ${short(compInput)} 超过单次窗口容量 ${short(cap)}，且缺少来源归类正文。`,
+              `Last model reply input ${short(compInput)} exceeds window capacity ${short(cap)}, and source breakdown is unavailable.`)
+            : l(`本回合输入 ${short(compInput)} 超过单次窗口容量 ${short(cap)}，且缺少来源归类正文。`,
+              `Turn input ${short(compInput)} exceeds window capacity ${short(cap)}, and source breakdown is unavailable.`))
+          : (inputFromNative
+            ? l("已从 Antigravity 本机记录取得输入总量，但缺少模型窗口容量与输入来源明细，暂无法绘制百格构成。",
+              "Input total read from local Antigravity records, but window capacity and source breakdown are unavailable.")
+            : l("已取得输入总量，但缺少模型窗口容量与输入来源明细，暂无法绘制百格构成。",
+              "Input total recorded, but window capacity and source breakdown are unavailable."))));
+        finishComposition();
+        return;
+      }
+
+      const basis = withinWindow ? "window" : "input";
+      const denom = withinWindow ? cap : compInput;
+      compSec.dataset.mode = hasAttributed ? "attributed" : "uncategorized";
+      compSec.dataset.basis = basis;
+
+      const summaryNote = withinWindow
+        ? note(`${short(compInput)} / ${short(cap)} tokens`)
+        : note(cap ? `${short(compInput)} tokens · ${l("单次窗口", "Window")} ${short(cap)}` : `${short(compInput)} tokens`);
+      summaryNote.title = cap
+        ? `${num(compInput)} / ${num(cap)} tokens`
+        : `${num(compInput)} tokens`;
+      compHead.append(summaryNote);
+      compSec.append(compHead);
+
+      const parts = [];
+      if (hasAttributed) {
+        const otherAmount = Math.max(0, compInput - attributedSum);
+        const rawSum = attributedSum + otherAmount;
+        const shareOf = amount => rawSum > 0 ? amount * (compInput / rawSum) : 0;
+        for (const [key, name, tone, amount] of fields) {
+          if (amount != null) {
+            parts.push({ key, name, color:`var(${tone})`, amount, share: shareOf(amount), estimate: true });
+          }
+        }
+        if (otherAmount > 0) {
+          parts.push({ key: "other", name: l("未归类输入", "Uncategorized"), color: "var(--ir-other)", amount: otherAmount, share: shareOf(otherAmount), estimate: true });
+        }
+      } else if (compInput > 0) {
+        parts.push({ key: "other", name: l("未归类输入", "Uncategorized input"), color: "var(--ir-other)", amount: compInput, share: compInput, estimate: false });
+      }
+      if (withinWindow) {
+        const free = Math.max(0, cap - compInput);
+        parts.push({ key: "free", name: l("模型窗口余量", "Window headroom"), color: "", amount: free, share: free, estimate: false, free: true });
+      }
+
+      const anatomy = el("div", "ir-anatomy");
+      const gridWrap = el("div", "ir-cell-wrap");
+      const cellCaption = note(withinWindow
+        ? l("每格约占模型窗口的 1%", "Each cell ≈ 1% of context window")
+        : l("每格约占本次请求输入的 1%", "Each cell ≈ 1% of request input"));
+      cellCaption.title = l("同一格内按占比分色。极小的非零占比至少显示 1 像素。", "Colors can share a cell. Very small positive shares use at least one pixel.");
+      gridWrap.append(compositionGrid(document, parts, denom), cellCaption);
+
+      const keyList = el("dl", "ir-cell-key");
+      if (sys == null && compInput > 0 && !detailed && !agyComp && !inputFromNative) {
+        const unknown = el("div"), label = el("dt");
+        unknown.title = l("T3 未提供单独的系统输入用量。", "T3 did not report a separate system input count.");
+        const missing = el("dd", "ir-note", "—");
+        missing.setAttribute("aria-label", unknown.title);
+        label.append(el("i", "ir-dot ir-dot-missing"), document.createTextNode(l("系统与规则", "System & rules")));
+        unknown.append(label, missing);
+        keyList.append(unknown);
+      }
+      for (const part of parts) {
+        const item = el("div");
+        const dt = el("dt");
+        const dot = el("i", `ir-dot${part.free ? " ir-dot-free" : ""}`);
+        if (part.share <= 0) dot.classList.add("ir-dot-zero");
+        else if (part.color) dot.style.setProperty("--tone", part.color);
+        dt.append(dot, document.createTextNode(part.name));
+        const dd = el("dd", "", `${part.estimate ? "≈ " : ""}${short(part.amount)}`);
+        const percent = 100 * part.share / denom;
+        const sharePct = percent > 0 && percent < .1 ? "<0.1%" : rate(percent);
+        dd.title = `${part.estimate ? "≈ " : ""}${num(part.amount)} tokens (${sharePct})`;
+        item.append(dt, dd);
+        keyList.append(item);
+      }
+
+      anatomy.append(gridWrap, keyList);
+      compSec.append(anatomy);
+      const explanation = compInput === 0
+        ? (inputFromNative
+          ? l("Antigravity 本机记录显示最后一次模型回复输入为 0 tokens。",
+              "Local Antigravity records reported zero input tokens for the last model reply.")
+          : l("T3 回执记录本次请求输入为 0 tokens。", "T3 reported zero input tokens for this request."))
+        : comp?.source === "magpie"
+        ? l("总量来自 T3 回执。各类按 Magpie 记录的同一次请求估算，并按实测输入总量校准。",
+            "The total comes from T3. Categories are estimated from the matching Magpie request and scaled to its measured input.")
+        : comp?.source === "codex"
+        ? l("总量来自 T3 回执。各类按 Codex 本机记录中可归属的输入估算，余下列为未归类。",
+            "The total comes from T3. Categories are estimated from identifiable input in the local Codex record. The remainder is uncategorized.")
+        : agyComp && hasAttributed
+        ? l("输入总量来自最后一次请求的回执。各类按 Antigravity 原生 token 估算显示，合计超过实测输入时按比例缩减，余下列为未归类。",
+            "Total input comes from the last request’s receipt. Categories use Antigravity’s native token estimates, scaled down if they exceed measured input. The remainder is uncategorized.")
+        : inputFromNative && !hasAttributed
+        ? l("总量来自 Antigravity 本机记录。现有记录暂无法按来源拆分正文，已全部列为未归类。",
+            "The total comes from local Antigravity records. Source categories are unavailable, so all input is shown as uncategorized.")
+        : r.inputBoundary?.compactedDuringTurn
+        ? r.inputBoundary.status === "unavailable"
+          ? l("本回合发生过压缩。T3 记录了输入总量，但无法定位最后一次请求的起点。",
+              "This turn included a compaction. T3 recorded the input total, but the last request’s boundary is unclear.")
+          : l("总量来自 T3 回执。按最近一次压缩后、最终回答开始前能定位的对话和工具输出估算，余下列为未归类。",
+              "The total comes from T3. Estimates use identifiable dialogue and tool outputs after the last compaction and before the final answer.")
+        : hasAttributed
+        ? l("总量来自 T3 最后一次请求的回执。对话和工具输出按可定位到该请求前的正文估算，余下列为未归类。",
+            "The total is from T3’s last request. Estimates use dialogue and tool output identifiable before that request. The remainder is uncategorized.")
+        : l("T3 记录了输入总量。现有记录还无法确定哪些正文进入了这次请求。",
+            "T3 recorded the input total. The available records do not identify which content went into this request.");
+      compSec.append(note(explanation));
+      finishComposition();
+    }
+
+    function renderTopTools(parent, previous) {
+      if (!Array.isArray(data.topTools)) return;
+      const sec = el("section", "ir-top-tools");
+      const active = shadow.activeElement;
+      const focusKey = previous?.contains(active) ? active.dataset.rankingFocus : null;
+      if (previous) previous.replaceWith(sec);
+      else parent.append(sec);
+      v.refreshRanking = () => { if (sec.isConnected) renderTopTools(parent, sec); };
+      sec.dataset.partial = String(Boolean(data.topToolsPartial));
+      const topHead = el("div", "ir-heading-line");
+      const coverage = data.topToolCoverage;
+      topHead.append(
+        el("h3", "", v.scope ? l("所选范围中输出最大的工具调用", "Largest tool outputs in selection") : l("整个会话中输出最大的工具调用", "Largest tool outputs in session")),
+        note(coverage?.total ? l(`已测 ${num(coverage.measured)} / ${num(coverage.total)} 条 · 字节`, `Measured ${num(coverage.measured)} / ${num(coverage.total)} · bytes`) : l("可见输出 · 字节", "Visible output · bytes"))
+      );
+      sec.append(topHead);
+      outputReadControl(topHead);
+
+      const list = el("div", "ir-top-tool-list");
+      for (const item of data.topTools) {
+        const rowEl = el("div", "ir-top-tool-row");
+        const targetIndex = item.turnId ? rows.findIndex(r => r.id === item.turnId) : -1;
+        const chatTarget = item.runId ? v.locate?.(item.runId) : null;
+        const prefix = item.turn != null
+          ? l(`第 ${num(item.turn)} 回合`, `Turn ${num(item.turn)}`)
+          : item.run != null ? l(`第 ${num(item.run)} 轮`, `Run ${num(item.run)}`) : "";
+        const byteText = formatBytes(item.bytes, v.lang);
+        const exactBytes = item.bytes != null ? l(`可见输出 ${num(item.bytes)} 字节`, `Visible output: ${num(item.bytes)} bytes`) : "";
+
+        const labelWrap = el("span", "ir-tool-label");
+        if (prefix) labelWrap.append(el("span", "ir-tool-turn", `${prefix} ·`));
+        labelWrap.append(el("code", "", item.label || l("工具调用", "Tool call")));
+        const bytesSpan = el("span", "ir-tool-bytes", byteText);
+        if (exactBytes) bytesSpan.title = exactBytes;
+
+        if (targetIndex >= 0 || chatTarget) {
+          const actionText = targetIndex >= 0
+            ? l(`查看 ${prefix || item.label}，${exactBytes}`, `Inspect ${prefix || item.label}, ${exactBytes}`)
+            : l(`在会话中查看 ${prefix || item.label}，${exactBytes}`, `Show ${prefix || item.label} in chat, ${exactBytes}`);
+          const btn = control(document, "", actionText, () => {
+            if (targetIndex >= 0) {
+              closeOutput();
+              v.index = targetIndex;
+              v.picked = true;
+              render("picker");
+            } else {
+              const target = v.valid() && v.locate?.(item.runId);
+              if (target) { finish(false); target.scrollIntoView({ block: "center" }); }
+            }
+          });
+          btn.className = "ir-tool-evidence";
+          btn.dataset.rankingFocus = `tool-${item.id ?? item.turnId + item.label}`;
+          if (item.turnId) btn.dataset.topToolTurn = item.turnId;
+          if (item.bytes != null) btn.dataset.topToolBytes = String(item.bytes);
+          if (targetIndex >= 0 && targetIndex === v.index) btn.setAttribute("aria-current", "true");
+          const chev = icon(document, "chevron");
+          chev.classList.add("ir-tool-chevron");
+          btn.replaceChildren(labelWrap, bytesSpan, chev);
+          rowEl.append(btn);
+          if (targetIndex >= 0 && chatTarget) {
+            const locateBtn = button(l("在会话中查看", "In chat"), () => {
+              const target = v.valid() && v.locate?.(item.runId);
+              if (target) { finish(false); target.scrollIntoView({ block: "center" }); }
+            });
+            locateBtn.className = "ir-tool-locate";
+            locateBtn.dataset.rankingFocus = `chat-${btn.dataset.rankingFocus}`;
+            locateBtn.dataset.topToolLocate = item.runId;
+            locateBtn.setAttribute("aria-label", l(`在会话中查看 ${prefix || item.label}`, `Show ${prefix || item.label} in chat`));
+            rowEl.append(locateBtn);
+          }
+        } else {
+          const staticRow = el("div", "ir-tool-evidence-static");
+          if (item.turnId) staticRow.dataset.topToolTurn = item.turnId;
+          if (item.bytes != null) staticRow.dataset.topToolBytes = String(item.bytes);
+          staticRow.append(labelWrap, bytesSpan);
+          rowEl.append(staticRow);
+        }
+        list.append(rowEl);
+      }
+      if (list.childElementCount) sec.append(list);
+      if (data.topToolsPartial) sec.append(note(l("排行仅覆盖已取得的工具输出。", "Ranking covers the outputs measured so far.")));
+      else if (!list.childElementCount) sec.append(note(l("已读取的记录中没有可见工具输出。", "No visible tool output in the records read.")));
+      if (focusKey) {
+        const target = sec.querySelector(`[data-ranking-focus="${cssEscape(focusKey)}"]`) ?? sec.querySelector("button") ?? sec;
+        if (target === sec) sec.tabIndex = -1;
+        target.focus({ preventScroll:true });
+      }
+    }
+
+    let select, outputButton;
+    if (v.tab === 0) {
+      const win = section(dialog);
+      win.classList.add("ir-window-section");
+      const percentage = current?.max && current.used != null ? current.used * 100 / current.max : null;
+      const summary = el("div", "ir-window-line");
+      summary.append(el("h3", "", l("当前窗口", "Current window")), el("strong", "ir-window-pct", rate(percentage)));
+      const countsText = note(`${short(current?.used)} / ${short(current?.max)} tokens`);
+      countsText.title = `${num(current?.used)} / ${num(current?.max)} tokens${current?.at != null ? ` · ${when(current.at)}` : ""}`;
+      summary.append(countsText);
+      win.append(summary);
+      const measured = rows.filter(r => r.used != null);
+      if (measured.length) {
+        const peak = Math.max(...measured.map(r => r.used));
+        const high = note(`${l("峰值", "Peak")} ${short(peak)}`);
+        high.classList.add("ir-window-last");
+        high.title = l(`所示模型回合的最高读数 ${num(peak)} tokens`, `Peak in the displayed model turns: ${num(peak)} tokens`);
+        summary.append(high);
+      }
+      if (percentage != null) {
+        const meter = el("div", "ir-window-meter"), fill = el("i");
+        meter.setAttribute("role", "meter");
+        meter.setAttribute("aria-label", labels[0]);
+        meter.setAttribute("aria-valuenow", String(Math.max(0, Math.min(100, percentage))));
+        meter.setAttribute("aria-valuetext", countsText.title);
+        fill.style.width = `${Math.min(percentage, 100)}%`;
+        meter.append(fill);
+        if (autoThreshold == null || Math.abs(autoThreshold - 65) >= 0.05) {
+          const refTick = el("b", "ir-meter-ref");
+          refTick.dataset.reference = "65";
+          refTick.style.left = "65%";
+          refTick.title = l("压缩参考 65%", "Compaction guide 65%");
+          meter.append(refTick);
+        }
+        if (autoThreshold != null) {
+          const autoTick = el("b", "ir-meter-auto");
+          autoTick.dataset.reference = "auto";
+          autoTick.style.left = `${autoThreshold}%`;
+          autoTick.title = l(`自动压缩阈值 ${rate(autoThreshold)}`, `Auto-compaction threshold ${rate(autoThreshold)}`);
+          meter.append(autoTick);
+        }
+        win.append(meter);
+      }
+      if (current?.inherited) win.append(note(l("已确认的原生分支起点。", "Confirmed native fork starting point.")));
+
+      const trend = section(dialog), trendHead = el("div", "ir-heading-line");
+      trendHead.append(el("h3", "", l("上下文占用", "Context usage")));
+      const chart = usageTrend(document, rows, {
+        cache: false,
+        events: data.events,
+        max: current?.max,
+        autoCompactThreshold: autoThreshold,
+        lang: v.lang,
+        label: turnLabel,
+        selected: row?.id,
+        choose: inspectRow,
+        selectedGroup: v.selectedGroup?.key,
+        chooseGroup: selectCompactions
+      });
+      if (chart) {
+        const legend = el("div", "ir-trend-legend");
+        legend.append(legendDot(document, "", "var(--ir-dialogue)", l("占用", "Used")));
+        if (chart.dataset.hasCompactions === "true") {
+          legend.append(legendDot(document, "ir-dot-diamond", "var(--ir-reason)", l("压缩", "Compaction")));
+        }
+        if (chart.dataset.hasDashed === "true") {
+          const dashed = legendDot(document, "ir-dot-dash", "var(--ir-dialogue)", l("压缩读数不全", "Missing compaction counts"));
+          dashed.title = l("虚线连接已记录的占用值，区间内的变化未知。", "Dashed lines join observed readings across an unknown change in usage.");
+          legend.append(dashed);
+        }
+        trendHead.append(legend);
+        trend.append(trendHead, chart);
+        if (v.selectedGroup) trend.append(compactionDetails(v.selectedGroup));
+        if (chart.dataset.capacityScale === "peak") {
+          trend.append(note(l("窗口容量缺失或跨模型变化，纵轴按已测峰值缩放。", "Window capacity unavailable or varies by model; y-axis scaled to peak.")));
+        }
+        const largest = rows.filter(r => r.delta > 0).sort((a, b) => b.delta - a.delta).slice(0, 3);
+        if (largest.length) {
+          const rank = el("div", "ir-ranked", l("增长最多", "Largest increases"));
+          for (const r of largest) {
+            const jumpLabel = v.lang === "en" ? `Turn ${num(r.turn)} +${short(r.delta)}` : `第 ${num(r.turn)} 回合 +${short(r.delta)}`;
+            const jump = button(jumpLabel, () => selectRowInOverview(r));
+            jump.dataset.rankedTurn = r.id;
+            jump.setAttribute("aria-pressed", String(row?.id === r.id));
+            jump.title = `${turnLabel(r)} · ${signed(r.delta)}`;
+            rank.append(jump);
+          }
+          trend.append(rank);
+        }
+      } else {
+        trendHead.append(note(l("最近模型回合 · tokens", "Recent model turns · tokens")));
+        trend.append(trendHead, note(l("最近模型回合缺少窗口占用读数。", "No window readings in recent model turns.")));
+      }
+      if (row) {
+        const turnHead = el("div", "ir-request-heading");
+        turnHead.append(el("strong", "", turnLabel(row)));
+        const original = row.runId && v.locate?.(row.runId);
+        if (original) {
+          const locate = button(l("在会话中查看 ↗", "In chat ↗"), () => {
+            const target = v.valid() && v.locate(row.runId);
+            if (target) { finish(false); target.scrollIntoView({ block: "center" }); }
+          });
+          locate.classList.add("ir-text-action");
+          turnHead.append(locate);
+        } else {
+          turnHead.append(note(when(row.at)));
+        }
+        const selected = el("div", "ir-inspected-request");
+        const changeHead = el("div", "ir-change-head");
+        const leftMeta = note([original ? when(row.at) : null, row.model, `${labels[0]} ${short(row.used)}`].filter(Boolean).join(" · "));
+        leftMeta.title = `${labels[0]} ${num(row.used)} tokens`;
+        changeHead.append(leftMeta);
+        if (row.delta != null) {
+          const deltaEl = el("strong", "ir-change-delta");
+          deltaEl.append(document.createTextNode(`${signedCompact(row.delta)} `), el("small", "", "tokens"));
+          deltaEl.title = signed(row.delta);
+          changeHead.append(deltaEl);
+        }
+        selected.append(changeHead);
+        const toolEntries = Object.entries(row.tools ?? {});
+        if (toolEntries.length) {
+          selected.append(note(l("快照中的工具调用", "Tool calls in snapshot") + ` · ${toolEntries.map(([name, n]) => `${name} × ${n}`).join(", ")}`));
+        }
+        const detail = button(l("查看本轮用量与工具", "View turn usage and tools"), () => inspectRow(row));
+        detail.append(icon(document, "chevron"));
+        detail.classList.add("ir-text-action");
+        trend.append(turnHead, selected, detail);
+      }
+      if (v.scope) totals(section(dialog, l("所选范围累计", "Totals in selection")), data.scopeTotals);
+      totals(section(dialog, data.cropped ? l("会话已读部分累计", "Session totals in available history") : l("会话累计", "Session totals")), data.totals);
+      if (!v.fromStats && !v.controller) {
+        const footer = el("div", "ir-pane-footer");
+        const reload = button(l("刷新会话用量", "Refresh session usage"), () => load(v));
+        reload.classList.add("ir-text-action");
+        footer.append(reload);
+        if (v.allUsage) {
+          const all = button(l("所有会话用量", "All session usage"), () => { if (v.valid()) { finish(false); v.allUsage(); } });
+          all.classList.add("ir-text-action");
+          footer.append(all);
+        }
+        dialog.append(footer);
+      }
+    } else if (v.tab === 1) {
+      const pane = section(dialog);
+      if (row) {
+        const stepper = el("div", "ir-stepper"), arrows = el("div", "ir-usage-controls");
+        pane.append(stepper);
+        select = picker(stepper, l("选择模型回合", "Select model turn"), rows.map((r, i) => [String(i), turnLabel(r)]), String(v.index), value => {
+          closeOutput();
+          v.index = Number(value);
+          v.picked = true;
+          render("picker");
+        });
+        for (const [offset, name] of [[-1, l("上一个模型回合", "Previous model turn")], [1, l("下一个模型回合", "Next model turn")]]) {
+          const next = rows[v.index + offset];
+          const item = button(name, () => {
+            if (next) {
+              closeOutput();
+              v.index += offset;
+              v.picked = true;
+              render("picker");
+            }
+          });
+          const arrow = icon(document, "chevron");
+          arrow.style.transform = `rotate(${offset < 0 ? 90 : -90}deg)`;
+          item.replaceChildren(arrow);
+          item.classList.add("ir-icon-action");
+          item.disabled = !next;
+          arrows.append(item);
+        }
+        stepper.append(arrows);
+        pane.append(note(`${when(row.at)} · ${row.model ?? l("模型未报告或涉及多个模型", "Model unknown or mixed")} · ${row.complete ? l("完整回执", "Complete receipt") : l("回执缺失或不完整", "Partial or missing receipt")}`));
+        if (v.fromStats && !v.picked && row.id === data.selectedId) {
+          if (data.selectedBy === "growth") pane.append(note(l("已定位到所选范围内上下文增长最多的模型回合。", "Selected the model turn with the largest context increase in this range.")));
+          if (data.selectedBy === "input") pane.append(note(l("所选范围内没有可比较的正增长，已定位到有输入记录的一轮。", "No comparable positive increase in this range. Selected a request with reported input.")));
+        }
+        if (row.requestedModel && row.requestedModel !== row.model) pane.append(note(`${l("请求所选模型", "Requested model")} · ${row.requestedModel}`));
+        const ledger = section(pane, l("本回合用量", "Model turn usage"));
+        const turnHit = row.cached != null && row.input > 0 ? 100 * row.cached / row.input : null;
+        figures(ledger, [
+          ...labels.map((name, i) => [name, num([row.used, row.input, row.cached, row.written, row.output][i])]),
+          [l("缓存命中", "Cache hit"), rate(turnHit)]
+        ], "ir-turn-facts");
+        if (row.delta != null) {
+          const delta = row.delta;
+          pane.append(note(l("较上一模型回合的窗口变化", "Window change since previous model turn") + ` · ${delta > 0 ? "+" : ""}${num(delta)} tokens`));
+        }
+        const original = row.runId && v.locate?.(row.runId);
+        if (original) pane.append(button(l("在会话中查看该回合", "Show run in chat"), () => {
+          const target = v.valid() && v.locate(row.runId);
+          if (target) { finish(false); target.scrollIntoView({ block: "center" }); }
+        }));
+        const tools = Object.entries(row.tools).map(([name, n]) => `${name} × ${n}`);
+        if (tools.length) pane.append(note(l("快照中的工具调用", "Tool calls in snapshot") + ` · ${tools.join(", ")}`));
+        if (data.deferred) pane.append(note(l("宿主折叠了部分过程，工具列表可能不全。", "T3 deferred some work. Tool counts may be incomplete.")));
+        if (row.tools.command_execution || row.deferred) {
+          const evidence = v.output?.id === row.id ? v.output : null;
+          const name = evidence?.failed ? l("重试读取命令输出", "Retry reading output") : evidence
+            ? l("收起命令输出", "Hide command output") : l("查看命令输出", "View command output");
+          outputButton = button(name, () => {
+            if (!evidence || evidence.failed) void loadOutput(v, row);
+            else { closeOutput(); render("output"); }
+          });
+          outputButton.setAttribute("aria-expanded", String(!!evidence));
+          pane.append(outputButton);
+          if (evidence) {
+            if (v.outputRequest || evidence.failed) pane.append(note(v.outputRequest ? l("正在读取…", "Reading…") : l("此次读取失败。", "Read failed.")));
+            if (evidence.data) {
+              const { commands, count, available } = evidence.data;
+              pane.append(note(l(`按可见输出大小显示 ${commands.length} / ${count} 条命令。`, `Showing ${commands.length} / ${count} commands by visible output size.`)));
+              if (available < count) pane.append(note(l(`可比对的正文 ${available} / ${count}。每次最多补读当前模型回合的 16 条命令。`,
+                `Output available for ${available} / ${count}. Up to 16 omitted outputs are fetched per model turn.`)));
+              for (const cmd of commands) {
+                const group = section(pane);
+                group.append(el("code", "", cmd.command));
+                if (cmd.size != null) group.append(note(l(`可见输出 ${num(cmd.size)} 字节`, `Visible output: ${num(cmd.size)} bytes`)));
+                if (cmd.previous) group.append(note(l(`与上一次有输出记录的相同命令相比，开头连续相同 ${num(cmd.sameLines)} 行。`,
+                  `Compared with the last recorded output of this command, ${num(cmd.sameLines)} opening lines match.`)));
+                const pair = el("div", "ir-output-pair");
+                group.append(pair);
+                for (const item of [cmd.previous, cmd].filter(Boolean)) {
+                  const figure = el("figure");
+                  figure.append(el("figcaption", "ir-note", turnLabel(item)),
+                    el("pre", "", item.output ?? l("宿主未返回输出正文。", "Output was omitted by the host.")));
+                  if (item.clipped) figure.append(note(l("显示开头节选", "Showing opening excerpt")));
+                  pair.append(figure);
+                }
+              }
+            }
+          }
+        }
+        void readComposition(v, row);
+        renderNativeUsage(dialog, row);
+        renderComposition(dialog, row);
+      } else {
+        pane.append(note(l("此会话没有可归属的模型回合。", "No model turns attributable to this session.")));
+      }
+      renderTopTools(dialog);
+    } else {
+      const ratesSec = section(dialog);
+      const rateHead = el("div", "ir-heading-line");
+      rateHead.append(el("h3", "", requestSeries ? l("各回合最后一次请求的缓存命中率", "Last request cache hit by turn") :
+        l("各模型回合缓存命中率", "Cache hit by model turn")));
+      const chart = rows.length ? usageTrend(document, rows, {
+        cache: true, requestSeries,
+        events: data.events,
+        lang: v.lang,
+        label: turnLabel,
+        selected: row?.id,
+        selectedGroup: v.selectedGroup?.key,
+        choose: selectRowInCache,
+        chooseGroup: selectCompactions,
+        selectOnArrow: true
+      }) : null;
+      if (chart) {
+        const legend = el("div", "ir-trend-legend");
+        legend.append(legendDot(document, "", "var(--ir-cache)", l("命中率", "Hit rate")));
+        if (chart.dataset.hasCompactions === "true") {
+          legend.append(legendDot(document, "ir-dot-diamond", "var(--ir-reason)", l("压缩", "Compaction")));
+        }
+        if (chart.dataset.hasMissing === "true") {
+          legend.append(legendDot(document, "ir-dot-missing", "", l("缓存未记录", "Not recorded")));
+        }
+        rateHead.append(legend);
+        ratesSec.append(rateHead, chart);
+      } else {
+        ratesSec.append(rateHead, note(rows.length
+          ? l("最近模型回合缺少可计算缓存命中率的读取字段。", "No cache read counts available in recent model turns.")
+          : l("此会话没有可归属的模型回合。", "No model turns attributable to this session.")));
+      }
+
+      if (v.selectedGroup) {
+        ratesSec.append(compactionDetails(v.selectedGroup));
+      } else if (row) {
+        const card = el("div", "ir-cache-selected");
+        card.dataset.selectedKind = "turn";
+        card.dataset.turnId = row.id;
+        const cardHead = el("div", "ir-request-heading");
+        cardHead.append(el("strong", "", turnLabel(row)));
+        const rightControls = el("div", "ir-usage-controls");
+        if (rows.length > 1) {
+          for (const [offset, name, dir] of [[-1, l("上一个模型回合", "Previous model turn"), "prev"], [1, l("下一个模型回合", "Next model turn"), "next"]]) {
+            const next = rows[v.index + offset];
+            const stepBtn = button(name, () => {
+              if (next) {
+                closeOutput();
+                v.index += offset;
+                v.picked = true;
+                v.selectedGroup = null;
+                render({ kind: "cache-step", dir });
+              }
+            });
+            const arrow = icon(document, "chevron");
+            arrow.style.transform = `rotate(${offset < 0 ? 90 : -90}deg)`;
+            stepBtn.replaceChildren(arrow);
+            stepBtn.classList.add("ir-icon-action");
+            stepBtn.dataset.cacheStep = dir;
+            stepBtn.disabled = !next;
+            rightControls.append(stepBtn);
+          }
+        }
+        cardHead.append(rightControls);
+        card.append(cardHead);
+        const hit = hitOf(row);
+        const [cached, input] = cacheFields(row);
+        const ratio = `${num(cached)} / ${num(input)}`;
+        figures(card, [
+          [requestSeries ? l("本次请求缓存命中", "Request cache hit") : l("本回合缓存命中", "Model turn cache hit"), rate(hit), null, hit != null ? "ir-cache-rate-val" : ""],
+          [l("读取 / 输入", "Read / input"), ratio, `${ratio} tokens`]
+        ], "ir-cache-facts");
+        const detailMeta = [when(row.at), row.model].filter(Boolean).join(" · ");
+        if (hit == null) {
+          card.append(note(`${detailMeta ? `${detailMeta} · ` : ""}${input === 0
+            ? l("该模型回合输入为 0，无缓存命中率。", "Input is 0 for this model turn.")
+            : l("该模型回合缺少缓存读取字段。", "Cache read count unavailable for this model turn.")}`));
+        } else {
+          const openTurn = button(l("查看本轮用量与工具", "View turn usage and tools"), () => inspectRow(row));
+          openTurn.append(icon(document, "chevron"));
+          openTurn.classList.add("ir-text-action");
+          const foot = el("div", "ir-heading-line");
+          foot.append(note(detailMeta), openTurn);
+          card.append(foot);
+        }
+        ratesSec.append(card);
+      }
+
+      const weightedSource = v.scope ? data.scopeTotals : data.totals;
+      ratesSec.append(note(v.scope
+        ? l(`所选范围加权命中 ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} 条完整回执含缓存字段`,
+          `Selection weighted hit ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} complete receipts with cache counts`)
+        : l(`会话加权命中 ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} 条完整回执含缓存字段`,
+          `Session weighted hit ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} complete receipts with cache counts`)));
+
+      const eventsSec = section(dialog);
+      const eventsHead = el("div", "ir-heading-line");
+      eventsHead.append(el("h3", "", l("已记录的压缩", "Recorded compactions")), note(l(`${data.eventCount} 次`, `${data.eventCount}`)));
+      eventsSec.append(eventsHead);
+      const list = el("ul", "ir-event-list");
+      if (!data.events.length) eventsSec.append(note(l("已读取的历史中没有压缩记录。", "No compactions in the history read.")));
+      const timedOnly = data.events.filter(e => e.before == null && e.after == null).length;
+      if (timedOnly) eventsSec.append(note(l(`其中 ${timedOnly} 次，T3 未提供压缩前后的 token 数。`, `T3 did not report before or after token counts for ${timedOnly} compactions.`)));
+
+      const selectedEvents = new Set(v.selectedGroup?.entries.map(item => item.index));
+      for (let i = data.events.length - 1; i >= 0; i--) {
+        const event = data.events[i];
+        const key = `event:${i}`;
+        const item = el("li"), quantities = [];
+        item.dataset.eventKey = key;
+        if (selectedEvents.has(i)) item.dataset.selected = "true";
+        if (event.before != null) quantities.push(l(`压缩前 ${num(event.before)}`, `Before ${num(event.before)}`));
+        if (event.after != null) quantities.push(l(`压缩后 ${num(event.after)}`, `After ${num(event.after)}`));
+        const itemHead = el("div", "ir-event-head");
+        itemHead.append(el("span", "", event.at == null ? l("时间未提供", "Time unavailable") : when(event.at)));
+        if (quantities.length) itemHead.append(el("span", "ir-note", `${quantities.join(" → ")} tokens`));
+        item.append(itemHead);
+
+        if (event.before != null && event.after != null) {
+          const barMax = Math.max(current?.max || 0, event.before, event.after, 1);
+          for (const [barLabel, val, color] of [
+            [l("压缩前", "Before"), event.before, "var(--ir-reason)"],
+            [l("压缩后", "After"), event.after, "var(--ir-good)"]
+          ]) {
+            const compareRow = el("div", "ir-bar-compare");
+            const sliver = el("span", "ir-sliver");
+            sliver.setAttribute("aria-hidden", "true");
+            const barFill = el("i");
+            barFill.style.width = `${Math.min(100, 100 * val / barMax)}%`;
+            barFill.style.background = color;
+            sliver.append(barFill);
+            const valEl = el("strong", "", short(val));
+            valEl.title = `${num(val)} tokens`;
+            compareRow.append(el("span", "ir-note", barLabel), sliver, valEl);
+            item.append(compareRow);
+          }
+          if (event.before > event.after) {
+            item.append(note(l(`本次占用减少 ${short(event.before - event.after)} tokens`, `Reduced by ${short(event.before - event.after)} tokens`)));
+          }
+        }
+
+        const adj = adjacentCacheTurns(event, i);
+        if (adj) {
+          const priorHit = hitOf(adj.prior), afterHit = hitOf(adj.firstAfter);
+          if (priorHit != null && afterHit != null) {
+            item.append(note(l(`相邻模型回合缓存命中 ${rate(priorHit)} → ${rate(afterHit)}`,
+              `Adjacent model turn cache hit ${rate(priorHit)} → ${rate(afterHit)}`)));
+            const obsList = [
+              [l("压缩前一请求", "Before"), adj.prior, priorHit],
+              [l("压缩后首个请求", "First after"), adj.firstAfter, afterHit]
+            ];
+            const latestHit = hitOf(adj.latestAfter);
+            if (adj.latestAfter && latestHit != null) {
+              obsList.push([l("后续最近请求", "Latest after"), adj.latestAfter, latestHit]);
+            }
+            const obsWrap = el("div", "ir-observations");
+            for (const [obsTitle, targetRow, obsRate] of obsList) {
+              const obsBtn = button(`${obsTitle} · ${turnLabel(targetRow)} · ${rate(obsRate)}`, () => selectRowInCache(targetRow));
+              obsBtn.replaceChildren(
+                el("small", "", obsTitle),
+                el("strong", "", rate(obsRate)),
+                el("span", "", `#${num(targetRow.turn)}`)
+              );
+              obsWrap.append(obsBtn);
+            }
+            item.append(obsWrap);
+          }
+        }
+        list.append(item);
+      }
+      if (list.childElementCount) eventsSec.append(list);
+      if (current?.max > 0 && current.used != null && current.used / current.max >= 0.65) {
+        eventsSec.append(el("p", "ir-callout", l("当前上下文已达到 65% 压缩参考线。", "Context usage has reached the 65% compaction guide.")));
+      }
+      if (v.compact) eventsSec.append(button(l("填入 /compact", "Insert /compact"), () => { if (v.valid()) { finish(false); v.compact(); } }));
+    }
+
+    let target = back;
+    if (focus === "output") target = outputButton;
+    else if (focus === "picker") target = select;
+    else if (focus === "tab") target = bar.children[v.tab];
+    else if (focus && typeof focus === "object") {
+      if (focus.kind === "point") {
+        target = dialog.querySelector(`.ir-trend button[data-point-id="${cssEscape(focus.id)}"]`) ?? back;
+      } else if (focus.kind === "ranked") {
+        target = dialog.querySelector(`.ir-ranked button[data-ranked-turn="${cssEscape(focus.id)}"]`) ?? back;
+      } else if (focus.kind === "cache-step") {
+        const same = dialog.querySelector(`[data-cache-step="${focus.dir}"]`);
+        target = same && !same.disabled ? same : (dialog.querySelector('[data-cache-step]:not(:disabled)') ?? back);
+      }
+    }
+    place();
+    target?.focus({ preventScroll: true });
+  }
+  return {
+    open(options) {
+      if (!options.valid()) return;
+      finish(false);
+      const v = {
+        ...options,
+        history: Boolean(options.history),
+        tab: options.fromStats ? 1 : 0,
+        index: 0,
+        selectedGroup: null,
+        listeners: new AbortController()
+      };
+      view = v;
+      const { signal } = v.listeners;
+      if (v.settingsCard) {
+        const card = v.settingsCard, frame = card.closest("dialog");
+        const scroller = frame ? card.querySelector('[role="tabpanel"]:not([hidden])') :
+          card.getRootNode().host.closest("[data-settings-page-scroll]") ?? document.scrollingElement;
+        const scrollTop = scroller.scrollTop, scrollLeft = scroller.scrollLeft;
+        // Keep the actual settings viewport while loading the drill-down and
+        // keep its list mounted so filters, the reader and row focus survive.
+        if (frame) frame.style.height = `${frame.getBoundingClientRect().height}px`;
+        dialog.removeAttribute("popover");
+        dialog.setAttribute("role", "region");
+        card.hidden = true;
+        card.after(host);
+        if (frame) host.scrollTop = 0;
+        else host.scrollIntoView({ block:"start", behavior:"instant" });
+        v.restoreSettings = () => {
+          card.hidden = false;
+          if (frame) frame.style.removeProperty("height");
+          if (scroller.isConnected) scroller.scrollTo({ left:scrollLeft, top:scrollTop, behavior:"instant" });
+        };
+        frame?.addEventListener("close", () => finish(false), { signal });
+      } else {
+        dialog.popover = "manual";
+        dialog.setAttribute("role", "dialog");
+        document.body.append(host);
+        document.addEventListener("pointerdown", event => {
+          if (!event.composedPath().includes(host)) finish(false);
+        }, { capture:true, signal });
+        document.defaultView.addEventListener("resize", place, { signal });
+        document.addEventListener("scroll", place, { capture:true, signal });
+        dialog.showPopover();
+        resize.observe(dialog);
+        const anchor = v.anchor();
+        if (anchor) resize.observe(anchor);
+      }
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); finish(); }
+      }, { capture: true, signal });
+      void load(v);
+      place();
+    },
+    sync() {
+      if (view && (!view.valid() || document.hidden)) finish(false);
+      else if (view && view.lang !== actions.lang()) render();
+    },
+    dispose() { finish(false); }
+  };
+}
+
+return { usageWords, usageUI, usageInspector };
+})();
+modules["src/runtime/usage-index.js"] = (() => {
+// One record per T3 session and reading mode. The current shell supplies titles and
+// project membership. Only date/model buckets and their coverage are retained here.
+const table = "sessions";
+const modeKey = "irisrail.usage-history-mode.v1";
+
+function usageIndex(page) {
+  let opening, mode = "recent";
+  const scopes = new Map();
+  try { if (page.localStorage.getItem(modeKey) === "full") mode = "full"; } catch {}
+
+  function database() {
+    opening ??= new Promise((resolve, reject) => {
+      const request = page.indexedDB.open("irisrail.usage-statistics.v1", 1);
+      request.onupgradeneeded = () => {
+        const store = request.result.createObjectStore(table, { keyPath:["scope", "id"] });
+        store.createIndex("scope", "scope");
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => { db.close(); opening = null; };
+        resolve(db);
+      };
+      request.onerror = () => reject(request.error);
+    }).catch(() => null);
+    return opening;
+  }
+
+  function forScope(environment, timeZone, mode) {
+    const key = JSON.stringify([environment, timeZone, mode]);
+    if (scopes.has(key)) return scopes.get(key);
+    const entries = new Map();
+    const index = { entries, loaded:false, persistent:true };
+    scopes.set(key, index);
+    index.ready = database().then(db => {
+      if (!db) throw new Error("IndexedDB unavailable");
+      return new Promise((resolve, reject) => {
+        const request = db.transaction(table).objectStore(table).index("scope").getAll(key);
+        request.onsuccess = () => {
+          for (const entry of request.result) entries.set(entry.id, entry);
+          resolve();
+        };
+        request.onerror = () => reject(request.error);
+      });
+    }).catch(() => { index.persistent = false; }).finally(() => { index.loaded = true; });
+
+    // Compare and replace atomically when two windows have read the same session.
+    function write(id, change) {
+      void database().then(db => {
+        if (!db) return;
+        const tx = db.transaction(table, "readwrite");
+        const store = tx.objectStore(table);
+        const request = store.get([key, id]);
+        request.onsuccess = () => change(store, request.result);
+        tx.onabort = () => { index.persistent = false; };
+      }).catch(() => { index.persistent = false; });
+    }
+    index.save = (id, revision, started, { buckets, missingRuns, cropped, truncated, limitReason, snapshotSequence }) => {
+      const entry = { scope:key, id, revision, started, snapshotSequence,
+        data:{ buckets, missingRuns, cropped, ...(truncated && { truncated, limitReason }) } };
+      // Responses from simultaneous windows can arrive in a different order to their snapshots.
+      const newer = prior => prior && (prior.snapshotSequence != null && snapshotSequence != null && prior.snapshotSequence !== snapshotSequence
+        ? prior.snapshotSequence > snapshotSequence : prior.started > started);
+      if (newer(entries.get(id))) return;
+      entries.set(id, entry);
+      write(id, (store, prior) => {
+        if (!newer(prior)) store.put(entry);
+        else if (entries.get(id) === entry) entries.set(id, prior);
+      });
+    };
+    index.prune = ids => {
+      for (const [id, entry] of entries) {
+        if (ids.has(id)) continue;
+        entries.delete(id);
+        write(id, (store, prior) => {
+          if (prior && prior.started <= entry.started) store.delete([key, id]);
+        });
+      }
+    };
+    return index;
+  }
+  return { forScope, mode:() => mode, setMode(value) {
+    mode = value === "full" ? "full" : "recent";
+    try { page.localStorage.setItem(modeKey, mode); } catch {}
+  } };
+}
+
+return { usageIndex };
+})();
 modules["src/adapters/plugin-releases.mjs"] = (() => {
 const releasePage = "https://github.com/dechaosong/IrisRail/releases";
 const releaseApi = "https://api.github.com/repos/dechaosong/IrisRail/releases/latest";
@@ -5561,7 +9519,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "1.2.7";
+const version = "2.0.0";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -5769,10 +9727,1612 @@ function mountPausedSettings(page, root, desktop, language, showModal) {
 
 return { appearanceColumn, activationControl, activationAppearance, changeActivation, mountPausedSettings };
 })();
+modules["src/runtime/usage-analysis-stats.js"] = (() => {
+const { element, icon } = modules["src/runtime/controls.js"];
+const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { isRunning } = modules["src/adapters/native-actions.mjs"];
+const { compact } = modules["src/adapters/usage.mjs"];
+const { combineReceiptTotals } = modules["src/adapters/usage-analysis.mjs"];
+const { usageUI } = modules["src/runtime/usage-analysis.js"];
+
+const barMaxHeight = 80;
+const progressPaintMs = 240;
+const fastYieldBatch = 8;
+
+const statsStyle = `
+.ir-stats {
+  --st-cache: #41b7de; --st-plain: #6188ef; --st-unknown: #797c83; --st-accent: var(--ring, var(--primary, #3b82f6));
+  container: ir-stats / inline-size; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: var(--foreground);
+}
+.ir-stats [hidden] { display: none; }
+.ir-stats :is(h2, h3, p, dl, dt, dd) { margin: 0; }
+.ir-stats :is(button, select) { font: inherit; color: inherit; max-width: 100%; min-width: 0; }
+.ir-stats :is(button, select, summary):focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; }
+.ir-st-top { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; min-height: 24px; margin-bottom: 8px; }
+.ir-st-top h2 { font-size: 14.5px; font-weight: 650; line-height: 1.3; letter-spacing: -.01em; }
+.ir-st-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
+.ir-st-env { font-size: 11px; color: var(--ir-dim); white-space: nowrap; }
+.ir-st-action { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px; background: var(--ir-soft); color: var(--foreground); font-size: 11.5px; line-height: 1.4; white-space: nowrap; }
+.ir-st-action:hover { background: color-mix(in srgb, var(--foreground) 11%, transparent); }
+.ir-st-action svg { width: 12px; height: 12px; color: var(--ir-dim); }
+.ir-st-filters { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 7px; }
+.ir-st-pills { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 999px; background: var(--ir-soft); max-width: 100%; }
+.ir-st-pills button { padding: 4px 9px; border-radius: 999px; font-size: 11.5px; line-height: 1.35; color: var(--ir-dim); white-space: nowrap; transition: background var(--ir-ease, 150ms ease), color var(--ir-ease, 150ms ease); }
+.ir-st-pills button:not([aria-pressed="true"]):hover { color: var(--foreground); background: color-mix(in srgb, var(--foreground) 5%, transparent); }
+.ir-st-pills button[aria-pressed="true"] { background: var(--popover); color: var(--foreground); font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 10%, transparent), 0 1px 3px var(--ir-shadow); }
+.ir-st-selects { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; }
+.ir-st-select { position: relative; display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
+.ir-st-select::after { content: ""; position: absolute; inset-inline-end: 9px; width: 5px; height: 5px; border: solid var(--ir-dim); border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); pointer-events: none; }
+.ir-st-select select { appearance: none; min-height: 28px; max-width: 146px; padding: 3px 23px 3px 9px; border: 1px solid var(--ir-line); border-radius: 7px; background: var(--popover); color: var(--foreground); font-size: 11.5px; line-height: 1.35; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ir-st-select select option { background: var(--popover); color: var(--foreground); }
+.ir-st-select select:hover { border-color: color-mix(in srgb, var(--foreground) 24%, var(--ir-line)); }
+.ir-st-scope-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 8px; margin-bottom: 8px; }
+.ir-st-scope { font-size: 11.5px; color: var(--ir-dim); line-height: 1.4; min-width: 0; }
+.ir-st-scope-tools { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; max-width: 100%; }
+.ir-st-progress { width: 100%; height: 3px; margin: -2px 0 8px; border-radius: 999px; background: var(--ir-soft); overflow: hidden; }
+.ir-st-progress i { display: block; height: 100%; border-radius: inherit; background: var(--st-accent); transition: width var(--ir-ease, 150ms ease); }
+.ir-st-progress[data-paused="true"] i { background: var(--ir-dim); }
+.ir-st-progress[data-indeterminate="true"] i { width: 28%; animation: ir-st-slide 1.2s ease-in-out infinite; }
+@keyframes ir-st-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(360%); } }
+@media (prefers-reduced-motion: reduce) {
+  .ir-st-progress i { transition: none; }
+  .ir-st-progress[data-indeterminate="true"] i { animation: none; width: 20%; }
+}
+.ir-st-day-select select { min-height: 24px; max-width: 132px; padding: 2px 21px 2px 8px; font-size: 11px; color: var(--ir-dim); background: transparent; }
+.ir-st-day-select[data-active="true"] select { color: var(--st-accent); border-color: color-mix(in srgb, var(--st-accent) 40%, var(--ir-line)); background: color-mix(in srgb, var(--st-accent) 10%, var(--popover)); font-weight: 550; }
+.ir-st-day-select[data-active="true"]::after { border-color: var(--st-accent); }
+.ir-st-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--st-accent) 13%, var(--popover)); color: var(--st-accent); border: 1px solid color-mix(in srgb, var(--st-accent) 32%, transparent); font-size: 11px; font-weight: 550; white-space: nowrap; }
+.ir-st-chip:hover { background: color-mix(in srgb, var(--st-accent) 20%, var(--popover)); }
+.ir-st-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+.ir-st-kpi { display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 2px; min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--ir-soft); }
+.ir-st-kpi dt { font-size: 10.5px; color: var(--ir-dim); line-height: 1.3; overflow-wrap: anywhere; }
+.ir-st-kpi dd { font-size: clamp(15px, 3.1cqi, 18px); font-weight: 620; line-height: 1.25; letter-spacing: -.02em; color: var(--foreground); overflow-wrap: anywhere; }
+.ir-st-kpi dd[data-missing="true"] { color: var(--ir-dim); font-weight: 500; }
+.ir-st-coverage { font-size: 11px; color: var(--ir-dim); margin-bottom: 10px; }
+.ir-st-coverage summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 3px 4px; border-radius: 5px; cursor: pointer; list-style: none; line-height: 1.4; }
+.ir-st-coverage summary::-webkit-details-marker { display: none; }
+.ir-st-coverage summary::before { content: ""; width: 0; height: 0; flex: none; border-style: solid; border-width: 3.5px 0 3.5px 5px; border-color: transparent transparent transparent var(--ir-dim); transition: transform var(--ir-ease, 150ms ease); }
+.ir-st-coverage[open] summary::before { transform: rotate(90deg); }
+.ir-st-coverage summary:hover { background: var(--ir-soft); color: var(--foreground); }
+.ir-st-cov-title { font-weight: 550; }
+.ir-st-cov-body { display: grid; gap: 4px; margin-top: 6px; padding: 8px 10px; border-radius: 7px; background: var(--ir-soft); line-height: 1.48; }
+.ir-st-section { padding-top: 10px; border-top: 1px solid var(--ir-line); }
+.ir-st-chart-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 7px; }
+.ir-stats .ir-st-chart-head h3 { font-size: 12.5px; font-weight: 630; line-height: 1.35; }
+.ir-st-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 10px; font-size: 11px; color: var(--ir-dim); }
+.ir-st-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.ir-st-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--dot, var(--ir-dim)); }
+.ir-st-chart-box { border: 1px solid var(--ir-line); border-radius: 10px; padding: 8px 6px 6px; background: color-mix(in srgb, var(--background, var(--popover)) 55%, var(--popover)); overflow: hidden; }
+.ir-st-daily { position: relative; display: flex; align-items: stretch; gap: clamp(2px, 1.4cqi, 10px); }
+.ir-st-daily.ir-st-daily-dense { gap: 2px; }
+.ir-st-avg { position: absolute; inset-inline: 4px; bottom: calc(23px + var(--avg)); border-top: 1px dashed color-mix(in srgb, var(--ir-dim) 56%, transparent); pointer-events: none; z-index: 1; }
+.ir-st-day { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 4px 1px; border-radius: 6px; border: 0; background: transparent; position: relative; }
+button.ir-st-day:hover { background: var(--ir-soft); }
+button.ir-st-day[aria-pressed="true"] { background: color-mix(in srgb, var(--st-accent) 13%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--st-accent) 44%, var(--ir-line)); }
+.ir-st-day-val { height: 14px; font-size: 10px; line-height: 14px; color: var(--ir-dim); white-space: nowrap; }
+.ir-st-day-track { width: 100%; height: ${barMaxHeight + 1}px; display: flex; align-items: flex-end; justify-content: center; border-bottom: 1px solid var(--ir-line); }
+.ir-st-bar { width: min(72%, 40px); display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; border-radius: 3px 3px 0 0; }
+.ir-st-bar i { display: block; width: 100%; flex: none; min-height: 0; }
+.ir-st-bar-missing { width: min(56%, 24px); height: 3px; border-top: 2px dotted var(--st-unknown); }
+.ir-st-day-lbl { height: 15px; font-size: 10.5px; line-height: 15px; color: var(--foreground); font-weight: 520; white-space: nowrap; }
+.ir-st-day-empty .ir-st-day-lbl { color: var(--ir-dim); font-weight: 400; }
+.ir-st-daily-dense .ir-st-day { padding-inline: 0; }
+.ir-st-daily-dense .ir-st-bar { width: min(84%, 15px); border-radius: 2px 2px 0 0; }
+.ir-st-daily-dense .ir-st-day-val { visibility: hidden; padding: 0 3px; border-radius: 3px; }
+.ir-st-daily-dense button.ir-st-day[aria-pressed="true"] .ir-st-day-val { visibility: visible; position: relative; z-index: 2; background: var(--popover); color: var(--foreground); }
+.ir-st-daily-dense button.ir-st-day:is(:hover, :focus-visible) .ir-st-day-val { visibility: visible; position: relative; z-index: 3; background: var(--popover); color: var(--foreground); }
+.ir-st-daily-dense .ir-st-day-lbl { font-size: 9.5px; color: var(--ir-dim); font-weight: 450; }
+.ir-st-daily-dense .ir-st-day-lbl[data-tick="false"] { visibility: hidden; }
+.ir-st-daily-dense button.ir-st-day[aria-pressed="true"] .ir-st-day-lbl { visibility: visible; color: var(--foreground); font-weight: 600; }
+.ir-st-daily .ir-st-day[data-edge="start"] :is(.ir-st-day-lbl, .ir-st-day-val) { align-self: flex-start; }
+.ir-st-daily .ir-st-day[data-edge="end"] :is(.ir-st-day-lbl, .ir-st-day-val) { align-self: flex-end; }
+.ir-st-single { display: grid; gap: 7px; padding: 10px 10px 8px; }
+.ir-st-single-btn { display: grid; gap: 6px; width: 100%; padding: 5px 6px; border-radius: 7px; text-align: start; }
+.ir-st-single-btn:hover { background: var(--ir-soft); }
+.ir-st-single-btn[aria-pressed="true"] { background: color-mix(in srgb, var(--st-accent) 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--st-accent) 42%, var(--ir-line)); }
+.ir-st-single-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.ir-st-single-top strong { font-size: 13px; font-weight: 600; }
+.ir-st-meter { display: flex; width: 100%; height: 10px; border-radius: 99px; overflow: hidden; background: var(--ir-soft); }
+.ir-st-meter i { display: block; height: 100%; flex: none; }
+.ir-st-caption { font-size: 11px; color: var(--ir-dim); margin-top: 6px; line-height: 1.45; }
+.ir-st-table-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; margin: 12px 0 6px; }
+.ir-st-count { font-size: 11.5px; color: var(--ir-dim); }
+.ir-st-table, .ir-st-rows { display: grid; }
+.ir-st-row { display: grid; grid-template-columns: minmax(0, 1fr) 78px 76px 70px; align-items: center; gap: 8px; width: 100%; padding: 7px 4px; border-bottom: 1px solid var(--ir-line); text-align: start; }
+.ir-st-head { padding-block: 3px 6px; color: var(--ir-dim); font-size: 10.5px; font-weight: 500; }
+.ir-st-sort { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; min-height: 24px; padding: 0 2px; border-radius: 4px; color: var(--ir-dim); font-size: 10.5px; font-weight: 500; justify-self: end; white-space: nowrap; }
+.ir-st-sort:hover { color: var(--foreground); background: var(--ir-soft); }
+.ir-st-sort[data-sort-active="true"] { color: var(--foreground); font-weight: 600; }
+button.ir-st-row { border-radius: 5px; transition: background var(--ir-ease, 150ms ease); }
+button.ir-st-row:hover { background: var(--ir-soft); }
+button.ir-st-row:focus-visible { outline-offset: -2px; }
+.ir-st-cell-main { display: grid; gap: 2px; min-width: 0; }
+.ir-st-name { display: inline-flex; align-items: center; gap: 3px; min-width: 0; max-width: 100%; font-size: 12.5px; font-weight: 580; line-height: 1.35; color: var(--foreground); }
+.ir-st-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ir-st-name svg { width: 11px; height: 11px; flex: none; color: var(--ir-dim); }
+.ir-st-chevron { transform: rotate(-90deg); }
+.ir-st-sub { display: block; font-size: 10.5px; color: var(--ir-dim); line-height: 1.35; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ir-st-cell-num { font-size: 12px; text-align: end; white-space: nowrap; color: var(--foreground); }
+.ir-st-cell-num[data-dim="true"] { color: var(--ir-dim); }
+.ir-st-amount { display: grid; justify-items: end; gap: 4px; }
+.ir-st-amount-val { font-weight: 550; line-height: 1.2; }
+.ir-st-mark { display: block; width: 44px; max-width: 100%; height: 3px; border-radius: 99px; background: var(--ir-soft); overflow: hidden; }
+.ir-st-mark i { display: block; height: 100%; border-radius: inherit; background: var(--st-plain); }
+.ir-st-empty { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; padding: 14px 10px; border-radius: 8px; background: var(--ir-soft); color: var(--ir-dim); font-size: 12px; text-align: center; }
+.ir-st-link { color: var(--st-accent); font-weight: 550; padding: 2px 5px; border-radius: 4px; font-size: 11.5px; }
+.ir-st-link:hover { background: color-mix(in srgb, var(--st-accent) 12%, transparent); }
+@container ir-stats (max-width: 440px) {
+  .ir-st-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ir-st-selects { width: 100%; }
+  .ir-st-select { flex: 1 1 110px; }
+  .ir-st-select select { width: 100%; max-width: 100%; }
+  .ir-st-day-select { flex: 0 1 auto; }
+  .ir-st-day-select select { width: auto; max-width: 128px; }
+}
+@container ir-stats (max-width: 390px) {
+  .ir-st-col-compact { display: none; }
+  .ir-st-row { grid-template-columns: minmax(0, 1fr) 58px 66px; gap: 6px; }
+  .ir-st-pills button { padding: 4px 7px; font-size: 11px; }
+  .ir-st-day-val, .ir-st-day-lbl { font-size: 9px; }
+  .ir-st-daily { gap: 2px; }
+  .ir-st-daily.ir-st-daily-dense { gap: 1px; }
+  .ir-st-chart-box { padding-inline: 4px; }
+}
+`;
+
+function dayKey(at) {
+  if (at == null) return "";
+  const d = new Date(at);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function shortDay(key, showYear = false) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+  if (!m) return key;
+  const base = `${Number(m[2])}/${Number(m[3])}`;
+  return showYear ? `${m[1].slice(2)}/${base}` : base;
+}
+
+function fmtTokens(n) {
+  if (n == null || !Number.isFinite(n)) return "—";
+  if (n >= 1e9) return `${Number((n / 1e9).toFixed(1))}B`;
+  return compact(n);
+}
+
+function tzLabel() {
+  const offset = -new Date().getTimezoneOffset();
+  const sign = offset >= 0 ? "+" : "-";
+  const abs = Math.abs(offset), h = Math.floor(abs / 60), m = abs % 60;
+  return `UTC${sign}${h}${m ? `:${String(m).padStart(2, "0")}` : ""}`;
+}
+
+function dailyParts(a) {
+  const input = a.input ?? 0;
+  const cached = a.cacheCalls ? (a.cached ?? 0) : 0;
+  const cacheInput = a.cacheCalls ? (a.cacheInput ?? 0) : 0;
+  const plain = Math.max(0, cacheInput - cached);
+  const unknown = Math.max(0, input - cacheInput);
+  return { input, cached, plain, unknown };
+}
+
+function denseTickSet(count) {
+  const ticks = new Set([0, count - 1]);
+  if (count <= 5) {
+    for (let i = 0; i < count; i++) ticks.add(i);
+    return ticks;
+  }
+  const step = Math.ceil((count - 1) / 4);
+  for (let i = step; i < count - 1; i += step) {
+    if (count - 1 - i >= Math.max(2, Math.floor(step / 2))) ticks.add(i);
+  }
+  return ticks;
+}
+
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function setLabel(node, label) {
+  if (node.title !== label) node.title = label;
+  if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
+}
+
+function usageStats(document, panel, actions) {
+  const win = document.defaultView ?? globalThis;
+  const nowMs = () => win.performance?.now?.() ?? Date.now();
+  const cssEscape = value => win.CSS?.escape ? win.CSS.escape(value) : String(value).replace(/["\\]/g, "\\$&");
+
+  const page = element(document, "div", "ir-analysis ir-stats");
+  page.translate = false;
+  panel.append(element(document, "style", "", statsStyle), page);
+
+  // Failed reads are retryable. The previous successful contribution stays in the index.
+  const attempts = new Map();
+  let index, timeZone, historyMode, lastEnvironment;
+  let scope = null, identity = null, controller = null, lang = null;
+  let project = "", model = "", period = "7", day = "";
+  let group = "session", sortKey = "input", sortDesc = true;
+  let paused = false;
+  let sessionToken = 0, runToken = 0, mountedConnected = false;
+  let lastPaintAt = 0, dirtySincePaint = false;
+  let progressTimer = null, pointerFlushTimer = null;
+  let pointerDownInPage = false, selectOpen = null;
+  let pendingBodyRender = false, pendingControlsRender = false, pendingSelectSync = false;
+  let shell = null, listeners = null;
+
+  function scopeStillCurrent() {
+    const cur = actions.scope();
+    return JSON.stringify([cur?.environmentId, cur?.generation]) === identity;
+  }
+
+  function isAlive() {
+    return !!scope && (!mountedConnected || page.isConnected) && !panel.hidden && !document.hidden && scopeStillCurrent();
+  }
+
+  function clearProgressTimer() {
+    if (progressTimer != null) {
+      win.clearTimeout(progressTimer);
+      progressTimer = null;
+    }
+  }
+
+  function clearPointerFlushTimer() {
+    if (pointerFlushTimer != null) {
+      win.clearTimeout(pointerFlushTimer);
+      pointerFlushTimer = null;
+    }
+  }
+
+  function stop() {
+    runToken++;
+    clearProgressTimer();
+    controller?.abort();
+    controller = null;
+  }
+
+  function catalog(source = actions.scope()) {
+    const rawThreads = Array.isArray(source?.threads) ? source.threads : [];
+    const rawProjects = Array.isArray(source?.projects) ? source.projects : [];
+    const seen = new Set();
+    const threads = rawThreads
+      .filter(t => t?.id && !t.deletedAt && !t.archivedAt && !seen.has(t.id) && seen.add(t.id))
+      .sort((a, b) => (timeMs(b.updatedAt) || 0) - (timeMs(a.updatedAt) || 0));
+    const revisions = new Map(threads.map(t => {
+      const stamp = JSON.stringify([t.updatedAt, t.latestRunId,
+      t.latestRunRequestedAt, t.latestRunStartedAt, t.latestRunCompletedAt, t.activeRunId, t.activityRunStatus,
+      t.status, t.itemCount, t.activeProviderThreadId]);
+      // Earlier indexes omitted native child turns that own a node but no run.
+      return [t.id, t.relationshipToParent === "subagent" ? `child-turns-v2:${stamp}` : stamp];
+    }));
+    return { ...source, projects:rawProjects, threads, revisions };
+  }
+
+  function clear() {
+    sessionToken++;
+    stop();
+    clearPointerFlushTimer();
+    listeners?.abort();
+    listeners = null;
+    scope = identity = index = null;
+    attempts.clear();
+    paused = false;
+    mountedConnected = false;
+    lastPaintAt = 0;
+    dirtySincePaint = false;
+    pointerDownInPage = false;
+    selectOpen = null;
+    pendingBodyRender = pendingControlsRender = pendingSelectSync = false;
+    shell = null;
+    page.replaceChildren();
+  }
+
+  function candidates() {
+    return scope ? scope.threads.filter(t => !project || project === t.projectId) : [];
+  }
+
+  function needsUpdate(thread) {
+    const revision = scope.revisions.get(thread.id);
+    const attempt = attempts.get(thread.id);
+    if (attempt?.revision === revision) return false;
+    // An open window may receive shell updates for each streaming output. Recheck an
+    // ongoing run on the next visit or when it settles, without chasing each token.
+    if (isRunning(thread) && attempt?.running && attempt.runId === (thread.activeRunId ?? thread.latestRunId)) return false;
+    const saved = index.entries.get(thread.id);
+    return !saved || saved.revision !== revision || isRunning(thread) ||
+      !(thread.updatedAt || thread.latestRunCompletedAt || thread.latestRunStartedAt || thread.createdAt);
+  }
+
+  function unreadCandidates() {
+    return candidates().filter(needsUpdate);
+  }
+
+  function scopedFailedCount() {
+    let count = 0;
+    for (const t of candidates()) {
+      if (attempts.get(t.id)?.failed && !needsUpdate(t)) count++;
+    }
+    return count;
+  }
+
+  function hasSelectionIn(node) {
+    if (!node) return false;
+    const root = page.getRootNode();
+    const sel = (typeof root?.getSelection === "function" ? root.getSelection() : null)
+      ?? win.getSelection?.();
+    if (!sel || sel.isCollapsed) return false;
+    const { anchorNode, focusNode } = sel;
+    return !!(anchorNode && node.contains(anchorNode)) || !!(focusNode && node.contains(focusNode));
+  }
+
+  function flushPending() {
+    clearPointerFlushTimer();
+    if (!scope || !shell || !isAlive()) return;
+    if (!pendingBodyRender && !pendingControlsRender && !pendingSelectSync) return;
+    render(null, { force: false });
+  }
+
+  function schedulePointerFlush() {
+    clearPointerFlushTimer();
+    const mySession = sessionToken;
+    pointerFlushTimer = win.setTimeout(() => {
+      pointerFlushTimer = null;
+      if (mySession !== sessionToken) return;
+      flushPending();
+    }, 0);
+  }
+
+  function scheduleProgressPaint(mySession) {
+    if (progressTimer != null) return;
+    const elapsed = nowMs() - lastPaintAt;
+    if (elapsed >= progressPaintMs) {
+      dirtySincePaint = false;
+      render(null, { force: false });
+      return;
+    }
+    const delay = Math.max(16, Math.round(progressPaintMs - elapsed));
+    progressTimer = win.setTimeout(() => {
+      progressTimer = null;
+      if (!scope || mySession !== sessionToken || !isAlive()) return;
+      if (!dirtySincePaint) return;
+      dirtySincePaint = false;
+      render(null, { force: false });
+    }, delay);
+  }
+
+  function yieldTurn(signal) {
+    return new Promise(resolve => {
+      if (signal.aborted) { resolve(); return; }
+      const onAbort = () => {
+        win.clearTimeout(timer);
+        resolve();
+      };
+      const timer = win.setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, 0);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  function onProjectChange(nextProject, focusId, resetSubFilters = true) {
+    project = nextProject;
+    if (resetSubFilters) day = model = "";
+    stop();
+    if (!index?.loaded) return;
+    if (!paused && unreadCandidates().length > 0) void start(focusId);
+    else render(focusId, { force: true });
+  }
+
+  function acceptCatalog(next) {
+    scope = catalog(next);
+    if (project && !scope.partial && !scope.threads.some(t => t.projectId === project)) project = "";
+    if (index?.loaded && !scope.partial) index.prune(scope.revisions);
+  }
+
+  async function openIndex(next, focus = null) {
+    stop();
+    attempts.clear();
+    paused = false;
+    identity = JSON.stringify([next.environmentId, next.generation]);
+    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    historyMode = actions.index.mode();
+    index = actions.index.forScope(next.environmentId, timeZone, historyMode);
+    acceptCatalog(next);
+    if (!index.loaded) {
+      render(focus);
+      const mySession = sessionToken, loading = index;
+      await loading.ready;
+      if (mySession !== sessionToken || index !== loading || !isAlive()) return;
+      acceptCatalog(actions.scope());
+    }
+    await start(focus);
+  }
+
+  async function start(focus = null) {
+    stop();
+    if (!isAlive()) return;
+    const queue = unreadCandidates();
+    if (!queue.length) {
+      render(focus, { force: true });
+      return;
+    }
+    paused = false;
+    const work = new AbortController();
+    const myRun = runToken, mySession = sessionToken;
+    controller = work;
+    dirtySincePaint = false;
+    render(focus === "reload" ? "load" : focus, { force: true });
+
+    let fastStreak = 0;
+    // One T3 session at a time, including when a full history is requested.
+    for (let i = 0; i < queue.length; i++) {
+      const thread = queue[i];
+      if (work.signal.aborted || myRun !== runToken || mySession !== sessionToken || !isAlive()) {
+        if (controller === work) stop();
+        return;
+      }
+      if (!scope.revisions.has(thread.id)) continue;
+      const revision = scope.revisions.get(thread.id);
+      const reqStart = nowMs();
+      const started = Date.now();
+      const attempt = { revision, running:isRunning(thread), runId:thread.activeRunId ?? thread.latestRunId };
+      try {
+        const data = await actions.read(
+          { environmentId: scope.environmentId, threadId: thread.id },
+          work.signal,
+          { statistics:true, timeZone, ...(historyMode === "full" && { history:true }) }
+        );
+        if (work.signal.aborted || myRun !== runToken || mySession !== sessionToken || !isAlive()) {
+          if (controller === work) stop();
+          return;
+        }
+        const validData = Array.isArray(data?.buckets) &&
+          (!data.threadId || data.threadId === thread.id) &&
+          (!data.environmentId || !scope.environmentId || data.environmentId === scope.environmentId);
+        if (!scope.revisions.has(thread.id)) continue;
+        if (!validData) throw new Error("usage_unavailable");
+        const previous = index.entries.get(thread.id);
+        if (data.truncated && previous && !previous.data.cropped) {
+          attempts.set(thread.id, { ...attempt, failed:true, limitReason:data.limitReason });
+        } else {
+          index.save(thread.id, revision, started, data);
+          attempts.set(thread.id, attempt);
+        }
+      } catch {
+        if (work.signal.aborted || myRun !== runToken || mySession !== sessionToken || !isAlive()) {
+          if (controller === work) stop();
+          return;
+        }
+        attempts.set(thread.id, { ...attempt, failed:true });
+      }
+      if (i < queue.length - 1) {
+        dirtySincePaint = true;
+        scheduleProgressPaint(mySession);
+        if (nowMs() - reqStart < 2) {
+          fastStreak++;
+          if (fastStreak >= fastYieldBatch) {
+            fastStreak = 0;
+            await yieldTurn(work.signal);
+          }
+        } else {
+          fastStreak = 0;
+        }
+      }
+    }
+    if (work.signal.aborted || myRun !== runToken || mySession !== sessionToken || !isAlive()) {
+      if (controller === work) stop();
+      return;
+    }
+    clearProgressTimer();
+    controller = null;
+    dirtySincePaint = false;
+    if (unreadCandidates().length > 0) { void start(); return; }
+    render(null, { force: false });
+  }
+
+  function makePersistentSelect(focusId, onChange, cls = "") {
+    const wrap = element(document, "label", `ir-st-select${cls ? ` ${cls}` : ""}`);
+    const select = element(document, "select");
+    select.dataset.usageFocus = focusId;
+    select.addEventListener("pointerdown", () => {
+      if (pendingSelectSync) {
+        selectOpen = null;
+        flushPending();
+      }
+      selectOpen = select;
+    });
+    select.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        if (selectOpen === select) {
+          selectOpen = null;
+          flushPending();
+        }
+      } else if (event.key === "Enter" && selectOpen === select) {
+        selectOpen = null;
+        schedulePointerFlush();
+      } else if ([" ", "Enter", "ArrowDown", "ArrowUp"].includes(event.key)) {
+        if (selectOpen !== select && pendingSelectSync) {
+          selectOpen = null;
+          flushPending();
+        }
+        selectOpen = select;
+      }
+    });
+    select.addEventListener("blur", () => {
+      if (selectOpen === select) {
+        selectOpen = null;
+        flushPending();
+      }
+    });
+    select.addEventListener("change", () => {
+      if (selectOpen === select) selectOpen = null;
+      onChange(select.value);
+    });
+    wrap.append(select);
+    return { wrap, select };
+  }
+
+  function syncSelect(picker, label, options, value) {
+    const { select } = picker;
+    if (select.getAttribute("aria-label") !== label) select.setAttribute("aria-label", label);
+    let same = select.options.length === options.length;
+    if (same) {
+      for (let i = 0; i < options.length; i++) {
+        if (select.options[i].value !== options[i][0] || select.options[i].textContent !== options[i][1]) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same && select.value === value) return;
+    if (selectOpen === select) {
+      pendingSelectSync = true;
+      return;
+    }
+    if (!same) {
+      const frag = document.createDocumentFragment();
+      for (const [id, text] of options) {
+        const opt = element(document, "option", "", text);
+        opt.value = id;
+        frag.append(opt);
+      }
+      select.replaceChildren(frag);
+    }
+    if (select.value !== value) select.value = value;
+  }
+
+  function ensureShell() {
+    if (shell) return shell;
+    listeners?.abort();
+    listeners = new AbortController();
+    const sig = listeners.signal;
+
+    page.addEventListener("pointerdown", event => {
+      if (event.target?.tagName === "SELECT") return;
+      pointerDownInPage = true;
+    }, { signal: sig });
+
+    const releasePointer = () => {
+      if (!pointerDownInPage) return;
+      pointerDownInPage = false;
+      schedulePointerFlush();
+    };
+    win.addEventListener("pointerup", releasePointer, { signal: sig });
+    win.addEventListener("pointercancel", releasePointer, { signal: sig });
+    win.addEventListener("pointermove", event => {
+      if (pointerDownInPage && event.buttons === 0) releasePointer();
+    }, { signal: sig });
+    win.addEventListener("blur", () => {
+      let needsFlush = false;
+      if (pointerDownInPage) { pointerDownInPage = false; needsFlush = true; }
+      if (selectOpen) { selectOpen = null; needsFlush = true; }
+      if (needsFlush) flushPending();
+    }, { signal: sig });
+    document.addEventListener("selectionchange", () => {
+      if (!pendingBodyRender && !pendingControlsRender) return;
+      if (pointerDownInPage) return;
+      if (shell && !hasSelectionIn(shell.dataBody) && !hasSelectionIn(shell.statusLine)) flushPending();
+    }, { signal: sig });
+
+    // --- 1. Persistent Header ---
+    const top = element(document, "div", "ir-st-top");
+    const heading = element(document, "h2");
+    const meta = element(document, "div", "ir-st-meta");
+    const env = element(document, "span", "ir-st-env");
+    const reloadBtn = element(document, "button", "ir-st-action");
+    reloadBtn.type = "button";
+    reloadBtn.dataset.usageFocus = "reload";
+    const reloadText = document.createTextNode("");
+    reloadBtn.append(icon(document, "refresh"), reloadText);
+    reloadBtn.addEventListener("click", () => { void openIndex(actions.scope(), "reload"); });
+    const modePicker = makePersistentSelect("history-mode", value => {
+      actions.index.setMode(value);
+      void openIndex(actions.scope(), "history-mode");
+    }, "ir-st-day-select");
+    meta.append(env, modePicker.wrap, reloadBtn);
+    top.append(heading, meta);
+
+    // --- 2. Persistent Filter Bar ---
+    const filterBar = element(document, "div", "ir-st-filters");
+    const periodPills = element(document, "div", "ir-st-pills");
+    periodPills.setAttribute("role", "group");
+    const periodButtons = new Map();
+    for (const val of ["1", "7", "30", "all"]) {
+      const b = element(document, "button");
+      b.type = "button";
+      b.dataset.usageFocus = `period-${val}`;
+      b.addEventListener("click", () => { period = val; day = ""; render(`period-${val}`, { force: true }); });
+      periodPills.append(b);
+      periodButtons.set(val, b);
+    }
+    const selects = element(document, "div", "ir-st-selects");
+    const projectPicker = makePersistentSelect("project", value => { onProjectChange(value, "project", true); });
+    const modelPicker = makePersistentSelect("model", value => { model = value; render("model", { force: true }); });
+    selects.append(projectPicker.wrap, modelPicker.wrap);
+    filterBar.append(periodPills, selects);
+
+    // --- 3. Persistent Scope & Progress Strip ---
+    const scopeBar = element(document, "div", "ir-st-scope-bar");
+    const statusLine = element(document, "p", "ir-st-scope");
+    statusLine.setAttribute("role", "status");
+    const scopeTools = element(document, "div", "ir-st-scope-tools");
+    const queueBtn = element(document, "button", "ir-st-action");
+    queueBtn.type = "button";
+    queueBtn.dataset.usageFocus = "load";
+    queueBtn.hidden = true;
+    queueBtn.addEventListener("click", () => {
+      if (!scope) return;
+      if (controller) {
+        paused = true;
+        stop();
+        const hasAction = unreadCandidates().length > 0 || scopedFailedCount() > 0;
+        render(hasAction ? "load" : "reload", { force: true });
+      } else if (unreadCandidates().length > 0) {
+        paused = false;
+        void start("load");
+      } else if (scopedFailedCount() > 0) {
+        for (const thread of candidates()) {
+          if (attempts.get(thread.id)?.failed) attempts.delete(thread.id);
+        }
+        paused = false;
+        void start("load");
+      }
+    });
+    const dayPicker = makePersistentSelect("day", value => { day = value; render("day", { force: true }); }, "ir-st-day-select");
+    const clearDayBtn = element(document, "button", "ir-st-chip");
+    clearDayBtn.type = "button";
+    clearDayBtn.dataset.usageFocus = "clear-day";
+    clearDayBtn.hidden = true;
+    clearDayBtn.addEventListener("click", () => { day = ""; render("day", { force: true }); });
+    scopeTools.append(queueBtn, dayPicker.wrap, clearDayBtn);
+    scopeBar.append(statusLine, scopeTools);
+
+    const progressTrack = element(document, "div", "ir-st-progress");
+    progressTrack.setAttribute("role", "progressbar");
+    progressTrack.hidden = true;
+    const progressFill = element(document, "i");
+    progressTrack.append(progressFill);
+
+    // --- 4. Data Region (KPIs, Coverage, Chart, Table) ---
+    const dataBody = element(document, "div");
+
+    const kpis = element(document, "dl", "ir-st-kpis");
+    const kpiCards = [];
+    for (let i = 0; i < 4; i++) {
+      const card = element(document, "div", "ir-st-kpi");
+      const dt = element(document, "dt");
+      const dd = element(document, "dd");
+      card.append(dt, dd);
+      kpis.append(card);
+      kpiCards.push({ card, dt, dd });
+    }
+
+    const covDetails = element(document, "details", "ir-st-coverage");
+    const covSummary = element(document, "summary");
+    covSummary.dataset.usageFocus = "coverage";
+    const covTitle = element(document, "span", "ir-st-cov-title");
+    const covBrief = element(document, "span");
+    covSummary.append(covTitle, covBrief);
+    const covBody = element(document, "div", "ir-st-cov-body");
+    covDetails.append(covSummary, covBody);
+
+    const mainSection = element(document, "section", "ir-st-section");
+    const chartSlot = element(document, "div");
+    const tableBar = element(document, "div", "ir-st-table-bar");
+    const groupPills = element(document, "div", "ir-st-pills");
+    groupPills.setAttribute("role", "group");
+    const groupButtons = new Map();
+    for (const id of ["session", "model", "project"]) {
+      const b = element(document, "button");
+      b.type = "button";
+      b.dataset.usageFocus = `group-${id}`;
+      b.addEventListener("click", () => { group = id; render(`group-${id}`, { force: true }); });
+      groupPills.append(b);
+      groupButtons.set(id, b);
+    }
+    const countEl = element(document, "span", "ir-st-count");
+    tableBar.append(groupPills, countEl);
+    const tableSlot = element(document, "div");
+    mainSection.append(chartSlot, tableBar, tableSlot);
+
+    dataBody.append(kpis, covDetails, mainSection);
+    page.replaceChildren(top, filterBar, scopeBar, progressTrack, dataBody);
+
+    shell = {
+      heading, env, modePicker, reloadBtn, reloadText,
+      periodPills, periodButtons, projectPicker, modelPicker,
+      statusLine, queueBtn, dayPicker, clearDayBtn, progressTrack, progressFill,
+      dataBody, kpiCards, covDetails, covTitle, covBrief, covBody,
+      chartSlot, groupPills, groupButtons, countEl, tableSlot
+    };
+    return shell;
+  }
+
+  function render(focus = null, { force = true } = {}) {
+    if (!scope) return;
+    if (force) {
+      clearProgressTimer();
+      dirtySincePaint = false;
+    }
+    lastPaintAt = nowMs();
+
+    const s = ensureShell();
+    const { l, el, num, rate, button } = usageUI(document, lang);
+
+    const dotItem = (tone, label) => {
+      const span = el("span", "ir-st-legend-item");
+      const dot = el("i", "ir-st-dot");
+      dot.style.setProperty("--dot", `var(--st-${tone})`);
+      span.append(dot, document.createTextNode(label));
+      return span;
+    };
+
+    // --- Scope & filter computations ---
+    const projects = new Map(scope.projects.map(p => [p.id, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1) ?? p.id]));
+    const projectIds = [...new Set(scope.threads.map(t => t.projectId).filter(Boolean))];
+    const today = new Date(), upper = dayKey(today.getTime());
+    let lower = "";
+    if (period !== "all") {
+      const since = new Date(today);
+      since.setDate(today.getDate() - Number(period) + 1);
+      lower = dayKey(since.getTime());
+    }
+    const inPeriod = bucket => period === "all" || (bucket.day >= lower && bucket.day <= upper);
+
+    const scopedThreads = candidates();
+    const scopedLoaded = [];
+    let failed = 0, unread = 0, stale = 0;
+    for (const thread of scopedThreads) {
+      const entry = index.entries.get(thread.id);
+      const pending = needsUpdate(thread), error = !pending && attempts.get(thread.id)?.failed;
+      if (pending) unread++;
+      if (error) failed++;
+      if (entry) {
+        scopedLoaded.push({ thread, data:entry.data });
+        if (pending || error) stale++;
+      }
+    }
+    const totalCandidates = scopedThreads.length;
+    const attempted = totalCandidates - unread;
+
+    const models = new Set(), availableDays = new Set();
+    let undated = 0;
+    for (const { data } of scopedLoaded) {
+      for (const row of data.buckets) {
+        if (!row.day) undated += row.calls + row.events;
+        if (inPeriod(row)) {
+          models.add(row.model ?? "?");
+          if (row.day) availableDays.add(row.day);
+        }
+      }
+    }
+    if (!controller && unread === 0) {
+      if (model && !models.has(model)) model = "";
+      if (day && !availableDays.has(day)) day = "";
+    }
+
+    const sessionGroups = [], daily = new Map();
+    for (const entry of scopedLoaded) {
+      const selected = [];
+      for (const bucket of entry.data.buckets) {
+        if (!inPeriod(bucket)) continue;
+        if (model && (bucket.model ?? "?") !== model) continue;
+        if (bucket.day) {
+          if (!daily.has(bucket.day)) daily.set(bucket.day, []);
+          daily.get(bucket.day).push(bucket);
+        }
+        if (!day || day === bucket.day) selected.push(bucket);
+      }
+      sessionGroups.push({
+        ...entry,
+        selected,
+        totals: combineReceiptTotals(selected),
+        events: selected.reduce((n, part) => n + part.events, 0)
+      });
+    }
+
+    const overall = combineReceiptTotals(sessionGroups.map(g => g.totals));
+    const compactions = sessionGroups.reduce((n, g) => n + g.events, 0);
+    const results = sessionGroups.filter(g => g.totals.calls || g.events || (period === "all" && !model && !day));
+    const missing = scopedLoaded.reduce((n, item) => n + item.data.missingRuns, 0);
+    const cropped = scopedLoaded.filter(item => item.data.cropped && !item.data.truncated).length;
+    const limitFor = item => attempts.get(item.thread.id)?.limitReason ?? item.data.limitReason;
+    const byteLimited = scopedLoaded.filter(item => limitFor(item) === "max_bytes").length;
+    const recordLimited = scopedLoaded.filter(item => limitFor(item) === "max_records").length;
+    const cutShort = scopedLoaded.some(item => item.data.truncated);
+    const childCount = results.filter(g => g.thread.parentThreadId).length;
+    const sortedAvailable = [...availableDays].sort();
+
+    // Date range caption
+    let rangeText;
+    if (day) {
+      rangeText = shortDay(day, day.slice(0, 4) !== upper.slice(0, 4));
+    } else if (period === "1") {
+      rangeText = shortDay(upper);
+    } else if (period !== "all") {
+      const diffYr = lower.slice(0, 4) !== upper.slice(0, 4);
+      rangeText = `${shortDay(lower, diffYr)}–${shortDay(upper, diffYr)}`;
+    } else if (sortedAvailable.length) {
+      const first = sortedAvailable[0], last = sortedAvailable.at(-1);
+      const diffYr = first.slice(0, 4) !== last.slice(0, 4);
+      rangeText = first === last ? shortDay(first, first.slice(0, 4) !== upper.slice(0, 4)) : `${shortDay(first, diffYr)}–${shortDay(last, diffYr)}`;
+    } else {
+      rangeText = l("全部日期", "All dates");
+    }
+
+    // --- 1. Update Persistent Header ---
+    setText(s.heading, l("用量统计", "Usage statistics"));
+    setText(s.env, `${l("当前环境", "Current environment")} · ${tzLabel()}`);
+    if (scope.environmentId) s.env.title = scope.environmentId;
+    else s.env.removeAttribute("title");
+    const reloadLabel = l("检查更新", "Check for updates");
+    setLabel(s.reloadBtn, reloadLabel);
+    if (s.reloadText.data !== reloadLabel) s.reloadText.data = reloadLabel;
+    s.reloadBtn.hidden = !!controller || !index.loaded;
+
+    // --- 2. Update Persistent Filters ---
+    s.periodPills.setAttribute("aria-label", l("日期范围", "Date range"));
+    const periodOptions = [
+      ["1", l("今天", "Today"), l("今天", "Today")],
+      ["7", l("近 7 天", "7d"), l("近 7 天", "Last 7 days")],
+      ["30", l("近 30 天", "30d"), l("近 30 天", "Last 30 days")],
+      ["all", l("全部", "All"), l("全部日期", "All dates")]
+    ];
+    for (const [val, shortText, fullLabel] of periodOptions) {
+      const b = s.periodButtons.get(val);
+      setLabel(b, fullLabel);
+      setText(b, shortText);
+      b.setAttribute("aria-pressed", String(period === val));
+    }
+
+    pendingSelectSync = false;
+    syncSelect(s.modePicker, l("统计来源", "History coverage"), [
+      ["recent", l("近期快照", "Recent snapshots")], ["full", l("完整历史", "Full history")]
+    ], historyMode);
+    const projectList = [...projectIds];
+    if (project && !projectList.includes(project)) projectList.push(project);
+    syncSelect(
+      s.projectPicker,
+      l("项目", "Project"),
+      [["", l("全部项目", "All projects")], ...projectList.map(id => [id, projects.get(id) ?? id])],
+      project
+    );
+    const modelList = new Set(models);
+    if (model) modelList.add(model);
+    syncSelect(
+      s.modelPicker,
+      l("模型", "Model"),
+      [["", l("全部模型", "All models")], ...[...modelList].sort().map(id => [id, id === "?" ? l("未知或多个模型", "Unknown or mixed") : id])],
+      model
+    );
+
+    // --- 3. Update Persistent Scope & Progress Strip ---
+    const scopeParts = [
+      rangeText,
+      l(
+        `已读取 ${scopedLoaded.length} / ${totalCandidates} 个会话${failed ? `，${failed} 个读取失败` : ""}`,
+        `Read ${scopedLoaded.length} / ${totalCandidates} sessions${failed ? `, ${failed} failed` : ""}`
+      )
+    ];
+    if (scopedLoaded.length && results.length !== scopedLoaded.length) {
+      scopeParts.push(l(`命中 ${results.length} 个`, `${results.length} matched`));
+    }
+    if (!index.loaded) scopeParts.push(l("正在打开已保存的统计…", "Opening saved totals…"));
+    else if (controller) scopeParts.push(l("读取中…", "Reading…"));
+    else if (unread > 0) scopeParts.push(l("已停止", "Stopped"));
+    if (stale) scopeParts.push(l(`${stale} 个沿用上次统计`, `${stale} using previous totals`));
+    const scopeText = `${scopeParts.join(" · ")}${childCount ? l(`（含 ${childCount} 个子任务）`, ` (${childCount} child)`) : ""}`;
+
+    if (force || !hasSelectionIn(s.statusLine)) {
+      setText(s.statusLine, scopeText);
+      if (scope.environmentId) s.statusLine.title = scope.environmentId;
+      else s.statusLine.removeAttribute("title");
+      pendingControlsRender = false;
+    } else {
+      pendingControlsRender = true;
+    }
+
+    const wasQueueFocused = page.getRootNode().activeElement === s.queueBtn;
+    if (controller) {
+      const stopLabel = l("停止读取", "Stop reading");
+      setLabel(s.queueBtn, stopLabel);
+      setText(s.queueBtn, stopLabel);
+      s.queueBtn.dataset.queueAction = "stop";
+      s.queueBtn.hidden = false;
+    } else if (unread > 0 && index.loaded) {
+      const resumeAria = l(`继续读取剩余 ${unread} 个会话`, `Resume reading ${unread} remaining sessions`);
+      setLabel(s.queueBtn, resumeAria);
+      setText(s.queueBtn, l("继续读取", "Resume reading"));
+      s.queueBtn.dataset.queueAction = "resume";
+      s.queueBtn.hidden = false;
+    } else if (failed > 0) {
+      const retryAria = l(`重试读取 ${failed} 个失败会话`, `Retry ${failed} failed sessions`);
+      setLabel(s.queueBtn, retryAria);
+      setText(s.queueBtn, l(`重试失败 (${failed})`, `Retry failed (${failed})`));
+      s.queueBtn.dataset.queueAction = "retry";
+      s.queueBtn.hidden = false;
+    } else {
+      delete s.queueBtn.dataset.queueAction;
+      s.queueBtn.hidden = true;
+      if (wasQueueFocused && !focus && !s.reloadBtn.hidden) {
+        s.reloadBtn.focus({ preventScroll: true });
+      }
+    }
+
+    const dayList = new Set(availableDays);
+    if (day) dayList.add(day);
+    syncSelect(
+      s.dayPicker,
+      l("选定日期", "Selected day"),
+      [["", l("整个范围", "Entire range")], ...[...dayList].sort().reverse().map(k => [k, k])],
+      day
+    );
+    if (day) s.dayPicker.wrap.dataset.active = "true";
+    else delete s.dayPicker.wrap.dataset.active;
+
+    s.clearDayBtn.hidden = !day;
+    if (day) {
+      setLabel(s.clearDayBtn, l(`清除日期筛选 ${day}`, `Clear day filter ${day}`));
+      setText(s.clearDayBtn, l("清除 ×", "Clear ×"));
+    }
+
+    const showProgress = index.loaded && totalCandidates > 0 && (!!controller || unread > 0);
+    s.progressTrack.hidden = !showProgress;
+    if (showProgress) {
+      const pct = Math.round((100 * attempted) / totalCandidates);
+      const indeterminate = !!controller && attempted === 0;
+      s.progressTrack.dataset.paused = String(!controller && unread > 0);
+      s.progressTrack.dataset.indeterminate = String(indeterminate);
+      s.progressTrack.setAttribute("aria-label", l("会话读取进度", "Session reading progress"));
+      s.progressTrack.setAttribute("aria-valuemin", "0");
+      s.progressTrack.setAttribute("aria-valuemax", String(totalCandidates));
+      s.progressTrack.setAttribute("aria-valuenow", String(attempted));
+      s.progressTrack.setAttribute("aria-valuetext", l(
+        `已处理 ${attempted} / ${totalCandidates} 个会话（${pct}%）`,
+        `Processed ${attempted} / ${totalCandidates} sessions (${pct}%)`
+      ));
+      s.progressFill.style.width = indeterminate ? "" : `${(100 * attempted) / totalCandidates}%`;
+    }
+
+    // Defer body repaints while user is pressing inside the panel or selecting text inside the data region.
+    if (!force && (pointerDownInPage || hasSelectionIn(s.dataBody))) {
+      pendingBodyRender = true;
+      return;
+    }
+    pendingBodyRender = false;
+
+    const active = page.getRootNode().activeElement;
+    const activeInBody = !!(active && s.dataBody.contains(active));
+    const bodyFocusKey = activeInBody ? active.dataset.usageFocus : null;
+
+    // --- 4. Four top-row KPI cards ---
+    const unreadOnly = !scopedLoaded.length && (unread > 0 || failed > 0 || scope.partial);
+    const kpiDefs = [
+      {
+        label: l("累计输入", "Total input"),
+        value: fmtTokens(overall.input),
+        missing: overall.input == null,
+        title: overall.input != null
+          ? `${num(overall.input)} tokens`
+          : l("暂无完整主模型回执", "No complete main-model receipts")
+      },
+      {
+        label: l("加权缓存命中", "Weighted cache hit"),
+        value: rate(overall.rate),
+        missing: overall.rate == null,
+        title: overall.rate != null
+          ? l(
+              `缓存读取 ${num(overall.cached)} ÷ 含缓存回执输入 ${num(overall.cacheInput)} tokens`,
+              `Cache read ${num(overall.cached)} / ${num(overall.cacheInput)} tokens with cache counts`
+            )
+          : l("缺少可计算缓存命中率的回执", "No receipts with cache counts")
+      },
+      {
+        label: l("累计输出", "Total output"),
+        value: fmtTokens(overall.output),
+        missing: overall.output == null,
+        title: overall.output != null
+          ? `${num(overall.output)} tokens`
+          : l("暂无完整主模型回执", "No complete main-model receipts")
+      },
+      {
+        label: l("原生压缩", "Compactions"),
+        value: unreadOnly || (cutShort && !compactions) ? "—" : `${cutShort ? "≥ " : ""}${l(`${num(compactions)} 次`, num(compactions))}`,
+        missing: unreadOnly || (cutShort && !compactions),
+        title: unreadOnly
+          ? l("尚未读到会话记录", "No sessions read yet")
+          : l(`已读取会话在当前筛选范围内的压缩次数：${num(compactions)}`, `Recorded compactions in loaded sessions: ${num(compactions)}`)
+      }
+    ];
+    kpiDefs.forEach((item, index) => {
+      const { card, dt, dd } = s.kpiCards[index];
+      card.title = item.title;
+      setText(dt, item.label);
+      setText(dd, item.value);
+      if (item.missing) dd.dataset.missing = "true";
+      else delete dd.dataset.missing;
+    });
+
+    // --- 5. Collapsible coverage details (exact totals + all real caveats) ---
+    setText(s.covTitle, l("统计覆盖", "Coverage"));
+    const covBriefText = overall.calls > 0
+      ? l(
+          `${overall.full}/${overall.calls} 个模型回合有完整回执 · ${overall.cacheCalls} 个有缓存读数`,
+          `${overall.full}/${overall.calls} model turns with complete receipts · ${overall.cacheCalls} with cache counts`
+        )
+      : controller && !scopedLoaded.length
+        ? l("正在读取会话用量…", "Reading session usage…")
+        : unreadOnly
+          ? failed > 0 && unread === 0
+            ? l("会话读取失败，暂无可用记录", "Session reads failed; no records available")
+            : l("尚未读到会话记录", "No sessions read yet")
+          : controller
+            ? l("已读记录中暂无匹配的模型回合，正在继续读取…", "Still reading. No matching model turns yet.")
+            : l("已读记录中没有匹配的模型回合", "No matching model turns in the loaded records");
+    const hasCaveat = unread > 0 || failed > 0 || scope.partial || missing > 0 || cropped > 0 || byteLimited > 0 || recordLimited > 0 || undated > 0 || !index.persistent;
+    setText(s.covBrief, `${covBriefText}${hasCaveat ? l(" · 含缺口说明", " · notes") : ""}`);
+
+    const covNodes = [];
+    covNodes.push(el("p", "", historyMode === "full"
+      ? l("按 T3 保存的完整会话历史统计。下次打开时复用已有结果，只更新新增或有变化的会话。", "Uses the full session histories saved by T3. Reopening updates new or changed sessions.")
+      : l("按 T3 的近期快照统计。要计入更早的回合，请在上方选择「完整历史」。", "Uses recent T3 snapshots. Select Full history above to include earlier turns.")));
+    if (!index.persistent) covNodes.push(el("p", "", l("本机存储不可用，统计暂存于当前窗口。", "Local storage is unavailable. Totals are kept in this window.")));
+    if (overall.full > 0) {
+      covNodes.push(el("p", "", l(
+        `完整主模型回执共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overall.full} / ${overall.calls} 个模型回合。`,
+        `Complete receipts cover ${overall.full} of ${overall.calls} model turns and record ${num(overall.input)} input and ${num(overall.output)} output tokens.`
+      )));
+      if (overall.cacheInput) {
+        const missingCacheInput = Math.max(0, overall.input - overall.cacheInput);
+        covNodes.push(el("p", "", l(
+          `缓存读取 ${num(overall.cached)} ÷ 含缓存字段输入 ${num(overall.cacheInput)} = ${rate(overall.rate)}（${overall.cacheCalls} / ${overall.full} 条完整回执）。${missingCacheInput ? `另有 ${num(missingCacheInput)} 输入 tokens 缺少缓存字段，未计入命中率。` : ""}`,
+          `Cache read ${num(overall.cached)} / ${num(overall.cacheInput)} = ${rate(overall.rate)} (${overall.cacheCalls} / ${overall.full} complete receipts).${missingCacheInput ? ` ${num(missingCacheInput)} additional input tokens lack cache fields and are excluded from the hit rate.` : ""}`
+        )));
+      } else if (overall.cacheCalls) {
+        covNodes.push(el("p", "", l(
+          `含缓存字段的 ${overall.cacheCalls} 条回执输入共 0 tokens，无法计算命中率。`,
+          `Receipts with cache counts (${overall.cacheCalls}) total 0 input tokens, so the hit rate is undefined.`
+        )));
+      } else {
+        covNodes.push(el("p", "", l(
+          "当前范围的完整回执缺少缓存读取字段，缓存命中率显示为 —（不按 0% 计）。",
+          "Complete receipts in this range lack cache read counts; cache hit rate is shown as — (never faked as 0%)."
+        )));
+      }
+      covNodes.push(el("p", "", overall.written != null
+        ? l(`缓存写入 ${num(overall.written)} tokens。`, `Cache write: ${num(overall.written)} tokens.`)
+        : l("部分或全部完整回执缺少缓存写入字段，缓存写入显示为 —。", "Some or all complete receipts omit cache write counts; cache write is unknown (—).")));
+    } else {
+      covNodes.push(el("p", "", l(
+        `仅累计完整的主模型回执（${overall.full} / ${overall.calls}）。`,
+        `Only complete main-model receipts are summed (${overall.full} / ${overall.calls}).`
+      )));
+    }
+    covNodes.push(el("p", "", l(
+      "按模型回合完成的本地日期统计，缺少完成时间时取开始日期。",
+      "Model turns use the local completion date, or the start date when completion time is missing."
+    )));
+    if (unread > 0) {
+      covNodes.push(el("p", "", controller
+        ? l(
+            `正在自动读取剩余 ${unread} 个未归档会话，当前仅统计已读取的 ${scopedLoaded.length} / ${totalCandidates} 个会话，未读取会话不按 0 计入。`,
+            `Still reading ${unread} remaining unarchived sessions; totals currently cover ${scopedLoaded.length} / ${totalCandidates} loaded sessions and unread sessions are not treated as zero.`
+          )
+        : l(
+            `已停止自动读取，当前仅统计已读取的 ${scopedLoaded.length} / ${totalCandidates} 个未归档会话，未读取会话不按 0 计入。`,
+            `Automatic reading is stopped; totals cover the ${scopedLoaded.length} / ${totalCandidates} loaded unarchived sessions and unread sessions are not treated as zero.`
+          )));
+    }
+    if (failed) covNodes.push(el("p", "", l(`${failed} 个会话读取失败。有上次统计的沿用上次结果，其余待重试。`, `${failed} sessions failed to update. Previous totals are retained where available.`)));
+    if (scope.partial) covNodes.push(el("p", "", l("会话列表来自缓存或已被裁剪。", "The session list is cached or cropped.")));
+    if (missing) covNodes.push(el("p", "", l(`${missing} 个已启动回合缺少模型回合记录。`, `${missing} started runs lack model-turn records.`)));
+    if (cropped) covNodes.push(el("p", "", l(`${cropped} 个会话可能缺少早期模型回合。`, `${cropped} sessions may omit earlier model turns.`)));
+    if (byteLimited) covNodes.push(el("p", "", l(`${byteLimited} 个会话的完整历史达到单次读取大小上限。`, `${byteLimited} sessions reached the history download size limit.`)));
+    if (recordLimited) covNodes.push(el("p", "", l(`${recordLimited} 个会话的完整历史达到单次读取记录数上限。`, `${recordLimited} sessions reached the history record limit.`)));
+    if (undated) covNodes.push(el("p", "", l(`${undated} 条记录缺少日期。`, `${undated} records lack dates.`)));
+    s.covBody.replaceChildren(...covNodes);
+
+    // --- 6. Daily input stacked chart ---
+    const chartFrag = document.createDocumentFragment();
+    const activeDays = [...daily.keys()].sort();
+    const chartHead = el("div", "ir-st-chart-head");
+    const isTodayView = period === "1";
+    const isSingleActiveDay = !isTodayView && period !== "7" && activeDays.length === 1;
+
+    if (isTodayView || isSingleActiveDay) {
+      const targetDay = isTodayView ? upper : activeDays[0];
+      const buckets = daily.get(targetDay) ?? [];
+      const a = buckets.length ? combineReceiptTotals(buckets) : null;
+      const parts = a ? dailyParts(a) : null;
+      chartHead.append(
+        el("h3", "", isTodayView ? l("当天输入构成", "Today's input breakdown") : l("单日输入构成", "Single-day input breakdown")),
+        el("span", "ir-st-env", shortDay(targetDay, targetDay.slice(0, 4) !== upper.slice(0, 4)))
+      );
+      chartFrag.append(chartHead);
+      const box = el("div", "ir-st-chart-box ir-st-single");
+      if (a && a.input != null && a.input > 0) {
+        const label = `${targetDay} · ${l("输入", "Input")} ${num(a.input)} · ${l("缓存读取", "Cache read")} ${num(a.cached)}`;
+        const toggle = button(label, () => { day = day === targetDay ? "" : targetDay; render(`day-${targetDay}`, { force: true }); });
+        toggle.className = "ir-st-single-btn";
+        toggle.dataset.usageFocus = `day-${targetDay}`;
+        toggle.setAttribute("aria-pressed", String(day === targetDay));
+        const topRow = el("span", "ir-st-single-top");
+        topRow.append(
+          el("span", "", `${targetDay} · ${l("输入", "Input")}`),
+          el("strong", "", `${fmtTokens(a.input)} tokens`)
+        );
+        const meter = el("span", "ir-st-meter");
+        for (const [amount, tone] of [[parts.cached, "cache"], [parts.plain, "plain"], [parts.unknown, "unknown"]]) {
+          if (!amount) continue;
+          const seg = el("i");
+          seg.style.width = `${(100 * amount) / a.input}%`;
+          seg.style.background = `var(--st-${tone})`;
+          meter.append(seg);
+        }
+        toggle.replaceChildren(topRow, meter);
+        const legend = el("div", "ir-st-legend");
+        if (a.cacheCalls > 0) {
+          legend.append(
+            dotItem("cache", `${l("缓存读取", "Cache read")} ${fmtTokens(parts.cached)}`),
+            dotItem("plain", `${l("其余输入", "Other input")} ${fmtTokens(parts.plain)}`)
+          );
+        }
+        if (parts.unknown > 0) legend.append(dotItem("unknown", `${l("缓存信息缺失", "Cache unavailable")} ${fmtTokens(parts.unknown)}`));
+        box.append(toggle, legend);
+      } else if (a?.input === 0) {
+        box.append(el("p", "ir-st-caption", l("完整回执记录的输入为 0 tokens。", "Complete receipts recorded 0 input tokens.")));
+      } else if (a && (a.calls || buckets.some(b => b.events))) {
+        box.append(el("p", "ir-st-caption", l(
+          `${targetDay} 已有记录，但缺少完整输入回执。`,
+          `${targetDay} has records, but no complete input receipts.`
+        )));
+      } else {
+        const emptyDayText = controller && !scopedLoaded.length
+          ? l("正在读取会话用量…", "Reading session usage…")
+          : unreadOnly
+            ? failed > 0 && unread === 0
+              ? l("会话读取失败，暂无可展示记录。", "Session reads failed; no records available.")
+              : l("尚未读到会话记录。", "No sessions read yet.")
+            : controller
+              ? l("已读取会话当天暂无按日期记录的输入，仍在继续读取…", "No dated input today in loaded sessions yet; still reading…")
+              : l("当天暂无按日期记录的输入。", "No dated input recorded today.");
+        box.append(el("p", "ir-st-caption", emptyDayText));
+      }
+      chartFrag.append(box);
+    } else {
+      let slots = [];
+      if (period === "7" && activeDays.length) {
+        for (let i = 6; i >= 0; i--) {
+          const d = new Date(today);
+          d.setDate(today.getDate() - i);
+          const k = dayKey(d.getTime());
+          slots.push({ day: k, buckets: daily.get(k) ?? null });
+        }
+      } else if (activeDays.length) {
+        slots = activeDays.slice(-30).map(k => ({ day: k, buckets: daily.get(k) }));
+      }
+
+      const totalsBySlot = slots.map(slot => slot.buckets ? combineReceiptTotals(slot.buckets) : null);
+      const partsBySlot = totalsBySlot.map(a => a ? dailyParts(a) : null);
+      const anyUnknown = partsBySlot.some(p => p && p.unknown > 0);
+      const legend = el("div", "ir-st-legend");
+      legend.append(
+        dotItem("cache", l("缓存读取", "Cache read")),
+        dotItem("plain", l("其余输入", "Other input"))
+      );
+      if (anyUnknown) legend.append(dotItem("unknown", l("缓存信息缺失", "Cache unavailable")));
+      chartHead.append(el("h3", "", l("每日输入", "Daily input")), legend);
+      chartFrag.append(chartHead);
+
+      if (!slots.length) {
+        const emptyChartText = controller && !scopedLoaded.length
+          ? l("正在读取每日输入…", "Reading daily input…")
+          : unreadOnly
+            ? failed > 0 && unread === 0
+              ? l("会话读取失败，暂无可展示记录。", "Session reads failed; no records available.")
+              : l("尚未读到会话记录。", "No sessions read yet.")
+            : controller
+              ? l("已读取会话在所选范围暂无按日期记录的输入，仍在继续读取…", "No dated input in loaded sessions yet; still reading…")
+              : l("所选范围暂无按日期记录的输入。", "No dated input recorded in this range.");
+        chartFrag.append(el("div", "ir-st-empty", emptyChartText));
+      } else {
+        const dense = slots.length > 8;
+        const ticks = dense ? denseTickSet(slots.length) : null;
+        const multiYear = slots[0].day.slice(0, 4) !== slots.at(-1).day.slice(0, 4);
+        const peak = Math.max(1, ...totalsBySlot.map(a => a?.input ?? 0));
+        const box = el("div", "ir-st-chart-box");
+        const plot = el("div", `ir-st-daily${dense ? " ir-st-daily-dense" : ""}`);
+        plot.setAttribute("role", "group");
+        plot.setAttribute("aria-label", l("每日输入，点击日期柱筛选统计与明细", "Daily input, click a day bar to filter totals and rows"));
+
+        slots.forEach((slot, index) => {
+          const a = totalsBySlot[index], p = partsBySlot[index];
+          const prevYear = index > 0 ? slots[index - 1].day.slice(0, 4) : "";
+          const showYear = multiYear && (index === 0 || slot.day.slice(0, 4) !== prevYear);
+          const lblText = shortDay(slot.day, showYear);
+          const edge = dense ? (index === 0 ? "start" : index === slots.length - 1 ? "end" : "") : "";
+          if (!a) {
+            const emptyCol = el("div", "ir-st-day ir-st-day-empty");
+            emptyCol.setAttribute("aria-hidden", "true");
+            if (edge) emptyCol.dataset.edge = edge;
+            emptyCol.append(
+              el("span", "ir-st-day-val", ""),
+              el("span", "ir-st-day-track"),
+              el("span", "ir-st-day-lbl", lblText)
+            );
+            plot.append(emptyCol);
+            return;
+          }
+          const label = `${slot.day} · ${l("输入", "Input")} ${num(a.input)} · ${l("缓存读取", "Cache read")} ${num(a.cached)}${p.unknown ? ` · ${l("缓存信息缺失", "Cache unavailable")} ${num(p.unknown)}` : ""}`;
+          const col = button(label, () => { day = day === slot.day ? "" : slot.day; render(`day-${slot.day}`, { force: true }); });
+          col.className = "ir-st-day";
+          col.dataset.usageFocus = `day-${slot.day}`;
+          if (edge) col.dataset.edge = edge;
+          col.setAttribute("aria-pressed", String(day === slot.day));
+
+          const valEl = el("span", "ir-st-day-val", a.input != null ? fmtTokens(a.input) : "—");
+          const track = el("span", "ir-st-day-track");
+          if (a.input != null && a.input > 0) {
+            const bar = el("span", "ir-st-bar");
+            bar.style.height = `${Math.max(3, Math.round(barMaxHeight * a.input / peak))}px`;
+            for (const [amount, tone] of [[p.unknown, "unknown"], [p.plain, "plain"], [p.cached, "cache"]]) {
+              if (!amount) continue;
+              const seg = el("i");
+              seg.style.height = `${(100 * amount) / a.input}%`;
+              seg.style.background = `var(--st-${tone})`;
+              bar.append(seg);
+            }
+            track.append(bar);
+          } else if (a.input === 0) {
+            const bar = el("span", "ir-st-bar");
+            bar.style.height = "2px";
+            const seg = el("i");
+            seg.style.height = "100%";
+            seg.style.background = "var(--ir-line)";
+            bar.append(seg);
+            track.append(bar);
+          } else {
+            track.append(el("span", "ir-st-bar-missing"));
+          }
+          const lblEl = el("span", "ir-st-day-lbl", lblText);
+          if (ticks) lblEl.dataset.tick = String(ticks.has(index));
+          col.replaceChildren(valEl, track, lblEl);
+          plot.append(col);
+        });
+
+        const measured = totalsBySlot.filter(a => a && a.input != null);
+        const mean = measured.length >= 2 ? Math.round(measured.reduce((sum, a) => sum + a.input, 0) / measured.length) : 0;
+        if (mean > 0) {
+          const avgLine = el("i", "ir-st-avg");
+          avgLine.style.setProperty("--avg", `${Math.round(barMaxHeight * mean / peak)}px`);
+          avgLine.setAttribute("aria-hidden", "true");
+          plot.append(avgLine);
+        }
+        box.append(plot);
+        chartFrag.append(box);
+
+        const captionParts = [];
+        if (mean > 0) {
+          captionParts.push(period === "7" && measured.length === 7
+            ? l(`虚线为所选 7 天日均输入 ${fmtTokens(mean)} tokens。`, `Dashed line: 7-day average ${fmtTokens(mean)} tokens/day.`)
+            : l(`虚线为图中 ${measured.length} 个有记录日的日均输入 ${fmtTokens(mean)} tokens。`, `Dashed line: average ${fmtTokens(mean)} tokens/day across ${measured.length} recorded days shown.`));
+        }
+        if (activeDays.length > slots.length) {
+          captionParts.push(l(
+            `仅展示最近 ${slots.length} / ${activeDays.length} 个有记录日，可在上方日期下拉中选择更早日期。`,
+            `Showing latest ${slots.length} of ${activeDays.length} active days; use the day selector above for earlier dates.`
+          ));
+        }
+        if (captionParts.length) chartFrag.append(el("p", "ir-st-caption", captionParts.join(" ")));
+      }
+    }
+    s.chartSlot.replaceChildren(chartFrag);
+
+    // --- 7. Grouping pills & aligned breakdown table ---
+    let rows = [];
+    if (group === "session") {
+      rows = results.map(g => {
+        const usedModels = [...new Set(g.selected.map(b => b.model).filter(Boolean))];
+        const modelText = usedModels.length === 1
+          ? usedModels[0]
+          : usedModels.length > 1
+            ? l(`${usedModels.length} 个模型`, `${usedModels.length} models`)
+            : g.selected.length ? l("未知模型", "Unknown model") : "";
+        const projText = g.thread.projectId ? (projects.get(g.thread.projectId) ?? g.thread.projectId) : "";
+        const relText = g.thread.relationshipToParent === "side_chat"
+          ? l("侧聊", "Side chat")
+          : g.thread.parentThreadId ? l("子任务", "Child") : "";
+        return {
+          kind: "session",
+          key: g.thread.id,
+          title: g.thread.title || g.thread.id,
+          sub: [modelText, projText, relText].filter(Boolean).join(" · "),
+          totals: g.totals,
+          events: g.events
+        };
+      });
+    } else if (group === "model") {
+      const byModel = new Map();
+      for (const g of sessionGroups) {
+        for (const b of g.selected) {
+          const id = b.model ?? "?";
+          if (!byModel.has(id)) byModel.set(id, { buckets: [], threads: new Set(), events: 0 });
+          const rec = byModel.get(id);
+          rec.buckets.push(b);
+          rec.threads.add(g.thread.id);
+          rec.events += b.events;
+        }
+      }
+      rows = [...byModel.entries()].map(([id, rec]) => {
+        const totals = combineReceiptTotals(rec.buckets);
+        return {
+          kind: "model",
+          key: id,
+          title: id === "?" ? l("未知或多个模型", "Unknown or mixed") : id,
+          sub: l(
+            `${rec.threads.size} 个会话 · ${totals.full}/${totals.calls} 个模型回合有完整回执`,
+            `${rec.threads.size} sessions · ${totals.full}/${totals.calls} model turns with complete receipts`
+          ),
+          totals,
+          events: rec.events
+        };
+      });
+    } else {
+      const byProject = new Map();
+      for (const g of results) {
+        const id = g.thread.projectId ?? "";
+        if (!byProject.has(id)) byProject.set(id, []);
+        byProject.get(id).push(g);
+      }
+      rows = [...byProject.entries()].map(([id, items]) => {
+        const totals = combineReceiptTotals(items.map(g => g.totals));
+        return {
+          kind: "project",
+          key: id,
+          title: id ? (projects.get(id) ?? id) : l("未归属项目", "No project"),
+          sub: l(
+            `${items.length} 个会话 · ${totals.full}/${totals.calls} 个模型回合有完整回执`,
+            `${items.length} sessions · ${totals.full}/${totals.calls} model turns with complete receipts`
+          ),
+          totals,
+          events: items.reduce((n, g) => n + g.events, 0)
+        };
+      });
+    }
+
+    const metricOf = row => sortKey === "events" ? row.events : row.totals[sortKey];
+    rows.sort((a, b) => {
+      const av = metricOf(a), bv = metricOf(b);
+      if (av == null || bv == null) return Number(av == null) - Number(bv == null);
+      return (sortDesc ? bv - av : av - bv) ||
+        ((b.totals.input ?? -1) - (a.totals.input ?? -1)) ||
+        a.title.localeCompare(b.title);
+    });
+
+    s.groupPills.setAttribute("aria-label", l("统计明细分组", "Breakdown grouping"));
+    for (const [id, text] of [["session", l("会话", "Sessions")], ["model", l("模型", "Models")], ["project", l("项目", "Projects")]]) {
+      const b = s.groupButtons.get(id);
+      setLabel(b, text);
+      setText(b, text);
+      b.setAttribute("aria-pressed", String(group === id));
+    }
+    const countLabel = group === "session"
+      ? l(`${rows.length} 个会话`, `${rows.length} sessions`)
+      : group === "model"
+        ? l(`${rows.length} 个模型`, `${rows.length} models`)
+        : l(`${rows.length} 个项目`, `${rows.length} projects`);
+    setText(s.countEl, countLabel);
+
+    const tableFrag = document.createDocumentFragment();
+    if (!rows.length) {
+      const empty = el("div", "ir-st-empty");
+      const emptyTableText = controller && !scopedLoaded.length
+        ? l("正在读取会话用量…", "Reading session usage…")
+        : unreadOnly
+          ? failed > 0 && unread === 0
+            ? l("会话读取失败，暂无可展示记录。", "Session reads failed; no records available.")
+            : l("尚未读到会话记录。", "No sessions read yet.")
+          : controller
+            ? l("已读取会话在当前筛选下暂无记录，仍在继续读取…", "No matching records in loaded sessions yet; still reading…")
+            : l("当前筛选没有记录。", "No records match these filters.");
+      empty.append(el("span", "", emptyTableText));
+      if (period !== "7" || project || model || day) {
+        const resetBtn = button(l("重置筛选", "Reset filters"), () => {
+          const changedProject = !!project;
+          period = "7"; day = model = project = ""; group = "session"; sortKey = "input"; sortDesc = true;
+          if (changedProject) onProjectChange("", "period-7", false);
+          else render("period-7", { force: true });
+        });
+        resetBtn.className = "ir-st-link";
+        resetBtn.dataset.usageFocus = "reset-filters";
+        empty.append(resetBtn);
+      }
+      tableFrag.append(empty);
+    } else {
+      const table = el("div", "ir-st-table");
+      const head = el("div", "ir-st-row ir-st-head");
+      const primaryHeading = group === "session"
+        ? l("会话", "Session")
+        : group === "model" ? l("模型", "Model") : l("项目", "Project");
+      head.append(el("span", "", primaryHeading));
+      const sortCols = [
+        ["input", l("输入", "Input"), l("按输入排序", "Sort by input"), ""],
+        ["rate", l("缓存命中", "Cache hit"), l("按缓存命中排序", "Sort by cache hit"), ""],
+        ["events", l("压缩", "Compacts"), l("按压缩次数排序", "Sort by compactions"), "ir-st-col-compact"]
+      ];
+      for (const [colKey, colLabel, aria, extraCls] of sortCols) {
+        const activeSort = sortKey === colKey;
+        const b = button(aria, () => {
+          sortDesc = sortKey === colKey ? !sortDesc : true;
+          sortKey = colKey;
+          render(`sort-${colKey}`, { force: true });
+        });
+        b.className = `ir-st-sort${extraCls ? ` ${extraCls}` : ""}`;
+        b.dataset.usageFocus = `sort-${colKey}`;
+        b.dataset.sortActive = String(activeSort);
+        const arrow = el("span", "", activeSort ? (sortDesc ? "↓" : "↑") : "↕");
+        arrow.setAttribute("aria-hidden", "true");
+        b.replaceChildren(document.createTextNode(colLabel), arrow);
+        head.append(b);
+      }
+      table.append(head);
+
+      const maxRowInput = Math.max(1, ...rows.map(r => r.totals.input ?? 0));
+      const body = el("div", "ir-st-rows");
+      for (const row of rows) {
+        const canDrill = row.kind === "session" || row.kind === "model" || (row.kind === "project" && !!row.key);
+        let line;
+        if (row.kind === "session") {
+          const rowKey = row.key, rowTitle = row.title;
+          line = button(rowTitle, () => {
+            const opened = sessionToken;
+            const origin = () => page.querySelector(`[data-usage-focus="${cssEscape(rowKey)}"]`);
+            actions.inspect({
+              ref: { environmentId: scope.environmentId, threadId: rowKey },
+              title: rowTitle,
+              fromStats: true, history:historyMode === "full",
+              anchor: origin,
+              scope: { from: day || lower, to: day || (period === "all" ? "" : upper), model },
+              valid: () => opened === sessionToken && isAlive(),
+              back: () => origin()?.focus({ preventScroll: true })
+            });
+          });
+          line.className = "ir-usage-line ir-st-row";
+          line.dataset.usageFocus = rowKey;
+        } else if (canDrill) {
+          const actionLabel = row.kind === "model"
+            ? l(`筛选模型：${row.title}`, `Filter model: ${row.title}`)
+            : l(`筛选项目：${row.title}`, `Filter project: ${row.title}`);
+          line = button(actionLabel, () => {
+            if (row.kind === "model") {
+              model = row.key;
+              group = "session";
+              render("model", { force: true });
+            } else {
+              group = "session";
+              onProjectChange(row.key, "project", false);
+            }
+          });
+          line.className = "ir-st-row";
+          line.dataset.usageFocus = `drill-${row.kind}-${row.key}`;
+        } else {
+          line = el("div", "ir-st-row");
+        }
+
+        const mainCell = el("span", "ir-st-cell-main");
+        const nameRow = el("span", "ir-st-name");
+        nameRow.append(el("span", "ir-st-name-text", row.title));
+        if (row.kind === "session") {
+          const chev = icon(document, "chevron");
+          chev.classList.add("ir-st-chevron");
+          nameRow.append(chev);
+        } else if (canDrill) {
+          nameRow.append(icon(document, "filter-by-project"));
+        }
+        mainCell.append(nameRow);
+        if (row.sub) mainCell.append(el("small", "ir-st-sub", row.sub));
+
+        const amountCell = el("span", "ir-st-cell-num ir-st-amount");
+        const compactInput = fmtTokens(row.totals.input);
+        const exactInput = num(row.totals.input);
+        amountCell.title = row.totals.input != null
+          ? `${exactInput} tokens`
+          : l("无完整输入回执", "No complete input receipts");
+        const valSpan = el("span", "ir-st-amount-val", compactInput);
+        if (row.totals.input == null) amountCell.dataset.dim = "true";
+        amountCell.append(valSpan);
+        const mark = el("span", "ir-st-mark");
+        mark.setAttribute("aria-hidden", "true");
+        const fill = el("i");
+        fill.style.width = row.totals.input != null && row.totals.input > 0
+          ? `${Math.max(3, (100 * row.totals.input) / maxRowInput)}%`
+          : "0%";
+        mark.append(fill);
+        amountCell.append(mark);
+
+        const rateCell = el("span", "ir-st-cell-num", rate(row.totals.rate));
+        if (row.totals.rate == null) rateCell.dataset.dim = "true";
+        else rateCell.title = l(
+          `缓存读取 ${num(row.totals.cached)} ÷ 含缓存回执输入 ${num(row.totals.cacheInput)}`,
+          `Cache read ${num(row.totals.cached)} / ${num(row.totals.cacheInput)} with cache counts`
+        );
+
+        const compactCell = el("span", "ir-st-cell-num ir-st-col-compact", num(row.events));
+        if (!row.events) compactCell.dataset.dim = "true";
+
+        if (canDrill) line.setAttribute("aria-description", [
+          row.sub, `${l("输入", "Input")} ${exactInput}`, `${l("缓存命中", "Cache hit")} ${rate(row.totals.rate)}`,
+          `${l("压缩", "Compactions")} ${num(row.events)}`
+        ].filter(Boolean).join(" · "));
+        line.replaceChildren(mainCell, amountCell, rateCell, compactCell);
+        body.append(line);
+      }
+      table.append(body);
+      tableFrag.append(table);
+    }
+    s.tableSlot.replaceChildren(tableFrag);
+
+    if (focus) {
+      page.querySelector(`[data-usage-focus="${cssEscape(focus)}"]`)?.focus({ preventScroll: true });
+    } else if (activeInBody && !active.isConnected && bodyFocusKey) {
+      page.querySelector(`[data-usage-focus="${cssEscape(bodyFocusKey)}"]`)?.focus({ preventScroll: true });
+    }
+  }
+
+  return function sync(visible, language) {
+    if (!visible) { if (scope) clear(); return; }
+    const next = actions.scope(), nextId = JSON.stringify([next.environmentId, next.generation]);
+    if (!scope || identity !== nextId) {
+      clear();
+      mountedConnected = page.isConnected;
+      lang = language;
+      if (lastEnvironment !== next.environmentId) {
+        lastEnvironment = next.environmentId;
+        period = "7"; day = project = model = "";
+        group = "session"; sortKey = "input"; sortDesc = true;
+      }
+      void openIndex(next);
+    } else if (scope.sequence !== next.sequence || scope.partial !== next.partial) {
+      lang = language;
+      acceptCatalog(next);
+      if (index.loaded && !paused && !controller && unreadCandidates().length) void start();
+      else if (!controller) render();
+    } else if (language !== lang) {
+      lang = language;
+      render(null, { force: true });
+    }
+  };
+}
+
+return { usageStats };
+})();
 modules["src/runtime/quota-settings.js"] = (() => {
-const { control, element, icon, iconButton } = modules["src/runtime/controls.js"];
+const { control, element, icon, iconButton, tooltip } = modules["src/runtime/controls.js"];
 const { locale } = modules["src/runtime/i18n.js"];
-const { observed, resetTime } = modules["src/adapters/usage.mjs"];
+const { formatCredits, observed, resetTime } = modules["src/adapters/usage.mjs"];
+
+// The Appearance page and settings dialog can render the same account independently.
+const wakeupChanges = new WeakMap();
 
 function quotaSettings(document, panel, actions, preferences, statusText, { openConnection, setResetTimes }) {
   const el = (tag, cls, text) => element(document, tag, cls, text);
@@ -5861,6 +11421,9 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
 
   let active = false, filter = "", scope, visibleList = [], last, settings;
   const attempts = new Map(), articles = new Map(), filterButtons = new Map();
+  if (!wakeupChanges.has(actions)) wakeupChanges.set(actions, { accounts: new Map(), panels: new Set() });
+  const changes = wakeupChanges.get(actions);
+  function redrawWakeup(id) { articles.get(id)?.wakeup.draw(); }
   async function check() {
     const target = scope;
     if (checking === target) return;
@@ -5930,6 +11493,104 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
     if (missing > 0) block.append(el("small", "", `有 ${missing} 张未提供到期时间`));
     cell.append(block); detail.append(cell); body.append(detail);
   }
+  function wakeupControls() {
+    const box = el("details", "ir-wakeup"), title = el("summary");
+    title.append(el("span", "ir-setting-label", "重置后激活额度窗口"), icon(document, "chevron"));
+    const hint = el("p", "ir-setting-hint", "窗口到期后，本机会用所选模型池的额度发送一个简短任务。任务会出现在左栏，同时到期只发送一次。");
+    const pools = el("div", "ir-wakeup-pools"), message = el("output", "ir-note");
+    message.setAttribute("aria-live", "polite");
+    box.append(title, hint, pools, message);
+    let current, key;
+    const views = new Map();
+    const statusNames = { watching: "等待窗口到期", alreadyUsed: "窗口已由正常使用激活", submitted: "任务已发送，等待新的截止时间",
+      confirmed: "已读到新的截止时间", uncertain: "发送结果待确认，本次不再重发" };
+    for (const pool of ["gemini", "claude-gpt"]) {
+      const group = el("fieldset"), caption = el("legend", "", pool === "gemini" ? "Gemini" : "Claude / GPT");
+      const options = el("div", "ir-wakeup-options"), state = el("small", "ir-note");
+      const buttons = {};
+      for (const [window, label] of [["week", "7 天"], ["five", "5 小时"]]) {
+        const line = el("label", "ir-reset-option"), toggle = control(document, "", label, () => saveWindow(pool, window));
+        toggle.className = "ir-switch"; toggle.dataset.window = window; toggle.setAttribute("role", "switch");
+        toggle.append(el("span")); line.append(el("span", "", label), toggle); options.append(line);
+        buttons[window] = toggle;
+      }
+      group.dataset.pool = pool; group.append(caption, options, state); pools.append(group);
+      views.set(pool, { group, state, buttons });
+    }
+    async function saveWindow(pool, window) {
+      const policy = current?.wakeup?.[pool], previous = changes.accounts.get(key);
+      if (!active || !box.isConnected || !policy || previous?.pending) return;
+      const target = { environmentId: scope.id, generation: scope.generation, instanceId: current.instanceId,
+        quotaScope: current.quotaScope, pool, window, enabled: !checked(policy, previous, pool, window) };
+      const requestKey = key, change = { pending: target, confirmed: previous?.confirmed ?? [] };
+      changes.accounts.set(requestKey, change);
+      for (const redraw of changes.panels) redraw(target.instanceId);
+      try {
+        const saved = await actions.configureWakeup(target);
+        if (saved?.instanceId === target.instanceId && saved.quotaScope === target.quotaScope && saved.wakeup?.[pool]?.[window] === target.enabled) {
+          change.confirmed = change.confirmed.filter(item => item.pool !== pool || item.window !== window);
+          change.confirmed.push(target);
+        }
+      } catch {
+        change.error = "未保存，请刷新此账号后重试。";
+      } finally {
+        change.pending = null;
+        const data = actions.accounts();
+        const account = data.id === target.environmentId && data.generation === target.generation &&
+          data.list.find(item => item.instanceId === target.instanceId && item.quotaScope === target.quotaScope);
+        if (account) reconcile(requestKey, account);
+        else changes.accounts.delete(requestKey);
+        for (const redraw of changes.panels) redraw(target.instanceId);
+      }
+    }
+    function reconcile(accountKey, account) {
+      const change = changes.accounts.get(accountKey);
+      if (!change) return;
+      // A read issued before a write may still contain the old setting. Keep only
+      // the acknowledged windows until this account's view reflects each change.
+      change.confirmed = change.confirmed.filter(({ pool, window, enabled }) => account.wakeup?.[pool]?.[window] !== enabled);
+      if (!change.pending && !change.error && !change.confirmed.length) changes.accounts.delete(accountKey);
+    }
+    function checked(policy, change, pool, window) {
+      const target = change?.pending;
+      if (target?.pool === pool && target.window === window) return target.enabled;
+      const confirmed = change?.confirmed.find(item => item.pool === pool && item.window === window);
+      return confirmed?.enabled ?? (policy[window] === true);
+    }
+    function sync(account) {
+      const next = account && JSON.stringify([scope.id, scope.generation, account.instanceId, account.quotaScope]);
+      if (key !== next) box.open = false;
+      key = next; current = account;
+      if (account) reconcile(key, account);
+      draw();
+    }
+    function draw() {
+      const change = changes.accounts.get(key);
+      box.hidden = !current || !Object.keys(current.wakeup ?? {}).some(pool => views.has(pool));
+      const feedback = change?.pending ? "正在保存…" : change?.error ?? "";
+      if (message.dataset.feedback !== feedback) {
+        message.dataset.feedback = feedback; message.textContent = feedback;
+        message.dataset.warning = String(!!change?.error);
+      }
+      for (const [pool, { group, state, buttons }] of views) {
+        const policy = current?.wakeup?.[pool];
+        group.hidden = !policy;
+        if (!policy) continue;
+        const reading = current.pools.find(item => item.id === pool);
+        for (const [window, toggle] of Object.entries(buttons)) {
+          const saving = change?.pending?.pool === pool && change.pending.window === window;
+          const enabled = checked(policy, change, pool, window);
+          toggle.parentElement.hidden = !saving && !enabled && (!reading?.[window] || reading[window].supplemental);
+          toggle.setAttribute("aria-checked", String(enabled));
+          toggle.setAttribute("aria-disabled", String(!!change?.pending));
+          toggle.setAttribute("aria-busy", String(saving));
+        }
+        state.textContent = statusNames[policy.status] ?? "";
+        state.hidden = !state.textContent;
+      }
+    }
+    return { box, sync, draw };
+  }
   function syncArticle(account, index, mode, current, origin, canRefresh) {
     const id = account.instanceId;
     let view = articles.get(id);
@@ -5946,15 +11607,22 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
         const heading = el("th", "", text); heading.scope = "col"; headers.append(heading);
       }
       table.createTHead().append(headers); table.append(body);
-      article.append(identity, table); view = { article, mark, name, currentTag, stamp, state, read, body, table }; articles.set(id, view);
+      const wakeup = wakeupControls();
+      article.append(identity, table, wakeup.box); view = { article, mark, name, currentTag, stamp, state, read, body, table, wakeup }; articles.set(id, view);
     }
     if (list.children[index] !== view.article) list.insertBefore(view.article, list.children[index] ?? null);
-    view.name.textContent = account.label; view.article.setAttribute("aria-label", account.label);
+    if (view.name.textContent !== account.label) {
+      view.name.textContent = account.label;
+      const refreshName = `立即刷新 ${account.label}`;
+      view.read.setAttribute("aria-label", refreshName); tooltip(view.read, refreshName);
+    }
+    view.article.setAttribute("aria-label", account.label);
     view.mark.hidden = !["codex", "antigravity", "claude"].includes(account.brand);
     if (!view.mark.hidden) view.mark.dataset.brand = account.brand;
     view.currentTag.hidden = current !== id;
     view.read.hidden = !canRefresh || !account.refreshable; view.read.disabled = account.refreshing;
     view.read.setAttribute("aria-busy", String(account.refreshing));
+    view.wakeup.sync(canRefresh && account.brand === "antigravity" && account.quotaScope ? account : null);
     view.table.hidden = account.status === "needsUsageAccess";
     const status = account.status === "needsUsageAccess" ? statusText(account.status) :
       account.refreshing ? "正在读取…" : account.refreshFailed ? "刷新失败" : account.stale ? "上次读数" :
@@ -5974,7 +11642,9 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
     }));
     if (account.resetCredits != null) appendResetCards(view.body, account);
     if (account.creditsBalance != null) {
-      const line = el("tr"), th = el("th", "", "可用点数"), td = el("td", "", String(account.creditsBalance));
+      const balance = account.creditsBalance;
+      const line = el("tr"), th = el("th", "", "可用点数"), td = el("td", "", formatCredits(balance));
+      td.title = String(balance);
       th.scope = "row"; td.colSpan = 2; line.append(th, td); view.body.append(line);
     }
   }
@@ -6008,6 +11678,7 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
     resets.setAttribute("aria-checked", String(settings.showQuotaResetTimes));
     const refreshable = visibleList.filter(account => account.refreshable);
     refresh.hidden = !canRefresh || !refreshable.length; refresh.disabled = refreshable.every(account => account.refreshing);
+    refresh.setAttribute("aria-busy", String(refreshable.some(account => account.refreshing)));
     const refreshText = refresh.disabled ? "刷新中…" : filter ? "刷新本组" : "刷新全部";
     refreshLabel.textContent = refreshText; refresh.setAttribute("aria-label", refreshText); refresh.title = refreshText;
     empty.hidden = !!accounts.length;
@@ -6041,7 +11712,8 @@ function quotaSettings(document, panel, actions, preferences, statusText, { open
   return (flags, visible) => {
     const opened = !active && visible;
     active = visible; settings = flags;
-    if (!active) { attempts.clear(); last = undefined; return; }
+    if (!active) { changes.panels.delete(redrawWakeup); attempts.clear(); last = undefined; return; }
+    changes.panels.add(redrawWakeup);
     update();
     if (opened) void check();
   };
@@ -6056,7 +11728,9 @@ const { reorderItems } = modules["src/adapters/order.mjs"];
 const { translateSurface } = modules["src/runtime/i18n.js"];
 const { updateSettings } = modules["src/runtime/update-settings.js"];
 const { activationControl, appearanceColumn } = modules["src/runtime/activation.js"];
+const { usageStats } = modules["src/runtime/usage-analysis-stats.js"];
 const { quotaSettings } = modules["src/runtime/quota-settings.js"];
+const { appearanceControl, appearanceDefaults, normalizeAppearance } = modules["src/runtime/sidebar-appearance.js"];
 const { version } = modules["src/version.mjs"];
 
 const storageKey = "irisrail.settings.v1";
@@ -6077,6 +11751,7 @@ const presetHints = {
   "静默省电": "收起增强功能，暂停实时采样"
 };
 function normalizeChoices(settings) {
+  normalizeAppearance(settings);
   settings.preset = Object.keys(presets).find(name =>
     Object.entries(presets[name]).every(([key, flag]) => settings[key] === flag)) ?? "自定义";
   settings.powerSave = settings.preset === "静默省电";
@@ -6096,7 +11771,7 @@ function settingsStore(storage) {
     const { turnProgress, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
+      turnFold: false, autoHistory: false, projectHeaderHighlight: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -6162,7 +11837,8 @@ function choiceGroup(document, label, options, choose, role = "radiogroup") {
     });
   } };
 }
-const tabs = ["输入框", "会话栏", "套餐配额", "本机连接", "隐私与维护"];
+const tabs = ["输入框", "会话栏", "套餐配额", "用量统计", "本机连接", "隐私与维护"];
+const statsTab = tabs.indexOf("用量统计"), connectionTab = tabs.indexOf("本机连接"), privacyTab = tabs.indexOf("隐私与维护");
 
 function bindPickOrdering(grid, move) {
   let press, landing, suppressClick = false;
@@ -6259,7 +11935,7 @@ function bindPickOrdering(grid, move) {
   return reset;
 }
 const hints = {
-  externalBrowser: "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。",
+  externalBrowser: "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。",
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
   turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
@@ -6270,10 +11946,11 @@ const hints = {
   subtaskStripe: "标出待审批、运行中和有未读结果的子任务。",
   subtaskTint: "沿子任务行显示渐变，可与亮条同时开启。",
   sideChatUnread: "侧聊有新回复时显示圆点，读到该回复后消失。",
+  sideChatColors: "侧聊与分支有状态时，沿用子任务的底色和亮条设置。",
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
-  projectHeaderHighlight: "在项目分组视图中，用暖石灰底色和半粗体标出项目名。收起时底色更淡。",
+  projectHeaderHighlight: "为项目名添加底色。收起时颜色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。",
@@ -6326,6 +12003,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
     panel.classList.add("ir-settings-page");
+    if (prefix === "ir-modal") panel.tabIndex = -1;
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
@@ -6336,6 +12014,8 @@ function settingsCard(document, store, actions, prefix, foreground) {
   });
   function select(index) {
     if (index !== 1) cancelPick?.();
+    if (index === statsTab) top.insertBefore(preset, language.group);
+    else if (preset.parentElement === top) body.prepend(preset);
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
     sync();
   }
@@ -6371,7 +12051,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const turnDetails = section(panels[0], "会话过程");
   feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
   feature(turnDetails, "autoHistory", "自动加载更早的轮次");
-  if (actions.status().desktopWindow) feature(section(panels[0], "正文与浏览器标签"), "externalBrowser", "在外部浏览器中打开");
+  if (actions.status().desktopWindow) feature(section(panels[0], "HTML 文件与浏览器标签"), "externalBrowser", "在系统浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
   const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
   function focusSideUsage() {
@@ -6380,9 +12060,14 @@ function settingsCard(document, store, actions, prefix, foreground) {
     sideUsageToggle.closest(".ir-setting-row").scrollIntoView({ block: "nearest" });
   }
   const appearance = section(panels[1], "会话行");
-  for (const key of ["rowStripe", "status", "hideLocalMachine"]) feature(appearance, key);
+  for (const key of ["rowStripe", "status"]) {
+    feature(appearance, key);
+    appearanceControl(appearance, key, store, actions.previewAppearance, syncers);
+  }
+  feature(appearance, "hideLocalMachine");
   feature(appearance, "order", "拖动调整顺序");
   feature(appearance, "projectHeaderHighlight", "突出显示项目标题");
+  appearanceControl(appearance, "projectHeaderHighlight", store, actions.previewAppearance, syncers);
   const rowActions = section(panels[1], "行尾与右键");
   const rowMode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
   settingRow(rowActions, "行尾入口", "指向或聚焦会话时显示快捷操作。", rowMode.group);
@@ -6446,7 +12131,16 @@ function settingsCard(document, store, actions, prefix, foreground) {
   feature(rowActions, "extendMenu", "追加 IrisRail 操作");
   const related = section(panels[1], "子任务与关联聊天");
   related.classList.add("ir-related-settings");
-  for (const key of ["subagents", "subtaskStripe", "subtaskTint", "sideChatUnread"]) feature(related, key);
+  feature(related, "subagents");
+  for (const key of ["subtaskStripe", "subtaskTint"]) {
+    feature(related, key);
+    appearanceControl(related, key, store, actions.previewAppearance, syncers);
+  }
+  const sideColorRow = feature(related, "sideChatColors", "侧聊与分支也显示状态色").closest(".ir-setting-row");
+  syncers.push(flags => {
+    sideColorRow.hidden = !flags.subagents || (!flags.subtaskTint && !flags.subtaskStripe);
+  });
+  feature(related, "sideChatUnread");
   const notifications = section(panels[1], "通知");
   feature(notifications, "notify");
   const idleTime = choiceGroup(document, "静息会话时间", [
@@ -6463,8 +12157,16 @@ function settingsCard(document, store, actions, prefix, foreground) {
   settingRow(display, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
   syncers.push(flags => { windows.sync(flags.quotaWindow); language.sync(flags.lang); });
   const quota = quotaSettings(document, panels[2], actions, display, quotaStatusText, {
-    openConnection: () => select(3),
+    openConnection: () => select(connectionTab),
     setResetTimes: showQuotaResetTimes => store.set({ showQuotaResetTimes })
+  });
+  const statsButton = tabBar.buttons[statsTab];
+  statsButton.translate = false;
+  const syncUsage = usageStats(document, panels[statsTab], {
+    ...actions.usage,
+    inspect(options) {
+      actions.usage.inspect({ ...options, settingsCard:card });
+    }
   });
   const el = (tag, cls, text) => element(document, tag, cls, text);
   const connectionTitle = el("strong", "ir-service-state"), connectionHint = el("span", "ir-setting-hint");
@@ -6491,18 +12193,18 @@ function settingsCard(document, store, actions, prefix, foreground) {
     field.append(el("dt", "", label), value); fields.append(field); return value;
   });
   const networkHint = el("dd", "ir-setting-hint"); fields.lastChild.append(networkHint);
-  panels[3].classList.add("ir-connection");
-  panels[3].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
+  panels[connectionTab].classList.add("ir-connection");
+  panels[connectionTab].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
   const activation = activationControl(document, true, actions.setActivation);
-  panels[3].append(activation);
+  panels[connectionTab].append(activation);
   const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
   const privacyReason = el("span", "ir-setting-label"), privacyHint = el("span", "ir-setting-hint"), privacyCopy = el("div", "ir-setting-copy");
-  const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(3));
+  const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(connectionTab));
   privacyCopy.append(privacyReason, privacyHint);
   const privacyRow = el("div", "ir-setting-row"); privacyRow.append(privacyCopy, privacyAction); privacyState.append(privacyRow);
   const storageHeading = el("h3", "ir-section-title", "本机存储"), storagePanel = el("div", "ir-setting-section");
-  panels[4].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
-  const updates = updateSettings(document, panels[4], prefix, actions.pluginUpdates, () => store.get().lang);
+  panels[privacyTab].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
+  const updates = updateSettings(document, panels[privacyTab], prefix, actions.pluginUpdates, () => store.get().lang);
   const grants = el("span", "ir-grant-count");
   const access = control(document, "在 T3 查看授权", "在 T3 查看授权", async () => {
     const dialog = card.closest("dialog[open]");
@@ -6616,9 +12318,12 @@ function settingsCard(document, store, actions, prefix, foreground) {
       custom.hidden = flags.preset !== custom.value;
     }
     for (const callback of syncers) callback(flags);
+    const usageLanguage = actions.usage.lang(), statsName = usageLanguage === "en" ? "Usage statistics" : "用量统计";
+    if (statsButton.textContent !== statsName) { statsButton.textContent = statsButton.title = statsName; statsButton.setAttribute("aria-label", statsName); }
+    syncUsage(visible && !panels[statsTab].hidden, usageLanguage);
     quota(flags, visible && !panels[2].hidden);
-    if (!visible || (panels[3].hidden && panels[4].hidden)) { inspected = null; return; }
-    if (!panels[4].hidden) updates.sync();
+    if (!visible || (panels[connectionTab].hidden && panels[privacyTab].hidden)) { inspected = null; return; }
+    if (!panels[privacyTab].hidden) updates.sync();
     syncHostControls();
     const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
     activation.hidden = web || !online || typeof status.enabled !== "boolean";
@@ -6644,7 +12349,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
     privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权、遥测和本机存储。" : "启动本机服务后可查看访问授权并维护本机存储。";
     privacyAction.hidden = web;
-    const inspect = visible && online && (!panels[4].hidden ? "privacy" : !panels[3].hidden && paired ?
+    const inspect = visible && online && (!panels[privacyTab].hidden ? "privacy" : !panels[connectionTab].hidden && paired ?
       `network:${status.environmentId}:${status.connectionGeneration}` : null);
     if (inspect !== inspected) {
       inspected = inspect;
@@ -6671,7 +12376,7 @@ function createSettings(document, store, actions) {
   const modal = settingsCard(document, store, actions, "ir-modal", () => dialog.open);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);
-  let trigger, fallbackTrigger;
+  let trigger;
   dialog.addEventListener("click", event => {
     if (event.target !== dialog) return;
     const box = dialog.getBoundingClientRect();
@@ -6682,8 +12387,7 @@ function createSettings(document, store, actions) {
   });
   dialog.addEventListener("close", () => {
     modal.cancelPick(); sync();
-    const target = trigger?.isConnected ? trigger : fallbackTrigger;
-    if (target?.isConnected) target.focus({ preventScroll: true });
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
   });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
@@ -6696,18 +12400,19 @@ function createSettings(document, store, actions) {
     else if (!column && embed.host.isConnected) { inline.cancelPick(); embed.host.remove(); inline.sync(); }
   }, showConnection(surface) {
     if (surface === "modal") this.open(null, "本机连接");
-    else inline.select(3);
+    else inline.select(connectionTab);
   }, resumeUpdate({ surface, target }) {
-    if (surface === "settings" && embed.host.isConnected) { inline.select(4); inline.focusUpdates(target); }
+    if (surface === "settings" && embed.host.isConnected) { inline.select(privacyTab); inline.focusUpdates(target); }
     if (surface === "modal") { this.open(null, "updates"); modal.focusUpdates(target); }
   }, open(button, tab) {
-    trigger = button; fallbackTrigger = button?.closest(".ir-detail-head")?.lastElementChild;
+    trigger = button;
     if (tab && tab !== "sideUsage") modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
     if (!dialog.open) dialog.showModal();
     sync();
     if (tab === "sideUsage") modal.focusSideUsage();
     else if (tab === "updates") modal.focusUpdates(); else close.focus();
   },
+  close() { if (dialog.open) dialog.close(); },
   dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }
 
@@ -6800,15 +12505,16 @@ function throughputCard(document) {
     const i = selected ?? count - 1, next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: count - 1 }[event.key];
     if (next !== undefined) { event.preventDefault(); select(Math.max(0, Math.min(next, count - 1))); }
   });
-  const empty = el("span", "ir-spark-empty", "近 3 分钟暂无输出记录");
-  plot.append(drawing, empty);
+  const empty = el("p", "ir-spark-empty", "近 3 分钟暂无输出记录");
+  empty.hidden = true;
+  plot.append(drawing);
   const time = el("div", "ir-spark-time");
   time.setAttribute("aria-hidden", "true");
   for (const label of ["3 分钟前", "2 分钟前", "1 分钟前", "现在"]) time.append(el("span", "", label));
   graph.append(axis, plot, time);
   const foot = el("div", "ir-spark-foot");
   foot.append(el("span", "ir-spark-key", "输出速率"), el("span", "ir-spark-key ir-mean-key", "3 分钟均值"), caption);
-  card.append(head, stats, graph, foot, help);
+  card.append(head, stats, empty, graph, foot, help);
   function reading(node, rate) {
     const next = rate ? rateNumber(rate.value) : "—";
     if (node.textContent !== next) node.textContent = next;
@@ -6831,11 +12537,13 @@ function throughputCard(document) {
     }
     const calculation = totals ? `${totals.tokens.toLocaleString("en-US")} tokens ÷ ${Number((totals.durationMs / 1000).toFixed(3))} s = ${formatTps(totals)}` : "";
     if (formula.textContent !== calculation) formula.textContent = calculation;
-    graph.hidden = foot.hidden = !next;
-    if (!next) { chart = null; selected = undefined; return; }
-    const idle = String(!rate?.value && !next.points.some(point => point.value > 0));
-    if (chart === next && card.dataset.idle === idle) return;
-    card.dataset.idle = idle; empty.hidden = idle !== "true"; chart = next;
+    const idle = !!next && !rate?.value && !next.points.some(point => point.value > 0);
+    graph.hidden = foot.hidden = !next || idle;
+    empty.hidden = !idle;
+    card.dataset.idle = String(idle);
+    if (!next || idle) { chart = null; selected = undefined; return; }
+    if (chart === next) return;
+    chart = next;
     scale = ceiling(Math.max(...next.points.map(point => point.value)));
     axisLabels[0].textContent = String(scale); axisLabels[1].textContent = String(Number((scale / 2).toPrecision(3)));
     const path = next.points.map((point, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(point.value).toFixed(2)}`).join(" ");
@@ -6848,14 +12556,15 @@ function throughputCard(document) {
 return { throughputCard };
 })();
 modules["src/runtime/composer.js"] = (() => {
+const { usageWords } = modules["src/runtime/usage-analysis.js"];
 const { translateSurface } = modules["src/runtime/i18n.js"];
-const { element, control, icon, iconButton, svgNode, shadowHost, boxOf } = modules["src/runtime/controls.js"];
+const { element, control, icon, iconButton, svgNode, shadowHost, boxOf, positionUsagePopover } = modules["src/runtime/controls.js"];
 const { modelDisplay } = modules["src/adapters/selection.mjs"];
 const { choiceGroup, proxyQuotaNote, quotaStatusText } = modules["src/runtime/settings.js"];
 const { quotaReadFailed, subscriptionView } = modules["src/adapters/metrics.mjs"];
 const { throughputCard } = modules["src/runtime/throughput-card.js"];
 const { formatTps } = modules["src/adapters/throughput.mjs"];
-const { compact, observed, quotaPace, resetTime, windowKind } = modules["src/adapters/usage.mjs"];
+const { compact, formatCredits, observed, quotaPace, resetTime, windowKind } = modules["src/adapters/usage.mjs"];
 const { quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
 const zeroRate = { value: 0, estimated: false };
@@ -6881,8 +12590,8 @@ function fillCompact(document, composer) {
     .find(node => (node.tagName === "TEXTAREA" || node.isContentEditable) && !node.disabled && !node.readOnly && boxOf(node) && !node.closest("[inert]"));
   if (!input) return "未找到当前会话输入框";
   const textarea = input.tagName === "TEXTAREA";
-  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
-      input.querySelector('[contenteditable="false"],img')) return "输入框已有草稿，请先清空或发送";
+  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").length ||
+      input.querySelector('[contenteditable="false"],img') || composer.querySelector('[data-chat-composer-expanded-image], [data-chat-composer-resting-images] img')) return "输入框已有草稿，请先清空或发送";
   input.focus();
   if (textarea) {
     Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, "value").set.call(input, "/compact");
@@ -6905,26 +12614,33 @@ function createComposer(document, actions, side = false) {
   const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
   summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
   const probe = element(document, "div", "ir-hud ir-probe"); probe.setAttribute("aria-hidden", "true"); probe.inert = true;
-  const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
+  const panel = element(document, "section", "ir-detail ir-usage-detail"); panel.popover = "manual";
   panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
   const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
-  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget, side ? "sideUsage" : undefined));
+  function openSettings(tab) {
+    open(false);
+    actions.settings(summary, tab);
+  }
+  const gear = iconButton(document, "gear", "打开设置", () => openSettings(side ? "sideUsage" : undefined));
   const reload = iconButton(document, "refresh", side ? "刷新用量" : "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
-  const update = control(document, "", "查看 IrisRail 更新", event => actions.settings(event.currentTarget, "updates"));
+  const update = control(document, "", "查看 IrisRail 更新", () => openSettings("updates"));
   update.className = "ir-update-chip";
   update.append(icon(document, "export"), element(document, "span", "", "有新版本"), icon(document, "chevron"));
+  const sessionColumn = element(document, "div", "ir-usage-column"), quotaColumn = element(document, "div", "ir-usage-column");
+  content.className = "ir-usage-sections";
+  content.append(sessionColumn, quotaColumn);
   heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
   shadow.append(summary, probe, panel);
   let footer, group, controls, model = {}, parts = [], signature, displayed, timer, manualPool, poolSelection;
-  function section(label) {
+  function section(column, label) {
     const node = element(document, "section", "ir-metric-section");
     const title = element(document, "div", "ir-metric-title");
     const name = element(document, "strong", "", label);
     const badge = element(document, "small", "ir-source");
-    title.append(name, badge); node.append(title); content.append(node);
+    title.append(name, badge); node.append(title); column.append(node);
     return { node, title, name, badge };
   }
-  const contextSection = section("上下文窗口");
+  const contextSection = section(sessionColumn, "上下文窗口");
   contextSection.name.tabIndex = -1;
   contextSection.name.setAttribute("role", "heading");
   contextSection.name.setAttribute("aria-level", "2");
@@ -6932,7 +12648,8 @@ function createComposer(document, actions, side = false) {
     const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
     if (result) actions.notify(result); else open(false);
   });
-  contextSection.badge.before(compactButton);
+  contextSection.title.classList.add("ir-context-title");
+  contextSection.title.append(compactButton);
   const contextTotals = element(document, "div", "ir-context-totals");
   const contextUsed = element(document, "span", "ir-context-used");
   const contextPercent = element(document, "span", "ir-context-percent ir-reading");
@@ -6949,7 +12666,10 @@ function createComposer(document, actions, side = false) {
   let hoveredContext, focusedContext;
   function bindContext(nodes, kind) {
     for (const node of nodes) {
-      node.addEventListener("pointerenter", () => { hoveredContext = kind; focusContext(); });
+      // A newly opened popover can place a threshold under a stationary pointer.
+      node.addEventListener("pointermove", () => {
+        if (hoveredContext !== kind) { hoveredContext = kind; focusContext(); }
+      });
       node.addEventListener("pointerleave", () => { hoveredContext = undefined; focusContext(); });
       node.addEventListener("focus", () => { hoveredContext = undefined; focusedContext = kind; focusContext(); });
       node.addEventListener("blur", () => { focusedContext = undefined; focusContext(); });
@@ -7002,15 +12722,28 @@ function createComposer(document, actions, side = false) {
   });
   contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
-  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
-  const overview = section("会话概览");
+  const snapshotLabel = element(document, "strong"), coverage = element(document, "small", "ir-note");
+  const inspect = control(document, "", "查看会话分析", () => {
+    const target = model.frame?.ref;
+    if (!target?.threadId) return;
+    open(false);
+    actions.inspect(target, { anchor:() => summary, back:() => open(true, inspect), allUsage:() => openSettings("用量统计"), compact:side ? undefined : () => {
+      const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
+      if (result) { open(true, inspect); actions.notify(result); } else open(false);
+    } });
+  });
+  inspect.dataset.usageEntry = "session";
+  const usageCaption = element(document, "div", "ir-usage-caption");
+  usageCaption.translate = false; usageCaption.append(snapshotLabel, coverage);
+  contextSection.node.append(contextTotals, contextBar, legend, usageCaption, tokenGrid, inspect);
+  const overview = section(sessionColumn, "会话概览");
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
   overview.node.append(metrics);
   const throughput = side ? null : throughputCard(document);
-  if (throughput) content.append(throughput.node);
+  if (throughput) quotaColumn.append(throughput.node);
   let overviewSignature;
-  const quotaSection = section("");
+  const quotaSection = section(quotaColumn, "");
   quotaSection.node.classList.add("ir-quota-card");
   const planHeading = element(document, "div", "ir-quota-heading");
   const quotaStamp = element(document, "small", "ir-quota-stamp");
@@ -7026,7 +12759,7 @@ function createComposer(document, actions, side = false) {
   const quotaBanner = element(document, "div", "ir-quota-banner");
   const quotaNotice = element(document, "span");
   const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
-  const viewConnection = control(document, "查看连接", "查看连接", event => actions.settings(event.currentTarget, "本机连接"));
+  const viewConnection = control(document, "查看连接", "查看连接", () => openSettings("本机连接"));
   quotaBanner.append(quotaNotice, retry, viewConnection);
   const quotaBody = element(document, "div", "ir-quota-body");
   quotaBody.id = "ir-quota-pools";
@@ -7035,24 +12768,62 @@ function createComposer(document, actions, side = false) {
     button.setAttribute("aria-controls", quotaBody.id);
   });
   quotaSection.node.append(quotaBanner, poolTabs.group, quotaBody);
+  function disclosure(section, name, key) {
+    const title = section.firstElementChild, body = element(document, "div");
+    const reading = element(document, "small", "ir-note ir-fold-reading");
+    const toggle = control(document, "", name, () => {
+      body.hidden = !body.hidden;
+      section.toggleAttribute("data-collapsed", body.hidden);
+      toggle.setAttribute("aria-expanded", String(!body.hidden));
+      reading.hidden = !body.hidden;
+      positionPanel();
+    });
+    section.dataset.usageFold = key;
+    body.id = `ir-fold-${key}`;
+    body.append(...[...section.children].slice(1));
+    section.append(body);
+    toggle.className = "ir-fold-toggle";
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.setAttribute("aria-controls", body.id);
+    toggle.append(icon(document, "chevron"));
+    reading.translate = false;
+    reading.hidden = true;
+    title.append(reading, toggle);
+    return reading;
+  }
+  const overviewSummary = disclosure(overview.node, "会话概览", "overview");
+  const speedSummary = throughput && disclosure(throughput.node, "吞吐速率", "speed");
+  const quotaSummary = disclosure(quotaSection.node, "套餐配额", "quota");
+  const stats = control(document, "", "所有会话用量", () => openSettings("用量统计"));
+  stats.dataset.usageEntry = "all";
+  const bottom = element(document, "footer", "ir-usage-footer"); bottom.append(stats); content.append(bottom);
+  for (const button of [inspect, stats]) {
+    button.append(element(document, "span"), element(document, "small", "ir-note"), icon(document, "chevron"));
+    button.translate = false;
+  }
+  snapshotLabel.translate = false;
   const watched = new Set();
   const resize = new page.ResizeObserver(() => layout());
   resize.observe(panel);
+  page.addEventListener("resize", () => {
+    panel.removeAttribute("data-wide");
+    positionPanel();
+  }, { signal: signal.signal });
   function watch(nodes) {
     for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
     for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
   }
   function positionPanel() {
     if (!panel.matches(":popover-open")) return;
-    const box = summary.getBoundingClientRect(), area = panel.getBoundingClientRect();
-    panel.style.left = `${Math.max(8, Math.min(page.innerWidth - area.width - 8, box.right - area.width))}px`;
-    const above = box.top - area.height - 6;
-    panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
+    if (!panel.hasAttribute("data-wide") && page.innerWidth >= 480 && panel.scrollHeight > panel.clientHeight + 1) {
+      panel.setAttribute("data-wide", "");
+    }
+    positionUsagePopover(panel, summary);
   }
   function open(yes, focusTarget = gear) {
     if (yes && host.isConnected) {
       const opening = !panel.matches(":popover-open");
-      if (opening) panel.showPopover();
+      if (opening) { panel.removeAttribute("data-wide"); panel.showPopover(); }
       detail(); positionPanel(); focusTarget.focus({ preventScroll: true });
       if (opening) actions.onOpen?.();
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
@@ -7072,7 +12843,7 @@ function createComposer(document, actions, side = false) {
   }
   document.addEventListener("pointerdown", event => {
     if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
-        event.composedPath().some(node => node.dataset?.irisrailHost === "modal")) return;
+        event.composedPath().some(node => ["modal", "usage-analysis"].includes(node.dataset?.irisrailHost))) return;
     open(false);
   }, { capture: true, signal: signal.signal });
   shadow.addEventListener("keydown", event => {
@@ -7091,9 +12862,36 @@ function createComposer(document, actions, side = false) {
     });
   }
   function renderContext() {
-    const { context, breakdown, frame } = model;
-    contextSection.node.hidden = !context && !breakdown;
-    if (!context && !breakdown) return;
+    const { context, frame, receipts, breakdown } = model;
+    const english = actions.lang?.() === "en";
+    for (const [button, label] of [[inspect, "查看会话分析"], [stats, "所有会话用量"]]) {
+      const name = english ? usageWords[label] : label;
+      const caption = button.querySelector("span");
+      if (caption.textContent !== name) {
+        caption.textContent = button.title = name;
+        button.setAttribute("aria-label", name);
+      }
+    }
+    inspect.hidden = !model.frame?.ref?.threadId || model.selection?.isDraft;
+    stats.querySelector("small").textContent = english ? "In settings" : "在设置中查看";
+    const entryNote = inspect.querySelector("small");
+    entryNote.textContent = receipts?.calls ? (english ? `${receipts.calls} model turns` : `${receipts.calls} 个模型回合`) : "";
+    snapshotLabel.textContent = english ? usageWords["快照用量"] : "快照用量";
+    coverage.textContent = ""; coverage.removeAttribute("title");
+    if (receipts) {
+      const label = receipts.cropped ? (english ? "Snapshot totals" : "快照内累计") : (english ? "Session totals" : "会话累计");
+      snapshotLabel.textContent = label;
+      coverage.textContent = `${receipts.full}/${receipts.calls} ${english ? "complete receipts" : "条完整回执"}`;
+      coverage.title = english ? `${receipts.cacheCalls} with cache counts · ${receipts.missingRuns} runs without requests` :
+        `${receipts.cacheCalls} 条有缓存字段 · ${receipts.missingRuns} 个回合缺少请求记录`;
+    }
+    usageCaption.hidden = !breakdown;
+    contextSection.node.hidden = !context && !breakdown && inspect.hidden;
+    if (!context && !breakdown) {
+      contextTotals.hidden = contextBar.hidden = legend.hidden = compactButton.hidden = true;
+      tokenGrid.replaceChildren(); contextSection.badge.textContent = "";
+      return;
+    }
     contextSection.badge.textContent = context?.compacted ? "已压缩" : frame?.detailSource === "cached" ? "缓存快照" : "会话快照";
     compactButton.hidden = side || !(context?.usedPercent != null &&
       (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
@@ -7231,8 +13029,8 @@ function createComposer(document, actions, side = false) {
       }
       if (account.resetCredits != null) addBalance("额度重置卡", `${account.resetCredits} 张`);
       if (hasCredits) {
-        const value = addBalance("可用点数", tokens(Math.round(account.creditsBalance)));
-        value.className = "ir-credit-value"; value.title = tokens(account.creditsBalance);
+        const value = addBalance("可用点数", formatCredits(account.creditsBalance));
+        value.className = "ir-credit-value"; value.title = String(account.creditsBalance);
       }
       quotaBody.append(balances);
     }
@@ -7247,16 +13045,32 @@ function createComposer(document, actions, side = false) {
       quotaBody.append(element(document, "small", "ir-note", quotaStatusText(status)));
     }
     quotaSection.badge.hidden = !quotaSection.badge.textContent;
+    {
+      const first = ordered.find(item => windowKind(item) === "week") ?? ordered[0];
+      const english = actions.lang?.() === "en";
+      const period = first && ({ week:english ? "Weekly" : "周", five:"5h" }[windowKind(first)] || first.label || "");
+      const modeLabel = flags.quotaMode === "used" ? (english ? "used" : "已用") : (english ? "left" : "剩余");
+      const value = first && pct(percentOf(first, flags));
+      const summary = first && (english ? `${period} ${value} ${modeLabel}` : `${period}${modeLabel} ${value}`);
+      quotaSummary.translate = true;
+      quotaSummary.textContent = (!quotaBanner.hidden && quotaNotice.textContent) || summary || quotaSection.badge.textContent || quotaStatusText(status);
+    }
+    // The English quota notes can wrap onto another line. Position the open
+    // popover using that height before the pointer can reach its toolbar.
+    if (actions.lang?.() === "en") translateSurface(document, quotaSection.node);
   }
   function detail() {
     if (!side && actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
     else update.remove();
     renderContext();
     const { frame, selection, breakdown, tps, chart, flags, children } = model;
+    const hit = flags?.cache && breakdown?.cacheRate != null ? pct(breakdown.cacheRate) : "—";
     const rows = [
       ["当前模型", modelDisplay(selection, frame?.config)],
-      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? "—" : pct(breakdown.cacheRate))]
+      ["缓存命中", flags?.cache && hit]
     ];
+    overviewSummary.textContent = hit;
+    overviewSummary.title = `${actions.lang?.() === "en" ? "Cache hit rate" : "缓存命中率"} ${hit}`;
     const overviewKey = JSON.stringify([rows, children]);
     if (overviewSignature !== overviewKey) {
       overviewSignature = overviewKey;
@@ -7279,6 +13093,7 @@ function createComposer(document, actions, side = false) {
     }
     if (throughput) {
       throughput.node.hidden = !flags?.tps;
+      speedSummary.textContent = tps ? formatTps(tps) : "—";
       if (flags?.tps) throughput.update(tps, chart, model.session, model.waitingHint);
     }
     renderQuota();
@@ -7332,14 +13147,16 @@ function createComposer(document, actions, side = false) {
       ?.models?.find(item => item.slug === selection.model);
     const context = frame?.detail?.context ?? (selection?.isDraft ? { usedTokens: 0, usedPercent: 0,
       maxTokens: draftModel?.contextWindowTokens ?? draftModel?.maxContextTokens } : null);
-    const breakdown = selection?.isDraft ? draftBreakdown : frame?.detail?.breakdown;
+    const totals = frame?.detail?.receiptTotals;
+    const receipts = !selection?.isDraft && totals?.calls ? totals : null;
+    const breakdown = receipts ? { ...receipts, cacheRate: receipts.rate } : selection?.isDraft ? draftBreakdown : frame?.detail?.breakdown;
     if (selection?.isDraft) tps = zeroRate;
     const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
     const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
     if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
     const canRefresh = !!account && status !== "proxy" && !refreshing && !!frame?.canRefreshQuota;
     const waitingHint = tps?.running && tps.value === 0 ? "任务运行中，近 5 秒未收到新的输出样本" : "";
-    model = { frame, selection, context, breakdown, subscription, tps, chart, session, waitingHint, flags, managed, children, refreshing };
+    model = { frame, selection, context, receipts, breakdown, subscription, tps, chart, session, waitingHint, flags, managed, children, refreshing };
     const busy = !!refreshing || (side && !!frame?.detailPending);
     reload.disabled = side ? !frame?.canRefreshDetail || busy : !canRefresh;
     reload.setAttribute("aria-busy", String(busy));
@@ -7725,6 +13542,7 @@ const { accountOverview, sessionOutput, timeMs } = modules["src/adapters/metrics
 const { createTpsMeter, tpsHistoryMs, tpsWindowMs } = modules["src/adapters/throughput.mjs"];
 const { replyUsage } = modules["src/adapters/reply-usage.mjs"];
 const { replyFooters } = modules["src/runtime/reply-usage.js"];
+const { paintSidebar } = modules["src/runtime/sidebar-appearance.js"];
 const { createStreamTextSampler } = modules["src/runtime/stream-text.js"];
 const { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } = modules["src/runtime/rows.js"];
 const { commandNames, extensionChoices } = modules["src/runtime/row-commands.js"];
@@ -7732,6 +13550,8 @@ const { createRelations, selectedRelationHistory } = modules["src/runtime/relati
 const { element, control, icon, loadValue, shadowHost, boxOf } = modules["src/runtime/controls.js"];
 const { attentionRows, canMarkUnread, rowStatus } = modules["src/runtime/attention.js"];
 const { notificationTracker } = modules["src/runtime/notifications.js"];
+const { usageInspector } = modules["src/runtime/usage-analysis.js"];
+const { usageIndex } = modules["src/runtime/usage-index.js"];
 const { createComposer } = modules["src/runtime/composer.js"];
 const { createSettings, settingsStore } = modules["src/runtime/settings.js"];
 const { locale, localizeShadow, stopTranslations, t } = modules["src/runtime/i18n.js"];
@@ -7745,7 +13565,7 @@ const { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } = modules["src
 const { historyMessages, visibleMessages } = modules["src/adapters/markdown.mjs"];
 const { markdownExport } = modules["src/runtime/export.js"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\nbody:has(> #irisrail-root[data-project-header-highlight]) [data-testid=\"sidebar-project-folder\"]:not([inert], [inert] *) > button[data-sidebar-row^=\"folder:\"][aria-expanded] {\n  --ir-project-fill: light-dark(#f3f1ef, #1a1817);\n  background-color: var(--ir-project-fill);\n  &[aria-expanded=\"true\"] { --ir-project-fill: light-dark(#ece9e6, #24211f); }\n  & > span.truncate { font-weight: 600; }\n  @media (hover: hover) {\n    &:hover { background-color: color-mix(in srgb, var(--ir-project-fill) 96%, currentColor); }\n  }\n}\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-tint]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: var(--ir-state-gradient);\n}\nli[data-irisrail-tint]:has(> [data-sidebar-row]:is([aria-current=\"page\"], .bg-sidebar-row-active, .bg-sidebar-row-selected)) { --ir-wash-weight: .55; }\n/* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */\nli[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }\nli[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) 85%, transparent));\n}\nli[data-irisrail-stripe][data-irisrail-state=\"waiting-input\"]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n}\n/* T3 gives standalone drafts the height of a card with a device footer. */\n[data-testid=\"sidebar-draft-row\"]:not([inert], [inert] *) > div:first-child { height: auto; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\n/* Configurable rows wrap each machine token. Linux and Mac use custom SVGs;\n   the compact branch, worktree and subagent tokens use other Lucide icons. */\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) > [data-sidebar-row] :is(\n  span.flex.items-center:has(> svg:first-child + span.min-w-0.truncate:last-child),\n  span.inline-flex.shrink-0.items-center[role=\"img\"][aria-label]:has(> svg:only-child)\n):has(> svg[aria-hidden=\"true\"].size-3\\.5.text-icon-muted:is(\n  .lucide-server, .lucide-cloud, .lucide-monitor, .lucide-laptop,\n  [viewBox=\"-2 -2 28 28\"][fill=\"currentColor\"], [viewBox=\"0 0 24 24\"][stroke-width=\"1.75\"]:not(.lucide)\n)) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5:not(.min-h-4)) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-direction: column; }\nul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli:is([data-thread-item], [data-irisrail-state=\"draft\"]):not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: calc(100% - 12px);\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, calc(100% - 6px))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\n@property --ir-row-drag-y { syntax: \"<length>\"; inherits: true; initial-value: 0px; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) {\n  position: relative; z-index: 25; overflow: visible; content-visibility: visible;\n}\nli[data-irisrail-dragging] { pointer-events: none; cursor: grabbing; }\nul:has(> li[data-irisrail-dragging]), ul:has(> li[data-irisrail-dragging]) * { cursor: grabbing !important; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) > *,\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { translate: 0 var(--ir-row-drag-y); }\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: \"\"; position: absolute; inset: 0; z-index: -1;\n  pointer-events: none; border-radius: 6px; background: var(--sidebar, var(--background, Canvas)); box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n\n/* The inline time token contains a text node rather than a separate label and hover controls. */\nli[data-irisrail-hide-timestamp=\"true\"] [data-irisrail-timestamp-slot].truncate.tabular-nums { display: none; }\nli[data-irisrail-duration] [data-irisrail-timestamp-slot].truncate.tabular-nums { font-size: 0; }\nli[data-irisrail-duration] > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot].truncate.tabular-nums::before { position: static; visibility: visible; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\nli[data-irisrail-state=\"waiting-approval\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"waiting-approval\"] {\n  --ir-wash-light: .086; --ir-wash-dark: .066;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n}\nli[data-irisrail-state=\"running\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"running\"] {\n  --ir-wash-light: .095; --ir-wash-dark: .100;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));\n}\nli[data-irisrail-state=\"failed\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"failed\"] {\n  --ir-wash-light: .090; --ir-wash-dark: .078;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));\n}\nli[data-irisrail-state=\"completed-unread\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status=\"completed-unread\"]) {\n  --ir-wash-light: .088; --ir-wash-dark: .072;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));\n}\nli[data-irisrail-state=\"idle\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"idle\"] {\n  --ir-wash-light: .085; --ir-wash-dark: .055;\n  --ir-row-line: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));\n  --ir-task-line: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));\n}\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-wash-weight: 1;\n  --ir-row-opacity: 1;\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n";
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\nbody:has(> #irisrail-root[data-project-header-highlight]) [data-testid=\"sidebar-project-folder\"]:not([inert], [inert] *) > button[data-sidebar-row^=\"folder:\"][aria-expanded] {\n  --ir-project-fill: var(--ir-project-closed, light-dark(#f3f1ef, #1a1817));\n  background-color: var(--ir-project-fill);\n  &[aria-expanded=\"true\"] { --ir-project-fill: var(--ir-project-open, light-dark(#ece9e6, #24211f)); }\n  & > span.truncate { font-weight: 600; }\n  @media (hover: hover) {\n    &:hover { background-color: color-mix(in srgb, var(--ir-project-fill) 96%, currentColor); }\n  }\n}\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-tint]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: var(--ir-state-gradient);\n}\nli[data-irisrail-tint]:has(> [data-sidebar-row]:is([aria-current=\"page\"], .bg-sidebar-row-active, .bg-sidebar-row-selected)) { --ir-wash-weight: .55; }\nli[data-irisrail-tint] { --ir-tint-scale: var(--ir-row-tint-scale, 1); }\n/* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */\nli[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }\nli[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) min(100%, calc(85% * var(--ir-row-stripe-scale, 1))), transparent));\n}\nli[data-irisrail-stripe][data-irisrail-state=\"waiting-input\"]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n  opacity: min(1, var(--ir-row-stripe-scale, 1));\n}\n/* The native badge describes this thread, even when a child's failure takes priority on its stripe. */\nli[data-irisrail-state=\"blocked\"] { --ir-wait-ink: var(--ir-state); }\nli[data-irisrail-state]:not([inert], [inert] *)\n  > [data-sidebar-row] span.text-muted-foreground:has(> svg.lucide-circle-dot-dashed) {\n  --ir-badge-ink: var(--ir-wait-ink, var(--color-cyan-500, #06b6d4));\n  color: light-dark(oklch(from var(--ir-badge-ink) .45 min(c, .13) h), oklch(from var(--ir-badge-ink) .79 min(c, .13) h));\n}\nli[data-thread-item]:has(> [data-testid=\"sidebar-row-folder\"]) > [data-irisrail-host=\"relation-links\"] {\n  --ir-folder-content-inset: calc(var(--spacing, .25rem) * 9 - 5px);\n  --ir-folder-list-indent: 11px;\n}\n/* T3 gives standalone drafts the height of a card with a device footer. */\n[data-testid=\"sidebar-draft-row\"]:not([inert], [inert] *) > div:first-child { height: auto; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) :is([data-testid=\"sidebar-row-card\"], [data-testid=\"sidebar-row-folder\"], [data-testid=\"sidebar-row-slim\"]) div.mt-0\\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }\n/* Configurable rows wrap each machine token. Linux and Mac use custom SVGs;\n   the compact branch, worktree and subagent tokens use other Lucide icons. */\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) > [data-sidebar-row] :is(\n  span.flex.items-center:has(> svg:first-child + span.min-w-0.truncate:last-child),\n  span.inline-flex.shrink-0.items-center[role=\"img\"][aria-label]:has(> svg:only-child)\n):has(> svg[aria-hidden=\"true\"].size-3\\.5.text-icon-muted:is(\n  .lucide-server, .lucide-cloud, .lucide-monitor, .lucide-laptop,\n  [viewBox=\"-2 -2 28 28\"][fill=\"currentColor\"], [viewBox=\"0 0 24 24\"][stroke-width=\"1.75\"]:not(.lucide)\n)) { display: none; }\nli[data-irisrail-hide-machine=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5:not(.min-h-4)) { height: auto; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div:has(> div.mt-0\\.5) {\n  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > :nth-child(2) .truncate {\n  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;\n}\nli[data-irisrail-compact-card=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] > div > div.mt-0\\.5 {\n  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;\n}\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] { padding-block: 4px; }\nli[data-irisrail-folder-footer=\"true\"]:not([inert], [inert] *) [data-testid=\"sidebar-row-folder\"] div.mt-0\\.5 { margin-top: 1px; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-direction: column; }\nul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli:is([data-thread-item], [data-irisrail-state=\"draft\"]):not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: calc(100% - 12px);\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, calc(100% - 6px))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\n@property --ir-row-drag-y { syntax: \"<length>\"; inherits: true; initial-value: 0px; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) {\n  position: relative; z-index: 25; overflow: visible; content-visibility: visible;\n}\nli[data-irisrail-dragging] { pointer-events: none; cursor: grabbing; }\nul:has(> li[data-irisrail-dragging]), ul:has(> li[data-irisrail-dragging]) * { cursor: grabbing !important; }\nli:is([data-irisrail-dragging], [data-irisrail-landing]) > *,\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { translate: 0 var(--ir-row-drag-y); }\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: \"\"; position: absolute; inset: 0; z-index: -1;\n  pointer-events: none; border-radius: 6px; background: var(--sidebar, var(--background, Canvas)); box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n\n/* The inline time token contains a text node rather than a separate label and hover controls. */\nli[data-irisrail-hide-timestamp=\"true\"] [data-irisrail-timestamp-slot].truncate.tabular-nums { display: none; }\nli[data-irisrail-duration] [data-irisrail-timestamp-slot].truncate.tabular-nums { font-size: 0; }\nli[data-irisrail-duration] > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot].truncate.tabular-nums::before { position: static; visibility: visible; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\nli[data-irisrail-state=\"waiting-approval\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"waiting-approval\"] {\n  --ir-wash-light: .086; --ir-wash-dark: .066;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n  --ir-task-alpha: var(--ir-row-alpha);\n}\nli[data-irisrail-state=\"running\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"running\"] {\n  --ir-wash-light: .095; --ir-wash-dark: .100;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));\n}\nli[data-irisrail-state=\"failed\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"failed\"] {\n  --ir-wash-light: .090; --ir-wash-dark: .078;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));\n}\nli[data-irisrail-state=\"completed-unread\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status=\"completed-unread\"]) {\n  --ir-wash-light: .088; --ir-wash-dark: .072;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));\n}\nli[data-irisrail-state=\"idle\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"idle\"] {\n  --ir-wash-light: .085; --ir-wash-dark: .055;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));\n}\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-wash-weight: 1;\n  --ir-row-opacity: 1;\n  --ir-row-line: oklch(from var(--ir-row-alpha) l c h / calc(alpha * var(--ir-row-stripe-scale, 1)));\n  --ir-task-line: oklch(from var(--ir-task-alpha) l c h / calc(alpha * var(--ir-task-stripe-scale, 1)));\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
 const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
 const folderOrderKey = "irisrail.folderOrder.v1";
@@ -7796,10 +13616,13 @@ function install(page = window, desktop) {
   const idleRate = { value: 0, estimated: false };
   const recentQuotas = quotaCache(storage);
   let flags = settings.get();
+  const appearanceStyle = element(document, "style");
+  root.append(appearanceStyle);
   function syncRootSettings() {
     localizeShadow(document, flags.lang);
+    paintSidebar(appearanceStyle, flags);
     root.toggleAttribute("data-project-header-highlight", flags.projectHeaderHighlight === true);
-    root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在外部浏览器中打开") : "";
+    root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在系统浏览器中打开") : "";
     const value = (flags.turnFold === true ? "f" : "") + (flags.autoHistory === true ? "h" : "");
     const language = locale(document, flags.lang);
     if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
@@ -7965,7 +13788,44 @@ function install(page = window, desktop) {
     return source ? (frame?.custom ?? []).filter(item => source.state === "ready" && item.revision === source.revision) : frame?.custom;
   }
   const pluginUpdates = pluginUpdateClient(page, desktop, render);
+  const usageLanguage = () => locale(document, flags.lang);
+  async function readUsage(ref, lifetime, options = {}) {
+    const usageOptions = { timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+      ...(!options.statistics && !options.outputFor && !options.toolItems && !options.compositionFor && { visuals:true }), ...options };
+    const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(options.history || options.compositionFor ? 30000 : 12000)]);
+    const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);
+    if (!ref.threadId || link?.environmentId !== ref.environmentId || (options.compositionFor && !link.view)) throw new Error("usage_unavailable");
+    const result = link.view ? (await link.view({ ...ref, detailOnly:true, usageAnalysis:true, usageOptions }, signal)).usageAnalysis :
+      await link.usage(ref, usageOptions, signal);
+    signal.throwIfAborted();
+    const usable = options.statistics ? Array.isArray(result?.buckets) : options.compositionFor ? result?.compositionFor === options.compositionFor :
+      options.toolItems ? Array.isArray(result?.sizes) : options.outputFor ?
+      result?.outputFor === options.outputFor && Array.isArray(result.evidence?.commands) : result?.scopeTotals;
+    if (!sameRef(ref, result) || !usable) throw new Error("usage_unavailable");
+    return result;
+  }
+  const inspector = usageInspector(document, { read:readUsage, lang:usageLanguage });
+  function inspectComposer(ref, options, valid) {
+    const generation = connectionGeneration(ref.environmentId);
+    const thread = threads.get(`${ref.environmentId}:${ref.threadId}`);
+    const project = frames.get(ref.environmentId)?.shell?.projects.find(p => p.id === thread?.projectId);
+    inspector.open({ ...options, ref, locate:runId => {
+      if (sameRef(current(), ref)) return checkpointNode(ref, runId);
+      const pane = sidePane(ref.threadId);
+      return pane?.querySelector(`[data-timeline-root] [data-run-id="${page.CSS.escape(runId)}"]`);
+    }, title:thread?.title, project:project?.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
+      valid:() => valid() && connectionGeneration(ref.environmentId) === generation });
+  }
+  const usage = { read:readUsage, inspect:inspector.open, lang:usageLanguage, index:usageIndex(page), scope() {
+    const environmentId = accountEnvironment(), frame = frames.get(environmentId);
+    const generation = connectionGeneration(environmentId);
+    const shell = frame?.connectionGeneration === generation ? frame?.shell : null;
+    return { generation, environmentId, sequence:shell?.sequence, partial:!shell || frame.shellSource !== "live" || frame.shellCropped || frame.shellOmitsIdleSubagents,
+      threads:shell?.threads ?? [], projects:shell?.projects ?? [] };
+  } };
   const center = createSettings(document, settings, {
+    previewAppearance: patch => paintSidebar(appearanceStyle, { ...flags, ...patch }),
+    usage,
     status: () => ({ desktopWindow, ...desktop?.status() }),
     accounts: () => {
       const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
@@ -7994,6 +13854,18 @@ function install(page = window, desktop) {
       await watch?.pending;
     },
     refreshQuota, enableNotifications, notify,
+    async configureWakeup(target) {
+      if (!desktop || target.environmentId !== accountEnvironment() || target.generation !== connectionGeneration(target.environmentId)) {
+        throw new Error("quota_scope_changed");
+      }
+      try { return await desktop.request("quota-wakeup", target); }
+      finally {
+        refresh(true);
+        const watch = watches.get(target.environmentId);
+        if (watch?.dirty) await watch.pending;
+        await watch?.pending;
+      }
+    },
     pluginUpdates,
     setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
@@ -8006,7 +13878,8 @@ function install(page = window, desktop) {
       finally { await desktop.wake?.(); refresh(true); }
     }
   });
-  const hud = createComposer(document, { refreshQuota, notify, updateVersion: () => updateOffer(pluginUpdates.status()),
+  const hud = createComposer(document, { refreshQuota, notify, lang:usageLanguage,
+    inspect:(ref, options) => inspectComposer(ref, options, () => sameRef(current(), ref)), updateVersion: () => updateOffer(pluginUpdates.status()),
     onOpen() {
       render();
       const ref = current(), generation = connectionGeneration(ref?.environmentId);
@@ -8404,12 +14277,16 @@ function install(page = window, desktop) {
     if (watch.threadId !== ref.threadId || watch.draftId !== ref.draftId || watch.instanceId !== id || watch.model !== selected.model) refresh(true);
   }
   const followup = shadowHost(document, "followup");
-  const followupLabel = "在侧边聊天中提问";
+  const followupLabel = "在侧聊中提问";
+  const followupMenu = element(document, "div", "ir-followup-menu");
+  followupMenu.setAttribute("role", "toolbar");
+  followupMenu.setAttribute("aria-label", "选区操作");
   const followupButton = control(document, followupLabel, followupLabel, openFollowup);
-  followupButton.prepend(icon(document, "chat"));
+  followupButton.prepend(icon(document, "side-chat"));
   followupButton.classList.add("ir-followup");
   followup.host.hidden = true;
-  followup.shadow.append(followupButton); root.append(followup.host);
+  followupMenu.append(followupButton);
+  followup.shadow.append(followupMenu); root.append(followup.host);
   let quote, quoteNative, followupBusy, requestedSide, quoteFrame = 0, selectingPointer = false, selectingWithShift = false;
   const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
   const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
@@ -8431,17 +14308,25 @@ function install(page = window, desktop) {
   function hideFollowup() {
     page.cancelAnimationFrame(quoteFrame); quoteFrame = 0;
     quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null;
-    if (!followup.host.hidden) {
-      followup.host.hidden = true;
-      followupButton.removeAttribute("style");
-    }
+    followup.host.hidden = true;
+    followupButton.removeAttribute("style");
+    followupMenu.removeAttribute("style");
+    followupMenu.removeAttribute("data-docked");
   }
   function positionQuote() {
     if (!quote) return;
     const rect = quote.range.getBoundingClientRect();
     if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= page.innerHeight) { hideFollowup(); return; }
-    const native = [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
-      .find(node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true }));
+    const visible = node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true });
+    // T3's selection toolbar owns the citation, including the link back to the source response.
+    const toolbar = [...document.querySelectorAll('[role="toolbar"].fixed')].find(node => visible(node) &&
+      node.querySelector('button svg:is(.lucide-messages-square, .lucide-quote)'));
+    if (toolbar?.querySelector("button svg.lucide-messages-square")) {
+      followup.host.hidden = true;
+      return;
+    }
+    const native = toolbar ?? [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
+      .find(node => visible(node) && page.getComputedStyle(node).position === "fixed");
     if (native !== quoteNative) {
       quoteResize.disconnect(); quoteMutation.disconnect();
       if (native) {
@@ -8455,6 +14340,7 @@ function install(page = window, desktop) {
       return;
     }
     if (followup.host.hidden) followup.host.hidden = false;
+    followupMenu.toggleAttribute("data-docked", !!native);
     const style = followupButton.style;
     if (native) {
       const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
@@ -8482,9 +14368,16 @@ function install(page = window, desktop) {
       }
       style.left = `${x}px`; style.top = `${Math.max(gap, y)}px`;
     } else {
-      const { offsetHeight: height, offsetWidth: width } = followupButton;
-      style.left = Math.max(6, Math.min(page.innerWidth - width - 6, (rect.left + rect.right - width) / 2)) + "px";
-      style.top = (rect.top >= height + 12 ? rect.top - height - 6 : Math.min(page.innerHeight - height - 6, rect.bottom + 6)) + "px";
+      const bounds = quote.viewport.getBoundingClientRect();
+      const left = Math.max(0, bounds.left) + 8, right = Math.min(page.innerWidth, bounds.right) - 8;
+      const top = Math.max(0, bounds.top) + 8, bottom = Math.min(page.innerHeight, bounds.bottom) - 8;
+      if (rect.bottom <= top - 8 || rect.top >= bottom + 8 || rect.right <= left - 8 || rect.left >= right + 8) {
+        followup.host.hidden = true; return;
+      }
+      const { offsetHeight: height, offsetWidth: width } = followupMenu;
+      const above = rect.top - height - 6, below = rect.bottom + 6;
+      followupMenu.style.left = `${Math.max(left, Math.min(quote.anchor.getBoundingClientRect().left, right - width))}px`;
+      followupMenu.style.top = `${above >= top ? above : below + height <= bottom ? below : top}px`;
     }
   }
   function quoteAllowed(ref) {
@@ -8508,7 +14401,9 @@ function install(page = window, desktop) {
     const box = range.getBoundingClientRect();
     if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
     const citeSource = start.closest("[data-assistant-citation-source]");
-    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end) };
+    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end),
+      anchor: start.closest("p, pre, [data-message-id]") ?? start,
+      viewport: start.closest("[data-assistant-citation-viewport], .messages-timeline-scroll") ?? timeline };
     positionQuote();
   }
   function scheduleFollowup() {
@@ -8575,11 +14470,14 @@ function install(page = window, desktop) {
       if (pendingSideAction === request) pendingSideAction = null;
     }
   }
-  async function fillFollowup(ref, target, text) {
-    const deadline = Date.now() + 2500;
-    let requestedExpansion = false;
-    while (!disposed && flags.subagents && Date.now() <= deadline && sameRef(ref, current())) {
-      const pane = sidePane(target);
+  async function fillFollowup(ref, target, text, valid) {
+    const deadline = Date.now() + 8000, key = `${ref.environmentId}:${target}`;
+    let requestedExpansion = false, arrived = false;
+    while (valid() && Date.now() <= deadline) {
+      const active = right.active(ref);
+      if (arrived && active !== key) return false;
+      arrived ||= active === key;
+      const pane = arrived ? sidePane(target) : null;
       const composer = pane?.querySelector(`[data-workspace-area="composer"], ${slots.composer}`) ?? pane;
       const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
         boxOf(node) && !node.closest("[inert]") && !node.disabled && !node.readOnly);
@@ -8598,9 +14496,11 @@ function install(page = window, desktop) {
         } else {
           page.getSelection().selectAllChildren(input);
           page.getSelection().collapseToEnd();
-          if (!document.execCommand("insertText", false, separator + content)) notify("无法将引用填入侧栏输入框");
+          if (!document.execCommand("insertText", false, separator + content)) {
+            notify("无法将引用填入侧栏输入框"); return false;
+          }
         }
-        return;
+        return true;
       }
       const expand = pane?.querySelector('button[data-chat-composer-transition-prompt="true"]:enabled');
       if (!requestedExpansion && boxOf(expand)) {
@@ -8609,31 +14509,44 @@ function install(page = window, desktop) {
       }
       await new Promise(resolve => page.setTimeout(resolve, 50));
     }
-    if (!disposed && flags.subagents && sameRef(ref, current())) notify("无法将引用填入侧栏输入框");
+    if (valid()) notify("无法将引用填入侧栏输入框");
+    return false;
   }
   async function openFollowup() {
     if (followupBusy || !quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
-    const { ref, text } = quote;
+    const { ref, text } = quote, revision = routeRevision;
+    const valid = () => !disposed && flags.subagents && sameRef(ref, current()) && routeRevision === revision;
     hideFollowup();
     page.getSelection().removeAllRanges();
     followupBusy = true;
     try {
-      const children = related.get(ref.environmentId + ":" + ref.threadId)?.chats;
-      const existing = children?.find(child => child.thread.relationshipToParent === "side_chat" && sidePane(child.thread.id));
-      const resumed = existing?.thread.id ?? (requestedSide && sameRef(requestedSide.ref, ref) &&
-        sidePane(requestedSide.target) ? requestedSide.target : undefined);
-      if (resumed) { await fillFollowup(ref, resumed, text); return; }
-      const target = page.crypto.randomUUID();
-      const options = { sideChat: true, targetThreadId: target,
-        title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") };
-      if (!await forkChat(ref, options, () => !disposed && flags.subagents && sameRef(ref, current()))) return;
-      clearNotice(); refresh(true);
-      if (sameRef(ref, current()) && flags.subagents) {
-        requestedSide = { ref, target };
-        right.open(ref.environmentId, ref.threadId, target, false);
-        await fillFollowup(ref, target, text);
+      const active = right.active(ref);
+      const existing = active && threads.get(active);
+      let target = existing?.relationshipToParent === "side_chat" && existing.parentThreadId === ref.threadId &&
+        !existing.deletedAt && !existing.archivedAt ? existing.id : null;
+      if (!target && requestedSide && sameRef(requestedSide.ref, ref)) {
+        const key = `${ref.environmentId}:${requestedSide.target}`, previous = threads.get(key);
+        if (!previous?.deletedAt && !previous?.archivedAt && (requestedSide.pending || key === active)) target = requestedSide.target;
       }
-    } catch (error) { notify(error.message); }
+      if (!target) {
+        target = page.crypto.randomUUID();
+        if (!await forkChat(ref, { sideChat: true, targetThreadId: target,
+          title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") }, valid)) return;
+        refresh(true);
+      }
+      requestedSide = { ref, target, pending: true };
+      const selectedSide = right.active(ref), targetKey = `${ref.environmentId}:${target}`;
+      if (!valid() || (selectedSide !== active && selectedSide !== targetKey)) return;
+      clearNotice();
+      if (selectedSide !== targetKey || !sidePane(target)) {
+        const { status } = await right.open(ref.environmentId, ref.threadId, target, false, "quote");
+        if (status === "failed" && valid()) notify("侧聊已创建，右栏未能打开。再次选择文字可重试。");
+        if (status !== "opened" || !valid()) return;
+      }
+      requestedSide.pending = !await fillFollowup(ref, target, text, valid);
+    } catch (error) {
+      if (valid()) notify(error.code === "fork_no_checkpoint" ? "此会话还没有可分支的检查点，请等一轮完成后再试" : error.message);
+    }
     finally { followupBusy = false; }
   }
   const childQueue = [];
@@ -8728,7 +14641,9 @@ function install(page = window, desktop) {
     if (!pane || document.hidden) return;
     const thread = threads.get(key);
     if (!sideView) {
-      const childHud = createComposer(document, { notify, settings: (button, tab) => center.open(button, tab),
+      const childHud = createComposer(document, { notify, lang:usageLanguage,
+        inspect:(target, options) => inspectComposer(ref, options, () => sameRef(target, ref) && sameRef(parent, current()) && right.active(parent) === key && !!sidePane(ref.threadId)),
+        settings: (button, tab) => center.open(button, tab),
         onOpen: render,
         refreshQuota(instanceId) {
           if (sideView?.key !== key || !sameRef(current(), parent)) return;
@@ -8753,7 +14668,7 @@ function install(page = window, desktop) {
       sideView.probed = accountKey;
       void refreshQuota(model.instanceId, true, env);
     }
-    const childFrame = { ...frame, detail: entry.detail, detailSource: entry.retryAt ? "cached" : "live",
+    const childFrame = { ...frame, ref, detail: entry.detail, detailSource: entry.retryAt ? "cached" : "live",
       canRefreshDetail: !!generation || (!desktop && sameOrigin.verified(env)), detailPending: entry.pending };
     sideView.hud.mount(pane);
     sideView.hud.render(childFrame, model, null, { ...flags, hud: true, quota: true, cache: true, context: true, tps: false },
@@ -8856,11 +14771,12 @@ function install(page = window, desktop) {
       const revision = JSON.stringify([connectionGeneration(ref.environmentId), visible.detail.sessionHistoryKey]);
       session = fullSession.select(key, revision, value => value)?.value;
     } else fullSession.clear();
-    hud.render(hudFrame,
+    hud.render({ ...hudFrame, ref },
       selected, tps, flags, !!desktop,
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
       chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
     syncSideUsage(ref);
+    inspector.sync();
     syncReplyFooters(ref, visible?.detail);
     center.sync();
     syncMenu();
@@ -9008,7 +14924,7 @@ function install(page = window, desktop) {
   const localeObserver = new page.MutationObserver(() => {
     syncRootSettings();
     rememberAppearance();
-    if (flags.replyUsage) render();
+    render();
     if (quote) page.queueMicrotask(positionQuote);
   });
   localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
@@ -9082,7 +14998,7 @@ function install(page = window, desktop) {
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });
   if (page.navigation) on(page.navigation, "currententrychange", () => { mount(); refresh(true); });
   on(document, "visibilitychange", () => {
-    if (document.hidden) { stream.select(null); textTurn = sampledSecond = undefined; clock(false); }
+    if (document.hidden) { inspector.sync(); center.sync(); stream.select(null); textTurn = sampledSecond = undefined; clock(false); }
     else { render(); refresh(true); }
   });
   function dispose(event) {
@@ -9093,6 +15009,7 @@ function install(page = window, desktop) {
     page.cancelAnimationFrame(pendingFrame);
     for (const watch of watches.values()) watch.tracker.stop();
     replyView?.dispose();
+    inspector.dispose();
     pluginUpdates.close();
     if (event?.type !== "irisrail:mode-change") desktop?.close();
     sameOrigin.close?.();

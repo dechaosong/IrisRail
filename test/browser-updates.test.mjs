@@ -4,6 +4,7 @@ import { cp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { temporary } from "./fixtures.mjs";
 import { withChat, selectLanguage } from "./browser-fixture.mjs";
+import { servePage } from "./edge.mjs";
 import { releaseApi } from "../src/adapters/plugin-releases.mjs";
 
 test("one usage reminder opens the update section with keyboard focus; skipping, manual updates and retries are scoped there", { timeout: 30000 }, t => withChat(t, async page => {
@@ -21,7 +22,7 @@ test("one usage reminder opens the update section with keyboard focus; skipping,
   assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
   await page.click('[aria-label="打开设置"]', "hud");
   await selectLanguage(page, "modal", "en");
-  await page.click('[role="tab"]:last-child', "modal");
+  await page.click('[role="tab"][aria-label="Privacy & maintenance"]', "modal");
   await page.click(".ir-update-check button", "modal");
   await page.waitFor("release found", () => ui("modal", ".ir-update-title").textContent.includes("v25.10.0"));
   await page.click(".ir-update-apply", "modal");
@@ -33,6 +34,8 @@ test("one usage reminder opens the update section with keyboard focus; skipping,
   }));
   await page.press("Escape");
   await closed;
+  assert.ok(await page.evaluate(() => ui("hud", ".ir-hud").matches(":focus") && !ui("hud", ".ir-detail").matches(":popover-open")));
+  await page.press("Enter");
   await page.waitFor("usage reminder visible", () => ui("hud", ".ir-update-chip")?.checkVisibility());
   await page.evaluate(() => ui("hud", ".ir-update-chip").focus()); await page.press("Enter");
   assert.ok(await page.evaluate(() => ui("modal", ".ir-updates h3").matches(":focus")));
@@ -40,9 +43,10 @@ test("one usage reminder opens the update section with keyboard focus; skipping,
   await page.click(".ir-update-links button:last-child", "modal");
   await page.waitFor("skipped", () => ui("modal", ".ir-update-title").textContent.includes("Skipped"));
   await page.press("Escape");
-  assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
-  await page.waitFor("hidden shortcut returns focus to settings", () => ui("hud", ".ir-detail-head .ir-icon:last-child").matches(":focus"));
+  await page.waitFor("closed settings returns focus to the HUD", () => ui("hud", ".ir-hud").matches(":focus") && !ui("hud", ".ir-detail").matches(":popover-open"));
   await page.press("Enter");
+  assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
+  await page.click('[aria-label="Open settings"]', "hud");
   await page.click(".ir-update-links button:last-child", "modal");
   await page.waitFor("reminder restored and daily control ready", () => ui("modal", ".ir-update-title").textContent.includes("is available") && !ui("modal", ".ir-updates [role=switch]").disabled);
   await page.click(".ir-updates [role=switch]", "modal");
@@ -65,7 +69,7 @@ test("an empty stable release check fits inside its settings card in both langua
   }, releaseApi);
   await page.click(".ir-hud", "hud");
   await page.click('[aria-label="打开设置"]', "hud");
-  await page.click('[role="tab"]:last-child', "modal");
+  await page.click('[role="tab"][aria-label="隐私与维护"]', "modal");
   await page.click(".ir-update-check button", "modal");
   await page.waitFor("no stable release", () => ui("modal", ".ir-update-title").textContent === "尚无正式发布版本");
   for (const language of ["zh", "en"]) {
@@ -89,16 +93,26 @@ test("an empty stable release check fits inside its settings card in both langua
 }));
 
 test("an unpacked Edge extension checks through its worker and shows its manual reload steps", { timeout: 30000 }, async t => {
+  const requested = Promise.withResolvers();
+  const localOrigin = await servePage(t, (request, response) => {
+    if (request.url !== "/latest") return response.writeHead(404).end();
+    response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      tag_name: "v25.10.0", draft: false, prerelease: false, body: "Fixture notes"
+    }));
+    requested.resolve();
+  });
   const extension = join(await temporary(t), "extension");
   await cp(new URL("../dist/edge-mv3", import.meta.url), extension, { recursive: true });
   const path = join(extension, "update-worker.js"), worker = await readFile(path, "utf8");
-  await writeFile(path, `globalThis.fetch = async url => {
+  await writeFile(path, `const fixtureFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = (url, options) => {
     if (url !== ${JSON.stringify(releaseApi)}) throw new Error("Unexpected fixture request");
-    return Response.json({ tag_name: "v25.10.0", draft: false, prerelease: false, body: "Fixture notes" });
+    return fixtureFetch(${JSON.stringify(`${localOrigin}/latest`)}, options);
   };\n` + worker);
   await withChat(t, async page => {
     await page.evaluate(() => ui("hud", ".ir-hud").focus()); await page.press("Enter");
     await page.waitFor("usage details open", () => ui("hud", ".ir-detail").matches(":popover-open"));
+    await requested.promise;
     await page.waitFor("extension release available", () => ui("hud", ".ir-update-chip")?.checkVisibility());
     await page.click(".ir-update-chip", "hud");
     await page.click(".ir-update-apply", "modal");
@@ -106,6 +120,7 @@ test("an unpacked Edge extension checks through its worker and shows its manual 
     await page.evaluate(() => ui("modal", ".ir-update-links button:last-child").focus()); await page.press("Enter");
     await page.waitFor("skip delivered through storage", () => ui("modal", ".ir-update-title").textContent.includes("已跳过"));
     await page.press("Escape");
+    await page.click("button.ir-hud", "hud");
     assert.ok(await page.evaluate(() => !ui("hud", ".ir-update-chip")));
   }, { mv3: extension });
 });

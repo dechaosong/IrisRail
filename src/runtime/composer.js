@@ -1,11 +1,12 @@
+import { usageWords } from "./usage-analysis.js";
 import { translateSurface } from "./i18n.js";
-import { element, control, icon, iconButton, svgNode, shadowHost, boxOf } from "./controls.js";
+import { element, control, icon, iconButton, svgNode, shadowHost, boxOf, positionUsagePopover } from "./controls.js";
 import { modelDisplay } from "../adapters/selection.mjs";
 import { choiceGroup, proxyQuotaNote, quotaStatusText } from "./settings.js";
 import { quotaReadFailed, subscriptionView } from "../adapters/metrics.mjs";
 import { throughputCard } from "./throughput-card.js";
 import { formatTps } from "../adapters/throughput.mjs";
-import { compact, observed, quotaPace, resetTime, windowKind } from "../adapters/usage.mjs";
+import { compact, formatCredits, observed, quotaPace, resetTime, windowKind } from "../adapters/usage.mjs";
 import { quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
 const zeroRate = { value: 0, estimated: false };
@@ -31,8 +32,8 @@ function fillCompact(document, composer) {
     .find(node => (node.tagName === "TEXTAREA" || node.isContentEditable) && !node.disabled && !node.readOnly && boxOf(node) && !node.closest("[inert]"));
   if (!input) return "未找到当前会话输入框";
   const textarea = input.tagName === "TEXTAREA";
-  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").trim() ||
-      input.querySelector('[contenteditable="false"],img')) return "输入框已有草稿，请先清空或发送";
+  if ((textarea ? input.value : input.textContent).replaceAll("\u200b", "").length ||
+      input.querySelector('[contenteditable="false"],img') || composer.querySelector('[data-chat-composer-expanded-image], [data-chat-composer-resting-images] img')) return "输入框已有草稿，请先清空或发送";
   input.focus();
   if (textarea) {
     Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, "value").set.call(input, "/compact");
@@ -55,26 +56,33 @@ export function createComposer(document, actions, side = false) {
   const summary = control(document, "", "打开用量明细", () => open(!panel.matches(":popover-open")));
   summary.className = "ir-hud"; summary.setAttribute("aria-haspopup", "dialog"); summary.setAttribute("aria-expanded", "false");
   const probe = element(document, "div", "ir-hud ir-probe"); probe.setAttribute("aria-hidden", "true"); probe.inert = true;
-  const panel = element(document, "section", "ir-detail"); panel.popover = "manual";
+  const panel = element(document, "section", "ir-detail ir-usage-detail"); panel.popover = "manual";
   panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "用量明细");
   const heading = element(document, "header", "ir-detail-head"), content = element(document, "div");
-  const gear = iconButton(document, "gear", "打开设置", event => actions.settings(event.currentTarget, side ? "sideUsage" : undefined));
+  function openSettings(tab) {
+    open(false);
+    actions.settings(summary, tab);
+  }
+  const gear = iconButton(document, "gear", "打开设置", () => openSettings(side ? "sideUsage" : undefined));
   const reload = iconButton(document, "refresh", side ? "刷新用量" : "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
-  const update = control(document, "", "查看 IrisRail 更新", event => actions.settings(event.currentTarget, "updates"));
+  const update = control(document, "", "查看 IrisRail 更新", () => openSettings("updates"));
   update.className = "ir-update-chip";
   update.append(icon(document, "export"), element(document, "span", "", "有新版本"), icon(document, "chevron"));
+  const sessionColumn = element(document, "div", "ir-usage-column"), quotaColumn = element(document, "div", "ir-usage-column");
+  content.className = "ir-usage-sections";
+  content.append(sessionColumn, quotaColumn);
   heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
   shadow.append(summary, probe, panel);
   let footer, group, controls, model = {}, parts = [], signature, displayed, timer, manualPool, poolSelection;
-  function section(label) {
+  function section(column, label) {
     const node = element(document, "section", "ir-metric-section");
     const title = element(document, "div", "ir-metric-title");
     const name = element(document, "strong", "", label);
     const badge = element(document, "small", "ir-source");
-    title.append(name, badge); node.append(title); content.append(node);
+    title.append(name, badge); node.append(title); column.append(node);
     return { node, title, name, badge };
   }
-  const contextSection = section("上下文窗口");
+  const contextSection = section(sessionColumn, "上下文窗口");
   contextSection.name.tabIndex = -1;
   contextSection.name.setAttribute("role", "heading");
   contextSection.name.setAttribute("aria-level", "2");
@@ -82,7 +90,8 @@ export function createComposer(document, actions, side = false) {
     const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
     if (result) actions.notify(result); else open(false);
   });
-  contextSection.badge.before(compactButton);
+  contextSection.title.classList.add("ir-context-title");
+  contextSection.title.append(compactButton);
   const contextTotals = element(document, "div", "ir-context-totals");
   const contextUsed = element(document, "span", "ir-context-used");
   const contextPercent = element(document, "span", "ir-context-percent ir-reading");
@@ -99,7 +108,10 @@ export function createComposer(document, actions, side = false) {
   let hoveredContext, focusedContext;
   function bindContext(nodes, kind) {
     for (const node of nodes) {
-      node.addEventListener("pointerenter", () => { hoveredContext = kind; focusContext(); });
+      // A newly opened popover can place a threshold under a stationary pointer.
+      node.addEventListener("pointermove", () => {
+        if (hoveredContext !== kind) { hoveredContext = kind; focusContext(); }
+      });
       node.addEventListener("pointerleave", () => { hoveredContext = undefined; focusContext(); });
       node.addEventListener("focus", () => { hoveredContext = undefined; focusedContext = kind; focusContext(); });
       node.addEventListener("blur", () => { focusedContext = undefined; focusContext(); });
@@ -152,15 +164,28 @@ export function createComposer(document, actions, side = false) {
   });
   contextBar.append(thresholds);
   const tokenGrid = element(document, "dl", "ir-token-grid");
-  contextSection.node.append(contextTotals, contextBar, legend, tokenGrid);
-  const overview = section("会话概览");
+  const snapshotLabel = element(document, "strong"), coverage = element(document, "small", "ir-note");
+  const inspect = control(document, "", "查看会话分析", () => {
+    const target = model.frame?.ref;
+    if (!target?.threadId) return;
+    open(false);
+    actions.inspect(target, { anchor:() => summary, back:() => open(true, inspect), allUsage:() => openSettings("用量统计"), compact:side ? undefined : () => {
+      const result = fillCompact(document, footer?.closest('[data-slot="composer-host"]'));
+      if (result) { open(true, inspect); actions.notify(result); } else open(false);
+    } });
+  });
+  inspect.dataset.usageEntry = "session";
+  const usageCaption = element(document, "div", "ir-usage-caption");
+  usageCaption.translate = false; usageCaption.append(snapshotLabel, coverage);
+  contextSection.node.append(contextTotals, contextBar, legend, usageCaption, tokenGrid, inspect);
+  const overview = section(sessionColumn, "会话概览");
   overview.badge.hidden = true;
   const metrics = element(document, "dl", "ir-kv-list");
   overview.node.append(metrics);
   const throughput = side ? null : throughputCard(document);
-  if (throughput) content.append(throughput.node);
+  if (throughput) quotaColumn.append(throughput.node);
   let overviewSignature;
-  const quotaSection = section("");
+  const quotaSection = section(quotaColumn, "");
   quotaSection.node.classList.add("ir-quota-card");
   const planHeading = element(document, "div", "ir-quota-heading");
   const quotaStamp = element(document, "small", "ir-quota-stamp");
@@ -176,7 +201,7 @@ export function createComposer(document, actions, side = false) {
   const quotaBanner = element(document, "div", "ir-quota-banner");
   const quotaNotice = element(document, "span");
   const retry = control(document, "重试", "重试", () => actions.refreshQuota(model.selection?.instanceId));
-  const viewConnection = control(document, "查看连接", "查看连接", event => actions.settings(event.currentTarget, "本机连接"));
+  const viewConnection = control(document, "查看连接", "查看连接", () => openSettings("本机连接"));
   quotaBanner.append(quotaNotice, retry, viewConnection);
   const quotaBody = element(document, "div", "ir-quota-body");
   quotaBody.id = "ir-quota-pools";
@@ -185,24 +210,62 @@ export function createComposer(document, actions, side = false) {
     button.setAttribute("aria-controls", quotaBody.id);
   });
   quotaSection.node.append(quotaBanner, poolTabs.group, quotaBody);
+  function disclosure(section, name, key) {
+    const title = section.firstElementChild, body = element(document, "div");
+    const reading = element(document, "small", "ir-note ir-fold-reading");
+    const toggle = control(document, "", name, () => {
+      body.hidden = !body.hidden;
+      section.toggleAttribute("data-collapsed", body.hidden);
+      toggle.setAttribute("aria-expanded", String(!body.hidden));
+      reading.hidden = !body.hidden;
+      positionPanel();
+    });
+    section.dataset.usageFold = key;
+    body.id = `ir-fold-${key}`;
+    body.append(...[...section.children].slice(1));
+    section.append(body);
+    toggle.className = "ir-fold-toggle";
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.setAttribute("aria-controls", body.id);
+    toggle.append(icon(document, "chevron"));
+    reading.translate = false;
+    reading.hidden = true;
+    title.append(reading, toggle);
+    return reading;
+  }
+  const overviewSummary = disclosure(overview.node, "会话概览", "overview");
+  const speedSummary = throughput && disclosure(throughput.node, "吞吐速率", "speed");
+  const quotaSummary = disclosure(quotaSection.node, "套餐配额", "quota");
+  const stats = control(document, "", "所有会话用量", () => openSettings("用量统计"));
+  stats.dataset.usageEntry = "all";
+  const bottom = element(document, "footer", "ir-usage-footer"); bottom.append(stats); content.append(bottom);
+  for (const button of [inspect, stats]) {
+    button.append(element(document, "span"), element(document, "small", "ir-note"), icon(document, "chevron"));
+    button.translate = false;
+  }
+  snapshotLabel.translate = false;
   const watched = new Set();
   const resize = new page.ResizeObserver(() => layout());
   resize.observe(panel);
+  page.addEventListener("resize", () => {
+    panel.removeAttribute("data-wide");
+    positionPanel();
+  }, { signal: signal.signal });
   function watch(nodes) {
     for (const node of watched) if (!nodes.includes(node)) { resize.unobserve(node); watched.delete(node); }
     for (const node of nodes) if (!watched.has(node)) { watched.add(node); resize.observe(node); }
   }
   function positionPanel() {
     if (!panel.matches(":popover-open")) return;
-    const box = summary.getBoundingClientRect(), area = panel.getBoundingClientRect();
-    panel.style.left = `${Math.max(8, Math.min(page.innerWidth - area.width - 8, box.right - area.width))}px`;
-    const above = box.top - area.height - 6;
-    panel.style.top = `${above >= 8 ? above : Math.max(8, Math.min(box.bottom + 6, page.innerHeight - area.height - 8))}px`;
+    if (!panel.hasAttribute("data-wide") && page.innerWidth >= 480 && panel.scrollHeight > panel.clientHeight + 1) {
+      panel.setAttribute("data-wide", "");
+    }
+    positionUsagePopover(panel, summary);
   }
   function open(yes, focusTarget = gear) {
     if (yes && host.isConnected) {
       const opening = !panel.matches(":popover-open");
-      if (opening) panel.showPopover();
+      if (opening) { panel.removeAttribute("data-wide"); panel.showPopover(); }
       detail(); positionPanel(); focusTarget.focus({ preventScroll: true });
       if (opening) actions.onOpen?.();
       clearInterval(timer); timer = page.setInterval(() => { detail(); positionPanel(); }, 30000);
@@ -222,7 +285,7 @@ export function createComposer(document, actions, side = false) {
   }
   document.addEventListener("pointerdown", event => {
     if (!panel.matches(":popover-open") || event.composedPath().includes(host) ||
-        event.composedPath().some(node => node.dataset?.irisrailHost === "modal")) return;
+        event.composedPath().some(node => ["modal", "usage-analysis"].includes(node.dataset?.irisrailHost))) return;
     open(false);
   }, { capture: true, signal: signal.signal });
   shadow.addEventListener("keydown", event => {
@@ -241,9 +304,36 @@ export function createComposer(document, actions, side = false) {
     });
   }
   function renderContext() {
-    const { context, breakdown, frame } = model;
-    contextSection.node.hidden = !context && !breakdown;
-    if (!context && !breakdown) return;
+    const { context, frame, receipts, breakdown } = model;
+    const english = actions.lang?.() === "en";
+    for (const [button, label] of [[inspect, "查看会话分析"], [stats, "所有会话用量"]]) {
+      const name = english ? usageWords[label] : label;
+      const caption = button.querySelector("span");
+      if (caption.textContent !== name) {
+        caption.textContent = button.title = name;
+        button.setAttribute("aria-label", name);
+      }
+    }
+    inspect.hidden = !model.frame?.ref?.threadId || model.selection?.isDraft;
+    stats.querySelector("small").textContent = english ? "In settings" : "在设置中查看";
+    const entryNote = inspect.querySelector("small");
+    entryNote.textContent = receipts?.calls ? (english ? `${receipts.calls} model turns` : `${receipts.calls} 个模型回合`) : "";
+    snapshotLabel.textContent = english ? usageWords["快照用量"] : "快照用量";
+    coverage.textContent = ""; coverage.removeAttribute("title");
+    if (receipts) {
+      const label = receipts.cropped ? (english ? "Snapshot totals" : "快照内累计") : (english ? "Session totals" : "会话累计");
+      snapshotLabel.textContent = label;
+      coverage.textContent = `${receipts.full}/${receipts.calls} ${english ? "complete receipts" : "条完整回执"}`;
+      coverage.title = english ? `${receipts.cacheCalls} with cache counts · ${receipts.missingRuns} runs without requests` :
+        `${receipts.cacheCalls} 条有缓存字段 · ${receipts.missingRuns} 个回合缺少请求记录`;
+    }
+    usageCaption.hidden = !breakdown;
+    contextSection.node.hidden = !context && !breakdown && inspect.hidden;
+    if (!context && !breakdown) {
+      contextTotals.hidden = contextBar.hidden = legend.hidden = compactButton.hidden = true;
+      tokenGrid.replaceChildren(); contextSection.badge.textContent = "";
+      return;
+    }
     contextSection.badge.textContent = context?.compacted ? "已压缩" : frame?.detailSource === "cached" ? "缓存快照" : "会话快照";
     compactButton.hidden = side || !(context?.usedPercent != null &&
       (context.usedPercent >= 65 || context.usedPercent >= (context.autoCompactThreshold ?? Infinity)));
@@ -381,8 +471,8 @@ export function createComposer(document, actions, side = false) {
       }
       if (account.resetCredits != null) addBalance("额度重置卡", `${account.resetCredits} 张`);
       if (hasCredits) {
-        const value = addBalance("可用点数", tokens(Math.round(account.creditsBalance)));
-        value.className = "ir-credit-value"; value.title = tokens(account.creditsBalance);
+        const value = addBalance("可用点数", formatCredits(account.creditsBalance));
+        value.className = "ir-credit-value"; value.title = String(account.creditsBalance);
       }
       quotaBody.append(balances);
     }
@@ -397,16 +487,32 @@ export function createComposer(document, actions, side = false) {
       quotaBody.append(element(document, "small", "ir-note", quotaStatusText(status)));
     }
     quotaSection.badge.hidden = !quotaSection.badge.textContent;
+    {
+      const first = ordered.find(item => windowKind(item) === "week") ?? ordered[0];
+      const english = actions.lang?.() === "en";
+      const period = first && ({ week:english ? "Weekly" : "周", five:"5h" }[windowKind(first)] || first.label || "");
+      const modeLabel = flags.quotaMode === "used" ? (english ? "used" : "已用") : (english ? "left" : "剩余");
+      const value = first && pct(percentOf(first, flags));
+      const summary = first && (english ? `${period} ${value} ${modeLabel}` : `${period}${modeLabel} ${value}`);
+      quotaSummary.translate = true;
+      quotaSummary.textContent = (!quotaBanner.hidden && quotaNotice.textContent) || summary || quotaSection.badge.textContent || quotaStatusText(status);
+    }
+    // The English quota notes can wrap onto another line. Position the open
+    // popover using that height before the pointer can reach its toolbar.
+    if (actions.lang?.() === "en") translateSurface(document, quotaSection.node);
   }
   function detail() {
     if (!side && actions.updateVersion()) { if (!update.parentElement) heading.insertBefore(update, reload); }
     else update.remove();
     renderContext();
     const { frame, selection, breakdown, tps, chart, flags, children } = model;
+    const hit = flags?.cache && breakdown?.cacheRate != null ? pct(breakdown.cacheRate) : "—";
     const rows = [
       ["当前模型", modelDisplay(selection, frame?.config)],
-      ["缓存命中", flags?.cache && (breakdown?.cacheRate == null ? "—" : pct(breakdown.cacheRate))]
+      ["缓存命中", flags?.cache && hit]
     ];
+    overviewSummary.textContent = hit;
+    overviewSummary.title = `${actions.lang?.() === "en" ? "Cache hit rate" : "缓存命中率"} ${hit}`;
     const overviewKey = JSON.stringify([rows, children]);
     if (overviewSignature !== overviewKey) {
       overviewSignature = overviewKey;
@@ -429,6 +535,7 @@ export function createComposer(document, actions, side = false) {
     }
     if (throughput) {
       throughput.node.hidden = !flags?.tps;
+      speedSummary.textContent = tps ? formatTps(tps) : "—";
       if (flags?.tps) throughput.update(tps, chart, model.session, model.waitingHint);
     }
     renderQuota();
@@ -482,14 +589,16 @@ export function createComposer(document, actions, side = false) {
       ?.models?.find(item => item.slug === selection.model);
     const context = frame?.detail?.context ?? (selection?.isDraft ? { usedTokens: 0, usedPercent: 0,
       maxTokens: draftModel?.contextWindowTokens ?? draftModel?.maxContextTokens } : null);
-    const breakdown = selection?.isDraft ? draftBreakdown : frame?.detail?.breakdown;
+    const totals = frame?.detail?.receiptTotals;
+    const receipts = !selection?.isDraft && totals?.calls ? totals : null;
+    const breakdown = receipts ? { ...receipts, cacheRate: receipts.rate } : selection?.isDraft ? draftBreakdown : frame?.detail?.breakdown;
     if (selection?.isDraft) tps = zeroRate;
     const subscription = subscriptionView(frame, selection, managed), { five, week, account, status } = subscription;
     const poolKey = JSON.stringify([selection?.environmentId, selection?.instanceId, selection?.model]);
     if (poolKey !== poolSelection) { poolSelection = poolKey; manualPool = undefined; }
     const canRefresh = !!account && status !== "proxy" && !refreshing && !!frame?.canRefreshQuota;
     const waitingHint = tps?.running && tps.value === 0 ? "任务运行中，近 5 秒未收到新的输出样本" : "";
-    model = { frame, selection, context, breakdown, subscription, tps, chart, session, waitingHint, flags, managed, children, refreshing };
+    model = { frame, selection, context, receipts, breakdown, subscription, tps, chart, session, waitingHint, flags, managed, children, refreshing };
     const busy = !!refreshing || (side && !!frame?.detailPending);
     reload.disabled = side ? !frame?.canRefreshDetail || busy : !canRefresh;
     reload.setAttribute("aria-busy", String(busy));

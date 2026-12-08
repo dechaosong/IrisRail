@@ -3,6 +3,7 @@ import { turnViewEvent } from "./turn-fold-view.mjs";
 
 const timelineSelector = ".messages-timeline-scroll";
 const surfaceSelector = `${timelineSelector},[data-thread-find-bar],[data-side-chat-pane]`;
+const atBottom = scroll => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
 
 // T3 0.1.14 keeps a committed display identity on ThreadTimeline, and the
 // actual target of its history callbacks in threadDetailRef. During a switch
@@ -50,7 +51,7 @@ export function bindAutoHistory(page, signal) {
     const list = timeline.listRef.current, state = list.getState();
     if (state.data === follow.data || (meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) return;
     thread.follow = null;
-    if (list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
+    if (follow.interrupted || list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
         !state.isFollowingEnd || timeline.findExpanded || timeline.citationRequest) return;
     // A smooth follow through a large prepend can paint old turns for several
     // frames. Settle the just-committed list before paint, with the same end
@@ -112,7 +113,7 @@ export function bindAutoHistory(page, signal) {
       // A newly reused list may have rows well before T3 has restored this
       // visit. LegendList returns a measurement only after its initial scroll
       // and data transition finish. hold:false reads it without anchoring.
-      const nearBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+      const nearBottom = atBottom(scroll);
       if (!listProps?.maintainVisibleContentPosition || !list.anchorVisibleContent({ hold: false }) ||
           (thread.positionedOn !== scroll && expectsEnd && (!following || !nearBottom))) {
         waitingForCommit = true;
@@ -127,7 +128,7 @@ export function bindAutoHistory(page, signal) {
       // must leave retry to the native button. A manual success advances the
       // cursor and wakes this subscription, even for an unmounted seam.
       thread.positionedOn = scroll;
-      thread.follow = following && nearBottom ? { scroll, list, cursor, data: state.data } : null;
+      thread.follow = following && nearBottom ? { scroll, list, cursor, read, data: state.data } : null;
       thread.attempted.add(request);
       if (gap) Promise.resolve(load(gap.seamItemId)).catch(() => {});
       else load();
@@ -171,10 +172,28 @@ export function bindAutoHistory(page, signal) {
     }
     schedule();
   }
-  doc.addEventListener("scroll", () => { if (waitingForCommit) schedule(); }, { capture: true, passive: true, signal });
+  doc.addEventListener("scroll", event => {
+    if (waitingForCommit) schedule();
+    for (const { follow } of threads.values()) {
+      if (!follow?.interrupted || follow.scroll !== event.target) continue;
+      if (!atBottom(follow.scroll)) follow.sawAway = true;
+      else if (follow.sawAway && follow.list.getState().isFollowingEnd) {
+        // A reader can return to live follow while the page is in flight.
+        // A scroll caused by the prepend itself must not re-arm it.
+        const meta = follow.read();
+        if ((meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) follow.interrupted = false;
+      }
+    }
+  }, { capture: true, passive: true, signal });
   function releaseFollow(event) {
     const scroll = event.target.closest?.(timelineSelector);
-    for (const thread of threads.values()) if (scroll && thread.follow?.scroll === scroll) thread.follow = null;
+    for (const { follow } of threads.values()) {
+      if (!scroll || follow?.scroll !== scroll) continue;
+      const away = !atBottom(scroll);
+      if (event.type === "wheel" && event.deltaY > 0 && !away && follow.list.getState().isFollowingEnd) continue;
+      follow.interrupted = true;
+      follow.sawAway = away;
+    }
   }
   for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
     doc.addEventListener(type, releaseFollow, { capture: true, passive: true, signal });
