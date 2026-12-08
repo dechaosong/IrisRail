@@ -1,4 +1,4 @@
-import { realRows, slots, splitKey } from "../adapters/selectors.js";
+import { realRows, slots } from "../adapters/selectors.js";
 import { isRunning } from "../adapters/native-actions.mjs";
 import { timeMs } from "../adapters/metrics.mjs";
 import { folderVisualOrder, manualSection, reorderItems } from "../adapters/order.mjs";
@@ -63,10 +63,6 @@ export function relativeTimestamp(text) {
 const cardKind = '[data-testid="sidebar-row-card"]';
 const folderKind = '[data-testid="sidebar-row-folder"]';
 const slimKind = '[data-testid="sidebar-row-slim"]';
-const machineIcon = 'svg.text-icon-muted:first-child:has(+ span.flex-1.truncate)';
-const machineName = 'svg.text-icon-muted:first-child + span.flex-1.truncate';
-const footerSelector = "div.mt-0\\.5";
-
 export function rowSection(parent, thread, prefs) {
   if (parent.startsWith("folder:")) return thread?.pinnedAt || thread?.archivedAt ? null : parent;
   return manualSection(thread, { ...prefs, shelf: parent.replace(/^shelf:/, "") });
@@ -95,7 +91,7 @@ function setRowAppearance(row, flags, status) {
   setRowAttribute(row, "data-irisrail-stripe", flags.rowStripe && "true");
 }
 
-export function decorateRows(sidebar, threads, flags, promptDurations, localEnvironment, paired = false, feedback, authorityFor, attention) {
+export function decorateRows(sidebar, threads, flags, promptDurations, feedback, authorityFor, attention) {
   for (const draft of sidebar?.querySelectorAll('li:not([inert], [inert] *) > [data-testid="sidebar-draft-row"]') ?? []) {
     setRowAppearance(draft.parentElement, flags, "draft");
   }
@@ -127,23 +123,6 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
         button?.querySelector("span.text-muted-foreground > svg.lucide-circle-dot-dashed")) status = "thread-wait";
     if ((!status || status === "idle") && button?.querySelector('[data-testid^="sidebar-draft-indicator-"]')) status = "draft";
     setRowAppearance(row, flags, status);
-    const card = button?.matches(cardKind), folder = button?.matches(folderKind);
-    const hideMachine = flags.hideLocalMachine && localEnvironment && (card || folder || button?.matches(slimKind)) &&
-      splitKey(row.dataset.threadItem)?.environmentId === localEnvironment;
-    setRowAttribute(row, "data-irisrail-hide-machine", hideMachine && "true");
-
-    const parent = button?.dataset.sidebarParent ?? "";
-    const body = card && button.querySelector(":scope > div:has(> " + footerSelector + ")");
-    const bottom = body && body.lastElementChild;
-    const pinned = thread?.pinnedAt || parent === "pinned" || (!thread && !paired && button?.querySelector('svg.lucide-pin, [class~="group/unpin"]'));
-    const compact = hideMachine && !parent.startsWith("shelf:") && !parent.startsWith("folder:") && pinned && body?.children?.length === 3 &&
-      bottom.matches(footerSelector) && !bottom.classList.contains("min-h-4") && [...bottom.childNodes].every(node =>
-        node.nodeType !== 1 ? !node.textContent?.trim() || node.nodeType === 8 : node.matches(`${machineIcon}, ${machineName}`) ||
-        (node.matches(".ml-auto:last-child") && (thread || (!node.textContent.trim() && !node.childElementCount))) ||
-        !node.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
-    setRowAttribute(row, "data-irisrail-compact-card", compact && "true");
-    setRowAttribute(row, "data-irisrail-folder-footer", hideMachine && folder && button.querySelector(footerSelector) && "true");
-
     const span = time && flags.duration && promptDurations?.get(key);
     const hideTimestamp = !span && flags.hideNativeTimestamp && !isRunning(thread) && time;
     setRowAttribute(row, "data-irisrail-duration", span);

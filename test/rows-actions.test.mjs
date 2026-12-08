@@ -457,11 +457,17 @@ test("sidebar preferences migrate disabled features, cap personal icons and keep
   assert.deepEqual(store.get().menuActions, ["rename", "pin", "tasks", "chats", "origin", "delete"]);
   assert.deepEqual(store.get().menuLayout, ["archive", "unread", "branch", "rename", "pin", "tasks", "chats", "origin", "snooze", "copy", "settle", "delete",
     "export", "regenerate-title", "context", "filter-by-project", "project-settings", "up", "down"]);
-  for (const key of ["hideLocalMachine", "context", "composerSubtasks", "notify"]) assert.equal(store.get()[key], false);
+  for (const key of ["context", "composerSubtasks", "notify"]) assert.equal(store.get()[key], false);
   assert.equal(store.get().rowStripe, true);
-  for (const [saved, expected] of [[{ status: false }, false], [{ status: false, rowStripe: true }, true]]) {
+  for (const [saved, expected] of [
+    [{ status: false, hideLocalMachine: true }, false],
+    [{ status: false, rowStripe: true, hideLocalMachine: false }, true]
+  ]) {
     storage.setItem("irisrail.settings.v1", JSON.stringify(saved));
-    assert.equal(settingsStore(storage).get().rowStripe, expected);
+    const migrated = settingsStore(storage).get();
+    assert.equal(migrated.rowStripe, expected);
+    assert.equal(Object.hasOwn(migrated, "hideLocalMachine"), false);
+    assert.equal(Object.hasOwn(JSON.parse(storage.getItem("irisrail.settings.v1")), "hideLocalMachine"), false);
   }
   assert.ok(!Object.hasOwn(store.get(), "relationPlacement") && !Object.hasOwn(store.get(), "exportMarkdown"));
   for (const [preset, enabled] of [["完整增强", true], ["专注极简", false], ["静默省电", false]]) {
@@ -550,6 +556,8 @@ test("right panel falls back once when unavailable and aborts missing or failed 
   const calls = [], request = { environmentId: "a", parentThreadId: "p", childThreadId: "c" };
   const options = { current: () => null, navigate: (ref, parent) => calls.push([ref.threadId, parent]) };
   const absent = rightThreadRequests({ ...options, discover: () => undefined });
+  assert.equal(await absent.open({ ...request, panelOnly: true }), "failed");
+  assert.deepEqual(calls, []);
   assert.equal(await absent.open(request), "fallback");
   assert.deepEqual(calls, [["c", false]]);
   const store = { getState: () => ({ openThread: () => assert.fail("unexpected open") }) };
@@ -561,18 +569,18 @@ test("right panel falls back once when unavailable and aborts missing or failed 
   assert.deepEqual(calls.at(-1), ["c", true]);
 });
 
-test("a quote waiting on the native panel cannot navigate back to a parent the user left", async () => {
-  const parent = { environmentId: "env", threadId: "parent" };
-  let route = parent;
+test("canceling a request during right panel discovery leaves navigation and the panel alone", async t => {
   const gate = Promise.withResolvers();
-  const requests = rightThreadRequests({ discover: () => gate.promise, current: () => route,
-    navigate: () => assert.fail("must stay on the selected main thread") });
-  const pending = requests.open({ environmentId: "env", parentThreadId: "parent", childThreadId: "side",
-    fullWidth: false, panelOnly: true, stayOnParent: true });
+  const discover = t.mock.fn(() => gate.promise), navigate = t.mock.fn(), openThread = t.mock.fn();
+  const requests = rightThreadRequests({ discover, navigate, current: () => ({ environmentId: "env", threadId: "elsewhere" }) });
+  const pending = requests.open({ environmentId: "env", parentThreadId: "parent", childThreadId: "child" });
   await Promise.resolve();
-  route = { ...parent, threadId: "another-parent" };
-  gate.resolve({ getState() { assert.fail("must leave the new thread's panel alone"); } });
+  assert.equal(discover.mock.callCount(), 1);
+  requests.cancel();
+  gate.resolve({ getState: () => ({ openThread }) });
   assert.equal(await pending, "superseded");
+  assert.equal(navigate.mock.callCount(), 0);
+  assert.equal(openThread.mock.callCount(), 0);
 });
 
 test("legacy idle time options migrate with duration precedence and old patches map back", () => {
@@ -594,15 +602,19 @@ test("legacy idle time options migrate with duration precedence and old patches 
   assert.equal(Object.hasOwn(JSON.parse(saved), "hideNativeTimestamp"), false);
 });
 
-test("ordinary forks omit the side chat flag while quotes retain it", () => {
-  assert.deepEqual(buildCommand("thread.fork", "source", { targetThreadId: "child" }, "command"), {
+test("ordinary forks preserve an optional title and reject sideChat", () => {
+  const build = options => buildCommand("thread.fork", "source", { targetThreadId: "child", ...options }, "command");
+  const branch = {
     type: "thread.fork", commandId: "command", createdBy: "user", creationSource: "web", sourceThreadId: "source",
     targetThreadId: "child", sourcePoint: { type: "latest_stable" }
-  });
-  assert.deepEqual(buildCommand("thread.fork", "source", { sideChat: true, targetThreadId: "child", title: "Quote" }, "command"), {
-    type: "thread.fork", commandId: "command", createdBy: "user", creationSource: "web", sourceThreadId: "source",
-    targetThreadId: "child", sourcePoint: { type: "latest_stable" }, sideChat: true, title: "Quote"
-  });
-  assert.throws(() => buildCommand("thread.fork", "source", { sideChat: false, targetThreadId: "child" }));
-  assert.throws(() => buildCommand("thread.fork", "source", { sideChat: true, targetThreadId: "" }));
+  };
+  assert.deepEqual(build(), branch);
+  assert.deepEqual(build({ title: "   " }), branch);
+  assert.deepEqual(build({ title: "  Alternative plan  " }), { ...branch, title: "Alternative plan" });
+  for (const options of [
+    { sideChat: true }, { sideChat: false }, { sideChat: null },
+    { title: 0 }, { title: null }, { targetThreadId: "" }
+  ]) {
+    assert.throws(() => build(options), /无效的聊天分支参数/);
+  }
 });

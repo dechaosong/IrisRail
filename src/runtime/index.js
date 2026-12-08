@@ -22,7 +22,7 @@ import { createStreamTextSampler } from "./stream-text.js";
 import { decorateRows, promptDuration, rowDrag, rowTools, sharedClock, sidebarOrdering } from "./rows.js";
 import { commandNames, extensionChoices } from "./row-commands.js";
 import { createRelations, selectedRelationHistory } from "./relations.js";
-import { element, control, icon, loadValue, shadowHost, boxOf } from "./controls.js";
+import { element, control, loadValue, shadowHost, boxOf } from "./controls.js";
 import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
 import { usageInspector } from "./usage-analysis.js";
@@ -106,7 +106,7 @@ export function install(page = window, desktop) {
     }
   }
   syncRootSettings();
-  let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map(), childKeys = new Set();
+  let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map();
   let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let meter, sampledSecond, measuredDetail, textTurn, textStart, tps, chart;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
@@ -751,20 +751,6 @@ export function install(page = window, desktop) {
     if (!id) return;
     if (watch.threadId !== ref.threadId || watch.draftId !== ref.draftId || watch.instanceId !== id || watch.model !== selected.model) refresh(true);
   }
-  const followup = shadowHost(document, "followup");
-  const followupLabel = "在侧聊中提问";
-  const followupMenu = element(document, "div", "ir-followup-menu");
-  followupMenu.setAttribute("role", "toolbar");
-  followupMenu.setAttribute("aria-label", "选区操作");
-  const followupButton = control(document, followupLabel, followupLabel, openFollowup);
-  followupButton.prepend(icon(document, "side-chat"));
-  followupButton.classList.add("ir-followup");
-  followup.host.hidden = true;
-  followupMenu.append(followupButton);
-  followup.shadow.append(followupMenu); root.append(followup.host);
-  let quote, quoteNative, followupBusy, requestedSide, quoteFrame = 0, selectingPointer = false, selectingWithShift = false;
-  const quoteMutation = new page.MutationObserver(() => { if (quote) positionQuote(); });
-  const quoteResize = new page.ResizeObserver(() => { if (quote) positionQuote(); });
   function mainTimelines() {
     return [...document.querySelectorAll(timelineSelector)].filter(node => !node.closest(excludedChat) && boxOf(node));
   }
@@ -780,115 +766,6 @@ export function install(page = window, desktop) {
     }
     throw new Error("无法读取此会话的消息");
   }, notify, subscriptions.signal);
-  function hideFollowup() {
-    page.cancelAnimationFrame(quoteFrame); quoteFrame = 0;
-    quote = null; quoteResize.disconnect(); quoteMutation.disconnect(); quoteNative = null;
-    followup.host.hidden = true;
-    followupButton.removeAttribute("style");
-    followupMenu.removeAttribute("style");
-    followupMenu.removeAttribute("data-docked");
-  }
-  function positionQuote() {
-    if (!quote) return;
-    const rect = quote.range.getBoundingClientRect();
-    if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= page.innerHeight) { hideFollowup(); return; }
-    const visible = node => !node.closest(excludedChat) && boxOf(node) && node.checkVisibility({ checkOpacity: true, visibilityProperty: true });
-    // T3's selection toolbar owns the citation, including the link back to the source response.
-    const toolbar = [...document.querySelectorAll('[role="toolbar"].fixed')].find(node => visible(node) &&
-      node.querySelector('button svg:is(.lucide-messages-square, .lucide-quote)'));
-    if (toolbar?.querySelector("button svg.lucide-messages-square")) {
-      followup.host.hidden = true;
-      return;
-    }
-    const native = toolbar ?? [...document.querySelectorAll('button.fixed:has(svg.lucide-quote), button[aria-label*="Cite" i], button[aria-label*="引用"]')]
-      .find(node => visible(node) && page.getComputedStyle(node).position === "fixed");
-    if (native !== quoteNative) {
-      quoteResize.disconnect(); quoteMutation.disconnect();
-      if (native) {
-        quoteResize.observe(native); quoteResize.observe(followupButton);
-        quoteMutation.observe(native, { attributes: true, attributeFilter: ["style", "class"] });
-      } else followupButton.removeAttribute("style");
-      quoteNative = native;
-    }
-    if (!native && quote.waitForCite) {
-      if (!followup.host.hidden) followup.host.hidden = true;
-      return;
-    }
-    if (followup.host.hidden) followup.host.hidden = false;
-    followupMenu.toggleAttribute("data-docked", !!native);
-    const style = followupButton.style;
-    if (native) {
-      const box = native.getBoundingClientRect(), css = page.getComputedStyle(native);
-      for (const key of ["font-family", "font-size", "font-weight", "letter-spacing", "line-height", "column-gap", "padding",
-        "border", "border-radius", "backdrop-filter", "background-image", "box-shadow", "color", "z-index"]) {
-        style.setProperty(key, css.getPropertyValue(key));
-      }
-      style.setProperty("--ir-cite-bg", css.backgroundColor);
-      const glyph = native.querySelector("svg");
-      if (glyph) {
-        const iconStyle = page.getComputedStyle(glyph);
-        style.setProperty("--ir-cite-icon-width", iconStyle.width);
-        style.setProperty("--ir-cite-icon-height", iconStyle.height);
-        style.setProperty("--ir-cite-icon-stroke", iconStyle.strokeWidth);
-      }
-      style.height = `${box.height}px`;
-      const width = followupButton.getBoundingClientRect().width, gap = 4;
-      let x = box.right + gap, y = box.top;
-      if (x + width > page.innerWidth - gap) {
-        x = box.left - width - gap;
-        if (x < gap) {
-          x = Math.max(gap, Math.min(box.left, page.innerWidth - width - gap));
-          y = box.bottom + gap + box.height <= page.innerHeight - gap ? box.bottom + gap : box.top - box.height - gap;
-        }
-      }
-      style.left = `${x}px`; style.top = `${Math.max(gap, y)}px`;
-    } else {
-      const bounds = quote.viewport.getBoundingClientRect();
-      const left = Math.max(0, bounds.left) + 8, right = Math.min(page.innerWidth, bounds.right) - 8;
-      const top = Math.max(0, bounds.top) + 8, bottom = Math.min(page.innerHeight, bounds.bottom) - 8;
-      if (rect.bottom <= top - 8 || rect.top >= bottom + 8 || rect.right <= left - 8 || rect.left >= right + 8) {
-        followup.host.hidden = true; return;
-      }
-      const { offsetHeight: height, offsetWidth: width } = followupMenu;
-      const above = rect.top - height - 6, below = rect.bottom + 6;
-      followupMenu.style.left = `${Math.max(left, Math.min(quote.anchor.getBoundingClientRect().left, right - width))}px`;
-      followupMenu.style.top = `${above >= top ? above : below + height <= bottom ? below : top}px`;
-    }
-  }
-  function quoteAllowed(ref) {
-    const key = ref?.threadId && ref.environmentId + ":" + ref.threadId, thread = threads.get(key);
-    return flags.subagents && thread && !childKeys.has(key) &&
-      !["subagent", "side_chat", "workflow_step"].includes(thread.relationshipToParent) && (!!connection(ref.environmentId) || sameOrigin.verified(ref.environmentId));
-  }
-  function updateFollowup() {
-    const ref = current(), selected = page.getSelection();
-    if (document.hidden || !quoteAllowed(ref) || !selected?.rangeCount || selected.isCollapsed) { hideFollowup(); return; }
-    const range = selected.getRangeAt(0);
-    const nodeOf = node => node.nodeType === 1 ? node : node.parentElement;
-    const start = nodeOf(range.startContainer), end = nodeOf(range.endContainer);
-    const timeline = start?.closest(timelineSelector), thread = threads.get(ref.environmentId + ":" + ref.threadId);
-    const hasConversation = thread.latestRunId || thread.latestRunStartedAt || thread.latestUserAuthoredMessageAt ||
-      timeline?.querySelector("[data-message-id]");
-    if (!hasConversation || !timeline || !timeline.contains(end) || start.closest(excludedChat) || end?.closest(excludedChat) ||
-        [...timeline.querySelectorAll(excludedChat)].some(node => range.intersectsNode(node)) || !boxOf(timeline)) { hideFollowup(); return; }
-    const text = selected.toString().trim(), length = [...text].length;
-    if (length < 2 || length > 1600) { hideFollowup(); return; }
-    const box = range.getBoundingClientRect();
-    if (!box.width || !box.height || box.bottom <= 0 || box.top >= page.innerHeight) { hideFollowup(); return; }
-    const citeSource = start.closest("[data-assistant-citation-source]");
-    quote = { text, ref, range: range.cloneRange(), waitForCite: !!citeSource?.contains(end),
-      anchor: start.closest("p, pre, [data-message-id]") ?? start,
-      viewport: start.closest("[data-assistant-citation-viewport], .messages-timeline-scroll") ?? timeline };
-    positionQuote();
-  }
-  function scheduleFollowup() {
-    if (selectingPointer || selectingWithShift || quoteFrame) return;
-    quoteFrame = page.requestAnimationFrame(() => { quoteFrame = 0; updateFollowup(); });
-  }
-  function cancelSelection() {
-    selectingPointer = selectingWithShift = false;
-    hideFollowup();
-  }
   function sidePane(target) {
     return [...document.querySelectorAll("[data-side-chat-pane]")].find(node =>
       node.dataset.sideChatPane === target && !node.closest("[inert]") && boxOf(node));
@@ -944,85 +821,6 @@ export function install(page = window, desktop) {
       request.abort();
       if (pendingSideAction === request) pendingSideAction = null;
     }
-  }
-  async function fillFollowup(ref, target, text, valid) {
-    const deadline = Date.now() + 8000, key = `${ref.environmentId}:${target}`;
-    let requestedExpansion = false, arrived = false;
-    while (valid() && Date.now() <= deadline) {
-      const active = right.active(ref);
-      if (arrived && active !== key) return false;
-      arrived ||= active === key;
-      const pane = arrived ? sidePane(target) : null;
-      const composer = pane?.querySelector(`[data-workspace-area="composer"], ${slots.composer}`) ?? pane;
-      const input = [...(composer?.querySelectorAll('textarea, [contenteditable="true"]') ?? [])].find(node =>
-        boxOf(node) && !node.closest("[inert]") && !node.disabled && !node.readOnly);
-      if (input) {
-        const textarea = input.tagName === "TEXTAREA";
-        const existing = (textarea ? input.value : input.textContent).replaceAll("\u200b", "");
-        const separator = existing.trim() || input.querySelector('[contenteditable="false"],img')
-          ? existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n" : "";
-        input.focus();
-        const content = text.split(/\r?\n/).map(line => "> " + line).join("\n") + "\n\n";
-        if (textarea) {
-          const next = existing + separator + content;
-          Object.getOwnPropertyDescriptor(page.HTMLTextAreaElement.prototype, "value").set.call(input, next);
-          input.setSelectionRange(next.length, next.length);
-          input.dispatchEvent(new page.InputEvent("input", { bubbles: true, inputType: "insertText", data: content }));
-        } else {
-          page.getSelection().selectAllChildren(input);
-          page.getSelection().collapseToEnd();
-          if (!document.execCommand("insertText", false, separator + content)) {
-            notify("无法将引用填入侧栏输入框"); return false;
-          }
-        }
-        return true;
-      }
-      const expand = pane?.querySelector('button[data-chat-composer-transition-prompt="true"]:enabled');
-      if (!requestedExpansion && boxOf(expand)) {
-        requestedExpansion = true;
-        expand.click();
-      }
-      await new Promise(resolve => page.setTimeout(resolve, 50));
-    }
-    if (valid()) notify("无法将引用填入侧栏输入框");
-    return false;
-  }
-  async function openFollowup() {
-    if (followupBusy || !quote || !sameRef(quote.ref, current()) || !quoteAllowed(quote.ref)) return;
-    const { ref, text } = quote, revision = routeRevision;
-    const valid = () => !disposed && flags.subagents && sameRef(ref, current()) && routeRevision === revision;
-    hideFollowup();
-    page.getSelection().removeAllRanges();
-    followupBusy = true;
-    try {
-      const active = right.active(ref);
-      const existing = active && threads.get(active);
-      let target = existing?.relationshipToParent === "side_chat" && existing.parentThreadId === ref.threadId &&
-        !existing.deletedAt && !existing.archivedAt ? existing.id : null;
-      if (!target && requestedSide && sameRef(requestedSide.ref, ref)) {
-        const key = `${ref.environmentId}:${requestedSide.target}`, previous = threads.get(key);
-        if (!previous?.deletedAt && !previous?.archivedAt && (requestedSide.pending || key === active)) target = requestedSide.target;
-      }
-      if (!target) {
-        target = page.crypto.randomUUID();
-        if (!await forkChat(ref, { sideChat: true, targetThreadId: target,
-          title: [...text.replace(/\s+/gu, " ")].slice(0, 28).join("") }, valid)) return;
-        refresh(true);
-      }
-      requestedSide = { ref, target, pending: true };
-      const selectedSide = right.active(ref), targetKey = `${ref.environmentId}:${target}`;
-      if (!valid() || (selectedSide !== active && selectedSide !== targetKey)) return;
-      clearNotice();
-      if (selectedSide !== targetKey || !sidePane(target)) {
-        const { status } = await right.open(ref.environmentId, ref.threadId, target, false, "quote");
-        if (status === "failed" && valid()) notify("侧聊已创建，右栏未能打开。再次选择文字可重试。");
-        if (status !== "opened" || !valid()) return;
-      }
-      requestedSide.pending = !await fillFollowup(ref, target, text, valid);
-    } catch (error) {
-      if (valid()) notify(error.code === "fork_no_checkpoint" ? "此会话还没有可分支的检查点，请等一轮完成后再试" : error.message);
-    }
-    finally { followupBusy = false; }
   }
   const childQueue = [];
   let childInFlight = 0, sideView;
@@ -1219,18 +1017,16 @@ export function install(page = window, desktop) {
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
     const thread = threads.get(key);
     if (key !== previousKey) {
-      hideFollowup();
       if (textTurn) stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
       stream.select(null); previousKey = key;
       meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
       detailRefreshAt = -Infinity;
     }
-    if (quote && (!sameRef(quote.ref, ref) || !quoteAllowed(ref))) hideFollowup();
     const visible = visibleFrame(ref), selected = selectedModel(ref, visible);
     const now = Date.now(), side = sidebar();
     measureOutput(ref, key, thread, visible?.detail, now);
-    const local = localEnvironment(), waiting = attentionRows(threads, now, relations.seenResult);
-    decorateRows(side, threads, flags, promptDurations, local, !!connection(local), rowFeedback, (key, thread, entry) => {
+    const waiting = attentionRows(threads, now, relations.seenResult);
+    decorateRows(side, threads, flags, promptDurations, rowFeedback, (key, thread, entry) => {
       const frame = frames.get(splitKey(key)?.environmentId);
       return frame?.shellSource === "live" ? JSON.stringify([frame.connectionGeneration, rowStatus(thread), thread?.status,
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
@@ -1272,8 +1068,6 @@ export function install(page = window, desktop) {
       }
     }
     related = groupRelations(complete);
-    childKeys = new Set([...related.values()].flatMap(({ jobs, chats }) =>
-      [...jobs, ...chats.filter(child => child.thread.relationshipToParent === "side_chat")].map(child => child.key)));
     usageChildren = groupUsageChildren(complete);
     const executionChildren = groupExecutionChildren(complete);
     for (const child of childDetails.keys()) if (!threads.has(child) && child !== sideView?.key) childDetails.delete(child);
@@ -1382,7 +1176,7 @@ export function install(page = window, desktop) {
     pendingFrame = page.requestAnimationFrame(() => {
       pendingFrame = 0;
       if (disposed) return;
-      visibleSettings(document, observedPreferences); mount(); render(); if (quote) positionQuote();
+      visibleSettings(document, observedPreferences); mount(); render();
       if (page.location.href !== lastHref) refresh(true);
       else if (!desktop && !flags.powerSave && lastRefresh + 15000 <= Date.now()) refresh(false);
     });
@@ -1400,7 +1194,6 @@ export function install(page = window, desktop) {
     syncRootSettings();
     rememberAppearance();
     render();
-    if (quote) page.queueMicrotask(positionQuote);
   });
   localeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["lang", "class"] });
   observer.observe(document.body, {
@@ -1410,49 +1203,11 @@ export function install(page = window, desktop) {
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "irisrail:external-browser-failed:v1", () => notify("未能在外部浏览器中打开"));
   on(document, "scroll", hud.layout, true);
-  on(page, "pointerdown", event => {
-    if (!event.isPrimary || event.button !== 0) return;
-    if (event.composedPath().includes(followup.host)) {
-      event.preventDefault(); event.stopPropagation(); return;
-    }
-    if (quoteNative?.contains(event.target)) return;
-    selectingPointer = true;
-    hideFollowup();
-  }, true);
-  on(page, "pointerup", event => {
-    if (!event.isPrimary || event.button !== 0 || !selectingPointer) return;
-    selectingPointer = false; scheduleFollowup();
-  }, true);
-  on(page, "pointercancel", cancelSelection, true);
-  on(page, "blur", cancelSelection);
-  on(page, "keydown", event => {
-    if (event.key === "Escape") cancelSelection();
-    else if (event.shiftKey && /^(Arrow(Left|Right|Up|Down)|Home|End|Page(Up|Down))$/.test(event.key)) {
-      selectingWithShift = true; hideFollowup();
-    }
-  }, true);
-  on(page, "keyup", event => {
-    if (selectingWithShift && (event.key === "Shift" || !event.shiftKey)) {
-      selectingWithShift = false; scheduleFollowup();
-    } else if (event.key.toLowerCase() === "a" && (event.metaKey || event.ctrlKey)) {
-      scheduleFollowup();
-    }
-  }, true);
-  on(document, "selectionchange", () => {
-    if (!quote) return;
-    const selection = page.getSelection();
-    const range = selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0);
-    if (!range || range.startContainer !== quote.range.startContainer || range.startOffset !== quote.range.startOffset ||
-        range.endContainer !== quote.range.endContainer || range.endOffset !== quote.range.endOffset) hideFollowup();
-  });
-  on(document, "scroll", positionQuote, true);
-  on(page, "resize", positionQuote);
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
     syncRootSettings();
     rememberAppearance();
-    if (quote) page.queueMicrotask(positionQuote);
     right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
     center.sync();
     render();
@@ -1490,7 +1245,7 @@ export function install(page = window, desktop) {
     sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    hideFollowup(); drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
+    drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:mode-change", dispose);

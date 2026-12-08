@@ -91,7 +91,7 @@ export function rightThreadRequests({ discover, navigate, current, closeThreadSu
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly, stayOnParent }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -115,7 +115,6 @@ export function rightThreadRequests({ discover, navigate, current, closeThreadSu
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;
           };
-          if (stayOnParent && !atParent()) return "superseded";
           if (!atParent()) await navigate(parent, true);
           if (stale()) return "superseded";
           if (!atParent()) return "failed";

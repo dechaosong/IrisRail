@@ -57,9 +57,13 @@ test("host controls are window-authorized, preserve settings mode and restore on
   assert.equal(enabled.loopbackOnly, true);
   assert.equal(enabled.linkedEnvironmentsEnabled, true);
   assert.deepEqual(Object.fromEntries(environment), telemetryEnvironment);
-  const settings = await (await request({ disableProviderUpdateChecks: true })).json();
-  assert.equal(settings.disableProviderUpdateChecks, true);
-  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { ...original, enableProviderUpdateChecks: false });
+  assert.equal(Object.hasOwn(enabled, "disableProviderUpdateChecks"), false);
+  for (const previous of [false, true]) {
+    const rejected = await request({ disableProviderUpdateChecks: previous });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, "invalid_privacy_action");
+  }
+  assert.equal(await readFile(path, "utf8"), JSON.stringify(original));
   assert.equal((await stat(path)).mode & 0o777, 0o640);
   const privacyFile = join(dir, "host-privacy.json");
   assert.equal((await stat(privacyFile)).mode & 0o777, 0o600);

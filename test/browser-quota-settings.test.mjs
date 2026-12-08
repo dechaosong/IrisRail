@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { withChat, selectLanguage } from "./browser-fixture.mjs";
 import { temporary, quota } from "./fixtures.mjs";
 import { quotaSource } from "../src/desktop/source.mjs";
@@ -484,8 +486,10 @@ test("the quota tab reads inactive instances on demand, filters pools and keeps 
     !ui("modal", '[data-account="demo_secondary"]'));
 }, { paired: true }));
 
-test("custom source is verified, masked, retried, matched and removed without overriding built-in readings", t => withChat(t, async (page, fixture) => {
+test("upgraded desktops can retry and retire a masked legacy source, with native T3 readings taking precedence", t => withChat(t, async (page, fixture) => {
   const dir = await temporary(t);
+  const address = "https://meter.example/private-path?sample=demo";
+  await writeFile(join(dir, "quota-source.json"), JSON.stringify({ url: address }), { mode: 0o600 });
   const data = quota();
   data.accounts[0].windows.push({ id: "week", label: "Week", kind: "weekly", usedPercent: 71 });
   data.accounts.push({ ...data.accounts[0], id: "second", providerInstanceId: "demo_secondary" });
@@ -495,24 +499,29 @@ test("custom source is verified, masked, retried, matched and removed without ov
   });
   fixture.control.source = async body => {
     let error;
-    try { if (body.retry) await source.retry(); else await source.set(body.url); } catch (exception) { error = exception.code; }
+    try {
+      if (body.retry === true) await source.retry();
+      else if (body.url === "") await source.remove();
+      else assert.fail("unexpected source action");
+    } catch (exception) {
+      if (exception.code !== "source_read_failed") throw exception;
+      error = exception.code;
+    }
     fixture.control.custom = source.forWindow();
     return { source: source.status(), error };
   };
+  await assert.rejects(source.read(), { code: "source_read_failed" });
+  await page.evaluate(status => { window.fixtureSource = status; }, source.status());
   await openQuota(page);
-  await page.click(".ir-settings-drawer:has(form) > summary", "modal");
-  const submit = async url => page.evaluate(url => {
-    const form = ui("modal", ".ir-source-form"); form.querySelector("input").value = url; form.requestSubmit();
-  }, url);
-  const address = "https://meter.example/private-path?sample=demo";
-  await submit(address);
+  await page.click(".ir-legacy-source > summary", "modal");
   await page.waitFor("读取失败后保留来源且提供重试", () => ui("modal", '[aria-label="重新读取"]').checkVisibility() &&
-    ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("读取失败 · meter.example") && !ui("modal", ".ir-source-form input").value);
+    ui("modal", ".ir-legacy-source summary").innerText.includes("读取失败 · meter.example") &&
+    !ui("modal", ".ir-legacy-source input") && !ui("modal", ".ir-legacy-source").innerHTML.includes("private-path"));
   await page.click('[aria-label="重新读取"]', "modal");
   await page.waitFor("只补充缺少的五小时窗口", () => {
     const row = ui("modal", '[data-account="demo-primary"]');
     return row?.innerText.includes("87.5%") && row.innerText.includes("89%") && row.querySelectorAll(".ir-supplement").length === 1 &&
-      ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("已匹配 · meter.example");
+      ui("modal", ".ir-legacy-source summary").innerText.includes("已匹配 · meter.example");
   });
   const reset = '[data-account="demo-primary"] time.ir-account-reset';
   const toggle = '.ir-reset-option [role=switch]';
@@ -534,21 +543,27 @@ test("custom source is verified, masked, retried, matched and removed without ov
   assert.ok(await page.evaluate(reset => ui("modal", reset).title === new Date(ui("modal", reset).dateTime).toLocaleString("en"), reset));
   assert.equal(await page.evaluate(() => ui("modal", ".ir-source-body > .ir-setting-hint").textContent), "Codex · demo_secondary");
   await page.resize(320);
+  await page.evaluate(() => { ui("modal", ".ir-legacy-source").open = true; });
   assert.ok(await page.evaluate(() => {
-    const form = ui("modal", ".ir-source-form");
-    return form.querySelector("input").getBoundingClientRect().bottom <= form.querySelector("button").getBoundingClientRect().top &&
-      form.scrollWidth <= form.clientWidth;
+    const drawer = ui("modal", ".ir-legacy-source");
+    return drawer.innerText.includes("T3 Settings → Providers") && !drawer.querySelector("form") &&
+      drawer.scrollWidth <= drawer.clientWidth && drawer.querySelectorAll("button:enabled").length === 2;
   }));
   await page.resize(1000);
   await selectLanguage(page, "modal", "zh");
   data.accounts = [{ ...data.accounts[0], providerInstanceId: "not-present" }];
-  await submit("https://meter.example/replacement");
-  await page.waitFor("同域替换不保留原来源的读数", () => ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("尚未匹配实例") &&
+  await page.click('[aria-label="重新读取"]', "modal");
+  await page.waitFor("来源不再匹配时移除旧读数", () => ui("modal", ".ir-legacy-source summary").innerText.includes("尚未匹配实例") &&
     !ui("modal", ".ir-accounts .ir-supplement"));
+  fixture.config.usageLimitSources = [{ id: "t3-native", label: "T3 HTTP", checkedAt: new Date().toISOString(),
+    quotaAccounts: [{ ...quota().accounts[0], windows: [{ id: "5h", kind: "session", usedPercent: 25 }] }] }];
   await page.click('[aria-label="移除来源"]', "modal");
-  await page.waitFor("移除来源后内置额度仍在", () => ui("modal", ".ir-settings-drawer:has(form) summary").innerText.includes("可选") &&
-    ui("modal", '[data-account="demo-primary"]').innerText.includes("89%"));
-  assert.deepEqual(seen, [address, address, "https://meter.example/replacement"]);
+  await page.waitFor("移除旧来源后保留 T3 配置的窗口和内置读数", () => {
+    const row = ui("modal", '[data-account="demo-primary"]');
+    return ui("modal", ".ir-legacy-source").hidden && row.innerText.includes("75%") && row.innerText.includes("89%") &&
+      !ui("modal", '[data-account="demo_secondary"]').innerText.includes("75%") && !ui("modal", ".ir-accounts .ir-supplement");
+  });
+  assert.deepEqual(seen, [address, address, address]);
 }, { paired: true }));
 
 test("checking empty site quotas shows progress until the site responds", { timeout: 30000 }, t => withChat(t, async (page, fixture) => {
@@ -615,7 +630,7 @@ test("a missing native reading names the instance's T3 setting in the details an
 test("web Appearance reads site quotas without a selected chat and explains desktop-only features", t => withChat(t, async page => {
   await openAppearanceQuota(page);
   await page.waitFor("外观页从当前站点读取账号额度", () => ui("settings", '[data-account="demo-primary"]')?.innerText.includes("59%"));
-  assert.ok(await page.evaluate(() => !ui("settings", ".ir-source-form").checkVisibility() &&
+  assert.ok(await page.evaluate(() => !ui("settings", ".ir-source-form") && ui("settings", ".ir-legacy-source").hidden &&
     !ui("settings", '[data-account="demo-primary"] button').checkVisibility() &&
     ui("settings", ".ir-page-head").innerText.includes("额度来自当前 T3 站点")));
   await page.click('[aria-label="隐私与维护"]', "settings");
@@ -625,6 +640,7 @@ test("web Appearance reads site quotas without a selected chat and explains desk
 test("a new pairing waits for its own account list before showing cached instances", t => withChat(t, async (page, fixture) => {
   await openQuota(page);
   await page.waitFor("当前配对的实例可见", () => !!ui("modal", '[data-account="demo_secondary"]'));
+  assert.ok(await page.evaluate(() => ui("modal", ".ir-legacy-source").hidden && !ui("modal", ".ir-source-form")));
   const gate = Promise.withResolvers();
   t.after(gate.resolve);
   fixture.control.view = async body => {
@@ -643,6 +659,7 @@ test("a new pairing waits for its own account list before showing cached instanc
 }, { paired: true }));
 
 test("a linked conversation or Appearance machine explains quota scope without directing users to pair again", t => withChat(t, async (page, fixture) => {
+  await page.evaluate(() => { window.fixtureSource = { state: "configured", origin: "https://meter.example", revision: 0 }; });
   await openQuota(page);
   await page.waitFor("本机配对的账号已载入", () => ui("modal", ".ir-accounts").childElementCount > 0);
   for (const host of ["modal", "settings"]) {
@@ -659,7 +676,7 @@ test("a linked conversation or Appearance machine explains quota scope without d
       const empty = ui(host, ".ir-quota-empty");
       return empty?.checkVisibility() && empty.innerText.includes("远端环境") && !empty.querySelector("button").checkVisibility() &&
         !ui(host, ".ir-page-head .ir-setting-hint").checkVisibility() && !ui(host, ".ir-accounts").childElementCount &&
-        !ui(host, ".ir-settings-drawer:has(form)").checkVisibility();
+        ui(host, ".ir-legacy-source").hidden;
     }, host);
     assert.ok(await page.evaluate(host => parseFloat(getComputedStyle(ui(host, ".ir-quota-empty")).borderTopWidth) > 0, host));
   }
@@ -669,5 +686,5 @@ test("a linked conversation or Appearance machine explains quota scope without d
     document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
   });
   await page.waitFor("切回本机恢复账号和来源", () => ui("settings", ".ir-accounts").childElementCount > 0 &&
-    ui("settings", ".ir-settings-drawer:has(form)").checkVisibility());
+    ui("settings", ".ir-legacy-source").checkVisibility());
 }, { paired: true }));

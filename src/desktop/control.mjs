@@ -212,12 +212,12 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         break;
       case "/v1/source":
         try {
+          if (Object.keys(body).length !== 1) return send(400, '{"error":"invalid_source"}');
           if (body.retry === true) await sources.retry();
-          else if (typeof body.url === "string") await sources.set(body.url);
+          else if (body.url === "") await sources.remove();
           else return send(400, '{"error":"invalid_source"}');
         } catch (error) {
           if (!valid()) return unauthorized();
-          if (error.code === "invalid_source") return send(400, '{"error":"invalid_source"}');
           if (error.code === "source_read_failed") return send(502, '{"error":"source_read_failed"}');
           throw error;
         }

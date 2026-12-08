@@ -413,7 +413,7 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly, stayOnParent }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -437,7 +437,6 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;
           };
-          if (stayOnParent && !atParent()) return "superseded";
           if (!atParent()) await navigate(parent, true);
           if (stale()) return "superseded";
           if (!atParent()) return "failed";
@@ -743,10 +742,10 @@ function subagentNavigation(page, notify) {
   function complete(requestId, status, hostConfirms = false) {
     if (requestId !== pending?.id) return;
     page.clearTimeout(pending.timeout);
-    const { resolve, quote } = pending;
+    const { resolve } = pending;
     pending = null;
     resolve({ status, hostConfirms });
-    if (status === "failed" && !quote) notify("T3 未能打开子任务");
+    if (status === "failed") notify("T3 未能打开子任务");
   }
   return {
     enable(enabled, render) {
@@ -783,10 +782,9 @@ function subagentNavigation(page, notify) {
     async open(environmentId, parentThreadId, childThreadId, fullWidth, sideAction) {
       if (!listeners) return { status: "superseded" };
       if (pending) complete(pending.id, "superseded");
-      const quote = sideAction === "quote";
       const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth,
-        panelOnly: !!sideAction, confirmDelete: sideAction === "delete", ...(quote && { stayOnParent: true }) };
-      const result = new Promise(resolve => { pending = { id: request.requestId, resolve, quote,
+        panelOnly: !!sideAction, confirmDelete: sideAction === "delete" };
+      const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
         timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true

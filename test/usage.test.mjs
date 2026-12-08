@@ -45,18 +45,34 @@ test("managed selections reject unclassified, proxy and mismatched accounts even
 
 test("legacy settings migrate by preset and preserve explicit TPS and native archive choices", () => {
   for (const [preset, expected] of [["完整增强", true], ["专注极简", false], ["静默省电", false]]) {
-    let raw = JSON.stringify({ preset, fiveBudget: 20, weekBudget: 100, tpm: false, context: false });
+    let raw = JSON.stringify({ preset, fiveBudget: 20, weekBudget: 100, tpm: false, context: false, hideLocalMachine: true });
     const storage = { getItem: () => raw, setItem: (key, value) => { raw = value; } };
     const store = settingsStore(storage);
     assert.equal(store.get().tps, expected); assert.equal(store.get().context, false);
-    assert.equal(store.get().hideLocalMachine, false);
-    assert.doesNotMatch(raw, /Budget|tpm/);
+    assert.equal(Object.hasOwn(store.get(), "hideLocalMachine"), false);
+    assert.doesNotMatch(raw, /Budget|tpm|hideLocalMachine/);
     store.set({ tps: !expected }); assert.equal(settingsStore(storage).get().tps, !expected);
   }
   assert.equal(nativeSettings({ getItem: () => null }).confirmArchive, false);
   assert.equal(nativeSettings({ getItem: () => "{" }).confirmArchive, false);
   assert.equal(nativeSettings({ getItem: () => '{"confirmThreadArchive":true}' }).confirmArchive, true);
   assert.equal(nativeSettings({ getItem: () => '{"confirmThreadArchive":true}' }, { confirmArchive: false }).confirmArchive, false);
+});
+
+test("removing either value of hideLocalMachine preserves IrisRail preferences and the native T3 layout", () => {
+  const key = "irisrail.settings.v1", nativeKey = "t3code:client-settings:v1";
+  const preferences = { idleTime: "hidden", tps: false, quotaWindow: "both", rowIcons: ["branch", "pin"] };
+  const native = JSON.stringify({ sidebarRowLayout: { bottom: ["environment:wide"] }, confirmThreadArchive: true });
+  for (const hideLocalMachine of [true, false]) {
+    const values = new Map([[key, JSON.stringify({ ...preferences, hideLocalMachine })], [nativeKey, native]]);
+    const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+    const restored = settingsStore(storage).get();
+    assert.equal(Object.hasOwn(restored, "hideLocalMachine"), false);
+    for (const [setting, expected] of Object.entries(preferences)) assert.deepEqual(restored[setting], expected, setting);
+    assert.deepEqual(JSON.parse(values.get(key)), preferences);
+    assert.deepEqual(settingsStore(storage).get(), restored);
+    assert.equal(values.get(nativeKey), native);
+  }
 });
 
 test("model options expose only supported effort values and names resolve within the selected instance", () => {

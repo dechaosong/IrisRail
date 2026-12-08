@@ -89,7 +89,7 @@ export async function createHostPrivacy({ dir, stateDir, origin, telemetry, chan
     const { value: settings } = await fileState(settingsPath);
     const [database, loopbackOnly] = await Promise.all([db.inspect().catch(() => ({ databaseBytes: null, deletedThreads: null, externalPairs: null })),
       bind(origin(), exec).catch(() => null)]);
-    return { blockTelemetry: value.blockTelemetry === true, disableProviderUpdateChecks: settings.enableProviderUpdateChecks === false,
+    return { blockTelemetry: value.blockTelemetry === true,
       loopbackOnly, linkedEnvironmentsEnabled: settings.linkedEnvironmentsEnabled === true, ...database };
   }
   return {
@@ -97,8 +97,7 @@ export async function createHostPrivacy({ dir, stateDir, origin, telemetry, chan
     network: async () => ({ loopbackOnly: await bind(origin(), exec) }),
     status,
     update(body, valid) {
-      if (Object.keys(body).length !== 1 || !(typeof body.blockTelemetry === "boolean" ||
-          typeof body.disableProviderUpdateChecks === "boolean" || body.clean === true)) throw new Error("invalid_privacy_action");
+      if (Object.keys(body).length !== 1 || (typeof body.blockTelemetry !== "boolean" && body.clean !== true)) throw new Error("invalid_privacy_action");
       const work = tail.then(async () => {
         if (!valid()) throw new Error("window");
         if (body.clean) {
@@ -106,14 +105,7 @@ export async function createHostPrivacy({ dir, stateDir, origin, telemetry, chan
           changed();
           return { ...await status(), cleanup: result };
         }
-        if (typeof body.blockTelemetry === "boolean") await apply(body.blockTelemetry);
-        else {
-          const { value: settings, info } = await fileState(settingsPath);
-          const enableProviderUpdateChecks = !body.disableProviderUpdateChecks;
-          if ((settings.enableProviderUpdateChecks !== false) !== enableProviderUpdateChecks) {
-            await atomicJson(settingsPath, { ...settings, enableProviderUpdateChecks }, info ? Number(info.mode & 0o7777n) : 0o600, info);
-          }
-        }
+        await apply(body.blockTelemetry);
         changed();
         return status();
       });

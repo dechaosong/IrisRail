@@ -40,32 +40,6 @@ li[data-thread-item]:has(> [data-testid="sidebar-row-folder"]) > [data-irisrail-
 }
 /* T3 gives standalone drafts the height of a card with a device footer. */
 [data-testid="sidebar-draft-row"]:not([inert], [inert] *) > div:first-child { height: auto; }
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child:has(+ span.flex-1.truncate) { display: none; }
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) :is([data-testid="sidebar-row-card"], [data-testid="sidebar-row-folder"], [data-testid="sidebar-row-slim"]) div.mt-0\.5 > svg.text-icon-muted:first-child + span.flex-1.truncate { display: none; }
-/* Configurable rows wrap each machine token. Linux and Mac use custom SVGs;
-   the compact branch, worktree and subagent tokens use other Lucide icons. */
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) > [data-sidebar-row] :is(
-  span.flex.items-center:has(> svg:first-child + span.min-w-0.truncate:last-child),
-  span.inline-flex.shrink-0.items-center[role="img"][aria-label]:has(> svg:only-child)
-):has(> svg[aria-hidden="true"].size-3\.5.text-icon-muted:is(
-  .lucide-server, .lucide-cloud, .lucide-monitor, .lucide-laptop,
-  [viewBox="-2 -2 28 28"][fill="currentColor"], [viewBox="0 0 24 24"][stroke-width="1.75"]:not(.lucide)
-)) { display: none; }
-li[data-irisrail-hide-machine="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5:not(.min-h-4)) { height: auto; }
-li[data-irisrail-compact-card="true"]:not([inert], [inert] *) { contain-intrinsic-size: auto 56px; }
-li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div:has(> div.mt-0\.5) {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px;
-}
-li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > :first-child { grid-column: 1 / -1; grid-row: 1; }
-li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > :nth-child(2) { grid-column: 1; grid-row: 2; min-width: 0; overflow: hidden; }
-li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > :nth-child(2) .truncate {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-li[data-irisrail-compact-card="true"]:not([inert], [inert] *) [data-testid="sidebar-row-card"] > div > div.mt-0\.5 {
-  grid-column: 2; grid-row: 2; margin-top: .25rem; align-self: center;
-}
-li[data-irisrail-folder-footer="true"]:not([inert], [inert] *) [data-testid="sidebar-row-folder"] { padding-block: 4px; }
-li[data-irisrail-folder-footer="true"]:not([inert], [inert] *) [data-testid="sidebar-row-folder"] div.mt-0\.5 { margin-top: 1px; }
 li:is([data-irisrail-duration], [data-irisrail-hide-timestamp="true"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }
 li[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {
   content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;

@@ -13,7 +13,7 @@ const storageKey = "irisrail.settings.v1";
 const defaultIcons = ["archive", "unread", "branch"];
 const rowActionDefaults = { order: true, extendMenu: true };
 const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults,
-  hideLocalMachine: false, context: false, notify: false, composerSubtasks: false };
+  context: false, notify: false, composerSubtasks: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
   "完整增强": { ...basic, idleTime: "duration" },
@@ -44,7 +44,7 @@ function normalizeChoices(settings) {
 export function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null);
-    const { turnProgress, ...saved } = stored ?? {};
+    const { turnProgress, hideLocalMachine, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
       turnFold: false, autoHistory: false, projectHeaderHighlight: false, ...appearanceDefaults,
@@ -63,7 +63,7 @@ export function settingsStore(storage) {
     normalizeChoices(result);
     if (["mutedSchedules", "relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
-    } else if (turnProgress !== undefined) {
+    } else if (turnProgress !== undefined || hideLocalMachine !== undefined) {
       storage.setItem(storageKey, JSON.stringify(saved));
     }
     return withIdleFlags(result);
@@ -229,8 +229,7 @@ const hints = {
   projectHeaderHighlight: "为项目名添加底色。收起时颜色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
-  notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。",
-  hideLocalMachine: "收起本机会话的设备图标与名称，远端设备名照常显示。"
+  notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "已停用",
@@ -340,7 +339,6 @@ function settingsCard(document, store, actions, prefix, foreground) {
     feature(appearance, key);
     appearanceControl(appearance, key, store, actions.previewAppearance, syncers);
   }
-  feature(appearance, "hideLocalMachine");
   feature(appearance, "order", "拖动调整顺序");
   feature(appearance, "projectHeaderHighlight", "突出显示项目标题");
   appearanceControl(appearance, "projectHeaderHighlight", store, actions.previewAppearance, syncers);
@@ -543,18 +541,15 @@ function settingsCard(document, store, actions, prefix, foreground) {
       if (cleaning) actions.notify(message, null, card.closest("dialog[open]"));
     } finally { if (revision === epoch) { hostBusy = cleaning = false; sync(); } }
   }
-  function hostSwitch(key, label, hint, invert = false) {
-    const toggle = control(document, "", label, () => inspectHost({ [key]: !host[key] }, row));
-    toggle.className = "ir-switch"; toggle.setAttribute("role", "switch");
-    toggle.append(element(document, "span"));
-    const row = settingRow(privacyControls, label, hint, toggle);
-    syncers.push(() => {
-      toggle.disabled = hostBusy || !actions.hostConnected() || !host;
-      toggle.setAttribute("aria-checked", String(!!host && (invert ? !host[key] : host[key] === true)));
-    });
-  }
-  hostSwitch("blockTelemetry", "拦截 T3 遥测上报", "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。");
-  hostSwitch("disableProviderUpdateChecks", "后台检查模型工具更新", "允许 T3 检查 Codex 等命令行工具是否有新版本。", true);
+  const telemetryLabel = "拦截 T3 遥测上报";
+  const telemetry = control(document, "", telemetryLabel, () => inspectHost({ blockTelemetry: !host.blockTelemetry }, telemetryRow));
+  telemetry.className = "ir-switch"; telemetry.setAttribute("role", "switch");
+  telemetry.append(element(document, "span"));
+  const telemetryRow = settingRow(privacyControls, telemetryLabel, "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。", telemetry);
+  syncers.push(() => {
+    telemetry.disabled = hostBusy || !actions.hostConnected() || !host;
+    telemetry.setAttribute("aria-checked", String(host?.blockTelemetry === true));
+  });
   const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
   const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }, cleanRow));
   const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");

@@ -12,11 +12,12 @@ export function isRunning(thread) {
 export function buildCommand(type, threadId, orderKey, commandId = crypto.randomUUID()) {
   if (!actions.has(type) || typeof threadId !== "string" || !threadId.trim() || typeof commandId !== "string" || !commandId.trim()) throw new Error("不支持的会话操作");
   if (type === "thread.fork") {
-    const { sideChat, targetThreadId, title } = orderKey ?? {};
-    if ((sideChat !== undefined && sideChat !== true) || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
+    const { targetThreadId, title, sideChat } = orderKey ?? {};
+    if (sideChat !== undefined || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
         (title !== undefined && typeof title !== "string")) throw new Error("无效的聊天分支参数");
+    const name = title?.trim();
     return { type, commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
-      targetThreadId, sourcePoint: { type: "latest_stable" }, ...(sideChat && { sideChat }), ...(title ? { title } : {}) };
+      targetThreadId, sourcePoint: { type: "latest_stable" }, ...(name && { title: name }) };
   }
   if ((reorderTypes.has(type) || orderKey !== undefined) && !validOrderKey(orderKey)) throw new Error("无效的 orderKey");
   if (orderKey !== undefined && !reorderTypes.has(type) && type !== "thread.pin") throw new Error("此操作不接受 orderKey");
