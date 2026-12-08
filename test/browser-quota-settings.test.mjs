@@ -304,6 +304,7 @@ test("the account refresh icon acknowledges the click immediately and suppresses
   await openAppearanceQuota(page);
   await page.click('[aria-label="Antigravity"]', "settings");
   const refresh = `${agyInstance} .ir-account-identity button`;
+  await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
   await page.waitFor("账号刷新按钮就绪", sel => ui("settings", sel)?.checkVisibility() && !ui("settings", sel).disabled, refresh);
   const state = await page.evaluate(sel => {
     const button = ui("settings", sel), group = button.closest('[role="tabpanel"]').querySelector(".ir-page-head button");
@@ -314,6 +315,13 @@ test("the account refresh icon acknowledges the click immediately and suppresses
     return result;
   }, refresh);
   assert.deepEqual(state, { busy: "true", disabled: true, status: "正在读取…", iconSpins: true, groupBusy: "true" });
+  await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await page.waitFor("减少动效时停转图标并保留刷新反馈", sel => {
+    const button = ui("settings", sel);
+    return button.ariaBusy === "true" && button.disabled &&
+      button.closest("article").querySelector(".ir-account-status").innerText === "正在读取…" &&
+      getComputedStyle(button.querySelector("svg")).animationName === "none";
+  }, refresh);
   gate.resolve();
   await page.waitFor("刷新完成后图标恢复", sel => {
     const button = ui("settings", sel), group = button.closest('[role="tabpanel"]').querySelector(".ir-page-head button");
