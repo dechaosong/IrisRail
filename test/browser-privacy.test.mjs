@@ -55,7 +55,7 @@ test("language and connection details fit narrow and wide modal and inline setti
 
 test("privacy failures stay beside the affected controls and can be retried in place", t => withChat(t, async (page, fixture) => {
   let failing = true, writes = 0;
-  const state = { blockTelemetry: false, disableProviderUpdateChecks: false, externalPairs: 0, databaseBytes: 1024, deletedThreads: 0 };
+  const state = { blockTelemetry: false, externalPairs: 0, databaseBytes: 1024, deletedThreads: 0 };
   fixture.control.hostPrivacy = body => {
     if (body) writes++;
     if (failing) return { error: body ? "host_settings_changed" : "host_unavailable" };
@@ -107,7 +107,8 @@ test("the access link crosses a real isolated world and reports router failures"
 test("Edge host controls intercept telemetry and safely purge a temporary T3 database", { timeout: 30000 }, async t => {
   const dir = await temporary(t), stateDir = await temporary(t), db = join(stateDir, "statev2.sqlite");
   const sqlite = async sql => (await run("/usr/bin/sqlite3", ["-init", "/dev/null", db, sql])).stdout.trim();
-  await writeFile(join(stateDir, "settings.json"), '{"enableProviderUpdateChecks":true,"fixture":1}');
+  const settings = '{"enableProviderUpdateChecks":false,"fixture":1}';
+  await writeFile(join(stateDir, "settings.json"), settings);
   await sqlite(`
     CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT);
     INSERT INTO orchestration_v2_projection_threads VALUES ('old','2026-01-01'), ('live', NULL);
@@ -172,9 +173,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
       const beacon = navigator.sendBeacon("https://ingest.t3.codes/test");
       return [fetchBlocked, beacon, telemetryAttempts.length];
     }), [true, false, 0]);
-    await page.click(update, "modal");
-    await page.waitFor("真实更新开关已关闭", update => ui("modal", update).getAttribute("aria-checked") === "false", update);
-    assert.deepEqual(JSON.parse(await readFile(join(stateDir, "settings.json"), "utf8")), { enableProviderUpdateChecks: false, fixture: 1 });
+    assert.equal(await page.evaluate(update => !!ui("modal", update), update), false);
     const loading = await page.evaluate(clean => {
       const button = ui("modal", clean);
       button.click();
@@ -215,6 +214,7 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
     await page.waitFor("已恢复桌面遥测开关", block => ui("modal", block).getAttribute("aria-checked") === "false", block);
     assert.deepEqual(telemetry, [true, false]);
     assert.equal(environment.size, 0);
+    assert.equal(await readFile(join(stateDir, "settings.json"), "utf8"), settings);
     await page.click('[aria-label="在 T3 查看授权"]', "modal");
     await page.waitFor("进入 T3 所选机器的授权列表", () => location.pathname === "/settings/access" &&
       new URLSearchParams(location.search).get("machine") === "a" && location.hash === "#authorized-clients" &&

@@ -23,7 +23,7 @@ test("all five desktop POST routes reject invalid Host, Origin and window creden
     session: { pair: () => { calls.push("pair"); return "a"; }, view: () => { calls.push("view"); return {}; },
       command: () => { calls.push("command"); return { ok: true }; },
       refreshQuota: () => { calls.push("refresh-quota"); return {}; } },
-    sources: { forWindow: () => [], set: () => { calls.push("source"); } } });
+    sources: { forWindow: () => [], remove: () => { calls.push("source"); } } });
   const server = await listenQuota({ port: 0, controller });
   t.after(() => new Promise(resolve => server.close(resolve)));
   const port = server.address().port, host = `127.0.0.1:${port}`;
@@ -69,7 +69,10 @@ test("all five desktop POST routes reject invalid Host, Origin and window creden
     assert.equal((await request("/v1/pair", "OPTIONS", { ...preflight, ...patch })).status, 403);
   }
   assert.deepEqual(calls, []);
-  assert.equal((await request("/v1/source", "POST", valid, "{}")).status, 400);
+  for (const body of [{}, { url: "https://meter.example" }, { retry: true, url: "" }]) {
+    const reply = await request("/v1/source", "POST", valid, JSON.stringify(body));
+    assert.deepEqual([reply.status, reply.body.error], [400, "invalid_source"]);
+  }
   for (const route of routes) assert.equal((await request(`/v1/${route}`, "POST", valid, route === "source" ? '{"url":""}' : "{}")).status, 200, route);
   assert.deepEqual(calls, routes);
 });

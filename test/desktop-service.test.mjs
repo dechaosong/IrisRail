@@ -184,22 +184,25 @@ test("turning off the plugin cancels a pairing queued behind restoration or the 
   assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
 });
 
-test("paired side chats and ordinary branches reconstruct the latest stable fork in the source environment", async t => {
+test("paired forks preserve optional titles, use the latest stable checkpoint and stay in the source environment", async t => {
   const env = environment(t), session = createSession(env.options);
   t.after(session.close);
   await session.pair("a");
-  const command = { type: "thread.fork", commandId: "fixture-fork", sourceThreadId: "thread:1",
-    targetThreadId: "child", title: "Quote", sideChat: true, createdBy: "user", creationSource: "web",
-    sourcePoint: { type: "latest_stable" } };
-  await assert.rejects(session.command({ environmentId: "foreign", command }), /本机环境/);
-  await assert.rejects(session.command({ environmentId: "a", command: { ...command, sideChat: false } }), /无效的聊天分支参数/);
-  assert.deepEqual(await session.command({ environmentId: "a", command }), { ok: true });
-  const { sideChat, title, ...branch } = { ...command, commandId: "fixture-branch", targetThreadId: "branch" };
-  assert.deepEqual(await session.command({ environmentId: "a", command: { ...branch, sourcePoint: { type: "run", runId: "ongoing" } } }), { ok: true });
-  assert.deepEqual(env.frames.filter(frame => frame.tag === "orchestration.dispatchCommand").map(frame => frame.payload), [command, branch]);
+  const branch = { type: "thread.fork", commandId: "fixture-branch", sourceThreadId: "thread:1", targetThreadId: "branch",
+    createdBy: "user", creationSource: "web", sourcePoint: { type: "latest_stable" } };
+  const titled = { ...branch, commandId: "fixture-titled", targetThreadId: "named-branch", title: "Alternative plan" };
+  await assert.rejects(session.command({ environmentId: "foreign", command: branch }), /本机环境/);
+  for (const options of [{ sideChat: true }, { sideChat: false }, { title: 42 }]) {
+    await assert.rejects(session.command({ environmentId: "a", command: { ...titled, ...options } }), /无效的聊天分支参数/);
+  }
+  const requestedRun = { ...branch, sourcePoint: { type: "run", runId: "ongoing" } };
+  assert.deepEqual(await session.command({ environmentId: "a", command: requestedRun }), { ok: true });
+  assert.deepEqual(await session.command({ environmentId: "a", command: { ...titled } }), { ok: true });
+  assert.deepEqual(env.frames.filter(frame => frame.tag === "orchestration.dispatchCommand").map(frame => frame.payload), [branch, titled]);
   env.rejectDispatch({ _tag: "OrchestrationV2DispatchCommandError", commandType: "thread.fork",
     message: "No stable source run was found for fork source latest_stable." });
-  await assert.rejects(session.command({ environmentId: "a", command: branch }), { code: "fork_no_checkpoint" });
+  const nextBranch = { ...branch, commandId: "fixture-no-checkpoint", targetThreadId: "next-branch" };
+  await assert.rejects(session.command({ environmentId: "a", command: nextBranch }), { code: "fork_no_checkpoint" });
 });
 
 test("pair accepts loopback bootstrap URLs and checks identity, protocol, scopes and expiry before saving", async t => {
@@ -289,11 +292,13 @@ test("a cold view returns the conversation while settings routing is still block
   assert.equal(probe.mock.callCount(), 0);
 });
 
-test("two desktop windows and the CLI share pairing, then a restarted daemon restores the grant and source", { timeout: 10000 }, async t => {
+test("two desktop windows and the CLI share pairing, then a restarted daemon restores the grant and legacy quota source", { timeout: 10000 }, async t => {
   const dir = await temporary(t), env = environment(t), credentials = new Map();
   const gate = Promise.withResolvers(), entered = Promise.withResolvers();
   env.runPair.mock.mockImplementation(() => { entered.resolve(); return gate.promise; });
   const source = "https://quota.example/work?account=fixture";
+  const sourceFile = join(dir, "quota-source.json");
+  await writeFile(sourceFile, JSON.stringify({ url: source }), { mode: 0o600 });
   const options = { ...daemonOptions(dir, env.options),
     discover: async () => ({ port: 1234, targets: [{ id: "left" }, { id: "right" }] }),
     follow: async ({ target, keys }) => {
@@ -318,9 +323,12 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   for (const reply of [first, second]) { assert.equal(reply.status, 200); assert.deepEqual(await reply.json(), { environmentId: "a" }); }
   assert.equal(local.environmentId, "a");
   assert.equal(env.runPair.mock.callCount(), 1);
-  const saved = await post("source", right, { url: source });
-  assert.equal(saved.status, 200);
-  assert.deepEqual((await saved.json()).source, { state: "ready", origin: "https://quota.example", revision: 1 });
+  const replacement = await post("source", right, { url: "https://other.example/quota" });
+  assert.equal(replacement.status, 400);
+  assert.deepEqual(await replacement.json(), { error: "invalid_source" });
+  const retried = await post("source", right, { retry: true });
+  assert.equal(retried.status, 200);
+  assert.deepEqual((await retried.json()).source, { state: "ready", origin: "https://quota.example", revision: 0 });
   await assert.rejects(startDaemon(options), /已在运行/);
   await assert.rejects(localRequest(dir, "other"), /未知本机操作/);
   await daemon.close();
@@ -339,6 +347,10 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   assert.deepEqual((await fresh.json()).custom[0].quotaAccounts, quota().accounts);
   assert.equal(env.runPair.mock.callCount(), 1);
   assert.equal(env.requests.filter(path => path === "/oauth/token").length, 1);
+  const removed = await post("source", credentials.get("right"), { url: "" });
+  assert.equal(removed.status, 200);
+  assert.deepEqual((await removed.json()).source, { state: "disabled", origin: null });
+  await assert.rejects(stat(sourceFile), { code: "ENOENT" });
 });
 
 test("manual resume remains available outside startup, including after a cancellation or a restart", async t => {

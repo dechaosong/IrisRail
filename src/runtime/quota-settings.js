@@ -33,61 +33,45 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
   otherTitle.append(el("strong", "", "其他提供方"), otherCount); others.append(otherTitle, otherList);
   panel.append(head, toolbar, empty, list, figures, others, el("h3", "ir-section-title", "显示偏好"), preferences);
 
-  const source = el("details", "ir-settings-drawer"), summary = el("summary"), sourceState = el("small", "ir-note");
-  summary.append(el("strong", "", "自定义 HTTP 配额源"), sourceState);
+  const source = el("details", "ir-settings-drawer ir-legacy-source"), summary = el("summary"), sourceState = el("small", "ir-note");
+  source.hidden = true;
+  summary.append(el("strong", "", "旧版 HTTP 配额源"), sourceState);
   const content = el("div", "ir-source-body"), reason = el("span", "ir-setting-hint");
-  const form = el("form", "ir-source-form"), url = el("input");
-  url.type = "url"; url.required = true; url.placeholder = "https://quota.example/v1"; url.autocomplete = "off"; url.spellcheck = false;
-  url.setAttribute("aria-label", "自定义 HTTP 配额源 URL");
-  const save = el("button", "ir-button", "保存并验证"); save.type = "submit"; form.append(url, save);
   const sourceActions = el("div", "ir-source-actions");
   const retry = button("重新读取", () => writeSource({ retry: true }));
   const remove = button("移除来源", () => writeSource({ url: "" }));
   sourceActions.append(retry, remove);
   const sourceFeedback = el("output", "ir-note"); sourceFeedback.setAttribute("aria-live", "polite");
-  const help = el("details", "ir-format-help");
-  help.append(el("summary", "", "接口格式与账号匹配"), el("p", "ir-setting-hint",
-    "服务需返回 IrisRail v1 配额 JSON，按 providerInstanceId 匹配实例。内置来源优先，仅补充缺少的窗口。"));
-  content.append(el("span", "", "已有自己的额度统计服务时，可在这里补充账号缺少的读数。"), reason, form, sourceActions, sourceFeedback, help);
+  content.append(el("span", "", "要迁移此来源，请在 T3 设置 → 智能体提供方中添加同一 HTTP 地址，确认读数后再移除旧来源。"), reason, sourceActions, sourceFeedback);
   source.append(summary, content); panel.append(source);
   let sourceBusy = false, checking, checkFailed = false;
-  form.addEventListener("submit", event => {
-    event.preventDefault();
-    if (!/^https?:\/\//i.test(url.value.trim())) { sourceFeedback.textContent = "请输入 HTTP 或 HTTPS 地址。"; return; }
-    void writeSource({ url: url.value.trim() });
-  });
   async function writeSource(body) {
     if (sourceBusy) return;
     sourceBusy = true; sourceFeedback.textContent = ""; update();
     try {
       await actions.source(body);
-      if (body.url !== undefined) url.value = "";
       sourceFeedback.textContent = body.url === "" ? "已移除来源" : "读取完成";
     } catch (error) {
-      if (error.code === "source_read_failed") url.value = "";
       sourceFeedback.textContent = error.code === "source_read_failed" ? "读取失败，已保留地址。" : "操作未完成，请检查地址或本机连接。";
     } finally { sourceBusy = false; update(); }
   }
   function updateSource(status, data, accounts) {
-    source.hidden = !status.desktopWindow || data.differentEnvironment;
+    const upstream = status.source;
+    source.hidden = !status.desktopWindow || data.differentEnvironment || !upstream?.origin;
     if (source.hidden) return;
-    const available = status.daemon === "ready", upstream = status.source, present = !!upstream?.origin;
+    const available = status.daemon === "ready";
     const matched = accounts.filter(account => data.matched.includes(account.instanceId));
-    let label = "可选", hint = "";
-    if (present) {
-      if (upstream.state === "failed") { label = "读取失败"; hint = "地址已保留，可以重新读取或替换。"; }
-      else if (upstream.state !== "ready") label = "等待读取";
-      else if (!data.generation || !accounts.length) { label = "等待可用账号"; hint = "服务可读取，待当前环境的账号就绪后匹配。"; }
-      else if (!data.sourceRead) label = "正在匹配…";
-      else if (!matched.length) { label = "尚未匹配实例"; hint = "请核对服务返回的 providerInstanceId 与 T3 实例标识。"; }
-      else { label = "已匹配"; hint = matched.map(account => account.label).join(" · "); }
-    }
-    sourceState.replaceChildren(document.createTextNode(label), ...(present ? [plain("span", ` · ${new URL(upstream.origin).host}`)] : []));
+    let label, hint = "";
+    if (upstream.state === "failed") label = "读取失败";
+    else if (upstream.state !== "ready") label = "等待读取";
+    else if (!data.generation || !accounts.length) { label = "等待可用账号"; hint = "服务可读取，待当前环境的账号就绪后匹配。"; }
+    else if (!data.sourceRead) label = "正在匹配…";
+    else if (!matched.length) { label = "尚未匹配实例"; hint = "请核对服务返回的 providerInstanceId 与 T3 实例标识。"; }
+    else { label = "已匹配"; hint = matched.map(account => account.label).join(" · "); }
+    sourceState.replaceChildren(document.createTextNode(label), plain("span", ` · ${new URL(upstream.origin).host}`));
     reason.translate = !(matched.length && label === "已匹配" && available);
-    reason.textContent = available ? hint : "启动本机服务后可设置此来源。"; reason.hidden = !reason.textContent;
-    save.textContent = present ? "替换并验证" : "保存并验证";
-    url.disabled = save.disabled = retry.disabled = remove.disabled = sourceBusy || !available;
-    sourceActions.hidden = !present || !available;
+    reason.textContent = available ? hint : "启动本机服务后可重试或移除旧来源。"; reason.hidden = !reason.textContent;
+    retry.disabled = remove.disabled = sourceBusy || !available;
   }
 
   let active = false, filter = "", scope, visibleList = [], last, settings;

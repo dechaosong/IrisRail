@@ -1,6 +1,6 @@
 {
   "name": "irisrail",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "T3 Code 的会话侧栏、待处理会话条与输入框仪表条",
   "type": "module",
   "bin": { "irisrail": "./bin/irisrail.mjs" },
@@ -10,6 +10,6 @@
     "test": "node --test test/*.test.mjs",
     "check": "npm run build && npm test"
   },
-  "files": ["bin/", "src/", "dist/", "packaging/", "scripts/", "test/", "docs/images/", "docs/guide/", "docs/t3-compatibility.json", "README.md", "README_EN.md", "LICENSE"],
+  "files": ["bin/", "src/", "dist/", "packaging/", "scripts/", "test/", "docs/images/", "docs/t3-compatibility.json", "README.md", "README_EN.md", "LICENSE"],
   "license": "MIT"
 }
