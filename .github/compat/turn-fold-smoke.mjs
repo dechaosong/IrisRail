@@ -81,26 +81,36 @@ export async function checkTurnFold({ browser, origin, cookieForOrigin, environm
     await page.goto(`${origin}/${environmentId}/${threadId}`);
     const timeline = page.locator(".messages-timeline-scroll");
     const row = id => timeline.locator(`[data-timeline-row-id="${id}"]`);
-    const process = [row("sample-command"), row("sample-progress").getByText(firstUpdate),
-      row("sample-last").getByText(lastUpdate), row("sample-recovery")];
-    const retained = [row("sample-question").getByText(question), row("sample-error").getByText(errorText)];
     await page.evaluate(() => localStorage.setItem("irisrail.settings.v1", JSON.stringify({ turnFold: true, turnProgress: true })));
     await page.addScriptTag({ path: fileURLToPath(new URL("../../dist/irisrail.user.js", import.meta.url)) });
-    const fold = timeline.locator('[data-ir-turn-action="fold"]');
+    const pluginFold = timeline.locator('[data-ir-turn-action="fold"]');
+    const hostFold = row("turn-fold:sample-run").locator("button[aria-expanded]");
     // A host without provider credentials can show a dismissible banner over the first turn.
     const dismiss = page.getByRole("button", { name: /Dismiss Codex provider (error|warning)/i });
     await page.addLocatorHandler(dismiss, button => button.click());
-    for (const entry of process) await entry.waitFor();
-    for (const text of retained) await text.waitFor();
-    await fold.click();
-    for (const entry of process) await entry.waitFor({ state: "detached" });
-    for (const text of retained) await text.waitFor();
-    assert.equal(await fold.getAttribute("aria-expanded"), "false");
-    await fold.click();
-    for (const entry of process) await entry.waitFor();
-    for (const text of retained) await text.waitFor();
-    assert.equal(await fold.getAttribute("aria-expanded"), "true");
+    await pluginFold.or(hostFold).waitFor();
+    const native = await hostFold.isVisible();
+    const fold = native ? hostFold : pluginFold;
+    const process = [row("sample-command"), row("sample-progress").getByText(firstUpdate)];
+    const retained = [row("sample-question").getByText(question), row("sample-error").getByText(errorText)];
+    const last = row("sample-last").getByText(lastUpdate);
+    if (native) {
+      // 0.1.15 keeps the latest commentary beside the failure, and groups the recovered retry.
+      retained.push(last);
+      process.push(row("work-toggle:sample-recovery"));
+      assert.match(await fold.innerText(), /\b5s\b/);
+    } else {
+      process.push(last, row("sample-recovery"));
+    }
+    // Test the actual initial state as well as both transitions.
+    for (const [index, expanded] of [!native, native, !native].entries()) {
+      if (index) await fold.click();
+      for (const entry of process) await entry.waitFor({ state: expanded ? "visible" : "detached" });
+      for (const text of retained) await text.waitFor();
+      assert.equal(await fold.getAttribute("aria-expanded"), String(expanded));
+      assert.equal(await pluginFold.count(), native ? 0 : 1);
+    }
     assert.equal(await timeline.locator("[data-ir-turn-progress], [data-ir-turn-action=progress]").count(), 0);
-    console.log("Release UI: failed turn folded all commentary and recovered retries, kept the prompt and final error, and restored native rows on expansion");
+    console.log(`Release UI: ${native ? "T3" : "IrisRail"} failed-turn control toggled activity and recovered retries, preserved the prompt and final error, and restored the initial state`);
   } finally { await context.close(); }
 }

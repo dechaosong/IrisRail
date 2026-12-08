@@ -1,0 +1,405 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { join } from "node:path";
+import { access, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { accountKey, antigravityProfile } from "../src/desktop/quota-probes.mjs";
+import { createProviderQuotas } from "../src/desktop/provider-quotas.mjs";
+import { launchQuotaThread } from "../src/desktop/quota-wakeup.mjs";
+import { temporary } from "./fixtures.mjs";
+
+const minute = 60000, five = 300 * minute, week = 7 * 24 * 60 * minute;
+const origin = Date.UTC(2026, 11, 1);
+const identity = id => accountKey(id + "@fixture.invalid");
+const providers = (...ids) => ids.map(instanceId => ({ instanceId, driver: "antigravity", auth: { status: "authenticated", type: "oauth-personal" } }));
+const reading = (remaining, end) => ({ remaining_fraction: remaining, ...(end && { reset_time: new Date(end).toISOString() }) });
+const packet = (weekly, short = weekly, third) => ({ status: "SUCCESS", command: { data: { groups: [{ buckets: [
+  { id: "gemini-weekly", ...weekly }, { id: "gemini-5h", ...short }, ...(third ? [{ id: "3p-weekly", ...third }, { id: "3p-5h", ...third }] : [])
+] }] } } });
+
+async function fixture(t, ids = ["one"]) {
+  const state = { time: origin, reads: [], usageReads: [], probeOptions: [], sends: [], ids, accounts: {}, models: {}, data: packet(reading(.9, origin + minute)), timers: new Set() };
+  const stateDir = await temporary(t), file = join(stateDir, "wakeup.sqlite");
+  const credential = id => join(antigravityProfile(id, stateDir), "antigravity-oauth-token");
+  for (const id of ids) {
+    await mkdir(antigravityProfile(id, stateDir), { recursive: true });
+    await writeFile(credential(id), "fixture", { mode: 0o600 });
+  }
+  function open() {
+    const service = createProviderQuotas({ environmentId: "local", stateDir, wakeupFile: file, now: () => state.time,
+      setWakeupTimer(fn, delay) { const timer = { fn, at: state.time + delay }; state.timers.add(timer); return timer; },
+      clearWakeupTimer(timer) { state.timers.delete(timer); }, antigravityProbe: async ({ instanceId, signal }) => {
+        state.usageReads.push(instanceId);
+        if (state.beforeUsage) await state.beforeUsage(signal);
+        return state.data;
+      },
+      wakeupProbe: async ({ instanceId, signal, expectedAccount, poolModelIds }, visit) => {
+        state.reads.push(instanceId);
+        state.probeOptions.push({ expectedAccount, poolModelIds });
+        if (state.before) await state.before(signal);
+        return visit({ account: state.accounts[instanceId] ?? identity(instanceId), models: state.models[instanceId] ?? { gemini: "gemini-flash", "claude-gpt": "claude-haiku" }, packet: state.data,
+          send: async pool => { state.sends.push([instanceId,pool]); if (state.send) await state.send(signal); } });
+      } });
+    service.update({ type: "snapshot", config: { providers: providers(...ids) } });
+    t.after(service.close);
+    return service;
+  }
+  state.service = open();
+  return Object.assign(state, { file, open, credential, async switchLogin(id, newId) {
+    state.accounts[id] = identity(newId);
+    await writeFile(credential(id), `fixture-${newId}`);
+  }, async tick() {
+    const due = [...state.timers].filter(timer => timer.at <= state.time);
+    for (const timer of due) state.timers.delete(timer);
+    await Promise.all(due.map(timer => timer.fn()));
+  }, async configure(instanceId = "one", window = "week", enabled = true, pool = "gemini") {
+    const account = await state.service.refresh(instanceId);
+    return state.service.configureWakeup({ instanceId, quotaScope: account.quotaScope, pool, window, enabled });
+  } });
+}
+
+test("opt-in only, current verified scope, independent windows and advertised pools", async t => {
+  const f = await fixture(t, ["one","two"]);
+  assert.equal(f.timers.size, 0); assert.deepEqual(f.reads, []);
+  await f.service.view("one");
+  const one = await f.service.refresh("one");
+  await f.service.refresh("one"); await f.service.refresh("two");
+  assert.deepEqual(f.reads, []); assert.ok(f.usageReads.length >= 3);
+  assert.deepEqual(one.wakeup, { gemini: { week: false, five: false } });
+  assert.equal((await f.service.view()).one.quotaScope, one.quotaScope);
+  await assert.rejects(access(f.file), { code: "ENOENT" });
+  for (const override of [{ quotaScope: "other" }, { instanceId: "two" }, { pool: "claude-gpt" }, { pool: "__proto__" }, { window: "monthly" }, { enabled: 1 }]) {
+    await assert.rejects(f.service.configureWakeup({ instanceId: "one", pool: "gemini", window: "week", enabled: true, quotaScope: one.quotaScope, ...override }));
+  }
+  assert.deepEqual(f.sends, []);
+  const updated = await f.configure();
+  assert.equal(updated.wakeup.gemini.week, true); assert.equal(updated.wakeup.gemini.five, false);
+  assert.equal((await stat(f.file)).mode & 0o777, 0o600);
+  assert.doesNotMatch((await readFile(f.file)).toString(), /@fixture|gemini-flash/);
+  f.time += 3 * minute; f.data = packet(reading(1)); await f.tick();
+  assert.deepEqual(f.sends, [["one","gemini"]]);
+});
+
+test("sleep, merged deadlines, durable reservation across aliases and restart, separate receipt and confirmation", async t => {
+  const f = await fixture(t, ["one","alias","other"]);
+  f.accounts.alias = identity("one");
+  f.data = packet(reading(.9, origin + minute), undefined, reading(.7, origin + minute));
+  for (const id of ["one","alias"]) for (const key of ["week","five"]) await f.configure(id,key);
+  await f.configure("other","week",true,"claude-gpt");
+  f.service.close(); f.time += 12 * 3600000;
+  f.data = packet(reading(1), undefined, reading(1));
+  f.service = f.open(); // Resumes from the host snapshot without opening a view.
+  await f.tick(); await f.tick();
+  assert.equal(f.sends.length, 2); assert.equal(f.sends.filter(([,p]) => p === "gemini").length, 1);
+  assert.ok(f.sends.some(([id,p]) => id === "other" && p === "claude-gpt"));
+  let status = (await f.service.refresh("one")).wakeup.gemini;
+  assert.equal(status.status, "submitted"); assert.equal(status.windows.week.submittedAt, f.time);
+  assert.equal(status.windows.week.confirmedAt, undefined); assert.equal(status.windows.five.oldDeadline, origin + minute);
+  f.time += minute; f.data = packet(reading(.98, f.time + week), reading(.98, f.time + five));
+  status = (await f.service.refresh("one")).wakeup.gemini;
+  assert.equal(status.status, "confirmed"); assert.equal(status.windows.week.newDeadline, f.time + week);
+});
+
+test("full rolling projections require independent samples after a real expired deadline", async t => {
+  const f = await fixture(t);
+  f.data = packet(reading(1, f.time + week)); await f.configure(); await f.tick();
+  for (let i = 0; i < 3; i++) { f.time += week; f.data = packet(reading(1, f.time + week)); await f.tick(); }
+  assert.deepEqual(f.sends, []);
+  const old = f.time + minute;
+  f.data = packet(reading(.8, old)); await f.service.refresh("one");
+  f.time = old + minute; f.data = packet(reading(1, f.time + week)); await f.tick();
+  assert.deepEqual(f.sends, []);
+  f.time += 5 * minute; f.data = packet(reading(1, f.time + week)); await f.tick();
+  assert.equal(f.sends.length, 1);
+});
+
+test("normal activity, malformed readings and a single full fixed future deadline", async t => {
+  const f = await fixture(t);
+  await f.configure(); await f.tick(); f.time += 3 * minute;
+  for (const bad of [{ remaining_fraction: 2 }, { remaining_fraction: 1, reset_time: "tomorrow" }, {}, { remaining_fraction: .4 }]) {
+    f.data = packet(bad); await f.tick(); f.time += 5 * minute;
+  }
+  const end = f.time + week; f.data = packet(reading(1, end)); await f.tick();
+  f.time += 5 * minute; await f.tick();
+  assert.deepEqual(f.sends, []); assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "alreadyUsed");
+});
+
+test("ambiguous transport outcome never retries after timeout, restart or re-enabling", async t => {
+  const f = await fixture(t); await f.configure();
+  f.send = async () => { throw new Error("timeout"); };
+  f.time += 2 * minute; f.data = packet(reading(1)); await f.tick();
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "uncertain");
+  f.service.close(); f.service = f.open(); await f.tick();
+  await f.configure("one","week",false); await f.configure(); f.time += week; await f.tick();
+  assert.equal(f.sends.length, 1);
+});
+
+test("disable and lost config abort pending probes, account switches discard consent", async t => {
+  const f = await fixture(t); const first = await f.configure();
+  f.time += 2 * minute; f.data = packet(reading(1));
+  const waiting = Promise.withResolvers();
+  f.before = signal => { waiting.resolve(); return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true })); };
+  const pending = f.tick(); await waiting.promise;
+  await f.service.configureWakeup({ instanceId: "one", quotaScope: first.quotaScope, pool: "gemini", window: "week", enabled: false });
+  await pending; assert.equal(f.timers.size,0);
+  f.before = null; await f.configure();
+  f.service.setWakeupLive(false); assert.equal(f.timers.size,0); assert.equal(f.service.snapshot().one.wakeup, undefined);
+  await assert.rejects(f.service.configureWakeup({ instanceId: "one", quotaScope: first.quotaScope, pool: "gemini", window: "week", enabled: true }));
+  await f.switchLogin("one", "switched"); f.service.setWakeupLive(true); await f.tick();
+  const second = await f.service.refresh("one"); assert.notEqual(second.quotaScope, first.quotaScope);
+  assert.equal(second.wakeup.gemini.week,false); assert.deepEqual(f.sends, []);
+  await f.switchLogin("one", "one"); assert.equal((await f.service.refresh("one")).wakeup.gemini.week,false);
+});
+
+test("missing identity, unsupported auth, unsafe storage and stale capabilities fail closed", async t => {
+  const f = await fixture(t);
+  f.accounts.one = "unknown"; assert.equal((await f.service.refresh("one")).wakeup.gemini.week, false);
+  await assert.rejects(f.configure());
+  delete f.accounts.one;
+  f.service.update({ type: "snapshot", config: { providers: [{ ...providers("one")[0], auth: { type: "gemini-api-key", status: "authenticated" } }] } });
+  assert.equal((await f.service.refresh("one")).wakeup, undefined);
+  f.service.update({ type: "snapshot", config: { providers: providers("one") } });
+  const account = await f.service.refresh("one");
+  await f.switchLogin("one", "someone-else");
+  await assert.rejects(f.service.configureWakeup({ instanceId: "one", quotaScope: account.quotaScope, pool: "gemini", window: "week", enabled: true }));
+  await writeFile(f.file, "corrupt", { mode: 0o600 });
+  assert.equal((await f.service.refresh("one")).wakeup, undefined); assert.deepEqual(f.sends, []);
+});
+
+test("a weekly-only account cannot enable a five-hour window, and a disappeared window can be disabled", async t => {
+  const f = await fixture(t); const both = await f.configure("one", "five");
+  f.data.command.data.groups[0].buckets.pop();
+  await assert.rejects(f.service.configureWakeup({ instanceId: "one", pool: "gemini", window: "five", quotaScope: both.quotaScope, enabled: true }));
+  const current = await f.configure("one", "week");
+  assert.equal(current.wakeup.gemini.five,true);
+  const disabled = await f.configure("one", "five", false);
+  assert.equal(disabled.wakeup.gemini.five,false); assert.equal(disabled.wakeup.gemini.week,true);
+  await assert.rejects(f.configure("one", "five")); assert.deepEqual(f.sends, []);
+});
+
+test("ordinary probes and native cache never authorize generation", async t => {
+  const f = await fixture(t); const raw = providers("one")[0];
+  raw.usageLimits = { checkedAt: new Date(origin).toISOString(), windows: [{ id:"gemini-weekly", usedPercent:3 }] };
+  f.accounts.one = ""; f.service.update({type:"snapshot",config:{providers:[raw]}});
+  const read = await f.service.refresh("one"); assert.equal(read.status, "ready"); assert.equal(read.wakeup.gemini.week,false); assert.deepEqual(f.reads, []);
+  await assert.rejects(f.service.configureWakeup({ instanceId:"one", quotaScope:read.quotaScope, pool:"gemini", window:"week", enabled:true }));
+  assert.equal(f.sends.length,0);
+});
+
+test("normal usage after reset in the sibling bucket suppresses a redundant weekly prompt", async t => {
+  const f = await fixture(t); await f.configure();
+  f.time += 3 * minute; f.data = packet(reading(1), reading(.99, f.time + five - minute)); await f.tick();
+  assert.deepEqual(f.sends, []); assert.equal(f.service.snapshot().one.wakeup.gemini.status, "alreadyUsed");
+});
+
+test("different switches on two instances of the same account merge overlapping resets", async t => {
+  const f = await fixture(t, ["one","alias"]); f.accounts.alias = identity("one");
+  f.data = packet(reading(.7, origin + minute), reading(.6, origin + minute + 10000));
+  await f.configure("one", "week"); await f.configure("alias", "five");
+  f.time = origin + 2 * minute; f.data = packet(reading(1)); await f.tick();
+  f.time += 10 * minute; await f.tick(); assert.equal(f.sends.length, 1);
+});
+
+test("weekly activation repeats only after observing the next real deadline", async t => {
+  const f = await fixture(t); await f.configure();
+  f.time += 2 * minute; f.data = packet(reading(1)); await f.tick(); await f.tick();
+  f.time += week; await f.tick(); assert.equal(f.sends.length, 1);
+  f.data = packet(reading(.9, f.time + week)); await f.service.refresh("one");
+  f.time += week + minute; f.data = packet(reading(1)); await f.tick(); assert.equal(f.sends.length, 2);
+});
+
+test("HUD and settings use only the ordinary quota probe, including when a switch is enabled", async t => {
+  const f = await fixture(t);
+  const oldDeadline = origin + 30 * minute;
+  f.data = packet(reading(.8, oldDeadline));
+  await f.service.view("one");
+  const account = await f.service.refresh("one");
+  for (let i = 0; i < 4; i++) {
+    await f.service.view("one");
+    await f.service.refresh("one");
+  }
+  assert.equal(f.usageReads.length, 5);
+  assert.equal(f.reads.length, 0);
+  assert.equal(f.timers.size, 0);
+  await f.service.configureWakeup({ instanceId: "one", quotaScope: account.quotaScope, pool: "gemini", window: "week", enabled: true });
+  assert.equal(f.reads.length, 1);
+  for (let i = 0; i < 4; i++) await f.service.refresh("one");
+  f.time += 5 * minute;
+  await f.tick();
+  assert.equal(f.usageReads.length, 10);
+  assert.equal(f.reads.length, 1);
+  assert.deepEqual(f.sends, []);
+
+  // New activity after the old deadline should be handled entirely by the read-only scheduler.
+  f.time = oldDeadline + minute;
+  const nextDeadline = f.time + week;
+  f.data = packet(reading(.99, nextDeadline));
+  await f.tick();
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.service.snapshot().one.wakeup.gemini.status, "alreadyUsed");
+  assert.deepEqual(f.sends, []);
+
+  f.time = nextDeadline + minute;
+  f.data = packet(reading(1));
+  await f.tick();
+  assert.equal(f.reads.length, 2);
+  assert.deepEqual(f.sends, [["one", "gemini"]]);
+});
+
+test("native snapshot offers configuration and passes only native pool model IDs on explicit enable", async t => {
+  const f = await fixture(t);
+  const raw = providers("one")[0];
+  raw.auth.email = "One@fixture.invalid";
+  const native = (id, modelIds) => ({ id, modelIds, usedPercent: 5 });
+  raw.usageLimits = { windows: [native("gemini-weekly", ["gemini-flash", "gemini-pro"]),
+    native("gemini-5h", ["gemini-flash"]), native("3p-weekly", ["claude-haiku"]),
+    native("custom-5h", ["foreign-model"])] };
+  f.service.update({ type: "snapshot", config: { providers: [raw] } });
+  const displayed = f.service.snapshot().one;
+  assert.deepEqual(displayed.wakeup, { gemini: { week: false, five: false }, "claude-gpt": { week: false, five: false } });
+  assert.deepEqual(f.usageReads, []);
+  assert.deepEqual(f.reads, []);
+  const click = { instanceId: "one", pool: "gemini", window: "week", enabled: true, quotaScope: displayed.quotaScope };
+  await assert.rejects(f.service.configureWakeup({ ...click, pool: "claude-gpt", window: "five" }));
+  assert.deepEqual(f.reads, []);
+  await f.service.configureWakeup(click);
+  assert.deepEqual(f.probeOptions, [{ expectedAccount: identity("one"), poolModelIds: {
+    gemini: ["gemini-flash", "gemini-pro"], "claude-gpt": ["claude-haiku"] } }]);
+  raw.usageLimits.windows[2] = native("3p-weekly", undefined);
+  f.service.update({ type: "snapshot", config: { providers: [raw] } });
+  f.service.snapshot();
+  await f.service.configureWakeup(click);
+  assert.deepEqual(f.probeOptions[1].poolModelIds, { gemini: ["gemini-flash", "gemini-pro"] });
+  assert.deepEqual(f.sends, []);
+});
+
+test("offline background reads cannot start ACP and recovery rechecks quota without a page", async t => {
+  const f = await fixture(t);
+  await f.configure();
+  f.service.close();
+  f.service = f.open();
+  f.time += 3 * minute;
+  f.data = packet(reading(1));
+  f.beforeUsage = () => { throw Object.assign(new Error("offline"), { status: 403 }); };
+  await f.tick();
+  assert.equal(f.reads.length, 1);
+  assert.deepEqual(f.sends, []);
+  f.beforeUsage = null;
+  f.time += 5 * minute;
+  await f.tick();
+  assert.equal(f.reads.length, 2);
+  assert.deepEqual(f.sends, [["one", "gemini"]]);
+});
+
+test("replacing an anonymous login file or losing configuration during explicit binding cancels enable", async t => {
+  const f = await fixture(t);
+  for (const change of [() => f.switchLogin("one", "two"), () => f.service.setWakeupLive(false)]) {
+    const account = await f.service.refresh("one");
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    f.before = async () => { started.resolve(); await resume.promise; };
+    const enable = f.service.configureWakeup({ instanceId: "one", quotaScope: account.quotaScope, pool: "gemini", window: "week", enabled: true });
+    await started.promise;
+    await change();
+    resume.resolve();
+    await assert.rejects(enable);
+    assert.equal(f.timers.size, 0);
+    await assert.rejects(access(f.file), { code: "ENOENT" });
+  }
+  assert.deepEqual(f.sends, []);
+});
+
+test("a refreshed credential does not start ACP until a window is due, then must match its previous account", async t => {
+  for (const login of ["one", "another"]) {
+    const f = await fixture(t);
+    const oldDeadline = origin + 30 * minute;
+    f.data = packet(reading(.8, oldDeadline));
+    await f.configure();
+    await f.switchLogin("one", login);
+    f.time += 6 * minute;
+    await f.tick();
+    assert.equal(f.reads.length, 1);
+    f.time = oldDeadline + minute;
+    f.data = packet(reading(1));
+    await f.tick();
+    assert.equal(f.reads.length, 2);
+    assert.deepEqual(f.sends, login === "one" ? [["one", "gemini"]] : []);
+    const current = await f.service.refresh("one");
+    assert.equal(current.wakeup.gemini.week, login === "one");
+  }
+});
+
+test("removing the login during an ordinary refresh invalidates the displayed scope", async t => {
+  const f = await fixture(t);
+  const old = await f.service.refresh("one");
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  f.beforeUsage = async () => { started.resolve(); await resume.promise; };
+  const pending = f.service.refresh("one");
+  await started.promise;
+  await unlink(f.credential("one"));
+  resume.resolve();
+  await assert.rejects(pending, /账号配置已更换/);
+  const current = await f.service.refresh("one");
+  assert.equal(current.status, "ready");
+  assert.equal(current.wakeup, undefined);
+  assert.notEqual(current.quotaScope, old.quotaScope);
+  await assert.rejects(f.service.configureWakeup({ instanceId: "one", quotaScope: old.quotaScope,
+    pool: "gemini", window: "week", enabled: true }));
+  assert.deepEqual(f.reads, []);
+});
+
+test("a custom usage source alone can display quota and cannot expose a wakeup switch", async t => {
+  const stateDir = await temporary(t);
+  const provider = providers("one")[0];
+  await mkdir(antigravityProfile("one", stateDir), { recursive: true });
+  await writeFile(join(antigravityProfile("one", stateDir), "antigravity-oauth-token"), "fixture", { mode: 0o600 });
+  const file = join(stateDir, "wakeup.sqlite");
+  const service = createProviderQuotas({ environmentId: "fixture", stateDir, wakeupFile: file,
+    antigravityProbe: async () => packet(reading(1)) });
+  t.after(service.close);
+  service.update({ type: "snapshot", config: { providers: [provider] } });
+  const account = await service.refresh("one");
+  assert.equal(account.status, "ready");
+  assert.equal(account.wakeup, undefined);
+  await assert.rejects(service.configureWakeup({ instanceId: "one", quotaScope: account.quotaScope,
+    pool: "gemini", window: "week", enabled: true }));
+  await assert.rejects(access(file), { code: "ENOENT" });
+});
+
+test("a native activation commits one visible Scratch thread and its first message together", async () => {
+  const calls = [], signal = new AbortController().signal;
+  const task = { instanceId: "example-ultra", model: "gemini-flash", effortId: "thought_level", pool: "gemini", windows: ["five", "week"] };
+  async function request(method, payload, receivedSignal) {
+    assert.equal(receivedSignal, signal);
+    calls.push(method);
+    if (method === "projects.ensureScratch") return { projectId: "scratch" };
+    assert.equal(payload.projectId, "scratch");
+    assert.equal(payload.runtimeMode, "approval-required");
+    assert.equal(payload.generateTitle, false);
+    assert.match(payload.title, /Gemini · 7d \+ 5h$/);
+    assert.deepEqual(payload.workspaceStrategy, { type: "root" });
+    assert.deepEqual(payload.modelSelection, { instanceId: task.instanceId, model: task.model, options: [{ id: task.effortId, value: "low" }] });
+    assert.match(payload.initialMessage.text, /exactly OK/);
+    return { threadId: payload.threadId, projection: { thread: { modelSelection: payload.modelSelection },
+      messages: [{ role: "user", id: payload.initialMessage.messageId }] } };
+  }
+  const receipt = await launchQuotaThread(request, task, signal, async () => { calls.push("verify login"); });
+  assert.ok(receipt.threadId);
+  assert.deepEqual(calls, ["projects.ensureScratch", "verify login", "orchestration.launchThread"]);
+  calls.length = 0;
+  await assert.rejects(launchQuotaThread(request, task, signal, async () => { throw Error("changed login"); }));
+  assert.deepEqual(calls, ["projects.ensureScratch"]);
+  let launches = 0;
+  await assert.rejects(launchQuotaThread(async method => {
+    if (method === "projects.ensureScratch") return { projectId: "scratch" };
+    launches++; return { threadId: "wrong-thread" };
+  }, task, signal, async () => {}));
+  assert.equal(launches, 1);
+});
+
+test("an exhausted sibling holds a due activation until the pool has subscription quota", async t => {
+  const f = await fixture(t); await f.configure();
+  f.time += 3 * minute;
+  f.data = packet(reading(1), reading(0, origin + five));
+  await f.tick(); assert.equal(f.sends.length, 0);
+  f.time += five; f.data = packet(reading(1), reading(1));
+  await f.tick(); assert.deepEqual(f.sends, [["one","gemini"]]);
+});

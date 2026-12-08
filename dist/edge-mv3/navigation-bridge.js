@@ -121,7 +121,7 @@ const { hostComponents } = modules["src/adapters/host-components.mjs"];
 
 const externalId = "irisrail-open-external";
 const nativeMenuIds = {
-  link: ["copy-link"], browser: ["duplicate", "close"], fileTab: ["copy-path", "close"], chip: ["copy-full"]
+  browser: ["duplicate", "close"], fileTab: ["copy-path", "close"], chip: ["copy-full"]
 };
 const htmlPath = value => typeof value === "string" && /\.html?$/i.test(value) &&
   (!/^[a-z][\w+.-]*:/i.test(value) || /^[a-z]:[\\/]/i.test(value));
@@ -151,9 +151,7 @@ function targetOf(node) {
     if (!file || !htmlPath(file.iconPath)) return null;
     return { kind: "chip", ref: file.threadRef, resolvePath: file.resolveDragPath, cwd: props.find(p => typeof p.cwd === "string")?.cwd };
   }
-  const href = node.closest?.(".chat-markdown a[href]")?.getAttribute("href");
-  const url = webUrl(href?.startsWith("//") ? `https:${href}` : href);
-  return url ? { kind: "link", url } : null;
+  return null;
 }
 
 // Stable desktop builds assign different public chunk names and export aliases.
@@ -166,6 +164,10 @@ const assetBindings = {
   "presentation-q1oCasyZ.js": {
     runtime: "button-Dbe1jNP_.js", execute: "Op", registry: "Vd", assets: "themePalette-DE4vnCrk.js", environment: "Q",
     session: "session-CdZ1Dp8V.js", media: "issuePresentation-B5GmOMfm.js", fileReference: "Uu"
+  },
+  "diffRendering-DymrpUg7.js": {
+    runtime: "diffRendering-DymrpUg7.js", execute: "sT", registry: "AC", environment: "Xr", connection: "Li", absoluteGrant: true,
+    media: "collapsible-DDFZ63O2.js", fileReference: "b_"
   }
 };
 
@@ -174,20 +176,22 @@ async function htmlAssetUrl(target, hostAsset, load = url => import(url)) {
   if (!htmlPath(path) || !target.ref?.environmentId || !target.ref.threadId) throw Error("Invalid HTML target");
   const binding = assetBindings[new URL(hostAsset).pathname.split("/").at(-1)];
   if (!binding) throw Error("Unsupported T3 file interface");
-  const [runtime, assets, session, media] = await Promise.all([
-    binding.runtime, binding.assets, binding.session, binding.media
-  ].map(name => load(new URL(name, hostAsset).href)));
+  const loadAsset = name => load(new URL(name, hostAsset).href);
+  const [runtime, media, assets, session] = await Promise.all([loadAsset(binding.runtime), loadAsset(binding.media),
+    binding.assets && loadAsset(binding.assets), binding.session && loadAsset(binding.session)]);
   const { environmentId, threadId } = target.ref;
-  const base = webUrl(session.s(environmentId)?.httpBaseUrl);
+  const connection = binding.connection ? runtime[binding.connection] : session.s;
+  const base = webUrl(connection(environmentId)?.httpBaseUrl);
   if (!base) throw Error("Environment is unavailable");
   const absolute = /^(?:[\/~]|[a-z]:[\\/])/i.test(path);
   const workspace = !absolute || media[binding.fileReference](path, target.cwd).relativePath !== undefined;
   const resource = { _tag: workspace ? "workspace-file" : "media-file", threadId, path };
-  const atom = assets[binding.environment].createUrl({ environmentId, input: { resource } });
+  const atom = (assets ?? runtime)[binding.environment].createUrl({ environmentId, input: { resource } });
   const result = await runtime[binding.execute](runtime[binding.registry], atom, { label: "Open HTML in external browser", refresh: true });
-  const relative = result?._tag === "Success" && result.value.relativeUrl;
-  const url = typeof relative === "string" && relative.startsWith("/api/assets/") && URL.parse(relative, base);
-  if (!url || url.origin !== new URL(base).origin || !url.pathname.startsWith("/api/assets/")) throw Error("Invalid asset URL");
+  const grant = result?._tag === "Success" && result.value?.relativeUrl;
+  // 0.1.15 resolves the grant against the environment before returning it.
+  const url = typeof grant === "string" && (grant.startsWith("/api/assets/") ? URL.parse(grant, base) : binding.absoluteGrant && URL.parse(grant));
+  if (!url || url.username || url.password || url.origin !== new URL(base).origin || !url.pathname.startsWith("/api/assets/")) throw Error("Invalid asset URL");
   return url.href;
 }
 
@@ -239,13 +243,9 @@ function externalBrowserMenus(page, signal, hostAsset, resolveAsset = htmlAssetU
     const text = label();
     if (!text) return null;
     const has = id => items.some(item => item.id === id);
-    const nativeLink = target.kind === "link" && has("open-external");
-    const required = nativeMenuIds[target.kind];
-    if (!required.every(has)) return null;
-    const id = nativeLink ? "open-external" : externalId;
+    if (has("open-external") || !nativeMenuIds[target.kind].every(has)) return null;
     const anchor = items.findIndex(item => ["open-in-browser", "open-in-preview", "copy-path", "duplicate"].includes(item.id));
-    const choices = nativeLink ? items.map(item => item.id === id ? { ...item, label: text } : item) :
-      items.toSpliced(anchor + 1, 0, { id, label: text });
+    const choices = items.toSpliced(anchor + 1, 0, { id: externalId, label: text });
     async function open() {
       if (signal.aborted || !label()) return;
       try {
@@ -259,7 +259,7 @@ function externalBrowserMenus(page, signal, hostAsset, resolveAsset = htmlAssetU
         if (!signal.aborted) document.dispatchEvent(new page.Event("irisrail:external-browser-failed:v1"));
       }
     }
-    return { id, items: choices, open };
+    return { id: externalId, items: choices, open };
   };
 }
 
@@ -322,7 +322,7 @@ return { slots, splitKey, realRows, realRow, nativeSettings, visibleSettings };
 modules["src/adapters/right-panel.mjs"] = (() => {
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 
-const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation)-[\w-]+\.js$/;
+const assetPattern = /\/assets\/(?:(?:rightPanelStore|issuePresentation)-[\w-]+|collapsible-DDFZ63O2)\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -413,7 +413,7 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly, stayOnParent }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -437,6 +437,7 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;
           };
+          if (stayOnParent && !atParent()) return "superseded";
           if (!atParent()) await navigate(parent, true);
           if (stale()) return "superseded";
           if (!atParent()) return "failed";
@@ -458,7 +459,21 @@ const rowMenuEvents = {
 const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-const hostApiAsset = /\/assets\/(?:toast|presentation)-[\w-]+\.js$/;
+// 0.1.15 main-BhaM5q58 imports BC from this exact chunk. Keep the minified
+// alias tied to its release asset instead of invoking arbitrary module exports.
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-DymrpUg7)\.js$/;
+const localApiExport = { toast: "S", presentation: "L", diffRendering: "BC" };
+const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
+
+function selectedLeaf(items, id) {
+  for (const item of items) {
+    if (item.disabled) continue;
+    if (item.children?.length) {
+      const child = selectedLeaf(item.children, id);
+      if (child) return child;
+    } else if (item.id === id) return item;
+  }
+}
 
 function findHostAssets(page, pattern, candidates = [
   ...page.performance.getEntriesByType("resource").map(entry => entry.name),
@@ -489,8 +504,8 @@ async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
       const bundle = await import(asset);
-      // readLocalApi moved from toast in 0.1.13 to presentation in 0.1.14.
-      const read = new URL(asset).pathname.includes("/presentation-") ? bundle.L : bundle.S;
+      const chunk = new URL(asset).pathname.split("/").pop().split("-")[0];
+      const read = bundle[localApiExport[chunk]];
       const api = read?.();
       if (typeof api?.contextMenu?.show === "function") return { api, asset };
     } catch {}
@@ -533,8 +548,8 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
         }
         if (!request) return original.call(this, items, ...args);
         const single = items.some(item => item.id === "rename") && items.some(item => item.id === "archive");
-        const report = data => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
-          detail: JSON.stringify({ requestId: request.requestId, ...data })
+        const report = (data, cancelable = false) => document.dispatchEvent(new page.CustomEvent(rowMenuEvents.result, {
+          cancelable, detail: JSON.stringify({ requestId: request.requestId, ...data })
         }));
         if (request.personal && Array.isArray(request.choices)) {
           if (!single) { report({}); return null; }
@@ -551,19 +566,21 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
             }
           }
           try {
-            const result = await original.call(this, menuItems, ...args);
-            const selected = menuItems.find(item => item.id === result && !item.disabled);
+            const result = await original.call(this, menuItems, args[0], request.source ?? args[1]);
+            const selected = selectedLeaf(menuItems, result);
             const action = selected?.id.startsWith("irisrail-") ? selected.id.slice("irisrail-".length) : null;
-            if (!signal.aborted) report({ action });
-            return action || signal.aborted ? null : result;
+            // The originating row acknowledges the result while it is still mounted.
+            if (signal.aborted || report({ action }, true)) return null;
+            return action ? null : selected?.id ?? null;
           } catch (error) { report({}); throw error; }
         }
-        if (Object.hasOwn(shortcutIds, request.shortcut)) {
-          const item = single && items.find(item => shortcutIds[request.shortcut].includes(item.id) && !item.disabled);
+        if (Object.hasOwn(hostShortcutIds, request.shortcut)) {
+          const item = single && items.find(item => hostShortcutIds[request.shortcut].includes(item.id) && !item.disabled);
           report({ available: !!item });
           if (!item) return null;
           if (!item.children) return item.id;
-          return original.call(this, item.children, ...args);
+          const result = await original.call(this, item.children, args[0], request.source ?? args[1]);
+          return signal.aborted ? null : selectedLeaf(item.children, result)?.id ?? null;
         }
         const readOnly = items.some(item => item.id === "delete" && item.disabled);
         const additions = (single ? request.choices : []).filter(([name]) => Object.hasOwn(icons, name) &&
@@ -585,7 +602,7 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
     if (!restore || event.defaultPrevented) return;
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
-    if (!Array.isArray(request?.choices) && !Object.hasOwn(shortcutIds, request?.shortcut)) return;
+    if (!Array.isArray(request?.choices) && !Object.hasOwn(hostShortcutIds, request?.shortcut)) return;
     if (request.relation) {
       const { choices, position, source, requestId } = request;
       if (!Array.isArray(choices) || !Number.isFinite(position?.x) || !Number.isFinite(position.y)) return;
@@ -726,9 +743,10 @@ function subagentNavigation(page, notify) {
   function complete(requestId, status, hostConfirms = false) {
     if (requestId !== pending?.id) return;
     page.clearTimeout(pending.timeout);
-    pending.resolve({ status, hostConfirms });
+    const { resolve, quote } = pending;
     pending = null;
-    if (status === "failed") notify("T3 未能打开子任务");
+    resolve({ status, hostConfirms });
+    if (status === "failed" && !quote) notify("T3 未能打开子任务");
   }
   return {
     enable(enabled, render) {
@@ -765,9 +783,10 @@ function subagentNavigation(page, notify) {
     async open(environmentId, parentThreadId, childThreadId, fullWidth, sideAction) {
       if (!listeners) return { status: "superseded" };
       if (pending) complete(pending.id, "superseded");
+      const quote = sideAction === "quote";
       const request = { requestId: ++rightRequestId, environmentId, parentThreadId, childThreadId, fullWidth,
-        panelOnly: !!sideAction, confirmDelete: sideAction === "delete" };
-      const result = new Promise(resolve => { pending = { id: request.requestId, resolve,
+        panelOnly: !!sideAction, confirmDelete: sideAction === "delete", ...(quote && { stayOnParent: true }) };
+      const result = new Promise(resolve => { pending = { id: request.requestId, resolve, quote,
         timeout: page.setTimeout(() => complete(request.requestId, "failed"), 5000) }; });
       if (bridged && !document.dispatchEvent(new page.CustomEvent(rightThreadEvents.open, {
         detail: JSON.stringify(request), cancelable: true
@@ -921,6 +940,40 @@ function entryItem(entry, threadId) {
   return localItem(entry?.projectedItem ?? entry?.entry?.projectedItem, threadId);
 }
 
+// T3 supplies Effect DateTime.Utc on projected items/runs and ISO strings on summaries/messages.
+function timestamp(value) {
+  if (typeof value === "string") {
+    // Date.parse silently rolls February 30 into March, and accepts local dates.
+    const day = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1];
+    if (!day) return;
+    const ms = Date.parse(value), midnight = Date.parse(`${day}T00:00:00Z`);
+    if (Number.isFinite(ms) && Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day)) return ms;
+  } else {
+    const ms = value?.epochMilliseconds;
+    if (Number.isSafeInteger(ms) && Math.abs(ms) <= 8.64e15) return ms;
+  }
+}
+
+function terminalStatus(item) {
+  if (item.type === "error" && item.parentItemId === null && item.status === "failed" &&
+      !item.id?.startsWith("turn-item:runtime-request-delivery-failure:")) return "failed";
+  if (item.type === "run_interrupt_result" && ["completed", "interrupted", "cancelled"].includes(item.status)) return "interrupted";
+}
+
+// With no attempt/node metadata after paging, T3's provider failure ID still identifies
+// its terminal row (including numbered Codex retry episodes). Other parentless errors
+// can be ordinary request delivery failures on the same run.
+function providerFailureItem(item) {
+  if (!item.providerTurnId || typeof item.id !== "string") return false;
+  const native = /^turn-item:provider:[^:]+:native-item:([^:]+)$/.exec(item.id)?.[1];
+  const key = encodeURIComponent(`terminal-failure:${item.providerTurnId}`);
+  return native === key || (native?.startsWith(key) && /^%3A\d+$/.test(native.slice(key.length)));
+}
+
+function matchesStop(status, eventStatus) {
+  return status === eventStatus || (status === "cancelled" && eventStatus === "interrupted");
+}
+
 // Older pages contain items without their run record. A root failure can carry
 // retry counts too; the item's status distinguishes an exhausted retry from a
 // recovered one. A later final reply or a superseded attempt owns no failure.
@@ -929,23 +982,57 @@ function stoppedRuns(props, source, threadId) {
   const latest = props.latestRun;
   if (latest?.runId && !known.has(latest.runId)) known.set(latest.runId, { ...latest, threadId, id: latest.runId });
   const unavailable = new Set(source.filter(row => row.kind === "turn-fold").map(row => row.runId));
-  const historical = new Map();
+  const attempts = new Map(), historical = new Map(), terminal = new Map(), visibleStarts = new Map();
+  for (const entry of props.timelineEntries) {
+    const { attempt } = entry, item = entryItem(entry, threadId);
+    if (attempt && item?.runId && item.runId === attempt.runId && attempt.attemptOrdinal > (attempts.get(item.runId)?.attemptOrdinal ?? 0)) {
+      attempts.set(item.runId, attempt);
+    }
+  }
   for (const entry of props.timelineEntries) {
     const item = entryItem(entry, threadId);
-    if (!item?.runId || entry.attempt?.status === "superseded") continue;
-    if (entry.message?.streaming) unavailable.add(item.runId);
-    if (known.has(item.runId)) continue;
-    if (item.type === "error" && item.parentItemId === null && item.status === "failed") historical.set(item.runId, "failed");
-    else if (item.type === "run_interrupt_result" && ["completed", "interrupted", "cancelled"].includes(item.status)) historical.set(item.runId, "interrupted");
-    else if (item.type === "assistant_message" && item.phase === "final_answer" && item.delivery !== "async" &&
-        item.status === "completed") historical.delete(item.runId);
+    if (!item?.runId) continue;
+    const id = item.runId, run = known.get(id), attempt = attempts.get(id);
+    if (entry.attempt && (entry.attempt.status === "superseded" || entry.attempt.runId !== id ||
+        (attempt && entry.attempt.id !== attempt.id) || (run?.activeAttemptId && entry.attempt.id !== run.activeAttemptId))) continue;
+    if (entry.message?.streaming) unavailable.add(id);
+    if (run && !stopped.has(run.status)) continue;
+    if (!visibleStarts.has(id) && (tools.has(item.type) ||
+        (item.type === "assistant_message" && item.phase === "commentary" && item.delivery !== "async"))) {
+      const start = timestamp(item.startedAt) ?? timestamp(entry.createdAt);
+      if (start !== undefined) visibleStarts.set(id, start);
+    }
+    const status = terminalStatus(item);
+    if (status) {
+      if (attempt && !matchesStop(attempt.status, status)) continue;
+      const linkedAttempt = entry.attempt ?? (item.nodeId && item.nodeId === attempt?.rootNodeId ? attempt : undefined);
+      if (run?.activeAttemptId && linkedAttempt && run.activeAttemptId !== linkedAttempt.id) continue;
+      const rootNode = linkedAttempt?.rootNodeId ?? run?.rootNodeId;
+      if (rootNode && item.nodeId !== rootNode) continue;
+      historical.set(id, status);
+      if (item.type === "run_interrupt_result" || providerFailureItem(item) ||
+          (item.nodeId && item.nodeId === rootNode)) {
+        terminal.set(id, { status, at: timestamp(linkedAttempt?.completedAt) ?? timestamp(item.completedAt) });
+      }
+    } else if (item.type === "assistant_message" && item.phase === "final_answer" && item.delivery !== "async" && item.status === "completed") {
+      historical.delete(id);
+      terminal.delete(id);
+    }
   }
-  for (const [id, status] of historical) known.set(id, { id, threadId, status });
+  for (const [id, status] of historical) if (!known.has(id)) known.set(id, { id, threadId, status });
   const groups = new Map();
   for (const run of known.values()) {
     if (stopped.has(run.status) && !unavailable.has(run.id) && run.id !== props.runningRunId &&
         !(run.id === latest?.runId && (props.isWorking || latest.status !== run.status))) {
-      groups.set(run.id, { run, hide: new Set(), partial: new Map() });
+      const summary = latest?.runId === run.id ? latest : undefined;
+      const started = timestamp(run.startedAt) ?? timestamp(summary?.startedAt);
+      const completed = timestamp(run.completedAt) ?? timestamp(summary?.completedAt);
+      const attempt = attempts.get(run.id), marker = terminal.get(run.id);
+      const attemptEnd = attempt && run.activeAttemptId === attempt.id && matchesStop(run.status, attempt.status)
+        ? timestamp(attempt.completedAt) : undefined;
+      const end = completed ?? attemptEnd ?? (marker && matchesStop(run.status, marker.status) ? marker.at : undefined);
+      groups.set(run.id, { run, started, end, exact: started !== undefined && completed !== undefined,
+        visibleStart: visibleStarts.get(run.id), hide: new Set(), partial: new Map() });
     }
   }
   return groups;
@@ -993,10 +1080,15 @@ function turnProcessRows(props, source, choices) {
     }
   }
   const hidden = new Set(), replacements = new Map();
-  for (const { run, prompt, hide, partial } of groups.values()) {
+  for (const { run, prompt, hide, partial, started, end, exact, visibleStart } of groups.values()) {
     if (!prompt || (!hide.size && !partial.size)) continue;
     const choiceKey = JSON.stringify([scope, run.id]), collapsed = choices.has(choiceKey);
-    controls.set(prompt.id, { run, choiceKey, collapsed });
+    // A queued prompt can predate all work. Only a regular turn-start message can
+    // bound a visible interval in the absence of a run start or visible activity.
+    const promptStart = prompt.message.inputIntent === "turn_start" ? timestamp(prompt.message.createdAt) : undefined;
+    const start = started ?? visibleStart ?? promptStart;
+    const elapsed = end !== undefined && start !== undefined && end >= start ? end - start : undefined;
+    controls.set(prompt.id, { run, choiceKey, collapsed, elapsed, exact, end });
     if (collapsed) {
       for (const id of hide) hidden.add(id);
       for (const [id, row] of partial) replacements.set(id, row);
@@ -1010,6 +1102,7 @@ return { turnProcessRows };
 })();
 modules["src/adapters/turn-fold-view.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
+const { findHostAssets } = modules["src/adapters/host-menu.mjs"];
 const { turnProcessRows } = modules["src/adapters/turn-process.mjs"];
 
 const turnViewEvent = "irisrail:turn-view:v1";
@@ -1045,19 +1138,26 @@ function timelineBinding(scroll) {
 }
 
 const sameRows = (a, b) => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
-function duration(run, en) {
-  const ms = value => typeof value?.epochMilliseconds === "number" ? value.epochMilliseconds : Date.parse(value);
-  const seconds = Math.round((ms(run.completedAt) - ms(run.startedAt)) / 1000);
-  if (!Number.isFinite(seconds) || seconds < 0) return "";
+function duration(elapsed, en) {
+  const seconds = Math.round(elapsed / 1000);
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
   return [hours && (en ? `${hours}h` : `${hours} 小时`), minutes && (en ? `${minutes}m` : `${minutes} 分`),
     (rest || seconds === 0) && (en ? `${rest}s` : `${rest} 秒`)].filter(Boolean).join(" ");
 }
 
-function foldLabel(control, en) {
-  const span = duration(control.run, en), failed = control.run.status === "failed";
-  if (en) return `${failed ? "Failed" : "Stopped"}${span ? ` after ${span}` : ""}`;
-  return `${failed ? "本轮失败" : "本轮已停止"}${span ? ` · 工作了 ${span}` : ""}`;
+const clockOptions = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" };
+const clocks = new Map();
+function foldLabel({ run, elapsed, exact, end }, en) {
+  const failed = run.status === "failed", label = en ? (failed ? "Failed" : "Stopped") : (failed ? "本轮失败" : "本轮已停止");
+  if (elapsed !== undefined) {
+    const span = duration(elapsed, en);
+    if (exact) return en ? `${label} after ${span}` : `${label} · 工作了 ${span}`;
+    return en ? `${label} · visible interval ≈ ${span}` : `${label} · 可见区间约 ${span}`;
+  }
+  if (end === undefined) return `${label} · ${en ? "duration unknown" : "耗时未知"}`;
+  const locale = en ? "en-US" : "zh-CN";
+  if (!clocks.has(locale)) clocks.set(locale, new Intl.DateTimeFormat(locale, clockOptions));
+  return `${label}${en ? " at " : "于 "}${clocks.get(locale).format(end)}`;
 }
 
 function bindTurnView(page, signal) {
@@ -1065,8 +1165,30 @@ function bindTurnView(page, signal) {
   const style = doc.createElement("style");
   style.textContent = styleText;
   let frame, observer, fold = false, en = false, revision = 0;
+  let flushSync;
+  async function prepareCollapsedUpdates() {
+    // This audited T3 0.1.14 chunk exports the host's ReactDOM factory as i.
+    // Other builds keep the existing frame-based reconciliation.
+    const [url] = findHostAssets(page, /\/assets\/with-selector-CCfo26Df\.js$/);
+    if (!url) return;
+    try { flushSync = (await import(url)).i().flushSync; } catch {}
+  }
   function schedule() {
     if (!frame && !signal.aborted && fold) frame = page.requestAnimationFrame(render);
+  }
+  function onMutations() {
+    // New host data temporarily includes the hidden rows. Waiting another
+    // frame lets the virtual list paint and scroll through those rows.
+    if (flushSync && choices.size) {
+      for (const [scroll, pane] of panes) {
+        const list = pane.listRef.current;
+        if (pane.projected && scroll.isConnected && list?.getScrollableNode() === scroll && list.getState().data !== pane.rows) {
+          flushSync(render);
+          return;
+        }
+      }
+    }
+    schedule();
   }
   function restore(binding) {
     if (!binding) return;
@@ -1091,6 +1213,7 @@ function bindTurnView(page, signal) {
     const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
     button.title = `${label} · ${action}`; button.setAttribute("aria-label", button.title);
     button.addEventListener("click", () => {
+      if (!info.collapsed && !flushSync) void prepareCollapsedUpdates();
       if (info.collapsed) choices.delete(info.choiceKey); else choices.add(info.choiceKey);
       if (!binding.props.isWorking || !binding.list.getState().isFollowingEnd) {
         binding.list.cancelScroll?.();
@@ -1112,15 +1235,16 @@ function bindTurnView(page, signal) {
       visiblePanes.add(scroll);
       let pane = panes.get(scroll);
       if (pane?.dispatch !== dispatch || pane.identity !== state.identity) {
-        pane = { dispatch, identity: state.identity }; panes.set(scroll, pane);
+        pane = { dispatch, identity: state.identity, listRef: props.listRef }; panes.set(scroll, pane);
       }
       const inputs = [state.source, state.stable.byId, props.runs, props.timelineEntries, props.runningRunId,
-        props.latestRun?.runId, props.latestRun?.status, props.isWorking, props.syncing, props.detailBehindShell,
+        props.latestRun?.runId, props.latestRun?.status, props.latestRun?.startedAt, props.latestRun?.completedAt, props.isWorking, props.syncing, props.detailBehindShell,
         props.findExpanded, props.citationRequest, revision];
       if (!pane.inputs || inputs.some((v, i) => v !== pane.inputs[i])) {
         const source = state.source.map(row => state.stable.byId.get(row.id) ?? row);
         const projection = turnProcessRows(props, source, choices);
         const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
+        pane.projected = projection.rows !== source;
         pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
       }
       if (state.stable.result !== pane.rows) {
@@ -1145,7 +1269,7 @@ function bindTurnView(page, signal) {
     revision++;
     if (fold) {
       if (!observer) {
-        observer = new page.MutationObserver(schedule);
+        observer = new page.MutationObserver(onMutations);
         observer.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true,
           attributeFilter: ["data-timeline-row-id", "aria-expanded", "data-streaming", "hidden"] });
         root.append(style);
@@ -1163,7 +1287,7 @@ function bindTurnView(page, signal) {
   configure();
 }
 
-return { turnViewEvent, bindTurnView };
+return { turnViewEvent, foldLabel, bindTurnView };
 })();
 modules["src/adapters/turn-history.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
@@ -1171,6 +1295,7 @@ const { turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
 
 const timelineSelector = ".messages-timeline-scroll";
 const surfaceSelector = `${timelineSelector},[data-thread-find-bar],[data-side-chat-pane]`;
+const atBottom = scroll => scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
 
 // T3 0.1.14 keeps a committed display identity on ThreadTimeline, and the
 // actual target of its history callbacks in threadDetailRef. During a switch
@@ -1218,7 +1343,7 @@ function bindAutoHistory(page, signal) {
     const list = timeline.listRef.current, state = list.getState();
     if (state.data === follow.data || (meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) return;
     thread.follow = null;
-    if (list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
+    if (follow.interrupted || list.getScrollableNode() !== follow.scroll || !timeline.liveFollowEnabled || !listProps?.maintainScrollAtEnd ||
         !state.isFollowingEnd || timeline.findExpanded || timeline.citationRequest) return;
     // A smooth follow through a large prepend can paint old turns for several
     // frames. Settle the just-committed list before paint, with the same end
@@ -1280,7 +1405,7 @@ function bindAutoHistory(page, signal) {
       // A newly reused list may have rows well before T3 has restored this
       // visit. LegendList returns a measurement only after its initial scroll
       // and data transition finish. hold:false reads it without anchoring.
-      const nearBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+      const nearBottom = atBottom(scroll);
       if (!listProps?.maintainVisibleContentPosition || !list.anchorVisibleContent({ hold: false }) ||
           (thread.positionedOn !== scroll && expectsEnd && (!following || !nearBottom))) {
         waitingForCommit = true;
@@ -1295,7 +1420,7 @@ function bindAutoHistory(page, signal) {
       // must leave retry to the native button. A manual success advances the
       // cursor and wakes this subscription, even for an unmounted seam.
       thread.positionedOn = scroll;
-      thread.follow = following && nearBottom ? { scroll, list, cursor, data: state.data } : null;
+      thread.follow = following && nearBottom ? { scroll, list, cursor, read, data: state.data } : null;
       thread.attempted.add(request);
       if (gap) Promise.resolve(load(gap.seamItemId)).catch(() => {});
       else load();
@@ -1339,10 +1464,28 @@ function bindAutoHistory(page, signal) {
     }
     schedule();
   }
-  doc.addEventListener("scroll", () => { if (waitingForCommit) schedule(); }, { capture: true, passive: true, signal });
+  doc.addEventListener("scroll", event => {
+    if (waitingForCommit) schedule();
+    for (const { follow } of threads.values()) {
+      if (!follow?.interrupted || follow.scroll !== event.target) continue;
+      if (!atBottom(follow.scroll)) follow.sawAway = true;
+      else if (follow.sawAway && follow.list.getState().isFollowingEnd) {
+        // A reader can return to live follow while the page is in flight.
+        // A scroll caused by the prepend itself must not re-arm it.
+        const meta = follow.read();
+        if ((meta.gaps?.at(-1)?.cursor ?? meta.historyCursor) === follow.cursor) follow.interrupted = false;
+      }
+    }
+  }, { capture: true, passive: true, signal });
   function releaseFollow(event) {
     const scroll = event.target.closest?.(timelineSelector);
-    for (const thread of threads.values()) if (scroll && thread.follow?.scroll === scroll) thread.follow = null;
+    for (const { follow } of threads.values()) {
+      if (!scroll || follow?.scroll !== scroll) continue;
+      const away = !atBottom(scroll);
+      if (event.type === "wheel" && event.deltaY > 0 && !away && follow.list.getState().isFollowingEnd) continue;
+      follow.interrupted = true;
+      follow.sawAway = away;
+    }
   }
   for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
     doc.addEventListener(type, releaseFollow, { capture: true, passive: true, signal });
@@ -1493,7 +1636,7 @@ function bindBridge() {
   }
   async function observeStore() {
     try {
-      const candidate = await hostStore(self, /\/assets\/(?:button|utils)-[\w-]+\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+      const candidate = await hostStore(self, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
       if (signal.aborted || !candidate?.subscribe || candidate === store) return;
       store = candidate;
       for (const undo of restore.splice(0)) undo();
@@ -1531,7 +1674,7 @@ function bindBridge() {
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
     if (!uiStore) {
-      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
+      uiStore = await hostStore(self, /\/assets\/(?:(?:issuePresentation|uiStateStore)-[\w-]+|collapsible-DDFZ63O2)\.js$/, state => typeof state?.markThreadUnread === "function");
     }
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);

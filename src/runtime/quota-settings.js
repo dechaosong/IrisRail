@@ -1,6 +1,9 @@
-import { control, element, icon, iconButton } from "./controls.js";
+import { control, element, icon, iconButton, tooltip } from "./controls.js";
 import { locale } from "./i18n.js";
-import { observed, resetTime } from "../adapters/usage.mjs";
+import { formatCredits, observed, resetTime } from "../adapters/usage.mjs";
+
+// The Appearance page and settings dialog can render the same account independently.
+const wakeupChanges = new WeakMap();
 
 export function quotaSettings(document, panel, actions, preferences, statusText, { openConnection, setResetTimes }) {
   const el = (tag, cls, text) => element(document, tag, cls, text);
@@ -89,6 +92,9 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
 
   let active = false, filter = "", scope, visibleList = [], last, settings;
   const attempts = new Map(), articles = new Map(), filterButtons = new Map();
+  if (!wakeupChanges.has(actions)) wakeupChanges.set(actions, { accounts: new Map(), panels: new Set() });
+  const changes = wakeupChanges.get(actions);
+  function redrawWakeup(id) { articles.get(id)?.wakeup.draw(); }
   async function check() {
     const target = scope;
     if (checking === target) return;
@@ -158,6 +164,104 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     if (missing > 0) block.append(el("small", "", `有 ${missing} 张未提供到期时间`));
     cell.append(block); detail.append(cell); body.append(detail);
   }
+  function wakeupControls() {
+    const box = el("details", "ir-wakeup"), title = el("summary");
+    title.append(el("span", "ir-setting-label", "重置后激活额度窗口"), icon(document, "chevron"));
+    const hint = el("p", "ir-setting-hint", "窗口到期后，本机会用所选模型池的额度发送一个简短任务。任务会出现在左栏，同时到期只发送一次。");
+    const pools = el("div", "ir-wakeup-pools"), message = el("output", "ir-note");
+    message.setAttribute("aria-live", "polite");
+    box.append(title, hint, pools, message);
+    let current, key;
+    const views = new Map();
+    const statusNames = { watching: "等待窗口到期", alreadyUsed: "窗口已由正常使用激活", submitted: "任务已发送，等待新的截止时间",
+      confirmed: "已读到新的截止时间", uncertain: "发送结果待确认，本次不再重发" };
+    for (const pool of ["gemini", "claude-gpt"]) {
+      const group = el("fieldset"), caption = el("legend", "", pool === "gemini" ? "Gemini" : "Claude / GPT");
+      const options = el("div", "ir-wakeup-options"), state = el("small", "ir-note");
+      const buttons = {};
+      for (const [window, label] of [["week", "7 天"], ["five", "5 小时"]]) {
+        const line = el("label", "ir-reset-option"), toggle = control(document, "", label, () => saveWindow(pool, window));
+        toggle.className = "ir-switch"; toggle.dataset.window = window; toggle.setAttribute("role", "switch");
+        toggle.append(el("span")); line.append(el("span", "", label), toggle); options.append(line);
+        buttons[window] = toggle;
+      }
+      group.dataset.pool = pool; group.append(caption, options, state); pools.append(group);
+      views.set(pool, { group, state, buttons });
+    }
+    async function saveWindow(pool, window) {
+      const policy = current?.wakeup?.[pool], previous = changes.accounts.get(key);
+      if (!active || !box.isConnected || !policy || previous?.pending) return;
+      const target = { environmentId: scope.id, generation: scope.generation, instanceId: current.instanceId,
+        quotaScope: current.quotaScope, pool, window, enabled: !checked(policy, previous, pool, window) };
+      const requestKey = key, change = { pending: target, confirmed: previous?.confirmed ?? [] };
+      changes.accounts.set(requestKey, change);
+      for (const redraw of changes.panels) redraw(target.instanceId);
+      try {
+        const saved = await actions.configureWakeup(target);
+        if (saved?.instanceId === target.instanceId && saved.quotaScope === target.quotaScope && saved.wakeup?.[pool]?.[window] === target.enabled) {
+          change.confirmed = change.confirmed.filter(item => item.pool !== pool || item.window !== window);
+          change.confirmed.push(target);
+        }
+      } catch {
+        change.error = "未保存，请刷新此账号后重试。";
+      } finally {
+        change.pending = null;
+        const data = actions.accounts();
+        const account = data.id === target.environmentId && data.generation === target.generation &&
+          data.list.find(item => item.instanceId === target.instanceId && item.quotaScope === target.quotaScope);
+        if (account) reconcile(requestKey, account);
+        else changes.accounts.delete(requestKey);
+        for (const redraw of changes.panels) redraw(target.instanceId);
+      }
+    }
+    function reconcile(accountKey, account) {
+      const change = changes.accounts.get(accountKey);
+      if (!change) return;
+      // A read issued before a write may still contain the old setting. Keep only
+      // the acknowledged windows until this account's view reflects each change.
+      change.confirmed = change.confirmed.filter(({ pool, window, enabled }) => account.wakeup?.[pool]?.[window] !== enabled);
+      if (!change.pending && !change.error && !change.confirmed.length) changes.accounts.delete(accountKey);
+    }
+    function checked(policy, change, pool, window) {
+      const target = change?.pending;
+      if (target?.pool === pool && target.window === window) return target.enabled;
+      const confirmed = change?.confirmed.find(item => item.pool === pool && item.window === window);
+      return confirmed?.enabled ?? (policy[window] === true);
+    }
+    function sync(account) {
+      const next = account && JSON.stringify([scope.id, scope.generation, account.instanceId, account.quotaScope]);
+      if (key !== next) box.open = false;
+      key = next; current = account;
+      if (account) reconcile(key, account);
+      draw();
+    }
+    function draw() {
+      const change = changes.accounts.get(key);
+      box.hidden = !current || !Object.keys(current.wakeup ?? {}).some(pool => views.has(pool));
+      const feedback = change?.pending ? "正在保存…" : change?.error ?? "";
+      if (message.dataset.feedback !== feedback) {
+        message.dataset.feedback = feedback; message.textContent = feedback;
+        message.dataset.warning = String(!!change?.error);
+      }
+      for (const [pool, { group, state, buttons }] of views) {
+        const policy = current?.wakeup?.[pool];
+        group.hidden = !policy;
+        if (!policy) continue;
+        const reading = current.pools.find(item => item.id === pool);
+        for (const [window, toggle] of Object.entries(buttons)) {
+          const saving = change?.pending?.pool === pool && change.pending.window === window;
+          const enabled = checked(policy, change, pool, window);
+          toggle.parentElement.hidden = !saving && !enabled && (!reading?.[window] || reading[window].supplemental);
+          toggle.setAttribute("aria-checked", String(enabled));
+          toggle.setAttribute("aria-disabled", String(!!change?.pending));
+          toggle.setAttribute("aria-busy", String(saving));
+        }
+        state.textContent = statusNames[policy.status] ?? "";
+        state.hidden = !state.textContent;
+      }
+    }
+    return { box, sync, draw };
+  }
   function syncArticle(account, index, mode, current, origin, canRefresh) {
     const id = account.instanceId;
     let view = articles.get(id);
@@ -174,15 +278,22 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
         const heading = el("th", "", text); heading.scope = "col"; headers.append(heading);
       }
       table.createTHead().append(headers); table.append(body);
-      article.append(identity, table); view = { article, mark, name, currentTag, stamp, state, read, body, table }; articles.set(id, view);
+      const wakeup = wakeupControls();
+      article.append(identity, table, wakeup.box); view = { article, mark, name, currentTag, stamp, state, read, body, table, wakeup }; articles.set(id, view);
     }
     if (list.children[index] !== view.article) list.insertBefore(view.article, list.children[index] ?? null);
-    view.name.textContent = account.label; view.article.setAttribute("aria-label", account.label);
+    if (view.name.textContent !== account.label) {
+      view.name.textContent = account.label;
+      const refreshName = `立即刷新 ${account.label}`;
+      view.read.setAttribute("aria-label", refreshName); tooltip(view.read, refreshName);
+    }
+    view.article.setAttribute("aria-label", account.label);
     view.mark.hidden = !["codex", "antigravity", "claude"].includes(account.brand);
     if (!view.mark.hidden) view.mark.dataset.brand = account.brand;
     view.currentTag.hidden = current !== id;
     view.read.hidden = !canRefresh || !account.refreshable; view.read.disabled = account.refreshing;
     view.read.setAttribute("aria-busy", String(account.refreshing));
+    view.wakeup.sync(canRefresh && account.brand === "antigravity" && account.quotaScope ? account : null);
     view.table.hidden = account.status === "needsUsageAccess";
     const status = account.status === "needsUsageAccess" ? statusText(account.status) :
       account.refreshing ? "正在读取…" : account.refreshFailed ? "刷新失败" : account.stale ? "上次读数" :
@@ -202,7 +313,9 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     }));
     if (account.resetCredits != null) appendResetCards(view.body, account);
     if (account.creditsBalance != null) {
-      const line = el("tr"), th = el("th", "", "可用点数"), td = el("td", "", String(account.creditsBalance));
+      const balance = account.creditsBalance;
+      const line = el("tr"), th = el("th", "", "可用点数"), td = el("td", "", formatCredits(balance));
+      td.title = String(balance);
       th.scope = "row"; td.colSpan = 2; line.append(th, td); view.body.append(line);
     }
   }
@@ -236,6 +349,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     resets.setAttribute("aria-checked", String(settings.showQuotaResetTimes));
     const refreshable = visibleList.filter(account => account.refreshable);
     refresh.hidden = !canRefresh || !refreshable.length; refresh.disabled = refreshable.every(account => account.refreshing);
+    refresh.setAttribute("aria-busy", String(refreshable.some(account => account.refreshing)));
     const refreshText = refresh.disabled ? "刷新中…" : filter ? "刷新本组" : "刷新全部";
     refreshLabel.textContent = refreshText; refresh.setAttribute("aria-label", refreshText); refresh.title = refreshText;
     empty.hidden = !!accounts.length;
@@ -269,7 +383,8 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
   return (flags, visible) => {
     const opened = !active && visible;
     active = visible; settings = flags;
-    if (!active) { attempts.clear(); last = undefined; return; }
+    if (!active) { changes.panels.delete(redrawWakeup); attempts.clear(); last = undefined; return; }
+    changes.panels.add(redrawWakeup);
     update();
     if (opened) void check();
   };

@@ -53,6 +53,7 @@ test("native side chat and subtask usage stays scoped through tab changes, refre
   assert.ok(await page.evaluate(() => ui("hud", ".ir-hud").textContent.includes("周89%") &&
     ui("hud", ".ir-hud").textContent.includes("缓存84.4%") && !ui("side-hud", "[data-part=tps]")));
   await page.click(overview, "side-hud");
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
   assert.ok(await page.evaluate(() => ui("side-hud", ".ir-detail").matches(":popover-open") &&
     !ui("side-hud", ".ir-spark-card") && !ui("side-hud", ".ir-update-chip") &&
     ui("side-hud", ".ir-kv-list").textContent.includes("Gemini") && ui("side-hud", ".ir-context-totals").innerText.includes("63 / 100")));
@@ -109,6 +110,8 @@ test("native side chat and subtask usage stays scoped through tab changes, refre
   await openPanel(notes.id);
   await page.waitFor("恢复已保存的关闭选项", () => document.querySelector("[data-side-chat-pane=notes]")?.checkVisibility() &&
     !document.querySelector("[data-irisrail-host=side-hud]"));
+  await page.waitFor("主输入框载入重载后的余额", () => ui("hud", '.ir-hud [data-part=week]')?.textContent === "周88%" &&
+    ui("hud", '.ir-hud [data-part=cache]')?.textContent === "缓存84.4%");
   await page.click(overview, "hud");
   await page.waitFor("重载后的主会话明细显示缓存命中和新的周额度", () => {
     const quota = ui("hud", ".ir-quota-window");

@@ -561,6 +561,20 @@ test("right panel falls back once when unavailable and aborts missing or failed 
   assert.deepEqual(calls.at(-1), ["c", true]);
 });
 
+test("a quote waiting on the native panel cannot navigate back to a parent the user left", async () => {
+  const parent = { environmentId: "env", threadId: "parent" };
+  let route = parent;
+  const gate = Promise.withResolvers();
+  const requests = rightThreadRequests({ discover: () => gate.promise, current: () => route,
+    navigate: () => assert.fail("must stay on the selected main thread") });
+  const pending = requests.open({ environmentId: "env", parentThreadId: "parent", childThreadId: "side",
+    fullWidth: false, panelOnly: true, stayOnParent: true });
+  await Promise.resolve();
+  route = { ...parent, threadId: "another-parent" };
+  gate.resolve({ getState() { assert.fail("must leave the new thread's panel alone"); } });
+  assert.equal(await pending, "superseded");
+});
+
 test("legacy idle time options migrate with duration precedence and old patches map back", () => {
   let saved;
   const storage = { getItem: () => saved, setItem: (key, value) => { saved = value; } };

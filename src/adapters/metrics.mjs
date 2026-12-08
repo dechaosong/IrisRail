@@ -135,7 +135,7 @@ function segmentsOf(used, cached, usage, compacted, composition) {
   return { segments: [segment("context", used)] };
 }
 
-function compactThreshold(value, maxTokens) {
+export function compactThreshold(value, maxTokens) {
   if (!Number.isFinite(value) || value <= 0) return null;
   const percent = value <= 1 ? value * 100 : value <= 100 ? value : maxTokens ? value * 100 / maxTokens : NaN;
   return percent <= 100 ? percent : null;
@@ -304,9 +304,11 @@ export function accountOverview(frame, managed, now = Date.now()) {
     return { ...base, pools, checkedAt, plan: account?.plan, creditsBalance: account?.creditsBalance,
       resetCredits: account?.resetCredits, resetCreditExpiries: account?.resetCreditExpiries,
       status: status ?? "ready", refreshable, quotaScope: account?.quotaScope,
+      ...(managed && agy && account?.wakeup && { wakeup: account.wakeup }),
       stale: !!account?.stale || readings.some(item => item.stale), refreshFailed: quotaReadFailed(account, driver),
       refreshing: !!account?.refreshing || status === "loading",
-      needsRefresh: refreshable && (status !== "ready" || account.stale || account.needsResetCardRead || !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
+      needsRefresh: refreshable && (status !== "ready" || account.stale || account.needsResetCardRead || account.needsCreditsRead ||
+        !Number.isFinite(Date.parse(checkedAt)) || quotaFreshUntil(account) <= now) };
   });
 }
 

@@ -180,14 +180,17 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
   }
   function itemViews(parentKey, kind, withBadges = true) {
     const views = (groups.get(parentKey)?.[kind] ?? []).map(({ key, thread }) => {
-      const status = kind === "jobs" ? rowStatus(thread) : null;
-      const group = status && taskGroup(thread, seenResult(key, thread), status);
+      const job = kind === "jobs";
+      const status = job || flags.sideChatColors ? rowStatus(thread) : null;
+      const group = job ? taskGroup(thread, seenResult(key, thread), status) : null;
       const badge = withBadges && group ? executor(key, thread) : null;
       const label = group ? taskLabel(thread, group) : null;
       const rank = taskRank(thread, group);
       const tone = rank === "results" || rank === "history" ? "completed" : status;
+      const accent = job ? { review: "waiting-approval", running: "running", results: "completed", failure: "failed", other: "thread-wait" }[rank] :
+        status === "idle" ? null : status;
       return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),
-        accent: { review: "waiting-approval", running: "running", results: "completed", failure: "failed" }[rank],
+        accent,
         unreadReply: kind === "chats" && flags.sideChatUnread && sideReads.unread(key, thread, replies.get(key), key === activeChild || key === routeKey),
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };

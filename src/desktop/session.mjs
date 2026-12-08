@@ -5,9 +5,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { access } from "node:fs/promises";
 import { buildCommand } from "../adapters/native-actions.mjs";
+import { readThreadUsage } from "../adapters/usage-analysis.mjs";
 import { replyUsage } from "../adapters/reply-usage.mjs";
 import { sessionOutput } from "../adapters/metrics.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
+import { launchQuotaThread } from "./quota-wakeup.mjs";
+import { requestInputSources } from "./request-input.mjs";
 import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
 
@@ -69,12 +72,13 @@ export function parseLocalPair(text) {
 }
 
 export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket,
-  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile } = {}) {
+  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe } = {}) {
   let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
   let configLive, liveShell, shellLive, fallback, shellRevision = 0;
   let restoring, restoringEnvironment, restorePending = true;
   let lifetime = new AbortController();
   const retries = new Set(), details = new Map();
+  const inputs = requestInputSources({ stateDir, settingsReader, now });
   function reset(nextState) {
     generation++;
     clearTimeout(timer);
@@ -88,6 +92,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     configLive = shellLive = false;
     liveShell = fallback = null;
     details.clear();
+    inputs.clear();
     state = nextState;
     changed();
   }
@@ -111,7 +116,16 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     reader = httpReader(value.origin, fetcher, { headers, credentials: "omit" });
     rpc = upstream;
     connectionGeneration = randomUUID();
-    quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile });
+    const launchWakeupTask = (task, signal, verifyLogin) => launchQuotaThread((tag, payload) => {
+      signal.throwIfAborted();
+      ensure(value.environmentId);
+      const provider = config?.providers.find(item => item.instanceId === task.instanceId);
+      if (generation !== epoch || !configLive || provider?.driver !== "antigravity" || provider.enabled === false ||
+          !provider.models?.some(item => item.slug === task.model)) throw new Error("额度激活账号或模型已变更");
+      return authorized(upstream.request(tag, payload, null, false, signal));
+    }, task, signal, verifyLogin);
+    quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe,
+      settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe, launchWakeupTask });
     let validation;
     function follow(tag, payload, receive, lost) {
       let streamId = 0;
@@ -151,14 +165,14 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     follow("subscribeServerConfig", { usageLimitSources: true }, event => {
       if (quotas.update(event)) void quotas.readRouting();
       const next = applyConfig(config, event), wasLive = configLive;
-      if (event.type === "snapshot") configLive = true;
+      if (event.type === "snapshot") { configLive = true; quotas.setWakeupLive(true); }
       if (next !== config || wasLive !== configLive) {
         config = next;
         state = "connected";
         changed();
       }
     }, () => {
-      if (configLive) { configLive = false; changed(); }
+      if (configLive) { configLive = false; quotas.setWakeupLive(false); changed(); }
     });
     let shellNotice = false, afterSequence;
     function shellChanged() {
@@ -310,9 +324,33 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       if (expected && expected !== id) throw new Error("本机环境身份不匹配");
       return id;
     },
-    async view(ref, custom = []) {
+    async view(ref, custom = [], requestSignal) {
       ensure(ref.environmentId);
       const epoch = connectionGeneration;
+      if (ref.detailOnly === true && ref.usageAnalysis === true) {
+        if (typeof ref.threadId !== "string" || !ref.threadId) throw new Error("invalid_thread");
+        const options = ref.usageOptions && typeof ref.usageOptions === "object" && !Array.isArray(ref.usageOptions) ? ref.usageOptions : {};
+        const history = options.history === true;
+        const signal = AbortSignal.any([requestSignal, lifetime.signal, AbortSignal.timeout(history || options.compositionFor ? 30000 : 8000)].filter(Boolean));
+        if (!options.statistics && typeof options.compositionFor === "string") {
+          const details = await inputs.readDetails(ref, options.compositionFor, options.localInputKey, signal);
+          signal.throwIfAborted();
+          if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+          return { usageAnalysis:{ environmentId:ref.environmentId, threadId:ref.threadId, compositionFor:options.compositionFor,
+            ...(details ?? { composition:null }) } };
+        }
+        const authorizedReader = {
+          detail: (id, s) => authorized(reader.detail(id, s)),
+          history: (id, s) => authorized(reader.history(id, s)),
+          historyResponse: (id, s) => authorized(reader.historyResponse(id, s)),
+          rememberInputs: inputs.remember
+        };
+        const usageAnalysis = await readThreadUsage(authorizedReader, ref, { ...options, history },
+          (threadId, itemId, s) => authorized(rpc.request("orchestration.getTurnItem", { threadId, itemId }, null, false, s)), signal);
+        signal.throwIfAborted();
+        if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+        return { usageAnalysis };
+      }
       if (ref.detailOnly === true) {
         const detail = await readDetail(ref.threadId);
         if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
@@ -353,6 +391,13 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     async refreshQuota({ environmentId, instanceId, ifStale }) {
       ensure(environmentId);
       return quotas.refresh(instanceId, ifStale === true);
+    },
+    async configureWakeup({ environmentId, generation, ...options }) {
+      ensure(environmentId);
+      if (!configLive || generation !== connectionGeneration) throw new Error("quota_scope_changed");
+      const result = await quotas.configureWakeup(options);
+      if (!configLive || generation !== connectionGeneration) throw new Error("quota_scope_changed");
+      return result;
     },
     async command({ environmentId, command }) {
       ensure(environmentId);

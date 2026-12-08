@@ -4,7 +4,9 @@ import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
 import { updateSettings } from "./update-settings.js";
 import { activationControl, appearanceColumn } from "./activation.js";
+import { usageStats } from "./usage-analysis-stats.js";
 import { quotaSettings } from "./quota-settings.js";
+import { appearanceControl, appearanceDefaults, normalizeAppearance } from "./sidebar-appearance.js";
 import { version } from "../version.mjs";
 
 const storageKey = "irisrail.settings.v1";
@@ -25,6 +27,7 @@ const presetHints = {
   "静默省电": "收起增强功能，暂停实时采样"
 };
 function normalizeChoices(settings) {
+  normalizeAppearance(settings);
   settings.preset = Object.keys(presets).find(name =>
     Object.entries(presets[name]).every(([key, flag]) => settings[key] === flag)) ?? "自定义";
   settings.powerSave = settings.preset === "静默省电";
@@ -44,7 +47,7 @@ export function settingsStore(storage) {
     const { turnProgress, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
+      turnFold: false, autoHistory: false, projectHeaderHighlight: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -110,7 +113,8 @@ export function choiceGroup(document, label, options, choose, role = "radiogroup
     });
   } };
 }
-const tabs = ["输入框", "会话栏", "套餐配额", "本机连接", "隐私与维护"];
+const tabs = ["输入框", "会话栏", "套餐配额", "用量统计", "本机连接", "隐私与维护"];
+const statsTab = tabs.indexOf("用量统计"), connectionTab = tabs.indexOf("本机连接"), privacyTab = tabs.indexOf("隐私与维护");
 
 function bindPickOrdering(grid, move) {
   let press, landing, suppressClick = false;
@@ -207,7 +211,7 @@ function bindPickOrdering(grid, move) {
   return reset;
 }
 const hints = {
-  externalBrowser: "右击正文中的 HTML 文件、网页链接或右栏标签，可用系统默认浏览器打开。",
+  externalBrowser: "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。",
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
   turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
@@ -218,10 +222,11 @@ const hints = {
   subtaskStripe: "标出待审批、运行中和有未读结果的子任务。",
   subtaskTint: "沿子任务行显示渐变，可与亮条同时开启。",
   sideChatUnread: "侧聊有新回复时显示圆点，读到该回复后消失。",
+  sideChatColors: "侧聊与分支有状态时，沿用子任务的底色和亮条设置。",
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
-  projectHeaderHighlight: "在项目分组视图中，用暖石灰底色和半粗体标出项目名。收起时底色更淡。",
+  projectHeaderHighlight: "为项目名添加底色。收起时颜色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。",
@@ -274,6 +279,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const panels = tabs.map((tab, index) => {
     const panel = element(document, "div", "ir-group");
     panel.classList.add("ir-settings-page");
+    if (prefix === "ir-modal") panel.tabIndex = -1;
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
@@ -284,6 +290,8 @@ function settingsCard(document, store, actions, prefix, foreground) {
   });
   function select(index) {
     if (index !== 1) cancelPick?.();
+    if (index === statsTab) top.insertBefore(preset, language.group);
+    else if (preset.parentElement === top) body.prepend(preset);
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
     sync();
   }
@@ -319,7 +327,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const turnDetails = section(panels[0], "会话过程");
   feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
   feature(turnDetails, "autoHistory", "自动加载更早的轮次");
-  if (actions.status().desktopWindow) feature(section(panels[0], "正文与浏览器标签"), "externalBrowser", "在外部浏览器中打开");
+  if (actions.status().desktopWindow) feature(section(panels[0], "HTML 文件与浏览器标签"), "externalBrowser", "在系统浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
   const sideUsageToggle = feature(section(panels[0], "右栏输入框"), "sideUsage");
   function focusSideUsage() {
@@ -328,9 +336,14 @@ function settingsCard(document, store, actions, prefix, foreground) {
     sideUsageToggle.closest(".ir-setting-row").scrollIntoView({ block: "nearest" });
   }
   const appearance = section(panels[1], "会话行");
-  for (const key of ["rowStripe", "status", "hideLocalMachine"]) feature(appearance, key);
+  for (const key of ["rowStripe", "status"]) {
+    feature(appearance, key);
+    appearanceControl(appearance, key, store, actions.previewAppearance, syncers);
+  }
+  feature(appearance, "hideLocalMachine");
   feature(appearance, "order", "拖动调整顺序");
   feature(appearance, "projectHeaderHighlight", "突出显示项目标题");
+  appearanceControl(appearance, "projectHeaderHighlight", store, actions.previewAppearance, syncers);
   const rowActions = section(panels[1], "行尾与右键");
   const rowMode = choiceGroup(document, "行尾入口", [[false, "隐藏"], [true, "图标＋⋯"]], value => use("actions", value));
   settingRow(rowActions, "行尾入口", "指向或聚焦会话时显示快捷操作。", rowMode.group);
@@ -394,7 +407,16 @@ function settingsCard(document, store, actions, prefix, foreground) {
   feature(rowActions, "extendMenu", "追加 IrisRail 操作");
   const related = section(panels[1], "子任务与关联聊天");
   related.classList.add("ir-related-settings");
-  for (const key of ["subagents", "subtaskStripe", "subtaskTint", "sideChatUnread"]) feature(related, key);
+  feature(related, "subagents");
+  for (const key of ["subtaskStripe", "subtaskTint"]) {
+    feature(related, key);
+    appearanceControl(related, key, store, actions.previewAppearance, syncers);
+  }
+  const sideColorRow = feature(related, "sideChatColors", "侧聊与分支也显示状态色").closest(".ir-setting-row");
+  syncers.push(flags => {
+    sideColorRow.hidden = !flags.subagents || (!flags.subtaskTint && !flags.subtaskStripe);
+  });
+  feature(related, "sideChatUnread");
   const notifications = section(panels[1], "通知");
   feature(notifications, "notify");
   const idleTime = choiceGroup(document, "静息会话时间", [
@@ -411,8 +433,16 @@ function settingsCard(document, store, actions, prefix, foreground) {
   settingRow(display, "底栏限额周期", "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。", windows.group);
   syncers.push(flags => { windows.sync(flags.quotaWindow); language.sync(flags.lang); });
   const quota = quotaSettings(document, panels[2], actions, display, quotaStatusText, {
-    openConnection: () => select(3),
+    openConnection: () => select(connectionTab),
     setResetTimes: showQuotaResetTimes => store.set({ showQuotaResetTimes })
+  });
+  const statsButton = tabBar.buttons[statsTab];
+  statsButton.translate = false;
+  const syncUsage = usageStats(document, panels[statsTab], {
+    ...actions.usage,
+    inspect(options) {
+      actions.usage.inspect({ ...options, settingsCard:card });
+    }
   });
   const el = (tag, cls, text) => element(document, tag, cls, text);
   const connectionTitle = el("strong", "ir-service-state"), connectionHint = el("span", "ir-setting-hint");
@@ -439,18 +469,18 @@ function settingsCard(document, store, actions, prefix, foreground) {
     field.append(el("dt", "", label), value); fields.append(field); return value;
   });
   const networkHint = el("dd", "ir-setting-hint"); fields.lastChild.append(networkHint);
-  panels[3].classList.add("ir-connection");
-  panels[3].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
+  panels[connectionTab].classList.add("ir-connection");
+  panels[connectionTab].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
   const activation = activationControl(document, true, actions.setActivation);
-  panels[3].append(activation);
+  panels[connectionTab].append(activation);
   const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
   const privacyReason = el("span", "ir-setting-label"), privacyHint = el("span", "ir-setting-hint"), privacyCopy = el("div", "ir-setting-copy");
-  const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(3));
+  const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(connectionTab));
   privacyCopy.append(privacyReason, privacyHint);
   const privacyRow = el("div", "ir-setting-row"); privacyRow.append(privacyCopy, privacyAction); privacyState.append(privacyRow);
   const storageHeading = el("h3", "ir-section-title", "本机存储"), storagePanel = el("div", "ir-setting-section");
-  panels[4].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
-  const updates = updateSettings(document, panels[4], prefix, actions.pluginUpdates, () => store.get().lang);
+  panels[privacyTab].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
+  const updates = updateSettings(document, panels[privacyTab], prefix, actions.pluginUpdates, () => store.get().lang);
   const grants = el("span", "ir-grant-count");
   const access = control(document, "在 T3 查看授权", "在 T3 查看授权", async () => {
     const dialog = card.closest("dialog[open]");
@@ -564,9 +594,12 @@ function settingsCard(document, store, actions, prefix, foreground) {
       custom.hidden = flags.preset !== custom.value;
     }
     for (const callback of syncers) callback(flags);
+    const usageLanguage = actions.usage.lang(), statsName = usageLanguage === "en" ? "Usage statistics" : "用量统计";
+    if (statsButton.textContent !== statsName) { statsButton.textContent = statsButton.title = statsName; statsButton.setAttribute("aria-label", statsName); }
+    syncUsage(visible && !panels[statsTab].hidden, usageLanguage);
     quota(flags, visible && !panels[2].hidden);
-    if (!visible || (panels[3].hidden && panels[4].hidden)) { inspected = null; return; }
-    if (!panels[4].hidden) updates.sync();
+    if (!visible || (panels[connectionTab].hidden && panels[privacyTab].hidden)) { inspected = null; return; }
+    if (!panels[privacyTab].hidden) updates.sync();
     syncHostControls();
     const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
     activation.hidden = web || !online || typeof status.enabled !== "boolean";
@@ -592,7 +625,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
     privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权、遥测和本机存储。" : "启动本机服务后可查看访问授权并维护本机存储。";
     privacyAction.hidden = web;
-    const inspect = visible && online && (!panels[4].hidden ? "privacy" : !panels[3].hidden && paired ?
+    const inspect = visible && online && (!panels[privacyTab].hidden ? "privacy" : !panels[connectionTab].hidden && paired ?
       `network:${status.environmentId}:${status.connectionGeneration}` : null);
     if (inspect !== inspected) {
       inspected = inspect;
@@ -619,7 +652,7 @@ export function createSettings(document, store, actions) {
   const modal = settingsCard(document, store, actions, "ir-modal", () => dialog.open);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);
-  let trigger, fallbackTrigger;
+  let trigger;
   dialog.addEventListener("click", event => {
     if (event.target !== dialog) return;
     const box = dialog.getBoundingClientRect();
@@ -630,8 +663,7 @@ export function createSettings(document, store, actions) {
   });
   dialog.addEventListener("close", () => {
     modal.cancelPick(); sync();
-    const target = trigger?.isConnected ? trigger : fallbackTrigger;
-    if (target?.isConnected) target.focus({ preventScroll: true });
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
   });
   function sync() { inline.sync(); modal.sync(); }
   return { sync, mount(page) {
@@ -644,17 +676,18 @@ export function createSettings(document, store, actions) {
     else if (!column && embed.host.isConnected) { inline.cancelPick(); embed.host.remove(); inline.sync(); }
   }, showConnection(surface) {
     if (surface === "modal") this.open(null, "本机连接");
-    else inline.select(3);
+    else inline.select(connectionTab);
   }, resumeUpdate({ surface, target }) {
-    if (surface === "settings" && embed.host.isConnected) { inline.select(4); inline.focusUpdates(target); }
+    if (surface === "settings" && embed.host.isConnected) { inline.select(privacyTab); inline.focusUpdates(target); }
     if (surface === "modal") { this.open(null, "updates"); modal.focusUpdates(target); }
   }, open(button, tab) {
-    trigger = button; fallbackTrigger = button?.closest(".ir-detail-head")?.lastElementChild;
+    trigger = button;
     if (tab && tab !== "sideUsage") modal.select(tabs.indexOf(tab === "updates" ? "隐私与维护" : tab));
     if (!dialog.open) dialog.showModal();
     sync();
     if (tab === "sideUsage") modal.focusSideUsage();
     else if (tab === "updates") modal.focusUpdates(); else close.focus();
   },
+  close() { if (dialog.open) dialog.close(); },
   dispose() { inline.cancelPick(); modal.cancelPick(); if (dialog.open) dialog.close(); embed.host.remove(); overlay.host.remove(); sync(); } };
 }

@@ -74,6 +74,7 @@ export function rowSection(parent, thread, prefs) {
 
 function domStatus(row, surface, time, status, feedback, authority) {
   const key = row.dataset.threadItem, previous = feedback.get(key);
+  const waiting = row.querySelector('[data-sidebar-row] span.text-muted-foreground > svg.lucide-circle-dot-dashed');
   const badge = surface?.querySelector('svg.lucide-shield-question-mark') ? "waiting-approval" :
     surface?.querySelector('svg.lucide-message-circle-question-mark, .bg-indigo-500, .bg-violet-500') ? "waiting-input" :
     surface?.querySelector('svg.text-success-foreground, .text-success-foreground svg, .bg-emerald-500') ? "completed-unread" : null;
@@ -84,6 +85,7 @@ function domStatus(row, surface, time, status, feedback, authority) {
   if (["waiting-approval", "waiting-input", "failed", "thread-wait"].includes(status) ||
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
+  if (waiting && !["waiting-approval", "waiting-input", "failed", "blocked"].includes(status)) return "thread-wait";
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 
@@ -121,6 +123,8 @@ export function decorateRows(sidebar, threads, flags, promptDurations, localEnvi
       const authority = authorityFor(key, thread, event);
       status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
     }
+    if ((!status || ["idle", "running", "completed-unread"].includes(status)) &&
+        button?.querySelector("span.text-muted-foreground > svg.lucide-circle-dot-dashed")) status = "thread-wait";
     if ((!status || status === "idle") && button?.querySelector('[data-testid^="sidebar-draft-indicator-"]')) status = "draft";
     setRowAppearance(row, flags, status);
     const card = button?.matches(cardKind), folder = button?.matches(folderKind);
@@ -475,7 +479,7 @@ export function rowTools(document, act, startDrag) {
     const strip = element(document, "div", "ir-action-strip");
     const menu = element(document, "div", "ir-row-menu");
     menu.popover = "auto"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "更多会话操作");
-    const more = iconButton(document, "more", "更多会话操作", () => {
+    const more = iconButton(document, "more", "更多会话操作", event => {
       if (openEntry === entry) { closeMenu(true); return; }
       closeMenu(); fit(entry);
       const anchor = more.getBoundingClientRect();
@@ -483,9 +487,11 @@ export function rowTools(document, act, startDrag) {
       openEntry = entry; host.dataset.open = ""; more.setAttribute("aria-expanded", "true");
       entry.menuEvents = new AbortController();
       const choices = menuChoices(entry).map(([id, label, disabled]) => [id, t(document, label), disabled]);
+      more.focus({ preventScroll: true });
+      const source = event.detail === 0 ? "keyboard" : "mouse";
       if (showRowShortcuts(page, target, anchor, choices, entry.menuEvents.signal, id => {
         closeMenu(); if (id && entry.model.applicable(id)) void act(id, row, entry.key, more);
-      })) return;
+      }, source)) return;
       syncMenu(entry); menu.showPopover();
       menu.style.left = Math.max(4, Math.min(page.innerWidth - menu.offsetWidth - 4, anchor.right - menu.offsetWidth)) + "px";
       menu.style.top = Math.max(4, anchor.bottom + menu.offsetHeight + 4 <= page.innerHeight ? anchor.bottom + 3 : anchor.top - menu.offsetHeight - 3) + "px";

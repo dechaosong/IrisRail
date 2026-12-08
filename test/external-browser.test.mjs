@@ -67,6 +67,7 @@ test("browser tab uses its own current HTTP(S) URL and preserves native actions 
   const node = tab({ kind: "preview" }, url);
   assert.equal(f.show(node, files), null);
   assert.equal(f.show(node, items, false), null);
+  assert.equal(f.show(node, [...items, { id: "open-external", label: "Open in system browser", disabled: true }]), null);
   const pending = f.show(node, items); f.settings.externalBrowserLabel = "";
   await pending.open(); assert.equal(f.show(node, items), null); assert.equal(f.opened.length, 1);
   f.settings.externalBrowserLabel = "On";
@@ -91,10 +92,38 @@ test("T3 creates the signed URL for the selected environment and file; invalid r
     ["demo", "media-file", "side-chat", "/tmp/report.html"]
   ]);
   for (const path of ["data:example.html", "javascript:report.html", "report.html.sh"]) await assert.rejects(run(path));
-  for (const relativeUrl of ["https://other.test/guide.html", "file:///tmp/guide.html", "/api/assets/../../admin", undefined]) {
+  for (const relativeUrl of ["https://other.test/guide.html", `${base}/api/assets/signed/guide.html`, "file:///tmp/guide.html", "/api/assets/../../admin", undefined]) {
     reply.value.relativeUrl = relativeUrl; await assert.rejects(run("guide.html"));
   }
   reply = { _tag: "Failure" }; await assert.rejects(run("guide.html"));
+});
+
+test("0.1.15 signs against the selected environment and accepts only its asset URLs", async () => {
+  const host = "https://app.example", environment = "https://workspace.example:8443";
+  const relative = "/api/assets/signed/guide.html", registry = {};
+  let grant = environment + relative;
+  const runtime = {
+    Li: id => id === ref.environmentId && { httpBaseUrl: environment },
+    AC: registry,
+    Xr: { createUrl: input => ({ input }) },
+    sT: (received, atom) => {
+      assert.equal(received, registry);
+      assert.deepEqual(atom.input, { environmentId: ref.environmentId,
+        input: { resource: { _tag: "workspace-file", threadId: ref.threadId, path: "/project/guide.html" } } });
+      return { _tag: "Success", value: { relativeUrl: grant } };
+    }
+  };
+  const files = { "diffRendering-DymrpUg7.js": runtime,
+    "collapsible-DDFZ63O2.js": { b_: (path, cwd) => ({ relativePath: path.slice(cwd.length + 1) }) } };
+  const run = (thread = ref) => htmlAssetUrl({ ref: thread, cwd: "/project", path: "/project/guide.html" },
+    `${host}/assets/diffRendering-DymrpUg7.js`, url => files[new URL(url).pathname.split("/").at(-1)]);
+  assert.equal(await run(), environment + relative);
+  grant = relative;
+  assert.equal(await run(), environment + relative);
+  await assert.rejects(run({ ...ref, environmentId: "missing" }), /Environment is unavailable/);
+  for (grant of [host + relative, environment + "/account", "/api/assets/../../account", "https://user@workspace.example:8443" + relative, null]) {
+    await assert.rejects(run(), /Invalid asset URL/);
+  }
 });
 
 test("setting defaults on for existing preferences and persists independently across presets", () => {
@@ -106,7 +135,7 @@ test("setting defaults on for existing preferences and persists independently ac
   assert.equal(settingsStore(storage).get().externalBrowser, false);
 });
 
-test("trusted Edge right-click reuses the native HTTP action, cancellation, and live settings switch", { timeout: 30000 }, t => withChat(t, async page => {
+test("message links retain T3's own menu, handler and cancellation with the plugin enabled or disabled", { timeout: 30000 }, t => withChat(t, async page => {
   await page.evaluate(async () => {
     const menu = (await import("/assets/toast-fixture.js")).S().contextMenu;
     window.opens = []; window.calls = [];
@@ -117,15 +146,17 @@ test("trusted Edge right-click reuses the native HTTP action, cancellation, and 
     md.innerHTML = '<a id="test-external" href="https://example.org/guide?q=1#section"><span>Guide</span></a>';
     md.oncontextmenu = async e => { e.preventDefault(); window.result = await menu.show([
       { id: "open-in-preview", label: "Integrated" }, { id: "open-external", label: "System" }, { id: "copy-link", label: "Copy" }
-    ], { x: e.clientX, y: e.clientY }, "mouse"); };
+    ], { x: e.clientX, y: e.clientY }, "mouse");
+      if (window.result === "open-external") await window.desktopBridge.openExternal(e.target.closest("a").href);
+    };
     window.selection = "open-external";
   });
   await page.contextmenu("#test-external span");
   await page.waitFor("system open", () => opens.length === 1);
   const [items, position, source] = await page.evaluate(() => calls[0]);
   assert.deepEqual(items.map(i => i.id), ["open-in-preview", "open-external", "copy-link"]);
-  assert.equal(items[1].label, "在外部浏览器中打开"); assert.equal(source, "mouse"); assert.ok(position.x > 0);
-  assert.deepEqual(await page.evaluate(() => [opens, result]), [["https://example.org/guide?q=1#section"], null]);
+  assert.equal(items[1].label, "System"); assert.equal(source, "mouse"); assert.ok(position.x > 0);
+  assert.deepEqual(await page.evaluate(() => [opens, result]), [["https://example.org/guide?q=1#section"], "open-external"]);
   await page.evaluate(() => { window.selection = "copy-link"; }); await page.contextmenu("#test-external");
   await page.waitFor("native copy action", () => result === "copy-link");
   await page.evaluate(() => { window.selection = null; }); await page.contextmenu("#test-external");

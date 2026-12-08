@@ -313,16 +313,21 @@ test("shell retains only the ownership and request fields needed for a child att
   const row = shellData(shell({ ...sample("child"),
     lineage: { relationshipToParent: "fork", parentThreadId: "root", workflowStep: true },
     delegatedFrom: { environmentId: "a", threadId: "root", title: "private parent title" },
-    interactionMode: "plan", hasActionableProposedPlan: true, updatedAt: 500,
+    interactionMode: "plan", hasActionableProposedPlan: true, updatedAt: 500, itemCount: 17, activeProviderThreadId: "pt-9",
     pendingRuntimeRequest: { id: "request", kind: "user_input", blocking: false, userOnly: true, createdAt: 400, text: "private question" }
   })).threads[0];
   assert.equal(row.relationshipToParent, "workflow_step");
   assert.equal(row.parentThreadId, "root");
   assert.equal(row.updatedAt, 500);
+  assert.equal(row.itemCount, 17);
+  assert.equal(row.activeProviderThreadId, "pt-9");
   assert.equal(row.interactionMode, "plan");
   assert.equal(row.hasActionableProposedPlan, true);
   assert.deepEqual(row.delegatedFrom, { environmentId: "a", threadId: "root" });
   assert.deepEqual(row.pendingRuntimeRequest, { id: "request", kind: "user_input", blocking: false, userOnly: true, createdAt: 400 });
+  const badCount = shellData(shell({ ...sample("bad"), itemCount: -1, activeProviderThreadId: null })).threads[0];
+  assert.equal(Object.hasOwn(badCount, "itemCount"), false);
+  assert.equal(badCount.activeProviderThreadId, null);
 });
 
 test("a delayed IndexedDB cache cannot delay a paired overview or replace newer live details", async () => {

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { turnProcessRows } from "../src/adapters/turn-process.mjs";
+import { foldLabel } from "../src/adapters/turn-fold-view.mjs";
 import { settingsStore } from "../src/runtime/settings.js";
 
 const scope = "coast:atlas";
@@ -176,4 +177,135 @@ test("turn options stay independent across presets and reloads; migrate the reti
   assert.deepEqual(JSON.parse(data.get(key)), saved);
   restored.preset("完整增强");
   assert.deepEqual([restored.get().turnFold, restored.get().autoHistory], [true, true]);
+});
+
+// T3 projects timestamps as DateTime.Utc objects on items and ISO strings on messages.
+const instant = seconds => ({ epochMilliseconds: Date.UTC(2026, 0, 1) + seconds * 1000 });
+const iso = seconds => new Date(instant(seconds).epochMilliseconds).toISOString();
+function failure(runId, seconds, attempt) {
+  const providerTurnId = `provider-turn:${runId}:${attempt?.id ?? seconds}`;
+  const id = `turn-item:provider:codex:native-item:${encodeURIComponent(`terminal-failure:${providerTurnId}:2`)}`;
+  const row = work(runId, id, "error");
+  Object.assign(row.entry.projectedItem.item, { id, providerTurnId, status: "failed", parentItemId: null,
+    retry: { attempt: 5, maxAttempts: 5 }, nodeId: attempt?.rootNodeId, completedAt: instant(seconds), startedAt: instant(seconds - 4) });
+  return { ...row, createdAt: iso(seconds - 4), attempt };
+}
+function historyControl(t, props = {}) {
+  const source = t.history;
+  return turnProcessRows({ ...timeline(t), runs: [], ...props }, source, choices(t.run.id)).controls.get(t.history[0].id);
+}
+function timedTurn(intent = "queued_turn") {
+  const t = turn("old", "failed");
+  Object.assign(t.history[0].message, { inputIntent: intent, createdAt: iso(0) });
+  return t;
+}
+
+test("run times take precedence over queue, continuation, attempt and event times in both languages", () => {
+  const t = timedTurn(), attempt = { id: "last", runId: "old", attemptOrdinal: 2, status: "failed", rootNodeId: "root", completedAt: instant(300) };
+  t.history.push(failure("old", 400, attempt));
+  Object.assign(t.run, { requestedAt: instant(0), workStartedAt: instant(-1000), startedAt: instant(100), completedAt: instant(165) });
+  const c = historyControl(t, { runs: [t.run] });
+  assert.equal(foldLabel(c, true), "Failed after 1m 5s");
+  assert.equal(foldLabel(c, false), "本轮失败 · 工作了 1 分 5 秒");
+  t.run.completedAt = null;
+  const latestRun = { runId: "old", status: "failed", startedAt: iso(100), completedAt: iso(196) };
+  assert.equal(foldLabel(historyControl(t, { runs: [t.run], latestRun }), true), "Failed after 1m 36s");
+});
+
+test("paging upgrades a local failure time to a visible interval, then to the run's own clock", () => {
+  const t = timedTurn(), err = failure("old", 72), next = turn("next", "failed");
+  next.run.startedAt = instant(6000); next.run.completedAt = instant(9000);
+  const recovered = work("old", "recovered", "error");
+  Object.assign(recovered.entry.projectedItem.item, { status: "completed", parentItemId: null, retry: { attempt: 1 }, completedAt: instant(60) });
+  recovered.createdAt = iso(54);
+  t.history = [t.history[0], recovered, err, ...next.history, failure("next", 9000)];
+  const props = { runs: [next.run], latestRun: { runId: "next", status: "failed", startedAt: iso(6000), completedAt: iso(9000) } };
+  const c = historyControl(t, props);
+  assert.equal(c.elapsed, undefined);
+  assert.equal(c.end, instant(72).epochMilliseconds);
+  for (const [en, locale] of [[true, "en-US"], [false, "zh-CN"]]) {
+    const clock = new Intl.DateTimeFormat(locale, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit",
+      minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(c.end);
+    assert.equal(foldLabel(c, en), en ? `Failed at ${clock}` : `本轮失败于 ${clock}`);
+  }
+  const activity = work("old", "paged-command", "command_execution");
+  activity.createdAt = iso(42);
+  t.history = [t.history[0], activity, ...t.history.slice(1)];
+  assert.equal(foldLabel(historyControl(t, props), true), "Failed · visible interval ≈ 30s");
+  assert.equal(foldLabel(historyControl(t, props), false), "本轮失败 · 可见区间约 30 秒");
+  Object.assign(t.run, { startedAt: instant(22), completedAt: instant(73) });
+  assert.equal(foldLabel(historyControl(t, { ...props, runs: [t.run, next.run] }), true), "Failed after 51s");
+  const projected = turnProcessRows({ ...timeline(t), ...props }, t.history, choices("old"));
+  assert(projected.rows.includes(err));
+  assert(projected.rows.includes(next.history[1]));
+});
+
+test("a local interrupt result can bound a visible interval; the interrupt request and async messages cannot", () => {
+  const t = timedTurn("turn_start");
+  const signal = type => ({ kind: "event", id: type, projectedItem: local("old", type, { status: "interrupted", completedAt: instant(12) }) });
+  t.history.push(signal("run_interrupt_request"));
+  assert.equal(historyControl(t), undefined);
+  t.history.push(signal("run_interrupt_result"));
+  const c = historyControl(t);
+  assert.equal(foldLabel(c, true), "Stopped · visible interval ≈ 12s");
+  assert.equal(foldLabel(c, false), "本轮已停止 · 可见区间约 12 秒");
+  t.history[0].message.inputIntent = "queued_turn";
+  Object.assign(t.history[1].projectedItem.item, { delivery: "async", startedAt: instant(-120) });
+  assert.equal(historyControl(t).elapsed, undefined);
+});
+
+test("only the current attempt supplies terminal evidence across a retry; a successful retry has no failure disclosure", () => {
+  const t = timedTurn();
+  const first = { id: "one", runId: "old", attemptOrdinal: 1, rootNodeId: "root-1", status: "failed", completedAt: instant(18) };
+  const last = { ...first, id: "two", attemptOrdinal: 2, rootNodeId: "root-2", completedAt: instant(90) };
+  const stale = failure("old", 18, first), active = failure("old", 89, last);
+  t.history[1].attempt = first; t.history[1].createdAt = iso(5);
+  t.history[2].attempt = last; t.history[2].createdAt = iso(70);
+  t.history.push(active, stale);
+  const c = historyControl(t);
+  assert.equal(c.end, instant(90).epochMilliseconds);
+  assert.equal(foldLabel(c, true), "Failed · visible interval ≈ 20s");
+  for (const status of ["running", "completed"]) {
+    last.status = status;
+    assert.equal(historyControl(t), undefined);
+  }
+  t.history = [t.history[0], stale, message("old", "success", "assistant", "final_answer")];
+  t.history.at(-1).projectedItem.item.status = "completed";
+  assert.equal(historyControl(t), undefined);
+});
+
+test("unrelated errors, page text, reversed or invalid times never supply a duration", () => {
+  const t = timedTurn();
+  const err = failure("old", 45), nested = failure("old", 123), inherited = failure("old", 234);
+  nested.entry.projectedItem.item.parentItemId = "some-tool";
+  inherited.entry.projectedItem.visibility = "inherited";
+  const unrelated = work("old", "request-delivery", "error");
+  Object.assign(unrelated.entry.projectedItem.item, { id: "turn-item:runtime-request-delivery-failure:req", parentItemId: null,
+    status: "failed", completedAt: instant(345), title: "Provider error", nodeId: "request" });
+  t.history.push(nested, inherited, unrelated);
+  assert.equal(historyControl(t), undefined);
+  t.history.splice(t.history.indexOf(unrelated), 0, err);
+  Object.defineProperty(t.history[0].message, "text", { get() { throw new Error("read chat text"); } });
+  assert.equal(historyControl(t).end, instant(45).epochMilliseconds);
+  err.entry.projectedItem.item.completedAt = "invalid";
+  assert.equal(foldLabel(historyControl(t), false), "本轮失败 · 耗时未知");
+  for (const bad of [null, "yesterday", "2026-01-01", "2026-02-30T01:00:00Z", { epochMilliseconds: Infinity }, { epochMilliseconds: 1e20 }]) {
+    Object.assign(t.run, { startedAt: instant(60), completedAt: bad });
+    assert.equal(foldLabel(historyControl(t, { runs: [t.run] }), true), "Failed · duration unknown");
+  }
+  Object.assign(t.run, { startedAt: { epochMilliseconds: instant(60).epochMilliseconds + 1 }, completedAt: instant(60) });
+  assert.equal(historyControl(t, { runs: [t.run] }).elapsed, undefined);
+  t.run.startedAt = instant(60);
+  assert.equal(foldLabel(historyControl(t, { runs: [t.run] }), true), "Failed after 0s");
+});
+
+test("a paged failure without attempt metadata cannot inherit another attempt's end", () => {
+  const t = timedTurn();
+  const first = { id: "earlier", runId: "old", attemptOrdinal: 1, status: "failed", rootNodeId: "root-1", completedAt: instant(20) };
+  const earlier = failure("old", 19, first), later = failure("old", 85);
+  later.entry.projectedItem.item.nodeId = "root-2";
+  t.history.push(earlier, later);
+  assert.equal(historyControl(t).end, instant(85).epochMilliseconds);
+  later.entry.projectedItem.item.completedAt = null;
+  assert.equal(historyControl(t).end, undefined);
 });

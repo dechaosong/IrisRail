@@ -1,6 +1,12 @@
 export const compact = value => value >= 1e6 ? `${Number((value / 1e6).toFixed(1))}M` :
   value >= 1e3 ? `${Number((value / 1e3).toFixed(1))}k` : String(value);
 
+const creditNumber = new Intl.NumberFormat("en", { maximumFractionDigits: 2 });
+
+export function formatCredits(balance) {
+  return balance > 0 && balance < 0.01 ? "<0.01" : creditNumber.format(balance);
+}
+
 export function compactDuration(milliseconds) {
   if (milliseconds < 60000) return `${milliseconds / 1000} s`;
   const minutes = Number((milliseconds / 60000).toFixed(1));

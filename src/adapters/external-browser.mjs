@@ -3,7 +3,7 @@ import { hostComponents } from "./host-components.mjs";
 
 const externalId = "irisrail-open-external";
 const nativeMenuIds = {
-  link: ["copy-link"], browser: ["duplicate", "close"], fileTab: ["copy-path", "close"], chip: ["copy-full"]
+  browser: ["duplicate", "close"], fileTab: ["copy-path", "close"], chip: ["copy-full"]
 };
 const htmlPath = value => typeof value === "string" && /\.html?$/i.test(value) &&
   (!/^[a-z][\w+.-]*:/i.test(value) || /^[a-z]:[\\/]/i.test(value));
@@ -33,9 +33,7 @@ function targetOf(node) {
     if (!file || !htmlPath(file.iconPath)) return null;
     return { kind: "chip", ref: file.threadRef, resolvePath: file.resolveDragPath, cwd: props.find(p => typeof p.cwd === "string")?.cwd };
   }
-  const href = node.closest?.(".chat-markdown a[href]")?.getAttribute("href");
-  const url = webUrl(href?.startsWith("//") ? `https:${href}` : href);
-  return url ? { kind: "link", url } : null;
+  return null;
 }
 
 // Stable desktop builds assign different public chunk names and export aliases.
@@ -48,6 +46,10 @@ const assetBindings = {
   "presentation-q1oCasyZ.js": {
     runtime: "button-Dbe1jNP_.js", execute: "Op", registry: "Vd", assets: "themePalette-DE4vnCrk.js", environment: "Q",
     session: "session-CdZ1Dp8V.js", media: "issuePresentation-B5GmOMfm.js", fileReference: "Uu"
+  },
+  "diffRendering-DymrpUg7.js": {
+    runtime: "diffRendering-DymrpUg7.js", execute: "sT", registry: "AC", environment: "Xr", connection: "Li", absoluteGrant: true,
+    media: "collapsible-DDFZ63O2.js", fileReference: "b_"
   }
 };
 
@@ -56,20 +58,22 @@ export async function htmlAssetUrl(target, hostAsset, load = url => import(url))
   if (!htmlPath(path) || !target.ref?.environmentId || !target.ref.threadId) throw Error("Invalid HTML target");
   const binding = assetBindings[new URL(hostAsset).pathname.split("/").at(-1)];
   if (!binding) throw Error("Unsupported T3 file interface");
-  const [runtime, assets, session, media] = await Promise.all([
-    binding.runtime, binding.assets, binding.session, binding.media
-  ].map(name => load(new URL(name, hostAsset).href)));
+  const loadAsset = name => load(new URL(name, hostAsset).href);
+  const [runtime, media, assets, session] = await Promise.all([loadAsset(binding.runtime), loadAsset(binding.media),
+    binding.assets && loadAsset(binding.assets), binding.session && loadAsset(binding.session)]);
   const { environmentId, threadId } = target.ref;
-  const base = webUrl(session.s(environmentId)?.httpBaseUrl);
+  const connection = binding.connection ? runtime[binding.connection] : session.s;
+  const base = webUrl(connection(environmentId)?.httpBaseUrl);
   if (!base) throw Error("Environment is unavailable");
   const absolute = /^(?:[\/~]|[a-z]:[\\/])/i.test(path);
   const workspace = !absolute || media[binding.fileReference](path, target.cwd).relativePath !== undefined;
   const resource = { _tag: workspace ? "workspace-file" : "media-file", threadId, path };
-  const atom = assets[binding.environment].createUrl({ environmentId, input: { resource } });
+  const atom = (assets ?? runtime)[binding.environment].createUrl({ environmentId, input: { resource } });
   const result = await runtime[binding.execute](runtime[binding.registry], atom, { label: "Open HTML in external browser", refresh: true });
-  const relative = result?._tag === "Success" && result.value.relativeUrl;
-  const url = typeof relative === "string" && relative.startsWith("/api/assets/") && URL.parse(relative, base);
-  if (!url || url.origin !== new URL(base).origin || !url.pathname.startsWith("/api/assets/")) throw Error("Invalid asset URL");
+  const grant = result?._tag === "Success" && result.value?.relativeUrl;
+  // 0.1.15 resolves the grant against the environment before returning it.
+  const url = typeof grant === "string" && (grant.startsWith("/api/assets/") ? URL.parse(grant, base) : binding.absoluteGrant && URL.parse(grant));
+  if (!url || url.username || url.password || url.origin !== new URL(base).origin || !url.pathname.startsWith("/api/assets/")) throw Error("Invalid asset URL");
   return url.href;
 }
 
@@ -121,13 +125,9 @@ export function externalBrowserMenus(page, signal, hostAsset, resolveAsset = htm
     const text = label();
     if (!text) return null;
     const has = id => items.some(item => item.id === id);
-    const nativeLink = target.kind === "link" && has("open-external");
-    const required = nativeMenuIds[target.kind];
-    if (!required.every(has)) return null;
-    const id = nativeLink ? "open-external" : externalId;
+    if (has("open-external") || !nativeMenuIds[target.kind].every(has)) return null;
     const anchor = items.findIndex(item => ["open-in-browser", "open-in-preview", "copy-path", "duplicate"].includes(item.id));
-    const choices = nativeLink ? items.map(item => item.id === id ? { ...item, label: text } : item) :
-      items.toSpliced(anchor + 1, 0, { id, label: text });
+    const choices = items.toSpliced(anchor + 1, 0, { id: externalId, label: text });
     async function open() {
       if (signal.aborted || !label()) return;
       try {
@@ -141,6 +141,6 @@ export function externalBrowserMenus(page, signal, hostAsset, resolveAsset = htm
         if (!signal.aborted) document.dispatchEvent(new page.Event("irisrail:external-browser-failed:v1"));
       }
     }
-    return { id, items: choices, open };
+    return { id: externalId, items: choices, open };
   };
 }

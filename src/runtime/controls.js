@@ -32,12 +32,16 @@ export function shadowHost(document, kind) {
 }
 
 const paths = {
+  panel: "M3 4h18v16H3z M15 4v16",
+  trend: "M3 4v16h18 M6 15l4-5 4 2 5-7",
+  chart: "M3 20h18 M6 16v-5 M12 16V5 M18 16V8",
   info: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 11v6m0-10v.2",
   globe: "M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0M2 12h20M12 2c5 5 5 15 0 20-5-5-5-15 0-20Z",
   trash: "M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 6l1 14h10l1-14M10 10v6m4-6v6",
   branch: "M6 5v14m12-13v2a5 5 0 0 1-5 5H6 M6 3a2 2 0 1 0 0 4 2 2 0 0 0 0-4m0 14a2 2 0 1 0 0 4 2 2 0 0 0 0-4m12-14a2 2 0 1 0 0 4 2 2 0 0 0 0-4",
   export: "M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4",
   chat: "M20 11a7 7 0 0 1-7 7H8l-4 3v-6a7 7 0 0 1 6-11h3a7 7 0 0 1 7 7ZM9 11h.01m4 0h.01m4 0h.01",
+  "side-chat": "M16 10a2 2 0 0 1-2 2H6.83a2 2 0 0 0-1.42.59l-2.2 2.2A.71.71 0 0 1 2 14.29V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z M20 9a2 2 0 0 1 2 2v10.29a.71.71 0 0 1-1.21.5l-2.2-2.2a2 2 0 0 0-1.42-.59H10a2 2 0 0 1-2-2v-1",
   archive: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
   rename: "m14 5 5 5 M4 20l4-1L20 7l-4-4L4 15z",
   pin: "m9 3 10 6-2 1-3 5 1 3-10-6 3-1 3-6z M8 14l-4 7",
@@ -134,6 +138,19 @@ export function boxOf(node) {
   if (!node?.isConnected) return null;
   const box = node.getBoundingClientRect();
   return box.width > 0 && box.height > 0 ? box : null;
+}
+
+export function positionUsagePopover(panel, anchor) {
+  if (!panel.matches(":popover-open")) return;
+  const page = panel.ownerDocument.defaultView, box = boxOf(anchor);
+  const { height } = panel.getBoundingClientRect();
+  const maxTop = page.innerHeight - height - 8;
+  // The composer can hide its HUD when the viewport narrows. Keep the open
+  // panel at its last visible position while the anchor is absent.
+  const above = box ? box.top - height - 6 : (parseFloat(panel.style.top) || maxTop);
+  const top = box && above < 8 ? box.bottom + 6 : above;
+  if (box) panel.style.setProperty("--ir-anchor-right", `${box.right}px`);
+  panel.style.top = `${Math.max(8, Math.min(maxTop, top))}px`;
 }
 
 export function dragScrolling(start, place, { boundary, range } = {}) {

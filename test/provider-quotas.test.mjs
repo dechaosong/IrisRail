@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { accountKey, antigravityProbe, codexProbe, instanceRoute, readRoutes } from "../src/desktop/quota-probes.mjs";
 import { antigravityQuota, codexQuota, createProviderQuotas } from "../src/desktop/provider-quotas.mjs";
-import { subscriptionView } from "../src/adapters/metrics.mjs";
+import { accountOverview, subscriptionView } from "../src/adapters/metrics.mjs";
 import { next, temporary } from "./fixtures.mjs";
 
 const email = "SYNTHETIC@example.invalid";
@@ -444,6 +444,98 @@ test("Codex reads only available card expiries from the account-level summary, e
   assert.deepEqual(codexQuota(host, { limits: { rateLimitResetCredits: { availableCount: 0, credits: [] } } }, false, now).resetCreditExpiries, []);
   const windowsOnly = { limits: { rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300 } } } };
   assert.equal(codexQuota(host, windowsOnly, false, Date.parse(due)).resetCredits, undefined);
+});
+
+test("fresh T3 windows and complete reset cards still request this Codex instance's missing points", async t => {
+  let now = Date.parse("2026-12-08T04:00:00Z");
+  const host = { ...codex, usageLimits: { checkedAt: new Date(now).toISOString(),
+    windows: [{ id: "week", kind: "weekly", usedPercent: 17 }], resetCredits: { availableCount: 0 } } };
+  const bridge = { ...codex, instanceId: "bridge" };
+  const routes = { codex: { home: "/fixture/plain" }, bridge: { home: "/fixture/bridge", loopbackBridge: true } };
+  let balance = "0.001";
+  const probe = t.mock.fn(async ({ home }) => home === routes.bridge.home ? reply : {
+    account: reply.account, limits: { rateLimits: { credits: { hasCredits: true, balance } } }
+  });
+  const service = createProviderQuotas({ environmentId: "a", now: () => now, settingsReader: () => routes, codexProbe: probe });
+  t.after(service.close);
+  service.update({ type: "snapshot", config: { providers: [host, bridge] } });
+  await service.refresh("bridge");
+  const overview = async () => accountOverview({ quotas: await service.view() }, true, now)[0];
+  const initial = await overview();
+  assert.equal(initial.creditsBalance, undefined);
+  assert.equal(initial.needsRefresh, true);
+  assert.equal(probe.mock.callCount(), 1);
+  const own = await service.refresh("codex", true);
+  assert.equal(own.creditsBalance, 0.001);
+  assert.equal(own.resetCredits, 0);
+  assert.deepEqual(own.pools.default.windows.map(window => window.remainingPercent), [83]);
+  assert.equal(service.snapshot().bridge.creditsBalance, 19632.08);
+  assert.equal((await overview()).needsRefresh, false);
+  now += 300001;
+  balance = null;
+  service.update({ type: "providerStatusDeltas", payload: { providers: [{ ...host,
+    usageLimits: { ...host.usageLimits, checkedAt: new Date(now).toISOString() } }] } });
+  assert.equal((await overview()).needsRefresh, true);
+  assert.equal((await service.refresh("codex", true)).creditsBalance, undefined);
+  assert.equal((await overview()).needsRefresh, false);
+  await service.refresh("codex", true);
+  assert.equal(probe.mock.callCount(), 3);
+});
+
+test("Codex points require a numeric metered balance and the scoped account", () => {
+  const provider = { windows: [], account: reply.account.key, workspace: "workspace-a" };
+  const reading = (credits, accountId = provider.workspace, limitId = "codex") => ({
+    account: reply.account, limits: { accountId, rateLimits: { limitId, credits } }
+  });
+  const credits = { hasCredits: true, unlimited: false, balance: "0.125" };
+  const points = (packet, host = provider) => codexQuota(host, packet).creditsBalance;
+  assert.equal(points(reading(credits)), 0.125);
+  for (const balance of [0, "0"]) for (const hasCredits of [true, false]) {
+    assert.equal(points(reading({ ...credits, balance, hasCredits })), 0);
+  }
+  for (const change of [{ balance: null }, { balance: "" }, { balance: " " }, { balance: false },
+    { balance: "0xff" }, { balance: "unavailable" }, { balance: -2 }, { unlimited: true }, { hasCredits: false }]) {
+    assert.equal(points(reading({ ...credits, ...change })), undefined);
+  }
+  assert.equal(points(reading(credits, "workspace-b")), undefined);
+  assert.equal(points(reading(credits, null)), undefined);
+  assert.equal(points(reading(credits, provider.workspace, "other")), undefined);
+  assert.equal(points(reading(credits), { windows: [] }), undefined);
+  assert.equal(points({ ...reading(credits), account: {} }, { ...provider, workspace: undefined }), undefined);
+  const packet = reading(credits);
+  packet.limits.rateLimitsByLimitId = { codex: { credits: null } };
+  assert.equal(points(packet), 0.125);
+  packet.limits.rateLimits.limitId = "other";
+  assert.equal(points(packet), undefined);
+  delete packet.limits.rateLimits.limitId;
+  assert.equal(points(packet), undefined);
+  packet.limits.rateLimits.limitId = "codex";
+  packet.limits.rateLimitsByLimitId.codex.credits = { hasCredits: true, balance: "0" };
+  assert.equal(points(packet), 0);
+});
+
+test("a workspace switch under the same email discards an in-flight Codex balance", async t => {
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  let now = Date.parse("2026-12-08T05:00:00Z"), response = gate.promise;
+  const service = createProviderQuotas({ environmentId: "a", now: () => now, settingsReader: () => ({ codex: {} }),
+    codexProbe: () => { started.resolve(); return response; } });
+  t.after(service.close);
+  const publish = workspaceId => service.update({ type: "providerStatusDeltas", payload: { providers: [
+    { ...codex, auth: { ...codex.auth, workspaceId } }
+  ] } });
+  publish("first");
+  const pending = assert.rejects(service.refresh("codex"), /账号配置已更换/);
+  await started.promise;
+  const firstScope = service.snapshot().codex.quotaScope;
+  publish("second");
+  gate.resolve({ ...reply, limits: { ...limits, accountId: "first" } });
+  await pending;
+  const switched = await service.refresh("codex");
+  assert.notEqual(firstScope, switched.quotaScope);
+  assert.equal(switched.creditsBalance, undefined);
+  now += 5001;
+  response = { ...reply, limits: { ...limits, accountId: "second" } };
+  assert.equal((await service.refresh("codex")).creditsBalance, 19632.08);
 });
 
 test("read per-card dates on demand behind fresh native totals and retain them across newer partial host summaries", async t => {

@@ -1,6 +1,6 @@
 import { composerRoute } from "./selection.mjs";
 
-const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation)-[\w-]+\.js$/;
+const assetPattern = /\/assets\/(?:(?:rightPanelStore|issuePresentation)-[\w-]+|collapsible-DDFZ63O2)\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 export const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -91,7 +91,7 @@ export function rightThreadRequests({ discover, navigate, current, closeThreadSu
   let latest = 0, tail = Promise.resolve();
   return {
     cancel() { latest++; },
-    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly }) {
+    open({ environmentId, parentThreadId, childThreadId, fullWidth, panelOnly, stayOnParent }) {
       const request = ++latest;
       const stale = () => request !== latest;
       // Let an in-flight native navigation settle before another request can change its destination.
@@ -115,6 +115,7 @@ export function rightThreadRequests({ discover, navigate, current, closeThreadSu
             const route = current();
             return route?.environmentId === environmentId && route?.threadId === parentThreadId;
           };
+          if (stayOnParent && !atParent()) return "superseded";
           if (!atParent()) await navigate(parent, true);
           if (stale()) return "superseded";
           if (!atParent()) return "failed";

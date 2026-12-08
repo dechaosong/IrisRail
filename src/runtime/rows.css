@@ -1,8 +1,8 @@
 li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }
 body:has(> #irisrail-root[data-project-header-highlight]) [data-testid="sidebar-project-folder"]:not([inert], [inert] *) > button[data-sidebar-row^="folder:"][aria-expanded] {
-  --ir-project-fill: light-dark(#f3f1ef, #1a1817);
+  --ir-project-fill: var(--ir-project-closed, light-dark(#f3f1ef, #1a1817));
   background-color: var(--ir-project-fill);
-  &[aria-expanded="true"] { --ir-project-fill: light-dark(#ece9e6, #24211f); }
+  &[aria-expanded="true"] { --ir-project-fill: var(--ir-project-open, light-dark(#ece9e6, #24211f)); }
   & > span.truncate { font-weight: 600; }
   @media (hover: hover) {
     &:hover { background-color: color-mix(in srgb, var(--ir-project-fill) 96%, currentColor); }
@@ -15,15 +15,28 @@ li[data-irisrail-tint]:not([inert], [inert] *) [data-testid="sidebar-row-card"] 
   background-image: var(--ir-state-gradient);
 }
 li[data-irisrail-tint]:has(> [data-sidebar-row]:is([aria-current="page"], .bg-sidebar-row-active, .bg-sidebar-row-selected)) { --ir-wash-weight: .55; }
+li[data-irisrail-tint] { --ir-tint-scale: var(--ir-row-tint-scale, 1); }
 /* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */
 li[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }
 li[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,
 li[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {
   content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;
-  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) 85%, transparent));
+  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) min(100%, calc(85% * var(--ir-row-stripe-scale, 1))), transparent));
 }
 li[data-irisrail-stripe][data-irisrail-state="waiting-input"]:not([inert], [inert] *) > [data-sidebar-row]::before {
   background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);
+  opacity: min(1, var(--ir-row-stripe-scale, 1));
+}
+/* The native badge describes this thread, even when a child's failure takes priority on its stripe. */
+li[data-irisrail-state="blocked"] { --ir-wait-ink: var(--ir-state); }
+li[data-irisrail-state]:not([inert], [inert] *)
+  > [data-sidebar-row] span.text-muted-foreground:has(> svg.lucide-circle-dot-dashed) {
+  --ir-badge-ink: var(--ir-wait-ink, var(--color-cyan-500, #06b6d4));
+  color: light-dark(oklch(from var(--ir-badge-ink) .45 min(c, .13) h), oklch(from var(--ir-badge-ink) .79 min(c, .13) h));
+}
+li[data-thread-item]:has(> [data-testid="sidebar-row-folder"]) > [data-irisrail-host="relation-links"] {
+  --ir-folder-content-inset: calc(var(--spacing, .25rem) * 9 - 5px);
+  --ir-folder-list-indent: 11px;
 }
 /* T3 gives standalone drafts the height of a card with a device footer. */
 [data-testid="sidebar-draft-row"]:not([inert], [inert] *) > div:first-child { height: auto; }

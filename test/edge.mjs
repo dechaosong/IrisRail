@@ -4,7 +4,12 @@ import { constants } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { temporary } from "./fixtures.mjs";
+
+export const testEdgeExecutable = process.platform === "darwin"
+  ? fileURLToPath(new URL("./edge-macos.sh", import.meta.url))
+  : process.env.IRISRAIL_TEST_EDGE;
 
 export async function servePage(t, handler) {
   const server = createServer(handler);
@@ -21,11 +26,15 @@ export async function withEdge(t, url, run, { extension } = {}) {
   const edge = process.env.IRISRAIL_TEST_EDGE ?? "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge";
   await access(edge, constants.X_OK).catch(() => { throw new Error("需要 Microsoft Edge 可执行文件，可用 IRISRAIL_TEST_EDGE 指定路径"); });
   const extensions = extension ? [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`] : ["--disable-extensions"];
-  const child = spawn(edge, ["--headless=new", "--remote-debugging-pipe", "--disable-gpu", "--disable-background-networking",
+  // macOS rejects a second sandbox initialization in Chromium helpers. The outer
+  // test launcher already sandboxes the whole process tree, as for the Playwright suite.
+  const sandboxArgs = process.platform === "darwin" ? ["--no-sandbox"] : [];
+  const env = process.platform === "darwin" ? { ...process.env, HOME: dir, CFFIXED_USER_HOME: dir } : process.env;
+  const child = spawn(testEdgeExecutable ?? edge, ["--headless=new", "--remote-debugging-pipe", "--disable-gpu", "--disable-background-networking",
     "--host-resolver-rules=MAP api.github.com ~NOTFOUND, MAP github.com ~NOTFOUND",
     "--disable-sync", ...extensions, "--disable-component-update", "--no-first-run", "--no-default-browser-check",
-    "--disable-breakpad", "--use-mock-keychain", `--user-data-dir=${join(dir, "profile")}`, "about:blank"],
-  { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
+    "--disable-breakpad", "--use-mock-keychain", ...sandboxArgs, `--user-data-dir=${join(dir, "profile")}`, "about:blank"],
+  { env, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   const pending = new Map(), downloadNames = new Map(), completedDownloads = new Set();
   let sequence = 0, buffer = "", failure;
   function fail(error) {
@@ -86,7 +95,7 @@ export async function withEdge(t, url, run, { extension } = {}) {
     async function pointer(selector, host, click, offset) {
       const point = await evaluate((selector, host, offset) => {
         const scope = host ? document.querySelector(`[data-irisrail-host="${host}"]`)?.shadowRoot : document;
-        const node = scope?.querySelector(selector);
+        const node = scope?.querySelector(selector) ?? (host && window.ui?.(host, selector));
         node?.scrollIntoView({ block: "nearest", inline: "nearest" });
         const rect = node?.getBoundingClientRect();
         if (!rect?.width || !rect.height) throw new Error(`目标不可见 ${host ?? "document"} ${selector}`);

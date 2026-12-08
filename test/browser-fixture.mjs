@@ -12,7 +12,12 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
     localStorage.setItem("irisrail.settings.v1", JSON.stringify({ idleTime: "duration", ...preferences }));
   }
   if (!localStorage.getItem("irisrail.pluginUpdates.v1")) localStorage.setItem("irisrail.pluginUpdates.v1", '{"daily":false}');
-  window.ui = (host, selector) => document.querySelector(`[data-irisrail-host="${host}"]`)?.shadowRoot.querySelector(selector);
+  window.ui = (host, selector) => {
+    const path = `[data-irisrail-host="${host}"]`;
+    const surface = document.querySelector(path) ?? document.querySelector('[data-irisrail-host="modal"]')?.shadowRoot.querySelector(path) ??
+      document.querySelector('[data-irisrail-host="settings"]')?.shadowRoot.querySelector(path);
+    return surface?.shadowRoot.querySelector(selector);
+  };
   const main = document.querySelector("main");
   const panel = rightPanel ? (await import("/assets/rightPanelStore-fixture.js")).P : null;
   if (panel) window.fixturePanel = panel;
@@ -370,6 +375,11 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         refreshes.push(body);
         await control.refreshQuota?.(body);
         return response.end(JSON.stringify(quotas[body.instanceId]));
+      }
+      if (path === "/fixture/quota-wakeup") {
+        const result = await control.configureWakeup?.(body);
+        if (!result) response.statusCode = 409;
+        return response.end(JSON.stringify(result ?? { error: "quota_wakeup_unavailable" }));
       }
       if (path === "/fixture/source") {
         const result = await control.source?.(body);

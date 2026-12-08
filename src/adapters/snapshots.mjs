@@ -1,5 +1,6 @@
 import { hostResetCards, retainQuotas, staleQuotas } from "./quota-cache.mjs";
 import { modelSlug, reasoningEffort } from "./selection.mjs";
+import { snapshotReceiptTotals } from "./usage-analysis.mjs";
 import { replyUsageRevision } from "./reply-usage.mjs";
 import { projectionMetrics, sessionOutput, timeMs } from "./metrics.mjs";
 import { paletteBinding } from "./native-menu.mjs";
@@ -26,6 +27,8 @@ function rowData(thread) {
     providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
     ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
       { executorInstanceId: thread.providerInstanceId }),
+    ...(Number.isSafeInteger(thread.itemCount) && thread.itemCount >= 0 && { itemCount: thread.itemCount }),
+    ...(thread.activeProviderThreadId !== undefined && { activeProviderThreadId: thread.activeProviderThreadId }),
     creationSource: thread.creationSource,
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
@@ -129,7 +132,7 @@ export function threadData(snapshot, threadId) {
   ]);
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
-    replyUsageRevision: replyUsageRevision(projection),
+    receiptTotals: snapshotReceiptTotals(snapshot, threadId), replyUsageRevision: replyUsageRevision(projection),
     ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
     ...(side && { sideReply: latestSideReply(projection) }),
     ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
@@ -216,20 +219,27 @@ export function httpReader(origin, fetcher, authorize = {}) {
     return response;
   }
   const get = async (path, signal) => (await request(path, signal)).json();
+  async function historyResponse(id, signal) {
+    const suffix = `/threads/${encodeURIComponent(id)}`;
+    try {
+      const response = await request("/api/orchestration" + suffix, signal);
+      if (!/^text\/html\b/i.test(response.headers.get("content-type"))) return response;
+      await response.body?.cancel();
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+    const fallback = await request("/api/orchestration/v2" + suffix, signal);
+    if (/^text\/html\b/i.test(fallback.headers.get("content-type"))) {
+      await fallback.body?.cancel();
+      throw new SyntaxError("T3 返回了 HTML 而非会话历史 JSON");
+    }
+    return fallback;
+  }
   return {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
-    async history(id, signal) {
-      const suffix = `/threads/${encodeURIComponent(id)}`;
-      try {
-        const response = await request("/api/orchestration" + suffix, signal);
-        if (!/^text\/html\b/i.test(response.headers.get("content-type"))) return response.json();
-        await response.body?.cancel();
-      } catch (error) {
-        if (error.status !== 404) throw error;
-      }
-      return get("/api/orchestration/v2" + suffix, signal);
-    },
+    historyResponse,
+    history: async (id, signal) => (await historyResponse(id, signal)).json(),
     detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
