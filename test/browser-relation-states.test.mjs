@@ -339,6 +339,10 @@ async function verifyExpandedUsage(page, fixture, dual) {
   if (dual) await page.evaluate(() => {
     document.querySelector("aside").style.display = "none";
     document.querySelector("#root").style.gridTemplateColumns = "minmax(0,1fr)";
+    // Reserve a classic scrollbar even on Macs configured to use overlay scrollbars.
+    const style = document.createElement("style");
+    style.textContent = ".ir-usage-detail { scrollbar-gutter: stable; } .ir-usage-detail::-webkit-scrollbar { width: 16px; }";
+    ui("hud", ".ir-usage-detail").getRootNode().append(style);
   });
   await page.click(".ir-hud", "hud");
   const sizes = [[1280, 800], [1000, 781], [1000, 720], [1000, 650], [900, 600], [700, 500], [560, 600]];

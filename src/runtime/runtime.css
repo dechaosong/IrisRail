@@ -395,7 +395,7 @@ svg { display: block; flex: none; }
 .ir-usage-detail[data-wide] {
   --ir-panel-max-width: 760px;
   & .ir-usage-sections { display: flex; flex-wrap: wrap; column-gap: 14px; align-items: start; }
-  & .ir-usage-column { flex: 1 1 210px; }
+  & .ir-usage-column { flex: 1 1 200px; }
   & .ir-usage-footer { flex-basis: 100%; }
 }
 @media (max-width: 590px) {
