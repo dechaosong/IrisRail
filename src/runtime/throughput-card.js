@@ -86,14 +86,14 @@ export function throughputCard(document) {
   });
   const empty = el("p", "ir-spark-empty", "近 3 分钟暂无输出记录");
   empty.hidden = true;
-  plot.append(drawing);
+  plot.append(drawing, empty);
   const time = el("div", "ir-spark-time");
   time.setAttribute("aria-hidden", "true");
   for (const label of ["3 分钟前", "2 分钟前", "1 分钟前", "现在"]) time.append(el("span", "", label));
   graph.append(axis, plot, time);
   const foot = el("div", "ir-spark-foot");
   foot.append(el("span", "ir-spark-key", "输出速率"), el("span", "ir-spark-key ir-mean-key", "3 分钟均值"), caption);
-  card.append(head, stats, empty, graph, foot, help);
+  card.append(head, stats, graph, foot, help);
   function reading(node, rate) {
     const next = rate ? rateNumber(rate.value) : "—";
     if (node.textContent !== next) node.textContent = next;
@@ -117,10 +117,10 @@ export function throughputCard(document) {
     const calculation = totals ? `${totals.tokens.toLocaleString("en-US")} tokens ÷ ${Number((totals.durationMs / 1000).toFixed(3))} s = ${formatTps(totals)}` : "";
     if (formula.textContent !== calculation) formula.textContent = calculation;
     const idle = !!next && !rate?.value && !next.points.some(point => point.value > 0);
-    graph.hidden = foot.hidden = !next || idle;
+    graph.hidden = foot.hidden = !next;
     empty.hidden = !idle;
     card.dataset.idle = String(idle);
-    if (!next || idle) { chart = null; selected = undefined; return; }
+    if (!next) { chart = null; selected = undefined; return; }
     if (chart === next) return;
     chart = next;
     scale = ceiling(Math.max(...next.points.map(point => point.value)));

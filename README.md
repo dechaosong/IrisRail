@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v2.0.1](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v2.0.2](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.2) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 实机对比
 
@@ -101,7 +101,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v2.0.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.2 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -110,13 +110,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v2.0.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.1/irisrail-edge-v2.0.1.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v2.0.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.2/irisrail-edge-v2.0.2.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.1/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.2/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

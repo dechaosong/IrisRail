@@ -92,6 +92,16 @@ test("IDB v5 reads precisely scoped keys, enforces record versions and discards 
   assert.deepEqual(await readCache(ref, factory({ shell: { ...records.shell, environmentId: "other" } })), {});
 });
 
+test("T3 0.1.15 full thread caches restore recent output before the live detail arrives", async () => {
+  const snapshot = bounded(), end = Date.now() - 1000, start = end - 5000;
+  const providerThreadId = snapshot.projection.thread.activeProviderThreadId;
+  snapshot.projection.providerThreads = [{ id: providerThreadId, driver: "codex" }];
+  snapshot.projection.providerTurns = [{ id: "recent", providerThreadId, status: "completed", startedAt: start, completedAt: end,
+    turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens: 100 } }];
+  const frame = await readCache(ref, factory({ thread: { ...records.thread, schemaVersion: 7, snapshot } }));
+  assert.deepEqual(frame.detail?.recentOutput, [{ id: "recent", start, end, tokens: 100 }]);
+});
+
 test("hot attachment publishes a cached baseline before independent live shell and bounded responses", async () => {
   const frames = [], shellGate = Promise.withResolvers(), detailGate = Promise.withResolvers();
   const tracker = createSnapshotTracker({ cache: () => readCache(ref, factory()), publish: state => frames.push(state),

@@ -7,7 +7,8 @@ import { paletteBinding } from "./native-menu.mjs";
 
 export const databaseName = "t3code:connection-runtime";
 export const protocolHeader = { "x-t3-orchestration-protocol": "2" };
-const versions = { shell: 3, thread: 5, "server-config": 1 };
+// T3 0.1.15 writes full thread records as v7 in the same v5 IndexedDB.
+const versions = { shell: [3], thread: [5, 7], "server-config": [1] };
 const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
   "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
   "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
@@ -197,7 +198,7 @@ export async function readCache(ref, factory = globalThis.indexedDB) {
       const raw = await requestValue(transaction.objectStore(store).get(key));
       let record;
       try { record = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return []; }
-      if (record?.schemaVersion !== versions[store] || record.environmentId !== ref.environmentId) return [];
+      if (!versions[store].includes(record?.schemaVersion) || record.environmentId !== ref.environmentId) return [];
       if (store === "shell") return [["shell", shellData(record.snapshot)], ["origin", record.origin]];
       if (store === "server-config") return [["config", configData(record.config)]];
       if (record.threadId !== ref.threadId) return [];

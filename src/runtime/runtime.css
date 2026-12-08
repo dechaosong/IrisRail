@@ -394,8 +394,9 @@ svg { display: block; flex: none; }
 /* Keep the usual width until the expanded readings would overflow the viewport. */
 .ir-usage-detail[data-wide] {
   --ir-panel-max-width: 760px;
-  & .ir-usage-sections { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); column-gap: 14px; align-items: start; }
-  & .ir-usage-footer { grid-column: 1 / -1; }
+  & .ir-usage-sections { display: flex; flex-wrap: wrap; column-gap: 14px; align-items: start; }
+  & .ir-usage-column { flex: 1 1 200px; }
+  & .ir-usage-footer { flex-basis: 100%; }
 }
 @media (max-width: 590px) {
   .ir-usage-detail[data-wide] {
@@ -406,6 +407,7 @@ svg { display: block; flex: none; }
   }
 }
 .ir-spark-card { --ir-curve: light-dark(#277b68, #63c5aa); }
+.ir-spark-card[data-idle=true] { --ir-plot-height: 48px; }
 .ir-spark-card .ir-rate-unit { margin-inline-start: auto; color: var(--ir-dim); font-size: 11px; }
 .ir-spark-card .ir-metric-title .ir-icon { margin-inline-start: 0; width: 22px; height: 22px; flex: 0 0 22px; padding: 3px; background: transparent; }
 .ir-spark-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px 10px; margin: 8px 0 10px; }
@@ -427,7 +429,8 @@ svg { display: block; flex: none; }
 .ir-spark-axis { display: flex; flex-direction: column; justify-content: space-between; align-items: end; }
 .ir-spark-time { display: flex; justify-content: space-between; grid-column: 2; }
 .ir-spark-axis, .ir-spark-time { color: var(--ir-dim); font: 400 10px/1.1 var(--font-sans, system-ui, sans-serif); font-variant-numeric: tabular-nums; }
-.ir-spark-empty { margin: 3px 0 1px; color: var(--ir-dim); font-size: 11px; }
+.ir-spark-empty { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--ir-dim);
+  font-size: 11px; text-align: center; pointer-events: none; }
 .ir-spark-plot { position: relative; min-width: 0; cursor: crosshair; }
 .ir-spark-plot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .ir-spark { width: 100%; color: var(--ir-curve); }

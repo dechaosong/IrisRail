@@ -257,8 +257,11 @@ export function createComposer(document, actions, side = false) {
   }
   function positionPanel() {
     if (!panel.matches(":popover-open")) return;
-    if (!panel.hasAttribute("data-wide") && page.innerWidth >= 480 && panel.scrollHeight > panel.clientHeight + 1) {
-      panel.setAttribute("data-wide", "");
+    if (!panel.hasAttribute("data-wide") && page.innerWidth >= 480) {
+      const anchor = boxOf(summary);
+      // Reserve the same viewport margin and anchor gap as positionUsagePopover.
+      const space = anchor && Math.max(anchor.top, page.innerHeight - anchor.bottom) - 14;
+      if (panel.scrollHeight > panel.clientHeight + 1 || (anchor && panel.offsetHeight > space)) panel.setAttribute("data-wide", "");
     }
     positionUsagePopover(panel, summary);
   }
