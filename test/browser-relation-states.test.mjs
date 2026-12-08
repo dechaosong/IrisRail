@@ -294,7 +294,8 @@ test("a stopped conversation retains its recent throughput peak until the entire
   await page.click(".ir-hud", "hud");
   await page.waitFor("停下后保留峰值和均值虚线", () => ui("hud", ".ir-spark-card").dataset.idle === "false" &&
     ui("hud", ".ir-current-rate dd").textContent === "0" && Number(ui("hud", ".ir-mean-rate dd").textContent) > 0 &&
-    ui("hud", ".ir-spark-mean").checkVisibility() && ui("hud", ".ir-spark-axis").firstChild.textContent === "20");
+    ui("hud", ".ir-spark-line").getBBox().height > 0 && ui("hud", ".ir-spark-mean").checkVisibility() &&
+    ui("hud", ".ir-spark-axis").firstChild.textContent === "20");
   await page.evaluate(() => ui("hud", ".ir-spark-plot").focus());
   await page.press("Home");
   await page.waitFor("键盘可读第一个五秒区间", () => ui("hud", ".ir-spark-plot").ariaValueNow === "1" &&
@@ -308,9 +309,13 @@ test("a stopped conversation retains its recent throughput peak until the entire
     Date.now = () => now() + 185000;
     document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
   });
-  await page.waitFor("整窗空闲显示单行说明并保留会话均值", () => ui("hud", ".ir-spark-card").dataset.idle === "true" &&
-    ui("hud", ".ir-spark-empty").checkVisibility() && !ui("hud", ".ir-spark-grid").checkVisibility() &&
-    !ui("hud", ".ir-spark-foot").checkVisibility() && ui("hud", ".ir-session-rate dd").textContent === "20");
+  await page.waitFor("整窗空闲时曲线归零，保留时间轴和会话均值", () => {
+    const line = ui("hud", ".ir-spark-line"), box = line.getBBox();
+    return ui("hud", ".ir-spark-empty").checkVisibility() && ui("hud", ".ir-spark-foot").checkVisibility() &&
+      ui("hud", ".ir-spark-time").checkVisibility() && line.checkVisibility() && box.width > 0 && box.height === 0 &&
+      box.y === Number(ui("hud", ".ir-spark-mean").getAttribute("y1")) &&
+      ui("hud", ".ir-mean-rate dd").textContent === "0" && ui("hud", ".ir-session-rate dd").textContent === "20";
+  });
 }, { paired: true }));
 
 async function verifyExpandedUsage(page, fixture, dual) {
@@ -344,7 +349,8 @@ async function verifyExpandedUsage(page, fixture, dual) {
       Date.now = () => now() + 185000;
       document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
     });
-    await page.waitFor("绘图区跟随近期样本", active => ui("hud", ".ir-spark-grid").checkVisibility() === active &&
+    await page.waitFor("有输出和空闲时均可查看走势", active => ui("hud", ".ir-spark-grid").checkVisibility() &&
+      (ui("hud", ".ir-spark-line").getBBox().height > 0) === active &&
       ui("hud", ".ir-spark-empty").checkVisibility() !== active, active);
     for (const [width, height] of sizes) {
       await page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });

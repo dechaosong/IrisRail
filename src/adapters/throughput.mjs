@@ -118,6 +118,7 @@ export function createTpsMeter() {
     return history;
   }
   return { addText, response, complete, rate, chart, prune,
+    get revision() { return revision; },
     get lastOutputAt() { return lastOutputAt; },
     identify(previous, id) {
       if (turns.has(previous) && !turns.has(id)) { turns.set(id, turns.get(previous)); turns.delete(previous); }

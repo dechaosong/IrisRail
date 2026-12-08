@@ -22,7 +22,12 @@ export function createStreamTextSampler(document, timelineSelector, excludedChat
     if (!ref || document.hidden) return;
     for (const record of records) {
       const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
-      if (!target || (record.type === "attributes" && record.attributeName !== "data-streaming")) continue;
+      if (!target) continue;
+      if (record.type === "attributes") {
+        // T3 can write the last chunk and remove data-streaming in the same render.
+        if (record.attributeName === "data-streaming") remember(target, false, now);
+        continue;
+      }
       const body = target.closest("[data-streaming]");
       if (body) { remember(body, false, now); continue; }
       if (record.type !== "childList" || target.closest(excludedChat)) continue;

@@ -966,7 +966,8 @@ export function install(page = window, desktop) {
     const running = !flags.powerSave && isRunning(thread) && (!currentTurn || (turn.status === "running" && (!turn.scope || turn.scope === "main_agent")));
     const nextTurn = running ? (currentTurn ? turn.id : provisional) : null;
     const second = Math.floor(now / 1000), tick = second !== sampledSecond;
-    if (textTurn && (tick || textTurn !== nextTurn || measuredDetail !== detail)) {
+    const revision = meter.revision;
+    if (textTurn && (tick || !tps?.value || textTurn !== nextTurn || measuredDetail !== detail)) {
       stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
     }
     if (currentTurn && provisional) meter.identify(provisional, turn.id);
@@ -982,7 +983,7 @@ export function install(page = window, desktop) {
           responseAt >= now - tpsHistoryMs - tpsWindowMs) meter.response(turn.id, start, responseAt, turn.responseTokens);
       for (const point of detail?.recentOutput ?? []) meter.complete(point.id, point.start, point.end, point.tokens);
     }
-    if (tick || !tps || running !== !!tps.running) {
+    if (tick || !tps || running !== !!tps.running || meter.revision !== revision) {
       sampledSecond = second;
       if (tick) meter.prune(now, nextTurn);
       tps = running ? { ...meter.rate(now), running: true } : idleRate;

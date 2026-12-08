@@ -3127,6 +3127,42 @@ test("Edge quota reads unavailable and stale accounts in drafts, with gateway st
     !ui("hud", '.ir-hud [data-part="quota-status"]'));
 }, { preferences: { context: true }, paired: true }));
 
+test("the throughput HUD measures a single-batch assistant reply and applies a receipt within the same second", { timeout }, t => withChat(t, async (page, fixture) => {
+  const at = Math.ceil(Date.now() / 5000) * 5000 + 100;
+  const thread = fixture.data.threads[0], projection = fixture.detail.projection;
+  const providerThreadId = projection.thread.activeProviderThreadId;
+  const turn = { id: "short-reply", ordinal: 1, providerThreadId, status: "running", startedAt: at - 1000 };
+  Object.assign(thread, { status: "running", latestRunStartedAt: turn.startedAt });
+  projection.providerThreads.find(provider => provider.id === providerThreadId).driver = "codex";
+  projection.providerTurns = [turn];
+  fixture.detail.snapshotSequence++; fixture.data.snapshotSequence++;
+  await page.evaluate(at => { window.sampleTime = at; Date.now = () => window.sampleTime; }, at);
+  await page.evaluate(triggerRevision);
+  await page.click(hud, "hud");
+  await page.waitFor("开始接收本轮样本", () => ui("hud", ".ir-current-rate dd")?.hasAttribute("title"));
+  await page.evaluate(() => {
+    const timeline = document.getElementById("timeline-sentinel");
+    const source = document.createElement("div");
+    Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: "thread:1", assistantCitationSource: "short" });
+    source.innerHTML = '<div class="chat-markdown" data-streaming></div>';
+    timeline.append(source);
+    source.firstChild.textContent = "流".repeat(100);
+    source.firstChild.removeAttribute("data-streaming");
+  });
+  await page.waitFor("一批渲染完的回答也产生实时速率", () => ui("hud", ".ir-current-rate dd").textContent === "12" &&
+    ui("hud", ".ir-hud [data-part=tps]").textContent === "12 tok/s" && ui("hud", ".ir-spark-line").getBBox().height > 0);
+  turn.tokenUsage = { outputTokens: 130, updatedAt: at + 50 };
+  fixture.detail.snapshotSequence++;
+  await page.evaluate(() => { window.sampleTime += 50; });
+  await page.evaluate(triggerRevision);
+  await page.waitFor("同一秒内的回执校准到 26 tok/s", () => ui("hud", ".ir-current-rate dd").textContent === "26" &&
+    ui("hud", ".ir-mean-rate dd").textContent === "0.7");
+  await page.evaluate(() => { window.sampleTime += 5100; });
+  await page.evaluate(triggerRevision);
+  await page.waitFor("没有新输出时速率归零，已校准的峰值仍可查看", () => ui("hud", ".ir-current-rate dd").textContent === "0" &&
+    ui("hud", ".ir-mean-rate dd").textContent === "0.7" && ui("hud", ".ir-spark-line").getBBox().height > 0);
+}, { paired: true, rightPanel: true }));
+
 test("Edge measures only new assistant output in the main timeline, calibrates it on completion and reads child usage on demand", { timeout }, t => withChat(t, async (page, fixture) => {
   const thread = fixture.data.threads[0], now = Date.now();
   const report = (ordinal, outputTokens, cachedInputTokens = 100, inputTokens = 200) => ({
@@ -3158,8 +3194,8 @@ test("Edge measures only new assistant output in the main timeline, calibrates i
     return rate.title === hint && rate.getAttribute("aria-label") === `0 tok/s · ${hint}` &&
       ui("hud", ".ir-hud [data-part=tps]").title === hint;
   });
-  await page.waitFor("无样本时显示紧凑空态", () => ui("hud", ".ir-spark-empty").checkVisibility() &&
-    !ui("hud", ".ir-spark-plot").checkVisibility());
+  await page.waitFor("无样本时显示说明和零速率曲线", () => ui("hud", ".ir-spark-empty").checkVisibility() &&
+    ui("hud", ".ir-spark-plot").checkVisibility() && ui("hud", ".ir-spark-line").getBBox().width > 0);
   const overviewCount = fixture.views.filter(view => !view.detailOnly).length;
   projection.providerThreads[0].contextUsage.usedTokens = 62;
   fixture.detail.snapshotSequence++;
@@ -3519,7 +3555,7 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
   assert.ok(measured.noOverflow && measured.height <= 704, JSON.stringify(measured));
   assert.deepEqual(measured.heights, [measured.heights[0], measured.heights[0]]);
   assert.deepEqual(measured.widths, [measured.widths[0], measured.widths[0]]);
-  assert.equal(measured.spark, 0);
+  assert.ok(measured.spark > 0, "the idle throughput chart is visible beside the quota readings");
   assert.equal(measured.stats, 4);
   const refreshing = Promise.withResolvers();
   t.after(refreshing.resolve);
@@ -3664,7 +3700,7 @@ test("Edge summarizes 23 children with four requests at a time, caches empty det
   assert.ok(layout.sizes.every(([size, weight]) => size === "12.5px" && weight === "600"));
   assert.deepEqual(layout.actions, ["刷新配额", "打开设置"]);
   assert.equal(layout.quotaCards, 2);
-  assert.equal(layout.spark, 0);
+  assert.ok(layout.spark > 0, "the idle throughput chart is visible with the child usage totals");
   assert.ok(layout.noOverflow && layout.height <= 704, JSON.stringify(layout));
   assert.equal(peak, 4);
   assert.equal(fixture.views.filter(view => view.detailOnly && view.threadId.startsWith("usage-")).length, 23);
