@@ -415,7 +415,7 @@ export async function withAntigravityWakeup({ instanceId, expectedAccount, poolM
     const account = await sessionAccount(authLog);
     if (!account || (expectedAccount != null && expectedAccount !== account) || !await unchanged()) return;
     let used = false;
-    await visit({ account, packet, models, async send(pool, windows) {
+    await visit({ account, packet, models, async send(pool, windows, previousThreadId) {
       if (used || !Object.hasOwn(models, pool)) throw wakeupUnavailable();
       used = true;
       const options = await select(models[pool]);
@@ -426,7 +426,7 @@ export async function withAntigravityWakeup({ instanceId, expectedAccount, poolM
         if (await sessionAccount(authLog) !== account || !await unchanged()) throw wakeupUnavailable();
       };
       await verifyLogin();
-      return launchTask({ instanceId, model: models[pool], effortId: effort?.id, pool, windows }, lifetime, verifyLogin);
+      return launchTask({ instanceId, model: models[pool], effortId: effort?.id, pool, windows, previousThreadId }, lifetime, verifyLogin);
     } });
   } catch { throw wakeupUnavailable(); }
   finally {

@@ -514,8 +514,10 @@ test("dragging settings orders both surfaces and offers the host delete only in 
   assert.equal(order[0], "export");
   assert.deepEqual(order.slice(-2), ["delete", "copy"]);
   await closeSettings(page);
+  const beforeReload = await page.evaluate(() => performance.timeOrigin);
   await page.send("Page.reload");
-  await page.waitFor("刷新后快捷顺序已载入", () => ui("row", '[data-action=unread]')?.parentElement.firstElementChild.dataset.action === "unread");
+  await page.waitFor("刷新后快捷顺序已载入", before => performance.timeOrigin !== before &&
+    window.ui?.("row", '[data-action=unread]')?.parentElement.firstElementChild.dataset.action === "unread", beforeReload);
   await installHostMenu(page, true);
   await clickRowAction(page, moreAction);
   assert.deepEqual(await page.evaluate(() => lastMenu.items.filter(item => ["irisrail-export", "delete", "copy"].includes(item.id)).map(item => item.id)),
@@ -1285,25 +1287,103 @@ test("Edge shows the same HUD and zero output in fresh drafts across providers, 
     assert.deepEqual(await page.evaluate(() => [...ui("hud", ".ir-token-grid").querySelectorAll("dd")].map(el => el.textContent)), ["0", "0", "0", "0"]);
   }
   await page.press("Escape");
-  const firstReply = bounded("first-reply"), start = Date.now() - 1000;
-  Object.assign(firstReply.projection.thread, { status: "running", latestRunStartedAt: start, latestRunCompletedAt: null });
-  firstReply.projection.providerTurns = [{ id: "first-turn", providerThreadId: "provider-thread", status: "running", startedAt: start }];
-  fixture.details.set("first-reply", firstReply);
-  fixture.data.threads.push(firstReply.projection.thread); fixture.data.snapshotSequence++;
-  await page.evaluate(() => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "first-reply" } }));
-  await page.waitFor("首条回复使用新会话用量", () => location.pathname === "/a/first-reply" &&
-    ui("hud", ".ir-hud [data-part=week]")?.textContent === "周89%" && ui("hud", ".ir-hud [data-part=cache]")?.textContent === "缓存—");
-  await page.evaluate(() => {
-    const source = document.createElement("div");
-    Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: "first-reply", assistantCitationSource: "reply" });
-    source.innerHTML = '<div data-streaming><p></p></div>'; source.querySelector("p").textContent = "字".repeat(100);
-    document.getElementById("timeline-sentinel").append(source);
-  });
-  await page.waitFor("首条回复更新实时速度", () => ui("hud", ".ir-hud [data-part=tps]")?.textContent === "12 tok/s");
-  await page.click("#go-chat");
-  await page.waitFor("切回原会话不会带入新会话的速度", () => ui("hud", ".ir-hud [data-part=tps]")?.textContent === "0 tok/s" &&
-    ui("hud", ".ir-hud [data-part=cache]")?.textContent === "缓存0%");
+  for (const id of ["first-reply", "existing-reply"]) {
+    const fresh = id === "first-reply", reply = bounded(id), start = Date.now();
+    if (!fresh) {
+      await page.click("#new-thread");
+      await page.waitFor("返回草稿", () => location.pathname === "/draft/new" && ui("hud", ".ir-hud [data-part=context]")?.textContent === "0%");
+    }
+    const thread = reply.projection.thread;
+    Object.assign(thread, { ...(fresh && { createdAt: start }), status: "running", latestRunStartedAt: start, latestRunCompletedAt: null });
+    reply.projection.providerTurns = [{ id: "turn", providerThreadId: "provider-thread", status: "running", startedAt: start }];
+    fixture.details.set(id, reply);
+    fixture.data.threads.push(thread); fixture.data.snapshotSequence++;
+    const gate = Promise.withResolvers();
+    t.after(gate.resolve);
+    fixture.control.view = ref => ref.threadId === id ? gate.promise : undefined;
+    await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), id);
+    await page.waitFor("当前路由的上下文等待读数", id => location.pathname === "/a/" + id && ui("hud", ".ir-hud [data-part=context]")?.textContent === "—", id);
+    await page.evaluate(id => {
+      const source = document.createElement("div");
+      Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: id, assistantCitationSource: "reply" });
+      source.innerHTML = '<div data-streaming><p></p></div>'; source.querySelector("p").textContent = "字".repeat(100);
+      document.getElementById("timeline-sentinel").append(source);
+    }, id);
+    gate.resolve();
+    await page.waitFor("当前会话的额度和缓存", () => ui("hud", ".ir-hud [data-part=week]")?.textContent === "周89%" &&
+      ui("hud", ".ir-hud [data-part=cache]")?.textContent === "缓存—");
+    if (!fresh) {
+      await page.waitFor("重开旧会话时已显示的文字不计入本次速度", () =>
+        ui("hud", ".ir-hud [data-part=tps]")?.title === "任务运行中，近 5 秒未收到新的输出样本");
+      await page.evaluate(id => { document.querySelector(`[data-assistant-citation-thread="${id}"] p`).textContent += "新".repeat(100); }, id);
+    }
+    await page.waitFor("当前会话新增的 100 字更新实时速度", () => ui("hud", ".ir-hud [data-part=tps]")?.textContent === "12 tok/s");
+    await page.click("#go-chat");
+    await page.waitFor("切回原会话不会带入新会话的速度", () => ui("hud", ".ir-hud [data-part=tps]")?.textContent === "0 tok/s" &&
+      ui("hud", ".ir-hud [data-part=cache]")?.textContent === "缓存0%");
+  }
 }, { preferences: { context: true }, paired: true, rightPanel: true }));
+
+test("the main composer keeps the context ring in place from draft through the first receipt", { timeout }, t => withChat(t, async (page, fixture) => {
+  const slot = "button.ir-hud [data-part=context]";
+  async function reading(text) {
+    await page.waitFor(`上下文圆环显示 ${text}`, (slot, text) => {
+      const part = ui("hud", slot);
+      return part?.textContent === text && part.querySelector("svg").getBoundingClientRect().width > 0;
+    }, slot, text);
+    return page.evaluate(slot => {
+      const part = ui("hud", slot), box = part.getBoundingClientRect();
+      return { x: box.x, width: box.width };
+    }, slot);
+  }
+  await page.click("#new-thread");
+  await page.resize(560);
+  const draft = await reading("0%");
+
+  const fresh = bounded("first-context"), thread = fresh.projection.thread;
+  Object.assign(thread, { status: "running", latestRunStartedAt: Date.now(), latestRunCompletedAt: null });
+  fixture.details.set(thread.id, fresh);
+  const gate = Promise.withResolvers();
+  t.after(gate.resolve);
+  fixture.control.view = ref => ref.threadId === thread.id ? gate.promise : undefined;
+  await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), thread.id);
+  try {
+    assert.deepEqual(await reading("—"), draft);
+    assert.match(await page.evaluate(() => ui("hud", "button.ir-hud").getAttribute("aria-label")), /上下文用量暂无数据/);
+  } finally { gate.resolve(); }
+  fixture.data.threads.push(thread);
+  fixture.data.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  await page.waitFor("首轮开始，尚无上下文回执", () => ui("hud", "button.ir-hud").getAttribute("aria-label").includes("0 tok/s"));
+  assert.deepEqual(await reading("—"), draft);
+
+  const usage = { usedTokens: 375, maxTokens: 1000 };
+  fresh.projection.providerThreads = [{ id: thread.activeProviderThreadId, contextUsage: usage }];
+  fresh.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  assert.deepEqual(await reading("37.5%"), draft);
+  usage.usedTokens = 0;
+  fresh.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  assert.deepEqual(await reading("0%"), draft);
+  delete usage.maxTokens;
+  usage.usedTokens = 1234;
+  fresh.snapshotSequence++;
+  await page.evaluate(triggerRevision);
+  assert.deepEqual(await reading("1.2k"), draft);
+  assert.equal(await page.evaluate(slot => ui("hud", slot).title, slot), "上下文已用 1,234 tokens");
+
+  await page.click("#go-chat");
+  await reading("35%");
+  delete fresh.projection.providerThreads[0].contextUsage;
+  thread.status = "completed";
+  fresh.snapshotSequence++;
+  await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), thread.id);
+  await reading("—");
+  await page.resize(470);
+  await page.waitFor("窄窗口优先保留发送按钮", () => ui("hud", "button.ir-hud").hidden &&
+    document.getElementById("send").getBoundingClientRect().right <= innerWidth);
+}, { preferences: { context: true }, paired: true }));
 
 function addSidebarRows(rows) {
   const list = document.createElement("ul");
@@ -1806,6 +1886,290 @@ test("Edge orders visible folder conversations by CSS, shares keyboard and drag 
   await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:dispose")));
   assert.ok(await page.evaluate(() => [...document.querySelector("#test-thread-list").children].every(row => !row.style.order)));
 }, { paired: true }));
+
+function addPinMarkers() {
+  const list = document.querySelector("#test-thread-list");
+  const folder = list.querySelector('[data-testid="sidebar-row-folder"]').parentElement;
+  const header = document.createElement("li"), divider = document.createElement("li"), project = document.createElement("li");
+  header.dataset.testid = "sidebar-pinned-header";
+  divider.dataset.testid = "sidebar-pinned-divider";
+  const label = document.createElement("button");
+  label.dataset.sidebarRow = folder.firstElementChild.dataset.sidebarParent;
+  label.setAttribute("aria-expanded", "true");
+  project.dataset.testid = "sidebar-project-folder";
+  project.append(label);
+  project.style.height = "32px";
+  list.prepend(header);
+  folder.before(divider, project);
+}
+
+test("dropping a sole pin only updates its own folder and holds the preview when the host replaces the card before acknowledgement", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+  await page.evaluate(addSidebarRows, [["pin", "card", "pinned"], ["near", "folder", "folder:home"],
+    ["far", "folder", "folder:home"], ["away", "folder", "folder:other"]]);
+  await page.evaluate(addPinMarkers);
+  await page.evaluate(() => {
+    document.querySelector("#test-thread-list button[aria-expanded]").textContent = "Atlas";
+    const saved = { "folder:home": ["a:near", "a:hidden", "a:far"], "folder:other": ["a:away"] };
+    localStorage.setItem("irisrail.folderOrder.v1", JSON.stringify(saved));
+    dispatchEvent(new StorageEvent("storage", { key: "irisrail.folderOrder.v1" }));
+  });
+  await page.waitFor("唯一置顶行有拖动手柄", () => !!document.querySelector("#pin .ir-row-grip"));
+  const saved = () => JSON.parse(localStorage.getItem("irisrail.folderOrder.v1"));
+  const initial = await page.evaluate(saved);
+  await startRowDrag(page, "pin");
+  const wrong = await rowDropPoint(page, "away");
+  await dragMouse(page, "mouseMoved", ...wrong, 0);
+  await page.waitFor("指向其他项目时提示归属", () => document.querySelector(".ir-unpin-hint")?.textContent.includes("Atlas"));
+  await page.evaluate(() => {
+    window.addEventListener("pointerup", () => {
+      const returning = document.getElementById("pin").getAnimations()
+        .find(animation => animation.effect.getKeyframes().some(frame => "--ir-row-drag-y" in frame));
+      if (returning) {
+        returning.pause();
+        returning.currentTime = returning.effect.getTiming().duration / 3;
+      }
+    }, { once: true, capture: true });
+  });
+  await dragMouse(page, "mouseReleased", ...wrong, 0);
+  assert.deepEqual(fixture.commands, []);
+  assert.deepEqual(await page.evaluate(saved), initial);
+
+  async function dropInMiddle(regrab = false) {
+    const gripTop = () => document.querySelector("#pin .ir-row-grip").getBoundingClientRect().top;
+    if (!regrab) await page.waitFor("回位后再次抓住同一张卡", () => !document.querySelector("#pin[data-irisrail-landing]"));
+    const top = await page.evaluate(gripTop);
+    const [x, y] = await startRowDrag(page, "pin");
+    if (regrab) {
+      assert.ok(Math.abs((await page.evaluate(gripTop)) - top) < 1, "pressing the returning grip should hold its visible position");
+      await dragMouse(page, "mouseMoved", x + 8, y, 0);
+      assert.ok(Math.abs((await page.evaluate(gripTop)) - top) < 1, "the lifted grip should stay under the pointer");
+    }
+    const spot = await rowDropPoint(page, "far", false);
+    await dragMouse(page, "mouseMoved", ...spot, 0);
+    const positions = await page.evaluate(() => ["near", "pin", "far"].map(id => document.getElementById(id).offsetTop));
+    assert.ok(positions[0] < positions[1] && positions[1] < positions[2], JSON.stringify(positions));
+    await dragMouse(page, "mouseReleased", ...spot, 0);
+    return positions;
+  }
+  fixture.control.command = () => false;
+  assert.ok(await page.evaluate(() => !!document.querySelector("#pin[data-irisrail-landing]")));
+  await dropInMiddle(true);
+  await page.waitFor("派发失败时复原", () => !document.querySelector("[data-irisrail-unpin-transfer], [data-irisrail-preview]") &&
+    ui("notices", ".ir-notice").textContent.includes("fixture command rejected"));
+  assert.deepEqual(await page.evaluate(saved), initial);
+
+  const gate = Promise.withResolvers(), received = Promise.withResolvers();
+  t.after(() => gate.resolve(true));
+  fixture.control.command = command => { received.resolve(command); return gate.promise; };
+  const preview = await dropInMiddle();
+  assert.equal((await received.promise).type, "thread.unpin");
+  assert.deepEqual(await page.evaluate(saved), initial);
+  const landed = await page.evaluate(async () => {
+    const source = document.getElementById("pin"), first = document.getElementById("near");
+    const next = first.cloneNode(true);
+    next.querySelector("[data-irisrail-host=row]")?.remove();
+    next.id = source.id;
+    next.dataset.threadItem = next.firstElementChild.dataset.sidebarRow = source.dataset.threadItem;
+    // T3 mounts in native order while IrisRail's shell still reports the old pin.
+    source.remove();
+    first.before(next);
+    await new Promise(queueMicrotask);
+    return ["near", "pin", "far"].map(id => document.getElementById(id).offsetTop);
+  });
+  assert.deepEqual(landed.slice(0, 2), preview.slice(0, 2));
+  assert.ok(landed[2] > landed[1]);
+  gate.resolve(true);
+  await page.waitFor("确认后保存指定位置", () => JSON.parse(localStorage.getItem("irisrail.folderOrder.v1"))["folder:home"].includes("a:pin"));
+  const after = await page.evaluate(saved);
+  assert.deepEqual(after["folder:home"].filter(key => key !== "a:hidden"), ["a:near", "a:pin", "a:far"]);
+  assert.deepEqual(after["folder:home"].filter(key => key !== "a:pin"), initial["folder:home"]);
+  assert.deepEqual(after["folder:other"], initial["folder:other"]);
+}, { paired: true, threads: base => [{ ...base, id: "pin", pinnedAt: 1 }, ...["near", "far"].map(id => ({ ...base, id })),
+  { ...base, id: "away", projectId: "other" }] }));
+
+for (const alreadyLimited of [true, false]) test(
+  `unpinning a thread reveals its selected slot when the folder reaches its limit ${alreadyLimited ? "before" : "on"} unpin`,
+  { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.evaluate(addSidebarRows, [["old", "card", "pinned"], ["first", "folder", "folder:garden"], ["second", "folder", "folder:garden"]]);
+  await page.evaluate(addPinMarkers);
+  await page.evaluate(alreadyLimited => {
+    const list = document.getElementById("test-thread-list");
+    list.querySelector("button[aria-expanded]").textContent = "Garden";
+    const item = document.createElement("li");
+    item.innerHTML = '<button data-sidebar-row="folder:garden:more" data-sidebar-parent="folder:garden">Show more</button>';
+    const appendRow = id => {
+      const row = document.getElementById("first").cloneNode(true);
+      row.querySelector("[data-irisrail-host=row]")?.remove();
+      row.removeAttribute("style");
+      row.id = id;
+      row.dataset.threadItem = row.firstElementChild.dataset.sidebarRow = `a:${id}`;
+      list.append(row);
+    };
+    let expanded = false;
+    item.firstElementChild.onclick = () => {
+      expanded = true;
+      if (alreadyLimited) appendRow("hidden");
+      if (!document.getElementById("old")) appendRow("old");
+      item.remove();
+    };
+    if (alreadyLimited) list.append(item);
+    window.mountUnpinnedRow = () => {
+      document.getElementById("old").remove();
+      if (expanded) appendRow("old");
+      else list.append(item);
+    };
+  }, alreadyLimited);
+  await page.waitFor("旧置顶会话出现手柄", () => !!document.querySelector("#old .ir-row-grip"));
+  const received = Promise.withResolvers();
+  fixture.control.command = command => { received.resolve(command); return true; };
+  await startRowDrag(page, "old");
+  const point = await rowDropPoint(page, "second", false);
+  await dragMouse(page, "mouseMoved", ...point, 0);
+  await dragMouse(page, "mouseReleased", ...point, 0);
+  assert.equal((await received.promise).type, "thread.unpin");
+  await page.waitFor("原槽位已保存", () => JSON.parse(localStorage.getItem("irisrail.folderOrder.v1"))?.["folder:garden"]?.includes("a:old"));
+  await page.evaluate(() => window.mountUnpinnedRow());
+  await page.waitFor("新会话落入所选槽位", () => !!document.querySelector("#old [data-testid=sidebar-row-folder]") &&
+    document.getElementById("old").offsetTop < document.getElementById("second").offsetTop);
+  const expected = ["first", "old", "second", ...(alreadyLimited ? ["hidden"] : [])];
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("#test-thread-list li[data-thread-item]")]
+    .sort((a, b) => a.offsetTop - b.offsetTop).map(row => row.id)), expected);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("irisrail.folderOrder.v1"))["folder:garden"]),
+    expected.map(id => `a:${id}`));
+}, { paired: true, threads: base => [{ ...base, id: "old", pinnedAt: 1 }, ...["first", "second", "hidden"].map(id => ({ ...base, id }))] }));
+
+test("a lone folder row can preview its first pin, cancel, and recover from a rejected drop", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.evaluate(addSidebarRows, [["solo", "folder", "folder:solo"]]);
+  await page.evaluate(addPinMarkers);
+  await page.waitFor("单行文件夹出现置顶手柄", () => document.querySelector("#solo .ir-row-grip"));
+  assert.equal(await page.evaluate(() => document.querySelector("#solo [data-sidebar-row]").ariaKeyShortcuts), null);
+  const initial = await page.evaluate(() => document.querySelector("#solo").offsetTop);
+  async function liftToHeader() {
+    const [x, y] = await startRowDrag(page, "solo");
+    await dragMouse(page, "mouseMoved", x + 7, y, 0);
+    const target = await page.evaluate(() => {
+      const header = document.querySelector("[data-irisrail-pin-label]").getBoundingClientRect();
+      return [header.left + 8, header.top + header.height / 2];
+    });
+    await dragMouse(page, "mouseMoved", ...target, 0);
+    await page.waitFor("空置顶区中预览首张卡片", () => document.querySelector("#solo[data-irisrail-pin-transfer]") &&
+      document.querySelector("#solo").offsetTop < document.querySelector('[data-testid="sidebar-pinned-divider"]').offsetTop);
+    return target;
+  }
+  const cancel = await liftToHeader();
+  await page.press("Escape");
+  await dragMouse(page, "mouseReleased", ...cancel, 0);
+  assert.deepEqual(fixture.commands, []);
+  assert.equal(await page.evaluate(() => document.querySelector("#solo").offsetTop), initial);
+
+  fixture.control.command = () => false;
+  const drop = await liftToHeader();
+  await dragMouse(page, "mouseReleased", ...drop, 0);
+  await page.waitFor("拒绝置顶后恢复原位", () => ui("notices", ".ir-notice").textContent.includes("fixture command rejected") &&
+    !document.querySelector("[data-irisrail-preview], [data-irisrail-pin-transfer], [data-irisrail-pin-label], [data-irisrail-pin-folder]"));
+  assert.deepEqual(fixture.commands.map(({ type, threadId, orderKey }) => [type, threadId, orderKey]), [["thread.pin", "solo", "n"]]);
+  assert.equal(await page.evaluate(() => document.querySelector("#solo").offsetTop), initial);
+}, { paired: true, threads: base => [{ ...base, id: "solo" }] }));
+
+for (const [drawer, folderHeight, cardHeight] of [["jobs", 40, 88], ["chats", 96, 48]]) {
+  test(`pinning a folder with expanded ${drawer} preserves its rows and interpolates the native card height`, { timeout }, t => withChat(t, async (page, fixture) => {
+    await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
+    await page.evaluate(addSidebarRows, [["left", "card", "pinned"], ["right", "card", "pinned"], ["transfer", "folder", "folder:project"]]);
+    await page.evaluate(addPinMarkers);
+    await page.evaluate(relationQueries);
+    await page.waitFor("两行都有关联入口", drawer => linksFor("transfer")?.querySelector(`[data-related="${drawer}"]`) &&
+      linksFor("right")?.querySelector("[data-related=jobs]") && document.querySelector("#transfer .ir-row-grip"), drawer);
+    await page.evaluate((drawer, height) => {
+      document.querySelector("#transfer [data-sidebar-row]").style.height = `${height}px`;
+      linksFor("transfer").querySelector(`[data-related="${drawer}"]`).click();
+      linksFor("right").querySelector("[data-related=jobs]").click();
+    }, drawer, folderHeight);
+    const initialPath = await page.evaluate(() => location.href);
+    const gate = Promise.withResolvers(), began = Promise.withResolvers();
+    t.after(() => gate.resolve(true));
+    fixture.control.command = command => { began.resolve(command); return gate.promise; };
+    await startRowDrag(page, "transfer");
+    const point = await rowDropPoint(page, "right", false);
+    await dragMouse(page, "mouseMoved", ...point, 0);
+    const slots = () => ["left", "transfer", "right"].map(id => document.getElementById(id).offsetTop);
+    const preview = await page.evaluate(slots);
+    assert.ok(preview[0] < preview[1] && preview[1] < preview[2]);
+    await page.evaluate(async () => {
+      await Promise.all(document.querySelector("#right").getAnimations().map(animation => animation.finished));
+      document.querySelector("#transfer [data-sidebar-row]").focus();
+    });
+    await dragMouse(page, "mouseReleased", ...point, 0);
+    const command = await began.promise;
+    assert.deepEqual([command.type, command.threadId], ["thread.pin", "transfer"]);
+    assert.ok(command.orderKey > "d" && command.orderKey < "m");
+    assert.deepEqual(await page.evaluate(slots), preview);
+    const lastHeight = drawer === "chats" ? folderHeight - 12 : folderHeight;
+    await page.evaluate(async height => {
+      document.querySelector("#transfer [data-sidebar-row]").style.height = `${height}px`;
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    }, lastHeight);
+    gate.resolve(true);
+    Object.assign(fixture.data.threads.find(thread => thread.id === "transfer"), { pinnedAt: 1, pinOrderKey: command.orderKey });
+    fixture.data.snapshotSequence++;
+    await page.evaluate(triggerRevision);
+    const samples = await page.evaluate(async cardHeight => {
+      const old = document.querySelector("#transfer"), right = document.querySelector("#right");
+      const leftTop = document.querySelector("#left").offsetTop, top = old.offsetTop, peerTop = right.getBoundingClientRect().top;
+      const drawer = linksFor("transfer"), peerDrawer = linksFor("right");
+      const ghost = old.cloneNode(true), card = right.cloneNode(true);
+      ghost.inert = true; ghost.removeAttribute("id"); ghost.removeAttribute("data-thread-item"); ghost.style.position = "absolute";
+      card.id = old.id; card.dataset.threadItem = old.dataset.threadItem;
+      const head = card.querySelector("[data-sidebar-row]");
+      head.dataset.sidebarRow = old.dataset.threadItem;
+      head.style.height = `${cardHeight}px`;
+      card.querySelector("[data-irisrail-host=relation-links]").remove();
+      card.querySelector("[data-irisrail-host=row]")?.remove();
+      old.replaceWith(ghost);
+      const project = right.parentElement.querySelector('[data-testid="sidebar-project-folder"]');
+      const folderGhost = project.cloneNode(true);
+      folderGhost.inert = true;
+      folderGhost.style.position = "absolute";
+      project.replaceWith(folderGhost);
+      right.before(card);
+      right.animate([{ transform: "translateY(100px)" }, { transform: "translateY(0px)" }], { duration: 160 });
+      await new Promise(queueMicrotask);
+      const resize = head.getAnimations().find(animation => animation.effect.getKeyframes().some(frame => frame.height));
+      resize.pause();
+      const readings = [0, .25, .5, .75, 1].map(progress => {
+        resize.currentTime = progress * resize.effect.getTiming().duration;
+        const box = head.getBoundingClientRect();
+        return { height: box.height, peerDelta: right.getBoundingClientRect().top - peerTop,
+          slotDelta: card.offsetTop - top, leftDelta: document.querySelector("#left").offsetTop - leftTop,
+          sameLists: linksFor("transfer") === drawer && linksFor("right") === peerDrawer,
+          counts: [drawer, peerDrawer].map(root => root.querySelectorAll(".ir-rel-item").length),
+          gap: drawer.host.getBoundingClientRect().top - box.bottom };
+      });
+      resize.finish();
+      return readings;
+    }, cardHeight);
+    assert.ok(Math.abs(samples[0].height - lastHeight) < 1 / 64);
+    assert.ok(Math.abs(samples.at(-1).height - cardHeight) < 1 / 64);
+    for (const [index, frame] of samples.entries()) {
+      assert.ok(frame.sameLists && Math.abs(frame.gap) < 1);
+      assert.deepEqual(frame.counts, [2, 1]);
+      assert.deepEqual([frame.slotDelta, frame.leftDelta], [0, 0]);
+      assert.ok(Math.abs(frame.peerDelta - (frame.height - lastHeight)) < 1, JSON.stringify(frame));
+      if (index) assert.ok((frame.height - samples[index - 1].height) * (cardHeight - lastHeight) > 0);
+    }
+    await page.waitFor("归位后标题接续焦点", () => !document.querySelector("[data-irisrail-preview]") &&
+      document.querySelector("#transfer [data-sidebar-row]").matches(":focus"));
+    const finalSlots = await page.evaluate(slots);
+    assert.deepEqual(finalSlots, [preview[0], preview[1], preview[2] + cardHeight - folderHeight]);
+    assert.equal(await page.evaluate(() => document.querySelector("[inert][data-irisrail-pin-transfer]").checkVisibility({ visibilityProperty: true })), false);
+    assert.equal(await page.evaluate(() => document.querySelector("[inert][data-irisrail-pin-folder]").checkVisibility({ visibilityProperty: true })), false);
+    assert.equal(await page.evaluate(() => location.href), initialPath);
+    assert.equal(fixture.commands.length, 1);
+  }, { paired: true, threads: base => [{ ...base, id: "left", pinnedAt: 1, pinOrderKey: "d" },
+    { ...base, id: "right", pinnedAt: 1, pinOrderKey: "m" }, { ...base, id: "transfer" },
+    formalChild(base, "peer-job", "right"), ...["one", "two"].map(id => formalChild(base, id, "transfer",
+      drawer === "chats" ? { relationshipToParent: "side_chat" } : {}))] }));
+}
 
 test("Edge reverses mixed-height drags and holds the drop when the native keys already match", { timeout }, t => withChat(t, async (page, fixture) => {
   const ids = ["p1", "p2", "p3", "p4"];
@@ -3537,8 +3901,11 @@ test("Edge keeps Antigravity quota during refresh, failure, reconnect and reload
   for (const item of ends) item.resetsAt = new Date(now + (item.kind === "week" ? 4 * 86400000 : 4 * 3600000)).toISOString();
   fixture.detail.projection.providerTurns.push({ ...fixture.detail.projection.providerTurns[0], id: "turn-two", ordinal: 2, startedAt: 2500, completedAt: 3500 });
   await page.evaluate(() => { choose("demo_secondary", "gemini-fast"); fixtureShellRevision++; document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")); });
-  await page.waitFor("AGY 有效读数", () => ui("hud", '.ir-hud [data-part=week]')?.textContent === "周43%");
+  await page.waitFor("仪表栏已切换到 AGY 周额度", () => ui("hud", '.ir-hud [data-part=week]')?.textContent === "周43%");
   await page.click(hud, "hud");
+  // The initial frame already shows 43%, before the timestamped view arrives.
+  await page.waitFor("已接收所选账号本次带时间的读数", at =>
+    JSON.parse(localStorage.getItem("irisrail.quotas.cache.v1"))?.a?.demo_secondary?.checkedAt === at, checkedAt);
   assert.deepEqual(await page.evaluate(() => {
     const tabs = ui("hud", ".ir-pool-tabs").getBoundingClientRect(), stamp = ui("hud", ".ir-quota-stamp");
     const box = stamp.getBoundingClientRect(), plan = ui("hud", ".ir-quota-heading strong").getBoundingClientRect();

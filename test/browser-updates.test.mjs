@@ -94,7 +94,12 @@ test("an empty stable release check fits inside its settings card in both langua
 
 test("an unpacked Edge extension checks through its worker and shows its manual reload steps", { timeout: 30000 }, async t => {
   const requested = Promise.withResolvers();
+  const stored = Promise.withResolvers();
   const localOrigin = await servePage(t, (request, response) => {
+    if (request.url === "/stored") {
+      stored.resolve();
+      return response.writeHead(204).end();
+    }
     if (request.url !== "/latest") return response.writeHead(404).end();
     response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
       tag_name: "v25.10.0", draft: false, prerelease: false, body: "Fixture notes"
@@ -105,6 +110,9 @@ test("an unpacked Edge extension checks through its worker and shows its manual 
   await cp(new URL("../dist/edge-mv3", import.meta.url), extension, { recursive: true });
   const path = join(extension, "update-worker.js"), worker = await readFile(path, "utf8");
   await writeFile(path, `const fixtureFetch = globalThis.fetch.bind(globalThis);
+  chrome.storage.local.onChanged.addListener(changes => {
+    if (changes["irisrail.pluginUpdates.v1"]) void fixtureFetch(${JSON.stringify(`${localOrigin}/stored`)});
+  });
   globalThis.fetch = (url, options) => {
     if (url !== ${JSON.stringify(releaseApi)}) throw new Error("Unexpected fixture request");
     return fixtureFetch(${JSON.stringify(`${localOrigin}/latest`)}, options);
@@ -112,7 +120,8 @@ test("an unpacked Edge extension checks through its worker and shows its manual 
   await withChat(t, async page => {
     await page.evaluate(() => ui("hud", ".ir-hud").focus()); await page.press("Enter");
     await page.waitFor("usage details open", () => ui("hud", ".ir-detail").matches(":popover-open"));
-    await requested.promise;
+    // The HTTP fixture can finish before the worker has saved the release.
+    await Promise.all([requested.promise, stored.promise]);
     await page.waitFor("extension release available", () => ui("hud", ".ir-update-chip")?.checkVisibility());
     await page.click(".ir-update-chip", "hud");
     await page.click(".ir-update-apply", "modal");

@@ -422,7 +422,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
           const { kind } = expanded.get(key);
           fold(key);
           refresh();
-          if (!refocus(entry.shadow, kind)) row.querySelector(slots.button)?.focus({ preventScroll: true });
+          if (!refocus(entry.shadow, kind)) entry.host.parentElement?.querySelector(slots.button)?.focus({ preventScroll: true });
         });
         entries.set(row, entry);
       }
@@ -516,6 +516,14 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
     }
   }
   return { openList, openOrigin, seenResult, wantsReply: key => replies.has(key),
+    transferRow(from, to) {
+      const entry = entries.get(from);
+      if (from === to || !entry || entry.key !== to.dataset.threadItem) return;
+      entries.delete(from);
+      entries.set(to, entry);
+      to.append(entry.host);
+      rows = rows.map(row => row === from ? to : row);
+    },
     render(nextRows, state) {
       if (routeKey !== state.routeKey) closeContextMenu();
       if (routeKey !== state.routeKey || !state.flags.subagents) pendingFocus = null;

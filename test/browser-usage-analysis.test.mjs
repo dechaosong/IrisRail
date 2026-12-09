@@ -604,8 +604,20 @@ test("five measured turns keep their own axis and group thirteen timed compactio
         ui("usage-analysis",'.ir-cache-facts dd').innerText]),["measured-4","93%"]);
     }
   }
+  // At 320px the main composer has no room for its HUD. Returning focus
+  // to the usage button is meaningful only when it is visible again.
   await page.press("Escape");
-  assert.equal(await page.evaluate(() => ui("hud",'[data-usage-entry=session]').matches(":focus")),true);
+  await page.waitFor("narrow composer closes both analysis and usage details", () =>
+    !ui("usage-analysis", ".ir-analysis-dialog") && ui("hud", ".ir-hud").hidden && !ui("hud", ".ir-detail").matches(":popover-open"));
+  await page.resize(1000);
+  await page.waitFor("composer usage button visible", () => ui("hud", ".ir-hud").checkVisibility());
+  await page.click(hud, "hud"); await page.click(inspect, "hud");
+  await page.waitFor("session chart open again", () => ui("usage-analysis", ".ir-trend")?.checkVisibility());
+  await page.press("Escape");
+  await page.waitFor("focus returns to the visible session entry", () => {
+    const entry = ui("hud", '[data-usage-entry=session]');
+    return entry.checkVisibility() && entry.matches(":focus");
+  });
 }, {paired:true}));
 
 test("a measured compaction keeps its reported drop, cache gaps and model or stream switches break lines", { timeout:15000 }, t => withChat(t, async (page, fixture) => {

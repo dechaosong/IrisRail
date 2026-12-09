@@ -1,7 +1,7 @@
 import { slots, splitKey, realRows } from "./selectors.js";
 import { composerRoute } from "./selection.mjs";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "./right-panel.mjs";
-import { hostConfirmsSideChatDelete } from "./host-menu.mjs";
+import { hostConfirmsSideChatDelete, hostUnpinFolder } from "./host-menu.mjs";
 
 export function routeRef(href) {
   const route = composerRoute(href);
@@ -153,13 +153,37 @@ export function subagentNavigation(page, notify) {
   };
 }
 
-export function projectDraftButton(ref, projectId, page, project) {
-  const sidebar = page.document.querySelector(slots.sidebar);
+function workspaceFolderName(ref, projectId, project) {
   let path = project?.id === projectId ? project?.workspaceRoot?.trim() : null;
   if (path && !/^(?:\/|\\|[A-Za-z]:[\\/])$/.test(path)) path = path.replace(/[\\/]+$/, "");
   if (path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path)) path = path.replaceAll("/", "\\").toLowerCase();
-  return path && Array.from(sidebar?.querySelectorAll("button[data-sidebar-action-for]") ?? [])
-    .find(item => item.dataset.sidebarActionFor === `folder:${ref.environmentId}:${path}`);
+  return path && `folder:${ref.environmentId}:${path}`;
+}
+
+export function projectDraftButton(ref, projectId, page, project) {
+  const sidebar = page.document.querySelector(slots.sidebar), name = workspaceFolderName(ref, projectId, project);
+  return name && Array.from(sidebar?.querySelectorAll("button[data-sidebar-action-for]") ?? [])
+    .find(item => item.dataset.sidebarActionFor === name);
+}
+
+export function resolveUnpinFolder(page, row, ref, projectId, project, threads) {
+  if (!projectId) return null;
+  const host = hostUnpinFolder(page, row, projectId);
+  if (host !== undefined) return host;
+  const list = row.parentElement, names = new Set();
+  for (const peer of realRows(list)) {
+    const key = peer.dataset.threadItem;
+    if (peer.parentElement !== list || splitKey(key)?.environmentId !== ref.environmentId || threads.get(key)?.projectId !== projectId) continue;
+    const name = peer.querySelector(slots.button)?.dataset.sidebarParent;
+    if (name?.startsWith("folder:")) names.add(name);
+  }
+  if (names.size > 1) return null;
+  const name = names.values().next().value ?? workspaceFolderName(ref, projectId, project);
+  if (!name) return null;
+  const header = Array.from(list.querySelectorAll(':scope > [data-testid="sidebar-project-folder"]:not([inert]) button[data-sidebar-row][aria-expanded]'))
+    .find(button => button.dataset.sidebarRow === name && !button.closest("[inert]"));
+  const label = (header?.querySelector(".truncate") ?? header)?.textContent.trim();
+  return label ? { name, label } : null;
 }
 
 export function openProjectDraft(ref, projectId, page = window, project, threads = []) {

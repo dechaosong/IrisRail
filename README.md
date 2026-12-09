@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v2.0.2](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.2) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v2.0.3](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.3) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 实机对比
 
@@ -66,7 +66,7 @@
 ### 实时速度、单条回答与右栏读数
 
 - **输出速度**：**近 5 秒速率** 在主会话流式输出时先估算、收到回执后校准，5 秒无新输出或任务停止后归零；**近 3 分钟均值** 包含空闲时间；**会话均值** 仅纳入回执完整的已结束主轮次，缺数据时标注覆盖轮数。
-- **上下文与压缩**：明细中始终可看上下文占比，也可在设置里开启输入框圆环。达到 65% 参考线或模型上报的自动压缩阈值时，可点 **填入 /compact** 写入空草稿，确认后再发送。
+- 在用量明细中可查看**上下文占比**，也可在设置里开启输入框圆环。新草稿显示 `0%`，发送后原位显示 `—`，收到首份用量回执后显示实际占用。达到 65% 参考线或模型上报的自动压缩阈值时，可点 **填入 /compact** 写入空草稿，确认后再发送。
 - **单条回答用量**：默认关闭。在 **IrisRail 设置 → 输入框 → 回答下方** 开启 **显示本轮 token 用量** 后，已完成回答的时间左侧会显示本轮主模型 token 总数，点击可看输入、缓存读取、输出和耗时。
 - **右栏读数归属**：侧聊或子任务在右栏显示自己的上下文与缓存读数，额度跟随当前所选账号；右栏变窄时依次优先保留上下文、额度、缓存。
 
@@ -75,7 +75,7 @@
 - **Codex 额度重置卡与可用点数**：用量明细和账号总览将模型池百分比、重置卡张数与可用点数分开展示；仅当来源给出余额读数（含明确返回的 `0`）时显示可用点数。开启 **显示重置时间** 后，配对 Mac 会向 Codex 查询并按到期先后列出每张卡的本地时间与时区（无期限标注「永不过期」，浏览器版使用 T3 提供的总数与最近到期日）。
 - **消耗预测**在窗口经过 5% 后开始计算。5 小时窗口需观察 15 分钟，周窗口需观察 8 小时 24 分钟。API Key、代理和自定义端点显示为 **自定义网关**。卡片提示缺少权限时，可在 **T3 设置 → 智能体提供方** 为对应实例开启 **用量访问**。
 - **自定义 HTTP 配额来源**由 T3 管理。IrisRail 按 `providerInstanceId` 匹配账号，补充缺少的窗口。以前在 IrisRail 保存过地址的用户仍可读取、重试或移除旧来源。迁移时先在 T3 添加同一地址，确认原生额度页已有读数，再从 IrisRail 移除旧来源。
-- **Antigravity 重置后激活**：在 Antigravity 账号下展开 **重置后激活额度窗口**，可分别对 Gemini 与 Claude / GPT 模型池的 **7 天** 和 **5 小时** 窗口独立开启，默认全部关闭。窗口到期时发送一条简短任务（同池两窗同时到期只发一次），任务保留在左栏便于查看、归档或删除；待提供方回报新截止时间后更新显示。
+- 在 Antigravity 账号下展开 **重置后激活额度窗口**，可分别开启 Gemini 和 Claude / GPT 模型池的 **7 天**与 **5 小时**窗口，默认全部关闭。同一账号、同一模型池的两个窗口共用一条 Scratch 会话，同时到期只发一条消息。上次的会话已归档或删除时，下次激活会新建会话。提供方回报新的截止时间后，额度卡随之更新。
 
 ### 侧栏定制、预设与会话过程
 
@@ -88,7 +88,8 @@
 | **静默省电** | 收起增强界面并暂停实时采样，随时可从设置切回。 |
 
 - **外观与行尾操作**：主会话与子任务的状态底色和左侧亮条可分别在 25%–175% 间微调（默认 100%），侧聊与分支也可按需启用子任务状态色；**突出显示项目标题** 默认关闭，开启后可选预设色或自选颜色。行尾默认提供归档、标为未读、创建聊天分支（最多 3 个，空间不足自动收进 `⋯`），可调整顺序或加入 **导出 Markdown**（优先导出完整历史，仅可见消息时会在文件内注明）。
-- **整理与提醒**：支持拖动左侧短条或 `Alt + ↑ / ↓` 调整组内顺序（配对桌面版可调置顶区与活跃区）；桌面归档提供 8 秒撤销；后台提醒默认关闭，开启后对审批、提问、失败和普通会话完成发出提醒，定时任务成功完成时保持静默。
+- 拖动会话左侧短条或按 `Alt + ↑ / ↓` 可调整组内顺序。在配对的桌面版，把会话从文件夹拖到置顶区即可置顶，拖回原项目可选定插入位置。若项目已折叠，直接放在标题上按原顺序放回，悬停片刻则会展开。也可放在置顶区底部的「取消置顶」上按原顺序放回。展开的子任务和侧聊跟随父会话移动。拖到其他项目会提示会话归属。
+- 桌面归档提供 8 秒撤销。后台提醒默认关闭，开启后对审批、提问、失败和普通会话完成发出提醒，定时任务成功完成时保持静默。
 - **会话过程**（**输入框 → 会话过程**，两项均默认关闭且切换预设时保留）：**允许折叠失败或停止的回合** 可点击「本轮失败」或「本轮已停止」收起工具调用、进度与已恢复重试，保留用户输入、最终回答、最终错误与待处理请求；**自动加载更早的轮次** 通过 T3 历史分页逐步补齐早期对话。
 - **HTML 文件与浏览器标签**（**输入框 → HTML 文件与浏览器标签**，默认开启）：控制 macOS 桌面版对消息内 HTML 文件与右栏网页 / HTML 标签的外部浏览器补充入口；正文 HTTP(S) 链接始终走 T3 原生菜单。
 
@@ -101,7 +102,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v2.0.2 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.3 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -110,13 +111,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v2.0.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.2/irisrail-edge-v2.0.2.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v2.0.3.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail-edge-v2.0.3.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.2/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

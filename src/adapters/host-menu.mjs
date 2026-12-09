@@ -1,3 +1,5 @@
+import { hostComponents } from "./host-components.mjs";
+
 export const rowMenuEvents = {
   prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
 };
@@ -66,11 +68,91 @@ export async function hostConfirmsSideChatDelete(page) {
   } catch { return false; }
 }
 
+const folderRequest = "irisrail:unpin-folder:v1", folderResult = "irisrail:unpin-folder-result:v1";
+const confirmRequest = "irisrail:confirm-unpin:v1", confirmResult = "irisrail:confirm-unpin-result:v1";
+
+function committedUnpinFolder(row, projectId) {
+  const path = hostComponents(row), key = row.dataset.threadItem;
+  const card = path.find(({ memoizedProps: p }) => p.sortableId === key && p.thread);
+  if (!card) return undefined;
+  const { thread, isPinned, pinningSupported, contextDrag } = card.memoizedProps;
+  if (!isPinned || !pinningSupported || !contextDrag || thread.projectId !== projectId ||
+      `${thread.environmentId}:${thread.id}` !== key) return null;
+  if (!row.querySelector('button[class~="group/unpin"]') &&
+      !path.some(({ memoizedProps: p }) => p.isPinned && p.sortable?.listeners)) return null;
+  // 0.1.15's sidebar keeps its complete project groups in a ref for row menus.
+  // Folder headers use these same group keys even when no active row is mounted.
+  for (const component of path) {
+    for (let hook = component.memoizedState; hook; hook = hook.next) {
+      const groups = hook.memoizedState?.current;
+      if (!Array.isArray(groups)) continue;
+      const group = groups.find(g => g?.memberProjectRefs?.some(p =>
+        p.environmentId === thread.environmentId && p.projectId === projectId));
+      if (group?.projectKey && group.displayName) return { name: `folder:${group.projectKey}`, label: group.displayName };
+    }
+  }
+  return null;
+}
+
+export function hostUnpinFolder(page, row, projectId) {
+  let folder;
+  const receive = event => { folder = JSON.parse(event.detail); };
+  row.addEventListener(folderResult, receive);
+  try {
+    row.dispatchEvent(new page.CustomEvent(folderRequest, { bubbles: true, detail: projectId }));
+  } finally { row.removeEventListener(folderResult, receive); }
+  return folder === undefined ? committedUnpinFolder(row, projectId) : folder;
+}
+
+async function confirmUnpin(page, message) {
+  const host = await readHostApi(page);
+  let settings;
+  if (host?.api.persistence?.getClientSettings) {
+    try { settings = await host.api.persistence.getClientSettings(); } catch {}
+  } else if (["http:", "https:"].includes(page.location.protocol)) {
+    // An empty web profile uses T3's default (off). An unreadable setting asks.
+    try { settings = JSON.parse(page.localStorage.getItem("t3code:client-settings:v1") ?? "{}"); } catch {}
+  }
+  if (settings && typeof settings === "object" && (settings.confirmThreadUnpin ?? false) === false) return true;
+  return host?.api.dialogs?.confirm ? host.api.dialogs.confirm(message) : page.confirm(message);
+}
+
+export async function confirmRowUnpin(page, row, title, language, signal) {
+  const message = language === "en" ?
+    `Unpin thread "${title ?? "this thread"}"?\nThis will move the thread out of your pinned section.` :
+    `取消置顶会话“${title ?? "此会话"}”？\n这会将会话移出置顶区域。`;
+  const requestId = page.crypto.randomUUID(), result = Promise.withResolvers(), listeners = new AbortController();
+  try {
+    if (signal.aborted) return false;
+    signal.addEventListener("abort", () => result.resolve(false), { signal: listeners.signal });
+    row.addEventListener(`${confirmResult}:${requestId}`, event => result.resolve(event.detail === "yes"), { signal: listeners.signal });
+    const direct = row.dispatchEvent(new page.CustomEvent(confirmRequest, { bubbles: true, cancelable: true,
+      detail: JSON.stringify({ requestId, message }) }));
+    return direct ? await confirmUnpin(page, message) : await result.promise;
+  } finally { listeners.abort(); }
+}
+
 export function bindHostRowMenu(page, signal, externalBrowserMenus) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
+  document.addEventListener(folderRequest, event => {
+    const row = event.target;
+    if (!row.dataset?.threadItem) return;
+    const folder = committedUnpinFolder(row, event.detail);
+    if (folder !== undefined) row.dispatchEvent(new page.CustomEvent(folderResult, { detail: JSON.stringify(folder) }));
+  }, { signal });
+  document.addEventListener(confirmRequest, event => {
+    const row = event.target;
+    if (!row.dataset?.threadItem || event.defaultPrevented) return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (typeof request?.requestId !== "string" || typeof request.message !== "string") return;
+    event.preventDefault();
+    const reply = ok => row.dispatchEvent(new page.CustomEvent(`${confirmResult}:${request.requestId}`, { detail: ok ? "yes" : "no" }));
+    void confirmUnpin(page, request.message).then(reply, () => reply(false));
+  }, { signal });
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
     if (!findHostAssets(page, hostApiAsset, candidates).length) return;

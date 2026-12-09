@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v2.0.2](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.2) · Tested with stable T3 Code <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v2.0.3](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.3) · Tested with stable T3 Code <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## Side-by-side preview
 
@@ -66,7 +66,7 @@ Click the reading beside the model picker and choose **View session analysis** t
 ### Live throughput, per-reply usage and right-pane readings
 
 - **Output speed**: the **5-second rate** estimates streaming main-chat output and calibrates once receipts arrive, returning to zero when idle for five seconds or after a run ends. The **3-minute average** includes idle time. The **session average** counts only finished main-agent runs with complete receipts and shows coverage when data is partial.
-- **Context & compaction**: view context usage in the details panel or enable the composer context ring. At the 65% reference line or the model’s reported auto-compaction threshold, **Insert /compact** places the command into an empty draft for you to send.
+- View **context usage** in the details panel or enable the composer context ring. A new draft shows `0%`. After you send, the ring shows `—` in the same spot until the first usage reading arrives. At the 65% reference line or the model’s reported auto-compaction threshold, **Insert /compact** places the command into an empty draft for you to send.
 - **Per-reply usage**: off by default. Enable **Show token usage per reply** under **IrisRail Settings → Composer → Below replies** to show each finished reply’s main-model token total beside its timestamp, with a click-through breakdown of input, cache reads, output and duration.
 - **Right-pane readings**: a side chat or subtask displays its own context and cache readings in the right pane while quota follows the selected account. As the pane narrows, it prioritizes context, then quota, then cache.
 
@@ -75,7 +75,7 @@ Click the reading beside the model picker and choose **View session analysis** t
 - **Codex reset cards & available credits**: model-pool percentages, reset-card counts and available credits are shown separately; available credits appear only when reported by T3 or the provider (including an explicit `0`). With **Show reset times** enabled, a paired Mac queries Codex for each card’s local expiry date and time zone (“No expiry” when explicitly unlimited; browser installs use T3’s count and earliest expiry).
 - **Usage forecasts** start after 5% of the window has elapsed, or 15 minutes for a five-hour window and 8 hours 24 minutes for a week. API keys, proxies and custom endpoints appear as **Custom gateway**. If a card asks for permission, enable **Usage access** for that instance in **T3 Settings → Agent providers**.
 - **Custom HTTP quota sources** are configured in T3. IrisRail matches `providerInstanceId` to the account and fills missing windows. Existing IrisRail sources still support reads, retries and removal. To migrate, add the same endpoint in T3, confirm its readings on the native limits page, then remove the legacy source in IrisRail.
-- **Antigravity post-reset activation**: under an Antigravity account, expand **Activate quota windows after reset** to toggle **7 days** and **5 hours** independently for the Gemini and Claude / GPT pools (all switches start off). When an enabled window expires, IrisRail sends one short task using that pool’s quota (one task covers simultaneous resets in the same pool). The task stays in the sidebar to inspect, archive or delete, and the card updates once the provider reports a new reset time.
+- Under an Antigravity account, expand **Activate quota windows after reset** to enable **7 days** and **5 hours** independently for the Gemini and Claude / GPT pools. All switches start off. Both windows use the same Scratch conversation for each account and pool. Simultaneous resets send one message. If you archive or delete that conversation, the next activation starts a new one. The quota card updates when the provider reports a new reset time.
 
 ### Sidebar customization, presets and turn details
 
@@ -88,7 +88,8 @@ Open **T3 Settings → Appearance → IrisRail** or click the gear icon in Usage
 | **Power saver** | Hides enhancements and pauses live sampling while keeping Settings accessible. |
 
 - **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). Row shortcuts default to Archive, Mark unread and Create chat branch (up to 3 icons; overflow moves into `⋯`), can be reordered, and can include **Export Markdown** (uses full thread history when available, noting scope if only visible messages are exported).
-- **Organization & alerts**: drag the left stripe or press `Alt + ↑ / ↓` to reorder threads within a group (paired desktops reorder both pinned and active sections); desktop archiving gives an 8-second undo; **Background alerts** are off by default and notify on approvals, questions, failures and ordinary completions while keeping successful scheduled runs quiet.
+- Drag the left stripe or press `Alt + ↑ / ↓` to reorder conversations within a group. On a paired desktop, drag a conversation from its folder into the pinned section to pin it. Drag it back to a specific spot in its project to unpin it. Drop on a collapsed project heading to restore its usual order, or hover to open the folder and choose a spot. The **Unpin** target below the pins also restores the usual order. Expanded subtasks and side chats move with their parent. Hovering over a different project shows which project owns the conversation.
+- Desktop archiving gives you 8 seconds to undo. **Background alerts** are off by default and notify on approvals, questions, failures and ordinary completions while keeping successful scheduled runs quiet.
 - **Turn details** (**Composer → Turn details**, both off by default and preserved across preset changes): **Allow collapsing failed or stopped turns** hides tool calls, progress and recovered retries while keeping your prompts, final reply, final error and pending requests visible; **Automatically load earlier turns** fetches older turns page by page via T3 history pagination.
 - **HTML files and browser tabs** (**Composer → HTML files and browser tabs**, on by default): controls the extra macOS desktop **Open in system browser** entry on `.html` / `.htm` message files and right-pane web or HTML tabs. HTTP(S) links in messages always use T3’s native menu.
 
@@ -101,7 +102,7 @@ All three installs share the same sidebar, composer HUD, session analysis and us
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v2.0.2 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.3 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -110,13 +111,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v2.0.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.2/irisrail-edge-v2.0.2.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v2.0.3.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail-edge-v2.0.3.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.2/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

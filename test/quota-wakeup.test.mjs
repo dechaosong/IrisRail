@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { access, mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { accountKey, antigravityProfile } from "../src/desktop/quota-probes.mjs";
 import { createProviderQuotas } from "../src/desktop/provider-quotas.mjs";
@@ -37,7 +38,10 @@ async function fixture(t, ids = ["one"]) {
         state.probeOptions.push({ expectedAccount, poolModelIds });
         if (state.before) await state.before(signal);
         return visit({ account: state.accounts[instanceId] ?? identity(instanceId), models: state.models[instanceId] ?? { gemini: "gemini-flash", "claude-gpt": "claude-haiku" }, packet: state.data,
-          send: async pool => { state.sends.push([instanceId,pool]); if (state.send) await state.send(signal); } });
+          send: async (pool, windows, previousThreadId) => {
+            state.sends.push([instanceId,pool]);
+            return state.send?.(signal, { instanceId, pool, windows, previousThreadId });
+          } });
       } });
     service.update({ type: "snapshot", config: { providers: providers(...ids) } });
     t.after(service.close);
@@ -374,10 +378,10 @@ test("a native activation commits one visible Scratch thread and its first messa
     assert.equal(payload.projectId, "scratch");
     assert.equal(payload.runtimeMode, "approval-required");
     assert.equal(payload.generateTitle, false);
-    assert.match(payload.title, /Gemini · 7d \+ 5h$/);
+    assert.equal(payload.title, "额度窗口激活 / Quota activation · Gemini");
     assert.deepEqual(payload.workspaceStrategy, { type: "root" });
     assert.deepEqual(payload.modelSelection, { instanceId: task.instanceId, model: task.model, options: [{ id: task.effortId, value: "low" }] });
-    assert.match(payload.initialMessage.text, /exactly OK/);
+    assert.match(payload.initialMessage.text, /\(7d \+ 5h\).*exactly OK/);
     return { threadId: payload.threadId, projection: { thread: { modelSelection: payload.modelSelection },
       messages: [{ role: "user", id: payload.initialMessage.messageId }] } };
   }
@@ -402,4 +406,148 @@ test("an exhausted sibling holds a due activation until the pool has subscriptio
   await f.tick(); assert.equal(f.sends.length, 0);
   f.time += five; f.data = packet(reading(1), reading(1));
   await f.tick(); assert.deepEqual(f.sends, [["one","gemini"]]);
+});
+
+function activationHost() {
+  const threads = new Map(), writes = [], signal = new AbortController().signal;
+  async function request(method, payload) {
+    if (method === "projects.ensureScratch") return { projectId: "scratch" };
+    if (method === "orchestration.getThreadLinkMetadata") {
+      const [id] = payload.threadIds;
+      return threads.has(id) ? { [id]: { projectId: "scratch", title: "Renamed by user" } } : {};
+    }
+    if (method === "orchestration.getThreadProjection") {
+      assert.equal(payload.fields[0], "runs");
+      return threads.get(payload.threadId);
+    }
+    const { threadId, modelSelection } = payload;
+    writes.push(method);
+    if (method === "orchestration.launchThread") {
+      assert.ok(!threads.has(threadId));
+      const thread = { id: threadId, projectId: payload.projectId, modelSelection, providerInstanceId: modelSelection.instanceId,
+        archivedAt: null, deletedAt: null, runtimeMode: payload.runtimeMode, interactionMode: payload.interactionMode };
+      const messageId = payload.initialMessage.messageId;
+      const projection = { thread, runtimeRequests: [], runs: [{ status: "completed", threadId, userMessageId: messageId, modelSelection }],
+        messages: [{ role: "user", id: messageId }] };
+      threads.set(threadId, projection);
+      return { threadId, projection };
+    }
+    assert.equal(method, "orchestration.dispatchCommand");
+    assert.equal(payload.type, "message.dispatch");
+    assert.equal(payload.createdBy, "user");
+    assert.equal(payload.creationSource, "web");
+    assert.deepEqual(payload.dispatchMode, { type: "start_immediately" });
+    assert.match(payload.text, /exactly OK/);
+    assert.deepEqual(payload.attachments, []);
+    const projection = threads.get(threadId);
+    projection.runs.push({ status: "completed", threadId, userMessageId: payload.messageId, modelSelection });
+    projection.messages.push({ role: "user", id: payload.messageId, text: payload.text });
+    return { sequence: writes.length };
+  }
+  const task = { instanceId: "one", model: "gemini-flash", pool: "gemini", windows: ["five"] };
+  return { threads, writes, request, launch(options, rpc = request, verify = async () => {}) {
+    return launchQuotaThread(rpc, { ...task, ...options }, signal, verify);
+  } };
+}
+
+test("separate five-hour and weekly deadlines append to one Scratch thread after restart, including v2.0.2 receipts", async t => {
+  for (const legacy of [false, true]) {
+    const f = await fixture(t), host = activationHost();
+    f.send = (_, task) => host.launch(task);
+    f.data = packet(reading(.9, origin + 30 * minute), reading(.9, origin + minute));
+    await f.configure("one", "five"); await f.configure("one", "week");
+    f.time += 2 * minute;
+    f.data = packet(reading(.9, origin + 30 * minute), reading(1));
+    await f.tick();
+    assert.deepEqual(host.writes, ["orchestration.launchThread"]);
+    f.service.close();
+    if (legacy) {
+      const db = new DatabaseSync(f.file);
+      try {
+        const row = db.prepare("SELECT data FROM ledger WHERE account=? AND pool='gemini'").get(identity("one"));
+        const state = JSON.parse(row.data);
+        delete state.activationThread;
+        state.week.attempt = { threadId: "older-activation", submittedAt: origin };
+        db.prepare("UPDATE ledger SET data=? WHERE account=? AND pool='gemini'").run(JSON.stringify(state), identity("one"));
+      } finally { db.close(); }
+    }
+    f.service = f.open();
+    f.time = origin + 32 * minute;
+    f.data = packet(reading(1), reading(.9, origin + 2 * minute + five));
+    await f.tick(); await f.tick();
+    assert.deepEqual(host.writes, ["orchestration.launchThread", "orchestration.dispatchCommand"]);
+    const [projection] = host.threads.values();
+    assert.equal(new Set(projection.runs.map(run => run.userMessageId)).size, 2);
+    assert.match(projection.messages.at(-1).text, /\(7d\)/);
+    assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "submitted");
+  }
+});
+
+test("a deleted, archived, moved or differently bound activation thread gets one new Scratch thread", async () => {
+  for (const change of ["delete", "archive", "move", "instance"]) {
+    const host = activationHost(), { threadId } = await host.launch();
+    const { thread } = host.threads.get(threadId);
+    if (change === "delete") host.threads.delete(threadId);
+    if (change === "archive") thread.archivedAt = "2026-12-01T00:00:00Z";
+    if (change === "move") thread.projectId = "other";
+    if (change === "instance") thread.modelSelection = { instanceId: "other", model: "gemini-flash" };
+    const replacement = await host.launch({ previousThreadId: threadId });
+    assert.notEqual(replacement.threadId, threadId);
+    await host.launch({ previousThreadId: replacement.threadId });
+    assert.deepEqual(host.writes, ["orchestration.launchThread", "orchestration.launchThread", "orchestration.dispatchCommand"]);
+  }
+});
+
+test("ledger targets stay with their verified account and model pool when a provider instance changes login", async t => {
+  const f = await fixture(t), host = activationHost(), targets = [];
+  f.send = async (_, task) => {
+    const receipt = await host.launch({ ...task, model: task.pool === "gemini" ? "gemini-flash" : "claude-haiku" });
+    targets.push([task.pool, task.previousThreadId, receipt.threadId]);
+    return receipt;
+  };
+  async function activateBothPools() {
+    const active = reading(.9, f.time + minute);
+    f.data = packet(active, active, active);
+    for (const pool of ["gemini", "claude-gpt"]) await f.configure("one", "five", true, pool);
+    f.time += 2 * minute;
+    f.data = packet(reading(1), reading(1), reading(1));
+    await f.tick(); await f.tick();
+  }
+  await activateBothPools();
+  await f.switchLogin("one", "second");
+  await activateBothPools();
+  await activateBothPools();
+  assert.deepEqual(targets.map(([pool]) => pool).sort(), ["claude-gpt", "claude-gpt", "claude-gpt", "gemini", "gemini", "gemini"]);
+  assert.ok(targets.slice(0, 4).every(([, previous]) => previous === undefined));
+  assert.equal(new Set(targets.slice(0, 4).map(([, , id]) => id)).size, 4);
+  for (const [pool, previous, id] of targets.slice(4)) {
+    assert.equal(previous, targets.slice(2, 4).find(([otherPool]) => otherPool === pool)[2]);
+    assert.equal(id, previous);
+  }
+});
+
+test("busy or unverifiable targets and ambiguous dispatch receipts never fall through to a new launch", async () => {
+  for (const shape of ["running", "queued", "waiting", "approval", "lookupFailure", "badProjection", "loginChanged",
+    "dispatchTimeout", "badReceipt", "missingRun", "wrongModel"]) {
+    const host = activationHost(), { threadId } = await host.launch();
+    const projection = host.threads.get(threadId);
+    if (["running", "queued", "waiting"].includes(shape)) projection.runs[0].status = shape;
+    if (shape === "approval") projection.runtimeRequests.push({ status: "pending" });
+    const afterWrite = ["dispatchTimeout", "badReceipt", "missingRun", "wrongModel"].includes(shape);
+    const request = async (method, payload) => {
+      if (shape === "lookupFailure" && method === "orchestration.getThreadLinkMetadata") throw Error("offline");
+      if (shape === "badProjection" && method === "orchestration.getThreadProjection") return {};
+      const result = await host.request(method, payload);
+      if (method === "orchestration.dispatchCommand") {
+        if (shape === "dispatchTimeout") throw Error("receipt lost");
+        if (shape === "badReceipt") return {};
+        if (shape === "missingRun") projection.runs.pop();
+        if (shape === "wrongModel") projection.runs.at(-1).modelSelection.model = "different";
+      }
+      return result;
+    };
+    const verify = async () => { if (shape === "loginChanged") throw Error("changed account"); };
+    await assert.rejects(host.launch({ previousThreadId: threadId }, request, verify), undefined, shape);
+    assert.deepEqual(host.writes.slice(1), afterWrite ? ["orchestration.dispatchCommand"] : [], shape);
+  }
 });

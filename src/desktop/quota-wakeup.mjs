@@ -10,22 +10,54 @@ const poll = 300000, settle = 60000, jitter = 5000;
 const hash = (...fields) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 const unavailable = () => new Error("当前账号或模型池无法安全激活");
 
-// T3 commits the thread and first message together. Opening Scratch never moves
-// the user's current window, and a lost launch receipt must not resend a prompt.
-export async function launchQuotaThread(request, { instanceId, model, effortId, pool, windows: due }, signal, verifyLogin) {
+// The link lookup omits deleted threads but includes archived ones. A failed
+// lookup is not evidence of deletion. Only IDs from the activation ledger enter here.
+async function reusableThread(request, id, projectId, instanceId, signal) {
+  if (!id) return false;
+  const links = await request("orchestration.getThreadLinkMetadata", { threadIds: [id] }, signal);
+  if (!links || typeof links !== "object" || Array.isArray(links)) throw unavailable();
+  if (!Object.hasOwn(links, id)) {
+    if (Object.keys(links).length) throw unavailable();
+    return false;
+  }
+  const { thread, runs, runtimeRequests } = await request("orchestration.getThreadProjection",
+    { threadId: id, fields: ["runs", "runtimeRequests"] }, signal);
+  if (thread?.id !== id || !Array.isArray(runs) || !Array.isArray(runtimeRequests) ||
+      !thread.projectId || !thread.providerInstanceId || !thread.modelSelection?.instanceId ||
+      !Object.hasOwn(thread, "archivedAt") || !Object.hasOwn(thread, "deletedAt")) throw unavailable();
+  if (thread.archivedAt || thread.deletedAt || thread.projectId !== projectId ||
+      thread.modelSelection.instanceId !== instanceId || thread.providerInstanceId !== instanceId) return false;
+  if (thread.runtimeMode !== "approval-required" || thread.interactionMode !== "default" ||
+      runtimeRequests.some(request => request.status === "pending") ||
+      runs.some(run => !["completed", "interrupted", "failed", "cancelled", "rolled_back"].includes(run.status))) throw unavailable();
+  return true;
+}
+
+export async function launchQuotaThread(request, { instanceId, model, effortId, pool, windows: due, previousThreadId }, signal, verifyLogin) {
   const labels = windows.filter(key => due.includes(key)).map(key => key === "week" ? "7d" : "5h");
   if (!labels.length || !pools.includes(pool)) throw unavailable();
   const { projectId } = await request("projects.ensureScratch", {}, signal);
   if (!projectId) throw unavailable();
+  const reuse = await reusableThread(request, previousThreadId, projectId, instanceId, signal);
   await verifyLogin();
   signal.throwIfAborted();
-  const threadId = randomUUID(), messageId = randomUUID();
+  const threadId = reuse ? previousThreadId : randomUUID(), messageId = randomUUID();
   const modelSelection = { instanceId, model, ...(effortId && { options: [{ id: effortId, value: "low" }] }) };
+  const message = { messageId, text: `IrisRail quota window check (${labels.join(" + ")}). Reply with exactly OK. Do not use any tools.`, attachments: [] };
+  if (reuse) {
+    const receipt = await request("orchestration.dispatchCommand", { type: "message.dispatch", commandId: randomUUID(), createdBy: "user", creationSource: "web",
+      threadId, ...message, modelSelection, dispatchMode: { type: "start_immediately" } }, signal);
+    if (!Number.isSafeInteger(receipt?.sequence) || receipt.sequence < 0) throw unavailable();
+    const projection = await request("orchestration.getThreadProjection", { threadId, fields: ["runs"] }, signal);
+    if (projection?.thread?.id !== threadId || !projection.runs?.some(run => run.threadId === threadId &&
+        run.userMessageId === messageId && run.modelSelection?.instanceId === instanceId && run.modelSelection.model === model)) throw unavailable();
+    return { threadId };
+  }
   const result = await request("orchestration.launchThread", { commandId: randomUUID(), threadId, projectId,
-    title: `额度窗口激活 / Quota activation · ${pool === "gemini" ? "Gemini" : "Claude / GPT"} · ${labels.join(" + ")}`,
+    title: `额度窗口激活 / Quota activation · ${pool === "gemini" ? "Gemini" : "Claude / GPT"}`,
     generateTitle: false, modelSelection, runtimeMode: "approval-required", interactionMode: "default",
     workspaceStrategy: { type: "root" },
-    initialMessage: { messageId, text: "IrisRail quota window check. Reply with exactly OK. Do not use any tools.", attachments: [] }
+    initialMessage: message
   }, signal);
   if (result?.threadId !== threadId || result.projection?.thread?.modelSelection?.instanceId !== instanceId ||
       result.projection.thread.modelSelection.model !== model ||
@@ -212,7 +244,7 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
       if ((account && setting.account !== account) || !supported.includes(setting.pool)) continue;
       const reading = quota.pools[setting.pool];
       if (!reading) continue;
-      let due;
+      let due, previousThreadId;
       if (setting.scope !== scope) {
         // A rotated login file may still belong to the same account. Follow its deadlines
         // in memory until a due window warrants ACP. It cannot update the account ledger.
@@ -228,11 +260,25 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
         due = store.change(setting.account, setting.pool, state => {
           // Re-read consent under the write lock, including changes made by another daemon.
           const current = enabled(route).find(row => row.pool === setting.pool && row.account === setting.account && row.scope === scope);
-          if (current) return inspectPool(state, reading, current, now(), maySend);
+          if (!current) return;
+          // v2.0.2 kept the thread receipt only on each window's last attempt.
+          // Capture it before the reservation replaces those attempts.
+          let thread = state.activationThread;
+          if (maySend && !thread) {
+            const latest = windows.map(key => state[key]?.attempt).filter(attempt => attempt?.threadId && attempt.submittedAt != null)
+              .sort((a, b) => b.submittedAt - a.submittedAt)[0];
+            if (latest) thread = { environmentId, threadId: latest.threadId };
+          }
+          const due = inspectPool(state, reading, current, now(), maySend);
+          if (due && maySend && thread) {
+            state.activationThread = thread;
+            if (thread.environmentId === environmentId) previousThreadId = thread.threadId;
+          }
+          return due;
         });
       }
       if (due) {
-        candidate ??= { pool: setting.pool, due };
+        candidate ??= { pool: setting.pool, due, previousThreadId };
         if (maySend) break;
       }
     }
@@ -278,14 +324,17 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
       signal.throwIfAborted();
       sent = true;
       let receipt;
-      try { receipt = await binding.send(attempt.pool, attempt.due.map(([key]) => key)); } catch { return; }
+      try { receipt = await binding.send(attempt.pool, attempt.due.map(([key]) => key), attempt.previousThreadId); } catch { return; }
       if (closed) return;
       store.change(account, attempt.pool, state => {
         for (const [key, old] of attempt.due) {
           const target = state[key]?.attempt;
           if (target?.oldDeadline !== old) continue;
           target.submittedAt = now();
-          if (receipt?.threadId) target.threadId = receipt.threadId;
+          if (receipt?.threadId) {
+            target.threadId = receipt.threadId;
+            state.activationThread = { environmentId, threadId: receipt.threadId };
+          }
           state.status = "submitted";
         }
       });

@@ -2,7 +2,7 @@ import { validOrderKey } from "./order.mjs";
 import { sameRef } from "./navigation.js";
 
 const reorderTypes = new Set(["thread.pin.reorder", "thread.active.reorder"]);
-const actions = new Set(["thread.archive", "thread.unarchive", "thread.mark-unread", "thread.pin", "thread.fork", ...reorderTypes]);
+const actions = new Set(["thread.archive", "thread.unarchive", "thread.mark-unread", "thread.pin", "thread.unpin", "thread.fork", ...reorderTypes]);
 const liveStates = new Set(["queued", "preparing", "starting", "running", "waiting"]);
 
 export function isRunning(thread) {
