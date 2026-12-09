@@ -514,8 +514,10 @@ test("dragging settings orders both surfaces and offers the host delete only in 
   assert.equal(order[0], "export");
   assert.deepEqual(order.slice(-2), ["delete", "copy"]);
   await closeSettings(page);
+  const beforeReload = await page.evaluate(() => performance.timeOrigin);
   await page.send("Page.reload");
-  await page.waitFor("刷新后快捷顺序已载入", () => ui("row", '[data-action=unread]')?.parentElement.firstElementChild.dataset.action === "unread");
+  await page.waitFor("刷新后快捷顺序已载入", before => performance.timeOrigin !== before &&
+    window.ui?.("row", '[data-action=unread]')?.parentElement.firstElementChild.dataset.action === "unread", beforeReload);
   await installHostMenu(page, true);
   await clickRowAction(page, moreAction);
   assert.deepEqual(await page.evaluate(() => lastMenu.items.filter(item => ["irisrail-export", "delete", "copy"].includes(item.id)).map(item => item.id)),
@@ -1902,6 +1904,7 @@ function addPinMarkers() {
 }
 
 test("dropping a sole pin only updates its own folder and holds the preview when the host replaces the card before acknowledgement", { timeout }, t => withChat(t, async (page, fixture) => {
+  await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
   await page.evaluate(addSidebarRows, [["pin", "card", "pinned"], ["near", "folder", "folder:home"],
     ["far", "folder", "folder:home"], ["away", "folder", "folder:other"]]);
   await page.evaluate(addPinMarkers);
