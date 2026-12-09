@@ -143,7 +143,7 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   document.querySelector("#live [data-sidebar-row]").addEventListener("click", () => window.__TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "thread:1" } }));
   document.querySelector("#new-thread").addEventListener("click", () => window.__TSR_ROUTER__.navigate({ params: { draftId: "new" } }));
   if (paired) {
-    const state = { draftsByThreadKey: {}, draftThreadsByThreadKey: { new: { environmentId: "a", projectId: "project" } },
+    const state = { draftsByThreadKey: {}, draftThreadsByThreadKey: { new: { environmentId: "a", projectId: "project", threadId: "first-reply" } },
       stickyActiveProvider: "demo_secondary", stickyModelSelectionByProvider: { demo_secondary: { instanceId: "demo_secondary", model: "gemini-fast" } } };
     localStorage.setItem("t3code:composer-drafts:v1", JSON.stringify({ version: 9, state })); store.set(state);
   }
@@ -294,6 +294,13 @@ export async function installHostMenu(page, desktop) {
 
 export function selectLanguage(page, host, value) {
   return page.click(`.ir-language [data-lang="${value}"]`, host);
+}
+
+export async function openSettingsForLoadedChat(page) {
+  await page.click("button.ir-hud", "hud");
+  // The first detail snapshot changes the popover height and moves its toolbar.
+  await page.waitFor("用量明细显示当前会话读数", () => ui("hud", ".ir-context-totals")?.checkVisibility());
+  await page.click('[aria-label="打开设置"]', "hud");
 }
 
 export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads, preferences, initialRowState = "completed-unread" } = {}) {

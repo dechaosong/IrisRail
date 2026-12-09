@@ -102,7 +102,9 @@ function composerSelection(route, state, detail, thread) {
   const choice = active && (draft?.modelSelectionByProvider?.[active] ?? (isDraft && state?.stickyModelSelectionByProvider?.[active]));
   const explicit = isDraft || draft?.modelSelectionExplicit === true;
   const effort = explicit && active ? reasoningEffort(choice?.options) : detail?.effort ?? thread?.effort;
+  const target = meta?.promotedTo ?? meta;
   return { environmentId: route.environmentId ?? meta?.environmentId, projectId: meta?.projectId, isDraft,
+    ...(target?.environmentId && target.threadId && { draftThreadKey: `${target.environmentId}:${target.threadId}` }),
     instanceId: explicit && active ? choice?.instanceId ?? active : detail?.providerInstanceId ?? thread?.providerInstanceId,
     model: modelSlug(explicit && active ? choice?.model : detail?.model ?? thread?.model), ...(effort && { effort }) };
 }
@@ -312,6 +314,11 @@ async function hostStore(page, pattern, accepts) {
   }
 }
 
+function hostComposerStore(page) {
+  return hostStore(page, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/,
+    state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+}
+
 async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
@@ -335,6 +342,11 @@ async function hostConfirmsSideChatDelete(page) {
 
 const folderRequest = "irisrail:unpin-folder:v1", folderResult = "irisrail:unpin-folder-result:v1";
 const confirmRequest = "irisrail:confirm-unpin:v1", confirmResult = "irisrail:confirm-unpin-result:v1";
+const wrongFolderNotice = "irisrail:wrong-folder-notice:v1";
+
+function showWrongFolderNotice(page, row, message) {
+  return !row.dispatchEvent(new page.CustomEvent(wrongFolderNotice, { bubbles: true, cancelable: true, detail: message }));
+}
 
 function committedUnpinFolder(row, projectId) {
   const path = hostComponents(row), key = row.dataset.threadItem;
@@ -402,6 +414,16 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
+  document.addEventListener(wrongFolderNotice, event => {
+    if (event.defaultPrevented || !event.target.dataset?.threadItem || typeof event.detail !== "string") return;
+    const viewport = document.querySelector('[data-slot="toast-viewport"]');
+    if (!viewport) return;
+    const provider = hostComponents(viewport).find(({ memoizedProps }) => typeof memoizedProps.toastManager?.add === "function");
+    if (provider) {
+      provider.memoizedProps.toastManager.add({ id: "irisrail-wrong-folder", type: "warning", title: event.detail });
+      event.preventDefault();
+    }
+  }, { signal });
   document.addEventListener(folderRequest, event => {
     const row = event.target;
     if (!row.dataset?.threadItem) return;
@@ -533,7 +555,7 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
   void connect();
 }
 
-return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
+return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, hostComposerStore, readHostApi, hostConfirmsSideChatDelete, showWrongFolderNotice, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
 })();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
@@ -5269,8 +5291,7 @@ const english = {
   "⋯ 中的原生快捷项": "T3 shortcuts in ⋯", "追加 IrisRail 操作": "Append IrisRail actions",
   "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。": "Keep every T3 menu item and append applicable IrisRail actions.",
   "拖动左侧短条或按 Alt＋↑ / ↓ 可调整组内顺序。在配对桌面版，可拖到置顶区，或拖回原项目取消置顶。展开的子任务和侧聊随会话一起移动。": "Drag the left stripe or press Alt+↑ / ↓ to reorder within a group. On a paired desktop, drag a conversation into the pinned section or back to its project to unpin it. Expanded subtasks and side chats move with it.",
-  "此会话属于「{project}」": "This conversation belongs to “{project}”",
-  "取消置顶，返回「{project}」": "Unpin and return to “{project}”",
+  "文件夹不对，请拖回「{project}」。": "Wrong folder. Drag this conversation back to “{project}”.",
   "⋯ 菜单": "⋯ menu", "快捷操作设置": "Shortcut settings", "收尾会话": "Settle conversation", "取消会话收尾": "Unsettle conversation",
   "跟随 T3 语言": "Use T3 language", "已设为快捷图标": "Already a shortcut icon",
   "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。": "Click to select actions. Drag a selected action to any cell to reorder, or use Alt + ← / →.",
@@ -5383,6 +5404,7 @@ const english = {
   "总输入": "Total input", "未缓存输入": "Uncached input", "缓存写入": "Cache write", "按可见会话结构估算": "Estimated from visible messages",
   "会话概览": "Conversation overview", "当前模型": "Current model", "缓存命中": "Cache hit rate", "缓存命中暂无数据": "Cache hit rate unavailable",
   "在侧聊与子任务中显示用量明细": "Show usage details in side chats and subtasks", "刷新用量": "Refresh usage", "上下文用量暂无数据": "Context usage unavailable",
+  "等待首次上下文用量": "Waiting for the first context usage reading",
   "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。": "Show context, account quota and cache hit rate for the conversation in the side panel.",
   "查看统计口径": "How rates are calculated", "近 5 秒速率": "5-second rate", "近 3 分钟均值": "3-minute average", "会话均值": "Session average",
   "任务运行中，近 5 秒未收到新的输出样本": "Run active. No new output samples in the last 5 seconds.",
@@ -6272,14 +6294,10 @@ return { commandNames, menuChoices, iconChoices, extensionChoices, menuDefaults,
 })();
 modules["src/runtime/folder-drop.js"] = (() => {
 const { slots } = modules["src/adapters/selectors.js"];
-const { element } = modules["src/runtime/controls.js"];
-const { t } = modules["src/runtime/i18n.js"];
 
 const heading = 'button[data-sidebar-row^="folder:"][aria-expanded]';
 
-function folderDropTargets(page, list, sidebar, row, pins, folder) {
-  const label = phrase => t(page.document, phrase).replace("{project}", () => folder.label);
-  const hint = element(page.document, "div", "ir-unpin-hint", label("此会话属于「{project}」"));
+function folderDropTargets(page, list, row, pins, folder) {
   const homeButton = () => [...list.querySelectorAll(heading)].find(button =>
     !button.closest("[inert]") && button.dataset.sidebarRow === folder.name);
   const moreButton = () => [...list.querySelectorAll("button[data-sidebar-parent]")].find(button =>
@@ -6303,7 +6321,7 @@ function folderDropTargets(page, list, sidebar, row, pins, folder) {
     marked = node;
     marked?.setAttribute("data-irisrail-unpin-target", "");
   }
-  function show(target, y) {
+  function show(target) {
     const onHeader = target?.kind === "header";
     const button = onHeader && target.button;
     if (button && button.getAttribute("aria-expanded") === "false") {
@@ -6319,28 +6337,14 @@ function folderDropTargets(page, list, sidebar, row, pins, folder) {
       hoverTimer = undefined;
     }
     if (!onHeader && target?.kind !== "slot") restore();
-    mark(onHeader ? button : target?.kind === "quick" ? pins.divider : null);
-    if (target?.kind === "foreign") {
-      const bounds = sidebar.getBoundingClientRect();
-      hint.style.left = `${bounds.left + 6}px`;
-      hint.style.maxWidth = `${Math.max(0, bounds.width - 12)}px`;
-      hint.style.top = `${Math.max(bounds.top, Math.min(y + 14, bounds.bottom - 28))}px`;
-      if (!hint.isConnected) sidebar.append(hint);
-    } else hint.remove();
+    mark(onHeader ? button : null);
   }
   return {
-    start() {
-      pins.divider.dataset.irisrailUnpinLabel = label("取消置顶，返回「{project}」");
-    },
     at(y, baseline, previous) {
       // Hit-test layout slots. Transforms on the lifted card and on moving
       // neighbours describe their animation, not a change of destination.
       const local = y - (pins.header.getBoundingClientRect().top - pins.header.offsetTop);
-      const divider = pins.divider;
-      const quick = divider.getBoundingClientRect(), marker = page.getComputedStyle(divider, "::after");
-      const quickTop = quick.top + parseFloat(marker.top);
-      if (y >= quickTop && y < quickTop + parseFloat(marker.height)) return { kind: "quick" };
-      if (local < divider.offsetTop) return;
+      if (local < pins.divider.offsetTop) return;
       let hit = baseline.find(item => !item.inert && item.offsetHeight && local >= item.offsetTop - 1 &&
         local < item.offsetTop + item.offsetHeight);
       // A card can lose its pinned padding as it crosses the boundary. Keep the
@@ -6379,8 +6383,6 @@ function folderDropTargets(page, list, sidebar, row, pins, folder) {
     end(keepOpen) {
       page.clearTimeout(hoverTimer);
       mark(null);
-      hint.remove();
-      delete pins.divider.dataset.irisrailUnpinLabel;
       if (!keepOpen) restore();
     }
   };
@@ -6631,6 +6633,12 @@ function sidebarOrdering() {
 
 const pinHeader = '[data-testid="sidebar-pinned-header"]', pinDivider = '[data-testid="sidebar-pinned-divider"]';
 
+function rowHeaderHeight(head) {
+  // A fractional translation can paint an 84px header at 83.99998px.
+  // Align both height keyframes to Chromium's 1/64 CSS pixel layout precision.
+  return Math.round(head.getBoundingClientRect().height * 64) / 64;
+}
+
 function pinnedSection(list) {
   const header = list.querySelector(`:scope > ${pinHeader}:not([inert])`);
   const divider = list.querySelector(`:scope > ${pinDivider}:not([inert])`);
@@ -6643,7 +6651,7 @@ function pinnedSection(list) {
   return null;
 }
 
-function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder }) {
+function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder, wrongFolder }) {
   const line = element(page.document, "div", "ir-row-drop");
   const shifts = new Map();
   let drag, landing, pendingTransfer;
@@ -6830,7 +6838,7 @@ function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFold
     const drop = drag.targets && inSidebar ? drag.targets.at(y, drag.baseline, drag.drop) : undefined;
     if (drag.targets) {
       placeInFolder(drop);
-      drag.targets.show(drop, y);
+      drag.targets.show(drop);
     }
     drag.point = { x, y };
     let inside = false;
@@ -6907,7 +6915,7 @@ function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFold
     }
     const measure = () => {
       if (pendingTransfer !== pending || !head.isConnected || head.matches(folderKind) === !!folder) return;
-      pending.headHeight = head.getBoundingClientRect().height;
+      pending.headHeight = rowHeaderHeight(head);
       pending.tops = new Map(pending.children.map(item => [item, item.offsetTop]));
       if (!positioned) pending.tops.set(row, head.getBoundingClientRect().top - group.list.getBoundingClientRect().top);
     };
@@ -6985,7 +6993,7 @@ function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFold
       if (pin.folder || pin.list.hasAttribute("data-irisrail-ordered")) renderOrdering();
       // Resize the replacement's header in normal flow so its entire drawer
       // and the rows below it follow the same motion.
-      const height = head.getBoundingClientRect().height, reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const height = rowHeaderHeight(head), reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const measured = () => { for (const item of replacements) delete item.dataset.irisrailMeasuring; };
       if (Math.abs(pin.headHeight - height) > .5 && !reduceMotion) {
         const resize = head.animate([
@@ -7023,7 +7031,7 @@ function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFold
         landing.animation.pause();
         grabY -= parseFloat(page.getComputedStyle(row).getPropertyValue("--ir-row-drag-y")) || 0;
       } else finishLanding();
-      const side = sidebar(), targets = folder && folderDropTargets(page, group.list, side, row, pinSection, folder);
+      const side = sidebar(), targets = folder && folderDropTargets(page, group.list, row, pinSection, folder);
       drag = { handle, pointer, events, row, group, pins, pinSection, folder, targets, side, from, to: from,
         startX: event.clientX, startY: event.clientY, grabY, children,
         startInset: parseFloat(page.getComputedStyle(row).paddingTop), baseline: visualOrder(children),
@@ -7039,7 +7047,6 @@ function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFold
           handle.setPointerCapture(pointer);
           row.dataset.irisrailDragging = "true";
           if (pins && !pins.rows.length) pins.header.dataset.irisrailPinLabel = t(page.document, "置顶会话");
-          targets?.start();
           drag.scroll = dragScrolling(group.list, place, { boundary: drag.side });
         }
         move.stopPropagation(); move.preventDefault();
@@ -7060,6 +7067,7 @@ function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFold
           cancel();
           if (!drop && to !== from) void commit(row, to);
           land(row, head, liftedTop);
+          if (drop?.kind === "foreign") wrongFolder(row, folder);
         }
       });
       on("pointercancel", event => { if (event.pointerId === pointer) cancel(); });
@@ -13178,6 +13186,7 @@ const { quotaFreshUntil } = modules["src/adapters/quota-cache.mjs"];
 
 const zeroRate = { value: 0, estimated: false };
 const draftBreakdown = { input: 0, uncached: 0, cached: 0, written: 0, output: 0, cacheRate: null };
+const awaitingFirstContext = { usedPercent: 0 };
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
@@ -13241,6 +13250,25 @@ function createComposer(document, actions, side = false) {
   heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
   shadow.append(summary, probe, panel);
   let footer, group, controls, model = {}, parts = [], signature, displayed, timer, manualPool, poolSelection;
+  const recentContext = new Map();
+  function ringReading(frame, selection, context) {
+    const draft = selection?.draftThreadKey, ref = frame?.ref;
+    const key = draft ?? (ref?.threadId && `${ref.environmentId}:${ref.threadId}`);
+    if (!key) return context;
+    const last = recentContext.get(key);
+    let reading = context;
+    // T3 reserves a thread ID before sending. Only that thread inherits the draft's zero.
+    if (draft) reading = last ?? awaitingFirstContext;
+    else if (!frame.detail || (!context && last === awaitingFirstContext)) return last;
+    if (reading !== last) {
+      recentContext.delete(key);
+      if (reading) {
+        recentContext.set(key, reading);
+        if (recentContext.size > 64) recentContext.delete(recentContext.keys().next().value);
+      }
+    }
+    return draft ? context : reading;
+  }
   function section(column, label) {
     const node = element(document, "section", "ir-metric-section");
     const title = element(document, "div", "ir-metric-title");
@@ -13781,10 +13809,15 @@ function createComposer(document, actions, side = false) {
     const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : hasConversation ? "—" : "");
     const speed = flags.tps && (tpsText || (hasConversation ? "— tok/s" : ""));
-    const percent = flags.context ? context?.usedPercent : null;
-    // The thread route exists before its first usage snapshot.
-    const contextHint = flags.context && selection && percent == null ?
-      (context?.usedTokens != null ? `上下文已用 ${tokens(context.usedTokens)} tokens` : "上下文用量暂无数据") : "";
+    const reading = ringReading(frame, selection, context);
+    const percent = flags.context ? reading?.usedPercent : null;
+    let contextHint = "";
+    if (flags.context && selection) {
+      if (reading === awaitingFirstContext) contextHint = "等待首次上下文用量";
+      else if (percent != null) contextHint = `上下文已用 ${pct(percent)}`;
+      else if (reading?.usedTokens != null) contextHint = `上下文已用 ${tokens(reading.usedTokens)} tokens`;
+      else contextHint = "上下文用量暂无数据";
+    }
     const stale = account?.refreshFailed && !refreshing;
     const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, waitingHint, cache, percent, contextHint, flags.quotaMode, stale]);
     if (signature !== next) {
@@ -13805,9 +13838,9 @@ function createComposer(document, actions, side = false) {
           const node = part("tps", "", speed);
           node.title = waitingHint || "最近 5 秒的输出速度"; parts.push(node);
         }
-        if (percent != null) parts.push(part("context", "", pct(percent), percent));
-        else if (contextHint) {
-          const node = part("context", "", context?.usedTokens != null ? compact(context.usedTokens) : "—", 0);
+        if (contextHint) {
+          const value = percent != null ? pct(percent) : reading?.usedTokens != null ? compact(reading.usedTokens) : "—";
+          const node = part("context", "", value, percent ?? 0);
           node.title = contextHint;
           parts.push(node);
         }
@@ -13818,7 +13851,7 @@ function createComposer(document, actions, side = false) {
       }
       fill(probe, parts);
       summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "", flags.hud && speed && waitingHint,
-        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && (percent != null ? `上下文已用 ${pct(percent)}` : contextHint)].filter(Boolean).join("，"));
+        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && contextHint].filter(Boolean).join("，"));
     }
     if (panel.matches(":popover-open")) detail();
     layout();
@@ -14151,7 +14184,7 @@ const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeR
 const { bindLocalHtmlClient } = modules["src/adapters/local-html-client.mjs"];
 const { bindTurnView, turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
 const { bindAutoHistory } = modules["src/adapters/turn-history.mjs"];
-const { bindHostRowMenu, confirmRowUnpin, shortcutIds } = modules["src/adapters/host-menu.mjs"];
+const { bindHostRowMenu, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { accountOverview, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
 const { createTpsMeter, tpsHistoryMs, tpsWindowMs } = modules["src/adapters/throughput.mjs"];
@@ -14180,7 +14213,7 @@ const { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } = modules["src
 const { historyMessages, visibleMessages } = modules["src/adapters/markdown.mjs"];
 const { markdownExport } = modules["src/runtime/export.js"];
 
-const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\nbody:has(> #irisrail-root[data-project-header-highlight]) [data-testid=\"sidebar-project-folder\"]:not([inert], [inert] *) > button[data-sidebar-row^=\"folder:\"][aria-expanded] {\n  --ir-project-fill: var(--ir-project-closed, light-dark(#f3f1ef, #1a1817));\n  background-color: var(--ir-project-fill);\n  &[aria-expanded=\"true\"] { --ir-project-fill: var(--ir-project-open, light-dark(#ece9e6, #24211f)); }\n  & > span.truncate { font-weight: 600; }\n  @media (hover: hover) {\n    &:hover { background-color: color-mix(in srgb, var(--ir-project-fill) 96%, currentColor); }\n  }\n}\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-tint]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: var(--ir-state-gradient);\n}\nli[data-irisrail-tint]:has(> [data-sidebar-row]:is([aria-current=\"page\"], .bg-sidebar-row-active, .bg-sidebar-row-selected)) { --ir-wash-weight: .55; }\nli[data-irisrail-tint] { --ir-tint-scale: var(--ir-row-tint-scale, 1); }\n/* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */\nli[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }\nli[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) min(100%, calc(85% * var(--ir-row-stripe-scale, 1))), transparent));\n}\nli[data-irisrail-stripe][data-irisrail-state=\"waiting-input\"]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n  opacity: min(1, var(--ir-row-stripe-scale, 1));\n}\n/* The native badge describes this thread, even when a child's failure takes priority on its stripe. */\nli[data-irisrail-state=\"blocked\"] { --ir-wait-ink: var(--ir-state); }\nli[data-irisrail-state]:not([inert], [inert] *)\n  > [data-sidebar-row] span.text-muted-foreground:has(> svg.lucide-circle-dot-dashed) {\n  --ir-badge-ink: var(--ir-wait-ink, var(--color-cyan-500, #06b6d4));\n  color: light-dark(oklch(from var(--ir-badge-ink) .45 min(c, .13) h), oklch(from var(--ir-badge-ink) .79 min(c, .13) h));\n}\nli[data-thread-item]:is(:not([data-irisrail-pin-transfer]):has(> [data-testid=\"sidebar-row-folder\"]), [data-irisrail-unpin-transfer]) > [data-irisrail-host=\"relation-links\"] {\n  --ir-folder-content-inset: calc(var(--spacing, .25rem) * 9 - 5px);\n  --ir-folder-list-indent: 11px;\n}\n/* T3 gives standalone drafts the height of a card with a device footer. */\n[data-testid=\"sidebar-draft-row\"]:not([inert], [inert] *) > div:first-child { height: auto; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-direction: column; }\nul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-irisrail-pin-label] { min-height: 24px; color: var(--muted-foreground); }\n[data-irisrail-pin-label]::before { content: attr(data-irisrail-pin-label); display: block; padding-inline: 8px; line-height: 24px; font-size: .75rem; }\nul:has(> [data-irisrail-pin-transfer]) > [data-irisrail-pin-label] { min-height: 0; }\nul:has(> [data-irisrail-pin-transfer]) > [data-irisrail-pin-label]::before { display: none; }\nli:is([data-irisrail-pin-transfer], [data-irisrail-unpin-transfer]) { padding-block: var(--ir-pin-inset, .125rem); }\nli[inert]:is([data-irisrail-pin-transfer], [data-irisrail-pin-folder], [data-irisrail-unpin-transfer], [data-irisrail-unpin-hold]) { visibility: hidden; }\nli[data-irisrail-measuring] { content-visibility: visible; }\n/* The shortcut straddles T3's divider without shifting either list. */\nli[data-irisrail-unpin-label] { position: relative; z-index: 26; height: 1px; min-height: 1px; margin-block-end: -1px; }\nli[data-irisrail-unpin-label]::after, .ir-unpin-hint {\n  color: var(--foreground); background: var(--sidebar, var(--background, Canvas));\n  border: 1px solid var(--border, #80808055); border-radius: 5px; padding-inline: 7px;\n  line-height: 22px; font-size: .75rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\n}\nli[data-irisrail-unpin-label]::after {\n  content: attr(data-irisrail-unpin-label); position: absolute; inset: -8px 4px auto; height: 24px;\n  box-sizing: border-box; text-align: center;\n}\nli[data-irisrail-unpin-target]::after, button[data-irisrail-unpin-target] { outline: 1px solid var(--primary); outline-offset: -1px; }\n.ir-unpin-hint { position: fixed; z-index: 31; pointer-events: none; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli:is([data-thread-item], [data-irisrail-state=\"draft\"]):not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: calc(100% - 12px);\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, calc(100% - 6px))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\n@property --ir-row-drag-y { syntax: \"<length>\"; inherits: true; initial-value: 0px; }\nli:is([data-irisrail-dragging], [data-irisrail-landing], [data-irisrail-unpin-hold]) {\n  position: relative; z-index: 25; overflow: visible; content-visibility: visible;\n}\nli[data-irisrail-dragging] { pointer-events: none; cursor: grabbing; }\nul:has(> li[data-irisrail-dragging]), ul:has(> li[data-irisrail-dragging]) * { cursor: grabbing !important; }\nli:is([data-irisrail-dragging], [data-irisrail-landing], [data-irisrail-unpin-hold]) > *,\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { translate: 0 var(--ir-row-drag-y); }\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: \"\"; position: absolute; inset: 0; z-index: -1;\n  pointer-events: none; border-radius: 6px; background: var(--sidebar, var(--background, Canvas)); box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n\n/* The inline time token contains a text node rather than a separate label and hover controls. */\nli[data-irisrail-hide-timestamp=\"true\"] [data-irisrail-timestamp-slot].truncate.tabular-nums { display: none; }\nli[data-irisrail-duration] [data-irisrail-timestamp-slot].truncate.tabular-nums { font-size: 0; }\nli[data-irisrail-duration] > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot].truncate.tabular-nums::before { position: static; visibility: visible; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\nli[data-irisrail-state=\"waiting-approval\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"waiting-approval\"] {\n  --ir-wash-light: .086; --ir-wash-dark: .066;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n  --ir-task-alpha: var(--ir-row-alpha);\n}\nli[data-irisrail-state=\"running\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"running\"] {\n  --ir-wash-light: .095; --ir-wash-dark: .100;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));\n}\nli[data-irisrail-state=\"failed\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"failed\"] {\n  --ir-wash-light: .090; --ir-wash-dark: .078;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));\n}\nli[data-irisrail-state=\"completed-unread\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status=\"completed-unread\"]) {\n  --ir-wash-light: .088; --ir-wash-dark: .072;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));\n}\nli[data-irisrail-state=\"idle\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"idle\"] {\n  --ir-wash-light: .085; --ir-wash-dark: .055;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));\n}\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-wash-weight: 1;\n  --ir-row-opacity: 1;\n  --ir-row-line: oklch(from var(--ir-row-alpha) l c h / calc(alpha * var(--ir-row-stripe-scale, 1)));\n  --ir-task-line: oklch(from var(--ir-task-alpha) l c h / calc(alpha * var(--ir-task-stripe-scale, 1)));\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n";
+const rowCss = "li[data-thread-item]:not([inert]):not([inert] *) { container: irisrail-row / inline-size; }\nbody:has(> #irisrail-root[data-project-header-highlight]) [data-testid=\"sidebar-project-folder\"]:not([inert], [inert] *) > button[data-sidebar-row^=\"folder:\"][aria-expanded] {\n  --ir-project-fill: var(--ir-project-closed, light-dark(#f3f1ef, #1a1817));\n  background-color: var(--ir-project-fill);\n  &[aria-expanded=\"true\"] { --ir-project-fill: var(--ir-project-open, light-dark(#ece9e6, #24211f)); }\n  & > span.truncate { font-weight: 600; }\n  @media (hover: hover) {\n    &:hover { background-color: color-mix(in srgb, var(--ir-project-fill) 96%, currentColor); }\n  }\n}\n[inert] [data-irisrail-host=\"subagents\"], [inert] [data-irisrail-host=\"row\"] { display: none; }\nli[data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row] { position: relative; }\nli[data-irisrail-tint]:not([inert], [inert] *) > [data-sidebar-row],\nli[data-irisrail-tint]:not([inert], [inert] *) [data-testid=\"sidebar-row-card\"] {\n  background-image: var(--ir-state-gradient);\n}\nli[data-irisrail-tint]:has(> [data-sidebar-row]:is([aria-current=\"page\"], .bg-sidebar-row-active, .bg-sidebar-row-selected)) { --ir-wash-weight: .55; }\nli[data-irisrail-tint] { --ir-tint-scale: var(--ir-row-tint-scale, 1); }\n/* T3 dims quiet rows as a whole until hover or focus. Keep their wash at the shared strength. */\nli[data-irisrail-tint]:has(> [data-sidebar-row].opacity-70:not(:hover, :focus-within)) { --ir-row-opacity: .7; }\nli[data-irisrail-stripe][data-irisrail-state]:not([inert], [inert] *) > [data-sidebar-row]::before,\nli[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [inert], [inert] *) > [data-sidebar-row]:is(:hover,:focus-within)::before {\n  content: \"\"; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;\n  transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) min(100%, calc(85% * var(--ir-row-stripe-scale, 1))), transparent));\n}\nli[data-irisrail-stripe][data-irisrail-state=\"waiting-input\"]:not([inert], [inert] *) > [data-sidebar-row]::before {\n  background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);\n  opacity: min(1, var(--ir-row-stripe-scale, 1));\n}\n/* The native badge describes this thread, even when a child's failure takes priority on its stripe. */\nli[data-irisrail-state=\"blocked\"] { --ir-wait-ink: var(--ir-state); }\nli[data-irisrail-state]:not([inert], [inert] *)\n  > [data-sidebar-row] span.text-muted-foreground:has(> svg.lucide-circle-dot-dashed) {\n  --ir-badge-ink: var(--ir-wait-ink, var(--color-cyan-500, #06b6d4));\n  color: light-dark(oklch(from var(--ir-badge-ink) .45 min(c, .13) h), oklch(from var(--ir-badge-ink) .79 min(c, .13) h));\n}\nli[data-thread-item]:is(:not([data-irisrail-pin-transfer]):has(> [data-testid=\"sidebar-row-folder\"]), [data-irisrail-unpin-transfer]) > [data-irisrail-host=\"relation-links\"] {\n  --ir-folder-content-inset: calc(var(--spacing, .25rem) * 9 - 5px);\n  --ir-folder-list-indent: 11px;\n}\n/* T3 gives standalone drafts the height of a card with a device footer. */\n[data-testid=\"sidebar-draft-row\"]:not([inert], [inert] *) > div:first-child { height: auto; }\nli:is([data-irisrail-duration], [data-irisrail-hide-timestamp=\"true\"]):not([inert], [inert] *) [data-irisrail-timestamp-slot] > :first-child { display: none; }\nli[data-irisrail-duration]:not([inert], [inert] *) [data-irisrail-timestamp-slot]::before {\n  content: attr(data-irisrail-run-time); font-size: .75rem; line-height: 1; font-variant-numeric: tabular-nums;\n  white-space: nowrap; color: var(--secondary-label, var(--muted-foreground)); align-self: center; pointer-events: none;\n}\nli[data-irisrail-duration]:not([inert], [inert] *) > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot]::before {\n  position: absolute; inset-inline-end: 0; visibility: hidden;\n}\nli[data-irisrail-hide-timestamp=\"true\"]:not([inert], [inert] *) > [data-sidebar-row]:not(:hover, :focus-visible, :has(:focus-visible)) [data-irisrail-timestamp-slot] { min-width: 0; }\nul:is([data-irisrail-ordered], [data-irisrail-preview]) { display: flex; flex-direction: column; }\nul[data-irisrail-preview] > * { order: var(--ir-preview-order) !important; }\n.ir-row-drop { position: fixed; z-index: 30; height: 2px; background: var(--primary); border-radius: 2px; pointer-events: none; }\n[data-irisrail-pin-label] { min-height: 24px; color: var(--muted-foreground); }\n[data-irisrail-pin-label]::before { content: attr(data-irisrail-pin-label); display: block; padding-inline: 8px; line-height: 24px; font-size: .75rem; }\nul:has(> [data-irisrail-pin-transfer]) > [data-irisrail-pin-label] { min-height: 0; }\nul:has(> [data-irisrail-pin-transfer]) > [data-irisrail-pin-label]::before { display: none; }\nli:is([data-irisrail-pin-transfer], [data-irisrail-unpin-transfer]) { padding-block: var(--ir-pin-inset, .125rem); }\nli[inert]:is([data-irisrail-pin-transfer], [data-irisrail-pin-folder], [data-irisrail-unpin-transfer], [data-irisrail-unpin-hold]) { visibility: hidden; }\nli[data-irisrail-measuring] { content-visibility: visible; }\nbutton[data-irisrail-unpin-target] { outline: 1px solid var(--primary); outline-offset: -1px; }\n[data-testid=\"sidebar-row-folder\"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }\nli:is([data-thread-item], [data-irisrail-state=\"draft\"]):not([inert], [inert] *) > [data-sidebar-row] {\n  position: relative; --ir-stripe-height: calc(100% - 12px);\n}\nli[data-thread-item]:not([inert], [inert] *) [class~=\"group/sidebar-status-slot\"] > .items-stretch:has(> button) { width: max-content; }\n\n.ir-row-grip { position: absolute; z-index: 12; inset-inline-start: 0; top: 50%; transform: translateY(-50%);\n  width: 16px; height: min(100%, max(24px, calc(100% - 6px))); cursor: grab; touch-action: none; user-select: none; }\n[inert] .ir-row-grip { display: none; }\n@property --ir-row-drag-y { syntax: \"<length>\"; inherits: true; initial-value: 0px; }\nli:is([data-irisrail-dragging], [data-irisrail-landing], [data-irisrail-unpin-hold]) {\n  position: relative; z-index: 25; overflow: visible; content-visibility: visible;\n}\nli[data-irisrail-dragging] { pointer-events: none; cursor: grabbing; }\nul:has(> li[data-irisrail-dragging]), ul:has(> li[data-irisrail-dragging]) * { cursor: grabbing !important; }\nli:is([data-irisrail-dragging], [data-irisrail-landing], [data-irisrail-unpin-hold]) > *,\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { translate: 0 var(--ir-row-drag-y); }\nli:is([data-irisrail-dragging], [data-irisrail-landing])::after { content: \"\"; position: absolute; inset: 0; z-index: -1;\n  pointer-events: none; border-radius: 6px; background: var(--sidebar, var(--background, Canvas)); box-shadow: 0 3px 10px #0003; }\n[data-irisrail-checkpoint=\"true\"] { outline: 2px solid var(--primary); outline-offset: -2px; }\n[data-irisrail-menu] { border-top: 1px solid var(--border, #80808044); padding-top: 3px; margin-top: 3px; }\n[data-irisrail-menu] > button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; border-radius: 5px; font-size: 13px; line-height: 1.4; cursor: pointer; text-align: start; }\n[data-irisrail-menu] > button:is(:hover,:focus-visible) { background: var(--accent, #80808022); }\n\n/* The inline time token contains a text node rather than a separate label and hover controls. */\nli[data-irisrail-hide-timestamp=\"true\"] [data-irisrail-timestamp-slot].truncate.tabular-nums { display: none; }\nli[data-irisrail-duration] [data-irisrail-timestamp-slot].truncate.tabular-nums { font-size: 0; }\nli[data-irisrail-duration] > [data-sidebar-row]:is(:hover, :focus-within) [data-irisrail-timestamp-slot].truncate.tabular-nums::before { position: static; visibility: visible; }\n:is([data-irisrail-state=\"waiting-approval\"]) { --ir-state: var(--color-amber-500, #f59e0b); }\n:is([data-irisrail-state=\"waiting-input\"]) { --ir-state: var(--color-violet-500, #a855f7); }\n:is([data-irisrail-state=\"running\"]) { --ir-state: var(--color-blue-500, #3b82f6); }\n:is([data-irisrail-state=\"thread-wait\"]) { --ir-state: var(--color-cyan-500, #06b6d4); }\n:is([data-irisrail-state=\"blocked\"]) { --ir-state: var(--color-orange-500, #f97316); }\n:is([data-irisrail-state=\"failed\"]) { --ir-state: var(--color-red-500, #ef4444); }\n:is([data-irisrail-state=\"completed-unread\"]) { --ir-state: var(--color-emerald-500, #10b981); }\n:is([data-irisrail-state=\"idle\"]) { --ir-state: var(--muted-foreground); }\n[data-irisrail-state=\"draft\"] { --ir-state: light-dark(#b78121, #e8b657); }\n\nli[data-irisrail-state=\"waiting-approval\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"waiting-approval\"] {\n  --ir-wash-light: .086; --ir-wash-dark: .066;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .745), oklch(from var(--ir-state) l c h / .49));\n  --ir-task-alpha: var(--ir-row-alpha);\n}\nli[data-irisrail-state=\"running\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"running\"] {\n  --ir-wash-light: .095; --ir-wash-dark: .100;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .79), oklch(from var(--ir-state) l c h / .73));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .875), oklch(from var(--ir-state) l c h / .75));\n}\nli[data-irisrail-state=\"failed\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"failed\"] {\n  --ir-wash-light: .090; --ir-wash-dark: .078;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .685), oklch(from var(--ir-state) l c h / .52));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .76), oklch(from var(--ir-state) l c h / .52));\n}\nli[data-irisrail-state=\"completed-unread\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item:is([data-status=\"completed-unread\"]) {\n  --ir-wash-light: .088; --ir-wash-dark: .072;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .665), oklch(from var(--ir-state) l c h / .48));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .74), oklch(from var(--ir-state) l c h / .48));\n}\nli[data-irisrail-state=\"idle\"],\n:host([data-irisrail-host=relation-links]) .ir-rel-item[data-status=\"idle\"] {\n  --ir-wash-light: .085; --ir-wash-dark: .055;\n  --ir-row-alpha: light-dark(oklch(from var(--ir-state) l c h / .205), oklch(from var(--ir-state) l c h / .16));\n  --ir-task-alpha: light-dark(oklch(from var(--ir-state) l c h / .65), oklch(from var(--ir-state) l c h / .30));\n}\n\n:is([data-irisrail-state], .ir-rel-item[data-status]) {\n  --ir-wash-weight: 1;\n  --ir-row-opacity: 1;\n  --ir-row-line: oklch(from var(--ir-row-alpha) l c h / calc(alpha * var(--ir-row-stripe-scale, 1)));\n  --ir-task-line: oklch(from var(--ir-task-alpha) l c h / calc(alpha * var(--ir-task-stripe-scale, 1)));\n  --ir-wash: light-dark(\n    oklch(from var(--ir-state) .54 min(c, .14) h / calc(var(--ir-wash-light, .10) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))),\n    oklch(from var(--ir-state) .74 min(c, .14) h / calc(var(--ir-wash-dark, .105) * var(--ir-wash-weight) * var(--ir-tint-scale, 1) / var(--ir-row-opacity))));\n  --ir-state-gradient: linear-gradient(90deg, var(--ir-wash), transparent 80%);\n}\n";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
 const timelineSelector = "[data-timeline-root], [data-chat-message-timeline]";
 const folderOrderKey = "irisrail.folderOrder.v1";
@@ -14324,6 +14357,7 @@ function install(page = window, desktop) {
     resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
+  let draftStore;
   function selection(route, detail, thread, side = false) {
     const data = document.documentElement.dataset[side ? "irisrailSideSelection" : "irisrailSelection"];
     if (data !== undefined) {
@@ -14333,6 +14367,7 @@ function install(page = window, desktop) {
           sameRef(route, selected) && !selected?.draftId);
         if (resolved && matches && typeof selected.environmentId === "string") {
           resolved.environmentId = selected.environmentId;
+          if (resolved.isDraft && typeof selected.draftThreadKey === "string") resolved.draftThreadKey = selected.draftThreadKey;
           if (typeof selected.instanceId === "string") {
             resolved.instanceId = selected.instanceId; resolved.model = modelSlug(selected.model);
             resolved.effort = reasoningEffort({ effort: selected.effort });
@@ -14341,7 +14376,8 @@ function install(page = window, desktop) {
         }
       } catch {}
     }
-    return composerSelection(route, composerState(storage), detail, thread);
+    const state = route?.draftId && draftStore ? draftStore.getState() : composerState(storage);
+    return composerSelection(route, state, detail, thread);
   }
   const localEnvironment = () => document.documentElement.dataset.irisrailHostEnv || desktop?.status().environmentId || sameOrigin.localEnvironment();
   function current() {
@@ -14515,7 +14551,12 @@ function install(page = window, desktop) {
     storage.setItem(folderOrderKey, JSON.stringify(next));
     folderOrders = next;
   });
-  const drag = rowDrag(page, sidebar, sortableGroup, reorder, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder });
+  const drag = rowDrag(page, sidebar, sortableGroup, reorder, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder,
+    wrongFolder(row, folder) {
+      const message = t(document, "文件夹不对，请拖回「{project}」。").replace("{project}", () => folder.label);
+      if (!showWrongFolderNotice(page, row, message)) notify(message);
+    }
+  });
   const right = subagentNavigation(page, notify);
   let pendingSideAction, replyView;
   const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,
@@ -15524,6 +15565,17 @@ function install(page = window, desktop) {
   on(root, "irisrail:state", () => { render(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
+  // The standalone userscript shares T3's page. New drafts can exist only in its live store.
+  if (document.documentElement.dataset.irisrailSelection === undefined && !page[Symbol.for("irisrail.isolated.v2")] && !page.chrome?.runtime?.id) {
+    const readDraftStore = async () => {
+      const store = await hostComposerStore(page);
+      if (disposed || !store || store === draftStore) return;
+      draftStore = store;
+      render(); refreshSelection();
+    };
+    void readDraftStore();
+    if (document.readyState !== "complete") on(page, "load", readDraftStore);
+  }
   visibleSettings(document, observedPreferences);
   right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
   mount(); render(); refresh(true); pluginUpdates.start();

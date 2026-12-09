@@ -1,12 +1,8 @@
 import { slots } from "../adapters/selectors.js";
-import { element } from "./controls.js";
-import { t } from "./i18n.js";
 
 const heading = 'button[data-sidebar-row^="folder:"][aria-expanded]';
 
-export function folderDropTargets(page, list, sidebar, row, pins, folder) {
-  const label = phrase => t(page.document, phrase).replace("{project}", () => folder.label);
-  const hint = element(page.document, "div", "ir-unpin-hint", label("此会话属于「{project}」"));
+export function folderDropTargets(page, list, row, pins, folder) {
   const homeButton = () => [...list.querySelectorAll(heading)].find(button =>
     !button.closest("[inert]") && button.dataset.sidebarRow === folder.name);
   const moreButton = () => [...list.querySelectorAll("button[data-sidebar-parent]")].find(button =>
@@ -30,7 +26,7 @@ export function folderDropTargets(page, list, sidebar, row, pins, folder) {
     marked = node;
     marked?.setAttribute("data-irisrail-unpin-target", "");
   }
-  function show(target, y) {
+  function show(target) {
     const onHeader = target?.kind === "header";
     const button = onHeader && target.button;
     if (button && button.getAttribute("aria-expanded") === "false") {
@@ -46,28 +42,14 @@ export function folderDropTargets(page, list, sidebar, row, pins, folder) {
       hoverTimer = undefined;
     }
     if (!onHeader && target?.kind !== "slot") restore();
-    mark(onHeader ? button : target?.kind === "quick" ? pins.divider : null);
-    if (target?.kind === "foreign") {
-      const bounds = sidebar.getBoundingClientRect();
-      hint.style.left = `${bounds.left + 6}px`;
-      hint.style.maxWidth = `${Math.max(0, bounds.width - 12)}px`;
-      hint.style.top = `${Math.max(bounds.top, Math.min(y + 14, bounds.bottom - 28))}px`;
-      if (!hint.isConnected) sidebar.append(hint);
-    } else hint.remove();
+    mark(onHeader ? button : null);
   }
   return {
-    start() {
-      pins.divider.dataset.irisrailUnpinLabel = label("取消置顶，返回「{project}」");
-    },
     at(y, baseline, previous) {
       // Hit-test layout slots. Transforms on the lifted card and on moving
       // neighbours describe their animation, not a change of destination.
       const local = y - (pins.header.getBoundingClientRect().top - pins.header.offsetTop);
-      const divider = pins.divider;
-      const quick = divider.getBoundingClientRect(), marker = page.getComputedStyle(divider, "::after");
-      const quickTop = quick.top + parseFloat(marker.top);
-      if (y >= quickTop && y < quickTop + parseFloat(marker.height)) return { kind: "quick" };
-      if (local < divider.offsetTop) return;
+      if (local < pins.divider.offsetTop) return;
       let hit = baseline.find(item => !item.inert && item.offsetHeight && local >= item.offsetTop - 1 &&
         local < item.offsetTop + item.offsetHeight);
       // A card can lose its pinned padding as it crosses the boundary. Keep the
@@ -106,8 +88,6 @@ export function folderDropTargets(page, list, sidebar, row, pins, folder) {
     end(keepOpen) {
       page.clearTimeout(hoverTimer);
       mark(null);
-      hint.remove();
-      delete pins.divider.dataset.irisrailUnpinLabel;
       if (!keepOpen) restore();
     }
   };

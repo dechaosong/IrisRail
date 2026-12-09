@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { bindHostRowMenu, confirmRowUnpin } from "../src/adapters/host-menu.mjs";
+import { bindHostRowMenu, confirmRowUnpin, showWrongFolderNotice } from "../src/adapters/host-menu.mjs";
 import { resolveUnpinFolder } from "../src/adapters/navigation.js";
 import { buildCommand } from "../src/adapters/native-actions.mjs";
 import { folderUnpinOrders, folderUnpinView, folderVisualOrder, insertFolderThread } from "../src/adapters/order.mjs";
@@ -47,6 +47,22 @@ test("ordinary lists, read-only pins, stale project membership and unpinned card
   content.memoizedProps.sortable.listeners = {};
   group.memberProjectRefs.pop();
   assert.equal(folder(), null);
+});
+
+test("a wrong-folder drop uses T3's warning toast when its provider is mounted", () => {
+  const { row } = hostCard(), { row: viewport, card: provider } = hostCard();
+  const controller = new AbortController(), warnings = [];
+  row.querySelectorAll = () => [];
+  row.querySelector = selector => selector === '[data-slot="toast-viewport"]' ? viewport : null;
+  const page = { document: row, CustomEvent, clearTimeout, performance: { getEntriesByType: () => [] } };
+  const title = "Wrong folder. Drag this conversation back to “Atlas”.";
+  bindHostRowMenu(page, controller.signal);
+  assert.equal(showWrongFolderNotice(page, row, title), false);
+  provider.memoizedProps.toastManager = { add: toast => warnings.push(toast) };
+  assert.equal(showWrongFolderNotice(page, row, title), true);
+  assert.deepEqual(warnings, [{ id: "irisrail-wrong-folder", type: "warning", title }]);
+  controller.abort();
+  assert.equal(showWrongFolderNotice(page, row, title), false);
 });
 
 test("a mounted folder is matched by peer environment and project, including a custom heading", () => {
@@ -136,7 +152,7 @@ test("Show more before or after acknowledgement appends only newly seen peers an
   }
 });
 
-test("failed drops discard early and late expansion, and quick drops preserve the saved order", () => {
+test("failed drops discard early and late expansion, and drops on folder headings preserve the saved order", () => {
   const key = "a:pin", name = "folder:p", placement = { ids: ["a:one"], to: 0 };
   const drops = folderUnpinOrders(() => ({ [name]: ["a:one"] }), () => assert.fail("saved a cancelled or unpositioned drop"));
   assert.equal(drops.extend(key, name, placement, ["a:new"]), false);

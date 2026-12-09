@@ -1,7 +1,7 @@
 import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { installHostMenu, selectLanguage, withChat } from "./browser-fixture.mjs";
+import { installHostMenu, openSettingsForLoadedChat, selectLanguage, withChat } from "./browser-fixture.mjs";
 import { bounded } from "./fixtures.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -164,8 +164,7 @@ test("Edge defaults to one quota window and fits five inline metrics at 28px and
 }));
 
 test("Edge keeps modal and Appearance settings in sync and returns keyboard focus", { timeout }, t => withChat(t, async page => {
-  await page.click(hud, "hud");
-  await page.click(gear, "hud");
+  await openSettingsForLoadedChat(page);
   assert.ok(await page.evaluate(() => {
     const dialog = ui("modal", "dialog"), rect = dialog.getBoundingClientRect();
     return dialog.matches(":modal") && dialog.querySelector('[aria-label="关闭设置"]').matches(":focus") &&
@@ -214,8 +213,7 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
   await page.click("#go-chat");
   await page.waitFor("返回会话后的已用周额度", () => ui("hud", ".ir-hud")?.textContent.includes("周41%") &&
     !document.querySelector('[data-irisrail-host="settings"]'));
-  await page.click(hud, "hud");
-  await page.click(gear, "hud");
+  await openSettingsForLoadedChat(page);
   assert.ok(await page.evaluate(status => ui("modal", "dialog").matches(":modal") &&
     ui("modal", status).getAttribute("aria-checked") === "true" && ui("modal", '[aria-label="已用百分比"]').getAttribute("aria-checked") === "true", status));
 }));
@@ -1302,7 +1300,8 @@ test("Edge shows the same HUD and zero output in fresh drafts across providers, 
     t.after(gate.resolve);
     fixture.control.view = ref => ref.threadId === id ? gate.promise : undefined;
     await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), id);
-    await page.waitFor("当前路由的上下文等待读数", id => location.pathname === "/a/" + id && ui("hud", ".ir-hud [data-part=context]")?.textContent === "—", id);
+    await page.waitFor("只给此草稿创建的新会话显示初始零", (id, expected) => location.pathname === "/a/" + id &&
+      ui("hud", ".ir-hud [data-part=context]")?.textContent === expected, id, fresh ? "0%" : "—");
     await page.evaluate(id => {
       const source = document.createElement("div");
       Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: id, assistantCitationSource: "reply" });
@@ -1340,22 +1339,22 @@ test("the main composer keeps the context ring in place from draft through the f
   await page.resize(560);
   const draft = await reading("0%");
 
-  const fresh = bounded("first-context"), thread = fresh.projection.thread;
-  Object.assign(thread, { status: "running", latestRunStartedAt: Date.now(), latestRunCompletedAt: null });
+  const fresh = bounded("first-reply"), thread = fresh.projection.thread;
+  Object.assign(thread, { createdAt: Date.now(), status: "running", latestRunStartedAt: Date.now(), latestRunCompletedAt: null });
   fixture.details.set(thread.id, fresh);
   const gate = Promise.withResolvers();
   t.after(gate.resolve);
   fixture.control.view = ref => ref.threadId === thread.id ? gate.promise : undefined;
   await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), thread.id);
   try {
-    assert.deepEqual(await reading("—"), draft);
-    assert.match(await page.evaluate(() => ui("hud", "button.ir-hud").getAttribute("aria-label")), /上下文用量暂无数据/);
+    await page.waitFor("首份上下文用量尚未到达", () => ui("hud", "button.ir-hud")?.getAttribute("aria-label")?.includes("等待首次上下文用量"));
+    assert.deepEqual(await reading("0%"), draft);
   } finally { gate.resolve(); }
   fixture.data.threads.push(thread);
   fixture.data.snapshotSequence++;
   await page.evaluate(triggerRevision);
   await page.waitFor("首轮开始，尚无上下文回执", () => ui("hud", "button.ir-hud").getAttribute("aria-label").includes("0 tok/s"));
-  assert.deepEqual(await reading("—"), draft);
+  assert.deepEqual(await reading("0%"), draft);
 
   const usage = { usedTokens: 375, maxTokens: 1000 };
   fresh.projection.providerThreads = [{ id: thread.activeProviderThreadId, contextUsage: usage }];
@@ -1366,6 +1365,7 @@ test("the main composer keeps the context ring in place from draft through the f
   fresh.snapshotSequence++;
   await page.evaluate(triggerRevision);
   assert.deepEqual(await reading("0%"), draft);
+  assert.equal(await page.evaluate(slot => ui("hud", slot).title, slot), "上下文已用 0%");
   delete usage.maxTokens;
   usage.usedTokens = 1234;
   fresh.snapshotSequence++;
@@ -1378,7 +1378,13 @@ test("the main composer keeps the context ring in place from draft through the f
   delete fresh.projection.providerThreads[0].contextUsage;
   thread.status = "completed";
   fresh.snapshotSequence++;
+  const reread = Promise.withResolvers();
+  t.after(reread.resolve);
+  fixture.control.view = ref => ref.threadId === thread.id ? reread.promise : undefined;
+  await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "b", threadId } }), thread.id);
+  await reading("—");
   await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), thread.id);
+  try { assert.deepEqual(await reading("1.2k"), draft); } finally { reread.resolve(); }
   await reading("—");
   await page.resize(470);
   await page.waitFor("窄窗口优先保留发送按钮", () => ui("hud", "button.ir-hud").hidden &&
@@ -1917,10 +1923,33 @@ test("dropping a sole pin only updates its own folder and holds the preview when
   await page.waitFor("唯一置顶行有拖动手柄", () => !!document.querySelector("#pin .ir-row-grip"));
   const saved = () => JSON.parse(localStorage.getItem("irisrail.folderOrder.v1"));
   const initial = await page.evaluate(saved);
+  const noticeVisible = () => ui("notices", ".ir-notice").checkVisibility();
+  // Give the divider a measurable gap, separate from the first folder heading.
+  const gap = await page.evaluate(() => {
+    const divider = document.querySelector('[data-testid="sidebar-pinned-divider"]');
+    divider.style.height = "18px";
+    const { left, top, width, height } = divider.getBoundingClientRect();
+    return [left + width / 2, top + height / 2];
+  });
+  await startRowDrag(page, "pin");
+  await dragMouse(page, "mouseMoved", ...gap, 0);
+  assert.equal(await page.evaluate(() => !!document.querySelector("[data-irisrail-unpin-label]")), false);
+  await dragMouse(page, "mouseReleased", ...gap, 0);
+  assert.deepEqual(fixture.commands, []);
+  assert.equal(await page.evaluate(noticeVisible), false);
+  await page.waitFor("分隔线松手后回位", () => !document.querySelector("#pin[data-irisrail-landing]"));
+
   await startRowDrag(page, "pin");
   const wrong = await rowDropPoint(page, "away");
   await dragMouse(page, "mouseMoved", ...wrong, 0);
-  await page.waitFor("指向其他项目时提示归属", () => document.querySelector(".ir-unpin-hint")?.textContent.includes("Atlas"));
+  assert.equal(await page.evaluate(noticeVisible), false);
+  assert.equal(await page.evaluate(() => !!document.querySelector(".ir-unpin-hint")), false);
+  await page.press("Escape");
+  await dragMouse(page, "mouseReleased", ...wrong, 0);
+  assert.equal(await page.evaluate(noticeVisible), false);
+
+  await startRowDrag(page, "pin");
+  await dragMouse(page, "mouseMoved", ...wrong, 0);
   await page.evaluate(() => {
     window.addEventListener("pointerup", () => {
       const returning = document.getElementById("pin").getAnimations()
@@ -1932,6 +1961,10 @@ test("dropping a sole pin only updates its own folder and holds the preview when
     }, { once: true, capture: true });
   });
   await dragMouse(page, "mouseReleased", ...wrong, 0);
+  await page.waitFor("在错误文件夹松手后提示原文件夹", () => {
+    const notice = ui("notices", ".ir-notice");
+    return notice.checkVisibility() && notice.textContent.includes("文件夹不对，请拖回「Atlas」。");
+  });
   assert.deepEqual(fixture.commands, []);
   assert.deepEqual(await page.evaluate(saved), initial);
 
@@ -2082,6 +2115,7 @@ for (const [drawer, folderHeight, cardHeight] of [["jobs", 40, 88], ["chats", 96
       linksFor("right")?.querySelector("[data-related=jobs]") && document.querySelector("#transfer .ir-row-grip"), drawer);
     await page.evaluate((drawer, height) => {
       document.querySelector("#transfer [data-sidebar-row]").style.height = `${height}px`;
+      if (drawer === "chats") document.getElementById("test-thread-list").style.transform = "translateY(0px)";
       linksFor("transfer").querySelector(`[data-related="${drawer}"]`).click();
       linksFor("right").querySelector("[data-related=jobs]").click();
     }, drawer, folderHeight);
@@ -2104,11 +2138,17 @@ for (const [drawer, folderHeight, cardHeight] of [["jobs", 40, 88], ["chats", 96
     assert.deepEqual([command.type, command.threadId], ["thread.pin", "transfer"]);
     assert.ok(command.orderKey > "d" && command.orderKey < "m");
     assert.deepEqual(await page.evaluate(slots), preview);
-    const lastHeight = drawer === "chats" ? folderHeight - 12 : folderHeight;
-    await page.evaluate(async height => {
-      document.querySelector("#transfer [data-sidebar-row]").style.height = `${height}px`;
+    const lastHeight = drawer === "chats" ? folderHeight - 12.25 : folderHeight;
+    await page.evaluate(async (height, translated) => {
+      const head = document.querySelector("#transfer [data-sidebar-row]");
+      if (translated) {
+        await Promise.allSettled(head.parentElement.getAnimations().map(animation => animation.finished));
+        // At this fractional origin, subtracting the painted edges loses precision.
+        head.closest("ul").style.transform = `translateY(${219.3 - head.getBoundingClientRect().top}px)`;
+      }
+      head.style.height = `${height}px`;
       await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-    }, lastHeight);
+    }, lastHeight, drawer === "chats");
     gate.resolve(true);
     Object.assign(fixture.data.threads.find(thread => thread.id === "transfer"), { pinnedAt: 1, pinOrderKey: command.orderKey });
     fixture.data.snapshotSequence++;

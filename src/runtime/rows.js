@@ -240,6 +240,12 @@ export function sidebarOrdering() {
 
 const pinHeader = '[data-testid="sidebar-pinned-header"]', pinDivider = '[data-testid="sidebar-pinned-divider"]';
 
+function rowHeaderHeight(head) {
+  // A fractional translation can paint an 84px header at 83.99998px.
+  // Align both height keyframes to Chromium's 1/64 CSS pixel layout precision.
+  return Math.round(head.getBoundingClientRect().height * 64) / 64;
+}
+
 function pinnedSection(list) {
   const header = list.querySelector(`:scope > ${pinHeader}:not([inert])`);
   const divider = list.querySelector(`:scope > ${pinDivider}:not([inert])`);
@@ -252,7 +258,7 @@ function pinnedSection(list) {
   return null;
 }
 
-export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder }) {
+export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder, wrongFolder }) {
   const line = element(page.document, "div", "ir-row-drop");
   const shifts = new Map();
   let drag, landing, pendingTransfer;
@@ -439,7 +445,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
     const drop = drag.targets && inSidebar ? drag.targets.at(y, drag.baseline, drag.drop) : undefined;
     if (drag.targets) {
       placeInFolder(drop);
-      drag.targets.show(drop, y);
+      drag.targets.show(drop);
     }
     drag.point = { x, y };
     let inside = false;
@@ -516,7 +522,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
     }
     const measure = () => {
       if (pendingTransfer !== pending || !head.isConnected || head.matches(folderKind) === !!folder) return;
-      pending.headHeight = head.getBoundingClientRect().height;
+      pending.headHeight = rowHeaderHeight(head);
       pending.tops = new Map(pending.children.map(item => [item, item.offsetTop]));
       if (!positioned) pending.tops.set(row, head.getBoundingClientRect().top - group.list.getBoundingClientRect().top);
     };
@@ -594,7 +600,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
       if (pin.folder || pin.list.hasAttribute("data-irisrail-ordered")) renderOrdering();
       // Resize the replacement's header in normal flow so its entire drawer
       // and the rows below it follow the same motion.
-      const height = head.getBoundingClientRect().height, reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const height = rowHeaderHeight(head), reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const measured = () => { for (const item of replacements) delete item.dataset.irisrailMeasuring; };
       if (Math.abs(pin.headHeight - height) > .5 && !reduceMotion) {
         const resize = head.animate([
@@ -632,7 +638,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
         landing.animation.pause();
         grabY -= parseFloat(page.getComputedStyle(row).getPropertyValue("--ir-row-drag-y")) || 0;
       } else finishLanding();
-      const side = sidebar(), targets = folder && folderDropTargets(page, group.list, side, row, pinSection, folder);
+      const side = sidebar(), targets = folder && folderDropTargets(page, group.list, row, pinSection, folder);
       drag = { handle, pointer, events, row, group, pins, pinSection, folder, targets, side, from, to: from,
         startX: event.clientX, startY: event.clientY, grabY, children,
         startInset: parseFloat(page.getComputedStyle(row).paddingTop), baseline: visualOrder(children),
@@ -648,7 +654,6 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
           handle.setPointerCapture(pointer);
           row.dataset.irisrailDragging = "true";
           if (pins && !pins.rows.length) pins.header.dataset.irisrailPinLabel = t(page.document, "置顶会话");
-          targets?.start();
           drag.scroll = dragScrolling(group.list, place, { boundary: drag.side });
         }
         move.stopPropagation(); move.preventDefault();
@@ -669,6 +674,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
           cancel();
           if (!drop && to !== from) void commit(row, to);
           land(row, head, liftedTop);
+          if (drop?.kind === "foreign") wrongFolder(row, folder);
         }
       });
       on("pointercancel", event => { if (event.pointerId === pointer) cancel(); });
