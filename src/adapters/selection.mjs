@@ -44,7 +44,9 @@ export function composerSelection(route, state, detail, thread) {
   const choice = active && (draft?.modelSelectionByProvider?.[active] ?? (isDraft && state?.stickyModelSelectionByProvider?.[active]));
   const explicit = isDraft || draft?.modelSelectionExplicit === true;
   const effort = explicit && active ? reasoningEffort(choice?.options) : detail?.effort ?? thread?.effort;
+  const target = meta?.promotedTo ?? meta;
   return { environmentId: route.environmentId ?? meta?.environmentId, projectId: meta?.projectId, isDraft,
+    ...(target?.environmentId && target.threadId && { draftThreadKey: `${target.environmentId}:${target.threadId}` }),
     instanceId: explicit && active ? choice?.instanceId ?? active : detail?.providerInstanceId ?? thread?.providerInstanceId,
     model: modelSlug(explicit && active ? choice?.model : detail?.model ?? thread?.model), ...(effort && { effort }) };
 }

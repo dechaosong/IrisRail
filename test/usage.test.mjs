@@ -27,6 +27,10 @@ test("draft, sticky and explicitly changed thread selections follow the routed e
   assert.equal(composerSelection(existing, state, detail).instanceId, "agy");
   assert.equal(composerSelection({ ...existing, environmentId: "b" }, state, detail).instanceId, "codex");
   assert.deepEqual(composerSelection(fresh, state), { environmentId: "a", projectId: "p", instanceId: "agy", model: "gemini", isDraft: true });
+  state.draftThreadsByThreadKey.new.threadId = "reserved";
+  assert.equal(composerSelection(fresh, state).draftThreadKey, "a:reserved");
+  state.draftThreadsByThreadKey.new.promotedTo = { environmentId: "b", threadId: "assigned" };
+  assert.equal(composerSelection(fresh, state).draftThreadKey, "b:assigned");
   delete state.draftsByThreadKey.new;
   assert.equal(composerSelection(fresh, state).model, "claude");
 });

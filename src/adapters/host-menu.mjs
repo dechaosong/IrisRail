@@ -47,6 +47,11 @@ export async function hostStore(page, pattern, accepts) {
   }
 }
 
+export function hostComposerStore(page) {
+  return hostStore(page, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/,
+    state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+}
+
 export async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {

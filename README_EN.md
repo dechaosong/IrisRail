@@ -66,7 +66,7 @@ Click the reading beside the model picker and choose **View session analysis** t
 ### Live throughput, per-reply usage and right-pane readings
 
 - **Output speed**: the **5-second rate** estimates streaming main-chat output and calibrates once receipts arrive, returning to zero when idle for five seconds or after a run ends. The **3-minute average** includes idle time. The **session average** counts only finished main-agent runs with complete receipts and shows coverage when data is partial.
-- View **context usage** in the details panel or enable the composer context ring. A new draft shows `0%`. After you send, the ring shows `—` in the same spot until the first usage reading arrives. At the 65% reference line or the model’s reported auto-compaction threshold, **Insert /compact** places the command into an empty draft for you to send.
+- View **context usage** in the details panel or enable the composer context ring. A new conversation shows `0%` while you draft and send your first message. The ring updates in place when the first usage reading arrives. At the 65% reference line or the model’s reported auto-compaction threshold, **Insert /compact** places the command into an empty draft for you to send.
 - **Per-reply usage**: off by default. Enable **Show token usage per reply** under **IrisRail Settings → Composer → Below replies** to show each finished reply’s main-model token total beside its timestamp, with a click-through breakdown of input, cache reads, output and duration.
 - **Right-pane readings**: a side chat or subtask displays its own context and cache readings in the right pane while quota follows the selected account. As the pane narrows, it prioritizes context, then quota, then cache.
 

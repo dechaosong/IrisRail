@@ -11,6 +11,7 @@ import { quotaFreshUntil } from "../adapters/quota-cache.mjs";
 
 const zeroRate = { value: 0, estimated: false };
 const draftBreakdown = { input: 0, uncached: 0, cached: 0, written: 0, output: 0, cacheRate: null };
+const awaitingFirstContext = { usedPercent: 0 };
 const pct = value => `${Number(value.toFixed(1))}%`;
 const tokens = value => value.toLocaleString("zh-CN");
 const contextCount = value => value < 1000 ? tokens(value) : `${tokens(Math.round(value / 1000))}k`;
@@ -74,6 +75,25 @@ export function createComposer(document, actions, side = false) {
   heading.append(element(document, "strong", "", "用量明细"), reload, gear); panel.append(heading, content);
   shadow.append(summary, probe, panel);
   let footer, group, controls, model = {}, parts = [], signature, displayed, timer, manualPool, poolSelection;
+  const recentContext = new Map();
+  function ringReading(frame, selection, context) {
+    const draft = selection?.draftThreadKey, ref = frame?.ref;
+    const key = draft ?? (ref?.threadId && `${ref.environmentId}:${ref.threadId}`);
+    if (!key) return context;
+    const last = recentContext.get(key);
+    let reading = context;
+    // T3 reserves a thread ID before sending. Only that thread inherits the draft's zero.
+    if (draft) reading = last ?? awaitingFirstContext;
+    else if (!frame.detail || (!context && last === awaitingFirstContext)) return last;
+    if (reading !== last) {
+      recentContext.delete(key);
+      if (reading) {
+        recentContext.set(key, reading);
+        if (recentContext.size > 64) recentContext.delete(recentContext.keys().next().value);
+      }
+    }
+    return draft ? context : reading;
+  }
   function section(column, label) {
     const node = element(document, "section", "ir-metric-section");
     const title = element(document, "div", "ir-metric-title");
@@ -614,10 +634,15 @@ export function createComposer(document, actions, side = false) {
     const cacheRate = breakdown?.cacheRate, tpsText = tps && formatTps(tps);
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : hasConversation ? "—" : "");
     const speed = flags.tps && (tpsText || (hasConversation ? "— tok/s" : ""));
-    const percent = flags.context ? context?.usedPercent : null;
-    // The thread route exists before its first usage snapshot.
-    const contextHint = flags.context && selection && percent == null ?
-      (context?.usedTokens != null ? `上下文已用 ${tokens(context.usedTokens)} tokens` : "上下文用量暂无数据") : "";
+    const reading = ringReading(frame, selection, context);
+    const percent = flags.context ? reading?.usedPercent : null;
+    let contextHint = "";
+    if (flags.context && selection) {
+      if (reading === awaitingFirstContext) contextHint = "等待首次上下文用量";
+      else if (percent != null) contextHint = `上下文已用 ${pct(percent)}`;
+      else if (reading?.usedTokens != null) contextHint = `上下文已用 ${tokens(reading.usedTokens)} tokens`;
+      else contextHint = "上下文用量暂无数据";
+    }
     const stale = account?.refreshFailed && !refreshing;
     const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, waitingHint, cache, percent, contextHint, flags.quotaMode, stale]);
     if (signature !== next) {
@@ -638,9 +663,9 @@ export function createComposer(document, actions, side = false) {
           const node = part("tps", "", speed);
           node.title = waitingHint || "最近 5 秒的输出速度"; parts.push(node);
         }
-        if (percent != null) parts.push(part("context", "", pct(percent), percent));
-        else if (contextHint) {
-          const node = part("context", "", context?.usedTokens != null ? compact(context.usedTokens) : "—", 0);
+        if (contextHint) {
+          const value = percent != null ? pct(percent) : reading?.usedTokens != null ? compact(reading.usedTokens) : "—";
+          const node = part("context", "", value, percent ?? 0);
           node.title = contextHint;
           parts.push(node);
         }
@@ -651,7 +676,7 @@ export function createComposer(document, actions, side = false) {
       }
       fill(probe, parts);
       summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "", flags.hud && speed && waitingHint,
-        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && (percent != null ? `上下文已用 ${pct(percent)}` : contextHint)].filter(Boolean).join("，"));
+        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && contextHint].filter(Boolean).join("，"));
     }
     if (panel.matches(":popover-open")) detail();
     layout();

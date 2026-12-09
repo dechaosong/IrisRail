@@ -143,7 +143,7 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
   document.querySelector("#live [data-sidebar-row]").addEventListener("click", () => window.__TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "thread:1" } }));
   document.querySelector("#new-thread").addEventListener("click", () => window.__TSR_ROUTER__.navigate({ params: { draftId: "new" } }));
   if (paired) {
-    const state = { draftsByThreadKey: {}, draftThreadsByThreadKey: { new: { environmentId: "a", projectId: "project" } },
+    const state = { draftsByThreadKey: {}, draftThreadsByThreadKey: { new: { environmentId: "a", projectId: "project", threadId: "first-reply" } },
       stickyActiveProvider: "demo_secondary", stickyModelSelectionByProvider: { demo_secondary: { instanceId: "demo_secondary", model: "gemini-fast" } } };
     localStorage.setItem("t3code:composer-drafts:v1", JSON.stringify({ version: 9, state })); store.set(state);
   }

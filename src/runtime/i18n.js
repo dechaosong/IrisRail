@@ -171,6 +171,7 @@ const english = {
   "总输入": "Total input", "未缓存输入": "Uncached input", "缓存写入": "Cache write", "按可见会话结构估算": "Estimated from visible messages",
   "会话概览": "Conversation overview", "当前模型": "Current model", "缓存命中": "Cache hit rate", "缓存命中暂无数据": "Cache hit rate unavailable",
   "在侧聊与子任务中显示用量明细": "Show usage details in side chats and subtasks", "刷新用量": "Refresh usage", "上下文用量暂无数据": "Context usage unavailable",
+  "等待首次上下文用量": "Waiting for the first context usage reading",
   "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。": "Show context, account quota and cache hit rate for the conversation in the side panel.",
   "查看统计口径": "How rates are calculated", "近 5 秒速率": "5-second rate", "近 3 分钟均值": "3-minute average", "会话均值": "Session average",
   "任务运行中，近 5 秒未收到新的输出样本": "Run active. No new output samples in the last 5 seconds.",

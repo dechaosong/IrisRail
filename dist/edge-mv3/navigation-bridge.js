@@ -48,7 +48,9 @@ function composerSelection(route, state, detail, thread) {
   const choice = active && (draft?.modelSelectionByProvider?.[active] ?? (isDraft && state?.stickyModelSelectionByProvider?.[active]));
   const explicit = isDraft || draft?.modelSelectionExplicit === true;
   const effort = explicit && active ? reasoningEffort(choice?.options) : detail?.effort ?? thread?.effort;
+  const target = meta?.promotedTo ?? meta;
   return { environmentId: route.environmentId ?? meta?.environmentId, projectId: meta?.projectId, isDraft,
+    ...(target?.environmentId && target.threadId && { draftThreadKey: `${target.environmentId}:${target.threadId}` }),
     instanceId: explicit && active ? choice?.instanceId ?? active : detail?.providerInstanceId ?? thread?.providerInstanceId,
     model: modelSlug(explicit && active ? choice?.model : detail?.model ?? thread?.model), ...(effort && { effort }) };
 }
@@ -501,6 +503,11 @@ async function hostStore(page, pattern, accepts) {
   }
 }
 
+function hostComposerStore(page) {
+  return hostStore(page, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/,
+    state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+}
+
 async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
@@ -737,7 +744,7 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
   void connect();
 }
 
-return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, showWrongFolderNotice, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
+return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, hostComposerStore, readHostApi, hostConfirmsSideChatDelete, showWrongFolderNotice, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
 })();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
@@ -1624,7 +1631,7 @@ modules["packaging/edge/navigation-bridge.js"] = (() => {
 const { composerKey, composerRoute, composerSelection, composerState } = modules["src/adapters/selection.mjs"];
 const { externalBrowserMenus } = modules["src/adapters/external-browser.mjs"];
 const { bindNotifications } = modules["src/adapters/notifications.mjs"];
-const { bindHostRowMenu, hostConfirmsSideChatDelete, hostStore } = modules["src/adapters/host-menu.mjs"];
+const { bindHostRowMenu, hostComposerStore, hostConfirmsSideChatDelete, hostStore } = modules["src/adapters/host-menu.mjs"];
 const { hostAccessRoute, navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
 const { bindTurnView } = modules["src/adapters/turn-fold-view.mjs"];
@@ -1719,7 +1726,7 @@ function bindBridge() {
     const route = composerRoute(location.href), data = document.documentElement.dataset, draft = state();
     function describe(ref) {
       const selection = composerSelection(ref, draft);
-      return JSON.stringify(ref ? { ...ref, ...Object.fromEntries(["environmentId", "instanceId", "model", "effort"]
+      return JSON.stringify(ref ? { ...ref, ...Object.fromEntries(["environmentId", "instanceId", "model", "effort", "draftThreadKey"]
         .filter(field => typeof selection?.[field] === "string").map(field => [field, selection[field]])) } : {});
     }
     let child;
@@ -1755,7 +1762,7 @@ function bindBridge() {
   }
   async function observeStore() {
     try {
-      const candidate = await hostStore(self, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/, state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
+      const candidate = await hostComposerStore(self);
       if (signal.aborted || !candidate?.subscribe || candidate === store) return;
       store = candidate;
       for (const undo of restore.splice(0)) undo();

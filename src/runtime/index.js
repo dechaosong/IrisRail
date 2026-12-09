@@ -11,7 +11,7 @@ import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, native
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
 import { bindAutoHistory } from "../adapters/turn-history.mjs";
-import { bindHostRowMenu, confirmRowUnpin, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
+import { bindHostRowMenu, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
@@ -184,6 +184,7 @@ export function install(page = window, desktop) {
     resumeNotice();
   }
   const sidebar = () => document.querySelector(slots.sidebar);
+  let draftStore;
   function selection(route, detail, thread, side = false) {
     const data = document.documentElement.dataset[side ? "irisrailSideSelection" : "irisrailSelection"];
     if (data !== undefined) {
@@ -193,6 +194,7 @@ export function install(page = window, desktop) {
           sameRef(route, selected) && !selected?.draftId);
         if (resolved && matches && typeof selected.environmentId === "string") {
           resolved.environmentId = selected.environmentId;
+          if (resolved.isDraft && typeof selected.draftThreadKey === "string") resolved.draftThreadKey = selected.draftThreadKey;
           if (typeof selected.instanceId === "string") {
             resolved.instanceId = selected.instanceId; resolved.model = modelSlug(selected.model);
             resolved.effort = reasoningEffort({ effort: selected.effort });
@@ -201,7 +203,8 @@ export function install(page = window, desktop) {
         }
       } catch {}
     }
-    return composerSelection(route, composerState(storage), detail, thread);
+    const state = route?.draftId && draftStore ? draftStore.getState() : composerState(storage);
+    return composerSelection(route, state, detail, thread);
   }
   const localEnvironment = () => document.documentElement.dataset.irisrailHostEnv || desktop?.status().environmentId || sameOrigin.localEnvironment();
   function current() {
@@ -1389,6 +1392,17 @@ export function install(page = window, desktop) {
   on(root, "irisrail:state", () => { render(); refresh(true); });
   on(page, "pagehide", event => { if (event.persisted) clock(false); else dispose(); });
   on(page, "pageshow", () => refresh(true));
+  // The standalone userscript shares T3's page. New drafts can exist only in its live store.
+  if (document.documentElement.dataset.irisrailSelection === undefined && !page[Symbol.for("irisrail.isolated.v2")] && !page.chrome?.runtime?.id) {
+    const readDraftStore = async () => {
+      const store = await hostComposerStore(page);
+      if (disposed || !store || store === draftStore) return;
+      draftStore = store;
+      render(); refreshSelection();
+    };
+    void readDraftStore();
+    if (document.readyState !== "complete") on(page, "load", readDraftStore);
+  }
   visibleSettings(document, observedPreferences);
   right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
   mount(); render(); refresh(true); pluginUpdates.start();

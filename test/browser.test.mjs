@@ -1300,7 +1300,8 @@ test("Edge shows the same HUD and zero output in fresh drafts across providers, 
     t.after(gate.resolve);
     fixture.control.view = ref => ref.threadId === id ? gate.promise : undefined;
     await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), id);
-    await page.waitFor("当前路由的上下文等待读数", id => location.pathname === "/a/" + id && ui("hud", ".ir-hud [data-part=context]")?.textContent === "—", id);
+    await page.waitFor("只给此草稿创建的新会话显示初始零", (id, expected) => location.pathname === "/a/" + id &&
+      ui("hud", ".ir-hud [data-part=context]")?.textContent === expected, id, fresh ? "0%" : "—");
     await page.evaluate(id => {
       const source = document.createElement("div");
       Object.assign(source.dataset, { assistantCitationEnvironment: "a", assistantCitationThread: id, assistantCitationSource: "reply" });
@@ -1338,22 +1339,22 @@ test("the main composer keeps the context ring in place from draft through the f
   await page.resize(560);
   const draft = await reading("0%");
 
-  const fresh = bounded("first-context"), thread = fresh.projection.thread;
-  Object.assign(thread, { status: "running", latestRunStartedAt: Date.now(), latestRunCompletedAt: null });
+  const fresh = bounded("first-reply"), thread = fresh.projection.thread;
+  Object.assign(thread, { createdAt: Date.now(), status: "running", latestRunStartedAt: Date.now(), latestRunCompletedAt: null });
   fixture.details.set(thread.id, fresh);
   const gate = Promise.withResolvers();
   t.after(gate.resolve);
   fixture.control.view = ref => ref.threadId === thread.id ? gate.promise : undefined;
   await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), thread.id);
   try {
-    assert.deepEqual(await reading("—"), draft);
-    assert.match(await page.evaluate(() => ui("hud", "button.ir-hud").getAttribute("aria-label")), /上下文用量暂无数据/);
+    await page.waitFor("首份上下文用量尚未到达", () => ui("hud", "button.ir-hud")?.getAttribute("aria-label")?.includes("等待首次上下文用量"));
+    assert.deepEqual(await reading("0%"), draft);
   } finally { gate.resolve(); }
   fixture.data.threads.push(thread);
   fixture.data.snapshotSequence++;
   await page.evaluate(triggerRevision);
   await page.waitFor("首轮开始，尚无上下文回执", () => ui("hud", "button.ir-hud").getAttribute("aria-label").includes("0 tok/s"));
-  assert.deepEqual(await reading("—"), draft);
+  assert.deepEqual(await reading("0%"), draft);
 
   const usage = { usedTokens: 375, maxTokens: 1000 };
   fresh.projection.providerThreads = [{ id: thread.activeProviderThreadId, contextUsage: usage }];
@@ -1364,6 +1365,7 @@ test("the main composer keeps the context ring in place from draft through the f
   fresh.snapshotSequence++;
   await page.evaluate(triggerRevision);
   assert.deepEqual(await reading("0%"), draft);
+  assert.equal(await page.evaluate(slot => ui("hud", slot).title, slot), "上下文已用 0%");
   delete usage.maxTokens;
   usage.usedTokens = 1234;
   fresh.snapshotSequence++;
@@ -1376,7 +1378,13 @@ test("the main composer keeps the context ring in place from draft through the f
   delete fresh.projection.providerThreads[0].contextUsage;
   thread.status = "completed";
   fresh.snapshotSequence++;
+  const reread = Promise.withResolvers();
+  t.after(reread.resolve);
+  fixture.control.view = ref => ref.threadId === thread.id ? reread.promise : undefined;
+  await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "b", threadId } }), thread.id);
+  await reading("—");
   await page.evaluate(threadId => __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId } }), thread.id);
+  try { assert.deepEqual(await reading("1.2k"), draft); } finally { reread.resolve(); }
   await reading("—");
   await page.resize(470);
   await page.waitFor("窄窗口优先保留发送按钮", () => ui("hud", "button.ir-hud").hidden &&
