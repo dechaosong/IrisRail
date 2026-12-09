@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { withChat } from "./browser-fixture.mjs";
+import { openSettingsForLoadedChat, withChat } from "./browser-fixture.mjs";
 
 async function openSidebar(page) {
-  await page.click(".ir-hud", "hud");
-  await page.click('[aria-label="打开设置"]', "hud");
+  await openSettingsForLoadedChat(page);
   await page.click('[role=tab][aria-label="会话栏"]', "modal");
 }
 

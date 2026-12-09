@@ -296,6 +296,13 @@ export function selectLanguage(page, host, value) {
   return page.click(`.ir-language [data-lang="${value}"]`, host);
 }
 
+export async function openSettingsForLoadedChat(page) {
+  await page.click("button.ir-hud", "hud");
+  // The first detail snapshot changes the popover height and moves its toolbar.
+  await page.waitFor("用量明细显示当前会话读数", () => ui("hud", ".ir-context-totals")?.checkVisibility());
+  await page.click('[aria-label="打开设置"]', "hud");
+}
+
 export async function withChat(t, run, { paired = false, large = false, liveStore = true, hostMode = null, composition = false, initialView, cacheDetail = false, cachedShell = null, rightPanel = false, mv3 = false, threads, preferences, initialRowState = "completed-unread" } = {}) {
   let runtime = await readFile(new URL("../dist/ui-runtime.js", import.meta.url), "utf8");
   if (paired) runtime = runtime.replace('modules["src/runtime/index.js"].boot();', 'if (!document.querySelector("#irisrail-root")) modules["src/runtime/index.js"].install(window, window.fixtureDesktop);');

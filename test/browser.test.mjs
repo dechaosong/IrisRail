@@ -1,7 +1,7 @@
 import { version as pluginVersion } from "../src/version.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { installHostMenu, selectLanguage, withChat } from "./browser-fixture.mjs";
+import { installHostMenu, openSettingsForLoadedChat, selectLanguage, withChat } from "./browser-fixture.mjs";
 import { bounded } from "./fixtures.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -164,8 +164,7 @@ test("Edge defaults to one quota window and fits five inline metrics at 28px and
 }));
 
 test("Edge keeps modal and Appearance settings in sync and returns keyboard focus", { timeout }, t => withChat(t, async page => {
-  await page.click(hud, "hud");
-  await page.click(gear, "hud");
+  await openSettingsForLoadedChat(page);
   assert.ok(await page.evaluate(() => {
     const dialog = ui("modal", "dialog"), rect = dialog.getBoundingClientRect();
     return dialog.matches(":modal") && dialog.querySelector('[aria-label="关闭设置"]').matches(":focus") &&
@@ -214,8 +213,7 @@ test("Edge keeps modal and Appearance settings in sync and returns keyboard focu
   await page.click("#go-chat");
   await page.waitFor("返回会话后的已用周额度", () => ui("hud", ".ir-hud")?.textContent.includes("周41%") &&
     !document.querySelector('[data-irisrail-host="settings"]'));
-  await page.click(hud, "hud");
-  await page.click(gear, "hud");
+  await openSettingsForLoadedChat(page);
   assert.ok(await page.evaluate(status => ui("modal", "dialog").matches(":modal") &&
     ui("modal", status).getAttribute("aria-checked") === "true" && ui("modal", '[aria-label="已用百分比"]').getAttribute("aria-checked") === "true", status));
 }));
