@@ -84,10 +84,17 @@ test("project colors follow disclosure and preserve the selected row, including 
     assert.equal(await fill(true), open); assert.equal(await fill(false), closed);
     await page.click('[data-color="#788897"]', "modal");
     const blue = await fill(true); assert.notEqual(blue, open); assert.notEqual(blue, await fill(false));
-    await page.evaluate(() => { const picker = ui("modal", "input[type=color]"); picker.value = "#bb1555"; picker.dispatchEvent(new Event("input")); });
+    await page.evaluate(() => {
+      const picker = ui("modal", "input[type=color]");
+      picker.focus();
+      picker.value = "#bb1555";
+      picker.dispatchEvent(new Event("input"));
+      document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
+    });
     assert.equal(await fill(true), blue);
     await page.evaluate(() => ui("modal", "input[type=color]").dispatchEvent(new Event("change")));
     const rose = await fill(true); assert.notEqual(rose, blue);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("irisrail.settings.v1")).projectColor), "#bb1555");
     await page.evaluate(() => ui("modal", "[data-strength=projectTintStrength]").focus());
     await page.press("Home"); assert.notEqual(await fill(true), rose);
     assert.deepEqual(await page.evaluate(selection), initial);
