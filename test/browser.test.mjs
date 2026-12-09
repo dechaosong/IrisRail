@@ -1917,10 +1917,33 @@ test("dropping a sole pin only updates its own folder and holds the preview when
   await page.waitFor("唯一置顶行有拖动手柄", () => !!document.querySelector("#pin .ir-row-grip"));
   const saved = () => JSON.parse(localStorage.getItem("irisrail.folderOrder.v1"));
   const initial = await page.evaluate(saved);
+  const noticeVisible = () => ui("notices", ".ir-notice").checkVisibility();
+  // Give the divider a measurable gap, separate from the first folder heading.
+  const gap = await page.evaluate(() => {
+    const divider = document.querySelector('[data-testid="sidebar-pinned-divider"]');
+    divider.style.height = "18px";
+    const { left, top, width, height } = divider.getBoundingClientRect();
+    return [left + width / 2, top + height / 2];
+  });
+  await startRowDrag(page, "pin");
+  await dragMouse(page, "mouseMoved", ...gap, 0);
+  assert.equal(await page.evaluate(() => !!document.querySelector("[data-irisrail-unpin-label]")), false);
+  await dragMouse(page, "mouseReleased", ...gap, 0);
+  assert.deepEqual(fixture.commands, []);
+  assert.equal(await page.evaluate(noticeVisible), false);
+  await page.waitFor("分隔线松手后回位", () => !document.querySelector("#pin[data-irisrail-landing]"));
+
   await startRowDrag(page, "pin");
   const wrong = await rowDropPoint(page, "away");
   await dragMouse(page, "mouseMoved", ...wrong, 0);
-  await page.waitFor("指向其他项目时提示归属", () => document.querySelector(".ir-unpin-hint")?.textContent.includes("Atlas"));
+  assert.equal(await page.evaluate(noticeVisible), false);
+  assert.equal(await page.evaluate(() => !!document.querySelector(".ir-unpin-hint")), false);
+  await page.press("Escape");
+  await dragMouse(page, "mouseReleased", ...wrong, 0);
+  assert.equal(await page.evaluate(noticeVisible), false);
+
+  await startRowDrag(page, "pin");
+  await dragMouse(page, "mouseMoved", ...wrong, 0);
   await page.evaluate(() => {
     window.addEventListener("pointerup", () => {
       const returning = document.getElementById("pin").getAnimations()
@@ -1932,6 +1955,10 @@ test("dropping a sole pin only updates its own folder and holds the preview when
     }, { once: true, capture: true });
   });
   await dragMouse(page, "mouseReleased", ...wrong, 0);
+  await page.waitFor("在错误文件夹松手后提示原文件夹", () => {
+    const notice = ui("notices", ".ir-notice");
+    return notice.checkVisibility() && notice.textContent.includes("文件夹不对，请拖回「Atlas」。");
+  });
   assert.deepEqual(fixture.commands, []);
   assert.deepEqual(await page.evaluate(saved), initial);
 

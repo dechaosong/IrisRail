@@ -524,6 +524,11 @@ async function hostConfirmsSideChatDelete(page) {
 
 const folderRequest = "irisrail:unpin-folder:v1", folderResult = "irisrail:unpin-folder-result:v1";
 const confirmRequest = "irisrail:confirm-unpin:v1", confirmResult = "irisrail:confirm-unpin-result:v1";
+const wrongFolderNotice = "irisrail:wrong-folder-notice:v1";
+
+function showWrongFolderNotice(page, row, message) {
+  return !row.dispatchEvent(new page.CustomEvent(wrongFolderNotice, { bubbles: true, cancelable: true, detail: message }));
+}
 
 function committedUnpinFolder(row, projectId) {
   const path = hostComponents(row), key = row.dataset.threadItem;
@@ -591,6 +596,16 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
+  document.addEventListener(wrongFolderNotice, event => {
+    if (event.defaultPrevented || !event.target.dataset?.threadItem || typeof event.detail !== "string") return;
+    const viewport = document.querySelector('[data-slot="toast-viewport"]');
+    if (!viewport) return;
+    const provider = hostComponents(viewport).find(({ memoizedProps }) => typeof memoizedProps.toastManager?.add === "function");
+    if (provider) {
+      provider.memoizedProps.toastManager.add({ id: "irisrail-wrong-folder", type: "warning", title: event.detail });
+      event.preventDefault();
+    }
+  }, { signal });
   document.addEventListener(folderRequest, event => {
     const row = event.target;
     if (!row.dataset?.threadItem) return;
@@ -722,7 +737,7 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
   void connect();
 }
 
-return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
+return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, showWrongFolderNotice, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
 })();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];

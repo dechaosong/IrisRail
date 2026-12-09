@@ -11,7 +11,7 @@ import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, native
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
 import { bindAutoHistory } from "../adapters/turn-history.mjs";
-import { bindHostRowMenu, confirmRowUnpin, shortcutIds } from "../adapters/host-menu.mjs";
+import { bindHostRowMenu, confirmRowUnpin, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
@@ -375,7 +375,12 @@ export function install(page = window, desktop) {
     storage.setItem(folderOrderKey, JSON.stringify(next));
     folderOrders = next;
   });
-  const drag = rowDrag(page, sidebar, sortableGroup, reorder, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder });
+  const drag = rowDrag(page, sidebar, sortableGroup, reorder, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder,
+    wrongFolder(row, folder) {
+      const message = t(document, "文件夹不对，请拖回「{project}」。").replace("{project}", () => folder.label);
+      if (!showWrongFolderNotice(page, row, message)) notify(message);
+    }
+  });
   const right = subagentNavigation(page, notify);
   let pendingSideAction, replyView;
   const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,

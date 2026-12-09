@@ -59,19 +59,7 @@ ul:has(> [data-irisrail-pin-transfer]) > [data-irisrail-pin-label]::before { dis
 li:is([data-irisrail-pin-transfer], [data-irisrail-unpin-transfer]) { padding-block: var(--ir-pin-inset, .125rem); }
 li[inert]:is([data-irisrail-pin-transfer], [data-irisrail-pin-folder], [data-irisrail-unpin-transfer], [data-irisrail-unpin-hold]) { visibility: hidden; }
 li[data-irisrail-measuring] { content-visibility: visible; }
-/* The shortcut straddles T3's divider without shifting either list. */
-li[data-irisrail-unpin-label] { position: relative; z-index: 26; height: 1px; min-height: 1px; margin-block-end: -1px; }
-li[data-irisrail-unpin-label]::after, .ir-unpin-hint {
-  color: var(--foreground); background: var(--sidebar, var(--background, Canvas));
-  border: 1px solid var(--border, #80808055); border-radius: 5px; padding-inline: 7px;
-  line-height: 22px; font-size: .75rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-li[data-irisrail-unpin-label]::after {
-  content: attr(data-irisrail-unpin-label); position: absolute; inset: -8px 4px auto; height: 24px;
-  box-sizing: border-box; text-align: center;
-}
-li[data-irisrail-unpin-target]::after, button[data-irisrail-unpin-target] { outline: 1px solid var(--primary); outline-offset: -1px; }
-.ir-unpin-hint { position: fixed; z-index: 31; pointer-events: none; }
+button[data-irisrail-unpin-target] { outline: 1px solid var(--primary); outline-offset: -1px; }
 [data-testid="sidebar-row-folder"] > .contents > .truncate { min-width: 0; flex: 1 1 0%; }
 li:is([data-thread-item], [data-irisrail-state="draft"]):not([inert], [inert] *) > [data-sidebar-row] {
   position: relative; --ir-stripe-height: calc(100% - 12px);
