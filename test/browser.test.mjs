@@ -2115,6 +2115,7 @@ for (const [drawer, folderHeight, cardHeight] of [["jobs", 40, 88], ["chats", 96
       linksFor("right")?.querySelector("[data-related=jobs]") && document.querySelector("#transfer .ir-row-grip"), drawer);
     await page.evaluate((drawer, height) => {
       document.querySelector("#transfer [data-sidebar-row]").style.height = `${height}px`;
+      if (drawer === "chats") document.getElementById("test-thread-list").style.transform = "translateY(0px)";
       linksFor("transfer").querySelector(`[data-related="${drawer}"]`).click();
       linksFor("right").querySelector("[data-related=jobs]").click();
     }, drawer, folderHeight);
@@ -2137,11 +2138,17 @@ for (const [drawer, folderHeight, cardHeight] of [["jobs", 40, 88], ["chats", 96
     assert.deepEqual([command.type, command.threadId], ["thread.pin", "transfer"]);
     assert.ok(command.orderKey > "d" && command.orderKey < "m");
     assert.deepEqual(await page.evaluate(slots), preview);
-    const lastHeight = drawer === "chats" ? folderHeight - 12 : folderHeight;
-    await page.evaluate(async height => {
-      document.querySelector("#transfer [data-sidebar-row]").style.height = `${height}px`;
+    const lastHeight = drawer === "chats" ? folderHeight - 12.25 : folderHeight;
+    await page.evaluate(async (height, translated) => {
+      const head = document.querySelector("#transfer [data-sidebar-row]");
+      if (translated) {
+        await Promise.allSettled(head.parentElement.getAnimations().map(animation => animation.finished));
+        // At this fractional origin, subtracting the painted edges loses precision.
+        head.closest("ul").style.transform = `translateY(${219.3 - head.getBoundingClientRect().top}px)`;
+      }
+      head.style.height = `${height}px`;
       await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-    }, lastHeight);
+    }, lastHeight, drawer === "chats");
     gate.resolve(true);
     Object.assign(fixture.data.threads.find(thread => thread.id === "transfer"), { pinnedAt: 1, pinOrderKey: command.orderKey });
     fixture.data.snapshotSequence++;

@@ -240,6 +240,12 @@ export function sidebarOrdering() {
 
 const pinHeader = '[data-testid="sidebar-pinned-header"]', pinDivider = '[data-testid="sidebar-pinned-divider"]';
 
+function rowHeaderHeight(head) {
+  // A fractional translation can paint an 84px header at 83.99998px.
+  // Align both height keyframes to Chromium's 1/64 CSS pixel layout precision.
+  return Math.round(head.getBoundingClientRect().height * 64) / 64;
+}
+
 function pinnedSection(list) {
   const header = list.querySelector(`:scope > ${pinHeader}:not([inert])`);
   const divider = list.querySelector(`:scope > ${pinDivider}:not([inert])`);
@@ -516,7 +522,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
     }
     const measure = () => {
       if (pendingTransfer !== pending || !head.isConnected || head.matches(folderKind) === !!folder) return;
-      pending.headHeight = head.getBoundingClientRect().height;
+      pending.headHeight = rowHeaderHeight(head);
       pending.tops = new Map(pending.children.map(item => [item, item.offsetTop]));
       if (!positioned) pending.tops.set(row, head.getBoundingClientRect().top - group.list.getBoundingClientRect().top);
     };
@@ -594,7 +600,7 @@ export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, un
       if (pin.folder || pin.list.hasAttribute("data-irisrail-ordered")) renderOrdering();
       // Resize the replacement's header in normal flow so its entire drawer
       // and the rows below it follow the same motion.
-      const height = head.getBoundingClientRect().height, reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const height = rowHeaderHeight(head), reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const measured = () => { for (const item of replacements) delete item.dataset.irisrailMeasuring; };
       if (Math.abs(pin.headHeight - height) > .5 && !reduceMotion) {
         const resize = head.animate([
