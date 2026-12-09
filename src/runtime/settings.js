@@ -228,7 +228,7 @@ const hints = {
   rowStripe: "沿会话行左侧显示状态色条。",
   projectHeaderHighlight: "为项目名添加底色。收起时颜色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
-  order: "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。",
+  order: "拖动左侧短条或按 Alt＋↑ / ↓ 可调整组内顺序。在配对桌面版，可拖到置顶区，或拖回原项目取消置顶。展开的子任务和侧聊随会话一起移动。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",

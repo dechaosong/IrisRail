@@ -452,6 +452,8 @@ function rightThreadRequests({ discover, navigate, current, closeThreadSurface }
 return { rightThreadEvents, rightPanelAccess, rightThreadRequests };
 })();
 modules["src/adapters/host-menu.mjs"] = (() => {
+const { hostComponents } = modules["src/adapters/host-components.mjs"];
+
 const rowMenuEvents = {
   prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
 };
@@ -520,11 +522,91 @@ async function hostConfirmsSideChatDelete(page) {
   } catch { return false; }
 }
 
+const folderRequest = "irisrail:unpin-folder:v1", folderResult = "irisrail:unpin-folder-result:v1";
+const confirmRequest = "irisrail:confirm-unpin:v1", confirmResult = "irisrail:confirm-unpin-result:v1";
+
+function committedUnpinFolder(row, projectId) {
+  const path = hostComponents(row), key = row.dataset.threadItem;
+  const card = path.find(({ memoizedProps: p }) => p.sortableId === key && p.thread);
+  if (!card) return undefined;
+  const { thread, isPinned, pinningSupported, contextDrag } = card.memoizedProps;
+  if (!isPinned || !pinningSupported || !contextDrag || thread.projectId !== projectId ||
+      `${thread.environmentId}:${thread.id}` !== key) return null;
+  if (!row.querySelector('button[class~="group/unpin"]') &&
+      !path.some(({ memoizedProps: p }) => p.isPinned && p.sortable?.listeners)) return null;
+  // 0.1.15's sidebar keeps its complete project groups in a ref for row menus.
+  // Folder headers use these same group keys even when no active row is mounted.
+  for (const component of path) {
+    for (let hook = component.memoizedState; hook; hook = hook.next) {
+      const groups = hook.memoizedState?.current;
+      if (!Array.isArray(groups)) continue;
+      const group = groups.find(g => g?.memberProjectRefs?.some(p =>
+        p.environmentId === thread.environmentId && p.projectId === projectId));
+      if (group?.projectKey && group.displayName) return { name: `folder:${group.projectKey}`, label: group.displayName };
+    }
+  }
+  return null;
+}
+
+function hostUnpinFolder(page, row, projectId) {
+  let folder;
+  const receive = event => { folder = JSON.parse(event.detail); };
+  row.addEventListener(folderResult, receive);
+  try {
+    row.dispatchEvent(new page.CustomEvent(folderRequest, { bubbles: true, detail: projectId }));
+  } finally { row.removeEventListener(folderResult, receive); }
+  return folder === undefined ? committedUnpinFolder(row, projectId) : folder;
+}
+
+async function confirmUnpin(page, message) {
+  const host = await readHostApi(page);
+  let settings;
+  if (host?.api.persistence?.getClientSettings) {
+    try { settings = await host.api.persistence.getClientSettings(); } catch {}
+  } else if (["http:", "https:"].includes(page.location.protocol)) {
+    // An empty web profile uses T3's default (off). An unreadable setting asks.
+    try { settings = JSON.parse(page.localStorage.getItem("t3code:client-settings:v1") ?? "{}"); } catch {}
+  }
+  if (settings && typeof settings === "object" && (settings.confirmThreadUnpin ?? false) === false) return true;
+  return host?.api.dialogs?.confirm ? host.api.dialogs.confirm(message) : page.confirm(message);
+}
+
+async function confirmRowUnpin(page, row, title, language, signal) {
+  const message = language === "en" ?
+    `Unpin thread "${title ?? "this thread"}"?\nThis will move the thread out of your pinned section.` :
+    `取消置顶会话“${title ?? "此会话"}”？\n这会将会话移出置顶区域。`;
+  const requestId = page.crypto.randomUUID(), result = Promise.withResolvers(), listeners = new AbortController();
+  try {
+    if (signal.aborted) return false;
+    signal.addEventListener("abort", () => result.resolve(false), { signal: listeners.signal });
+    row.addEventListener(`${confirmResult}:${requestId}`, event => result.resolve(event.detail === "yes"), { signal: listeners.signal });
+    const direct = row.dispatchEvent(new page.CustomEvent(confirmRequest, { bubbles: true, cancelable: true,
+      detail: JSON.stringify({ requestId, message }) }));
+    return direct ? await confirmUnpin(page, message) : await result.promise;
+  } finally { listeners.abort(); }
+}
+
 function bindHostRowMenu(page, signal, externalBrowserMenus) {
   const document = page.document, icons = { branch: "git-branch", unread: "mail-open", export: "message-square",
     tasks: "list", chats: "message-square", origin: "git-branch", context: "info",
     archive: "archive", customize: "settings", up: "arrow-up", down: "arrow-down" };
   let preparing, restore, present, pending, expiry, resources;
+  document.addEventListener(folderRequest, event => {
+    const row = event.target;
+    if (!row.dataset?.threadItem) return;
+    const folder = committedUnpinFolder(row, event.detail);
+    if (folder !== undefined) row.dispatchEvent(new page.CustomEvent(folderResult, { detail: JSON.stringify(folder) }));
+  }, { signal });
+  document.addEventListener(confirmRequest, event => {
+    const row = event.target;
+    if (!row.dataset?.threadItem || event.defaultPrevented) return;
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    if (typeof request?.requestId !== "string" || typeof request.message !== "string") return;
+    event.preventDefault();
+    const reply = ok => row.dispatchEvent(new page.CustomEvent(`${confirmResult}:${request.requestId}`, { detail: ok ? "yes" : "no" }));
+    void confirmUnpin(page, request.message).then(reply, () => reply(false));
+  }, { signal });
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;
     if (!findHostAssets(page, hostApiAsset, candidates).length) return;
@@ -640,13 +722,13 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
   void connect();
 }
 
-return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, bindHostRowMenu };
+return { rowMenuEvents, shortcutIds, findHostAssets, hostStore, readHostApi, hostConfirmsSideChatDelete, hostUnpinFolder, confirmRowUnpin, bindHostRowMenu };
 })();
 modules["src/adapters/navigation.js"] = (() => {
 const { slots, splitKey, realRows } = modules["src/adapters/selectors.js"];
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
-const { hostConfirmsSideChatDelete } = modules["src/adapters/host-menu.mjs"];
+const { hostConfirmsSideChatDelete, hostUnpinFolder } = modules["src/adapters/host-menu.mjs"];
 
 function routeRef(href) {
   const route = composerRoute(href);
@@ -798,13 +880,37 @@ function subagentNavigation(page, notify) {
   };
 }
 
-function projectDraftButton(ref, projectId, page, project) {
-  const sidebar = page.document.querySelector(slots.sidebar);
+function workspaceFolderName(ref, projectId, project) {
   let path = project?.id === projectId ? project?.workspaceRoot?.trim() : null;
   if (path && !/^(?:\/|\\|[A-Za-z]:[\\/])$/.test(path)) path = path.replace(/[\\/]+$/, "");
   if (path && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path)) path = path.replaceAll("/", "\\").toLowerCase();
-  return path && Array.from(sidebar?.querySelectorAll("button[data-sidebar-action-for]") ?? [])
-    .find(item => item.dataset.sidebarActionFor === `folder:${ref.environmentId}:${path}`);
+  return path && `folder:${ref.environmentId}:${path}`;
+}
+
+function projectDraftButton(ref, projectId, page, project) {
+  const sidebar = page.document.querySelector(slots.sidebar), name = workspaceFolderName(ref, projectId, project);
+  return name && Array.from(sidebar?.querySelectorAll("button[data-sidebar-action-for]") ?? [])
+    .find(item => item.dataset.sidebarActionFor === name);
+}
+
+function resolveUnpinFolder(page, row, ref, projectId, project, threads) {
+  if (!projectId) return null;
+  const host = hostUnpinFolder(page, row, projectId);
+  if (host !== undefined) return host;
+  const list = row.parentElement, names = new Set();
+  for (const peer of realRows(list)) {
+    const key = peer.dataset.threadItem;
+    if (peer.parentElement !== list || splitKey(key)?.environmentId !== ref.environmentId || threads.get(key)?.projectId !== projectId) continue;
+    const name = peer.querySelector(slots.button)?.dataset.sidebarParent;
+    if (name?.startsWith("folder:")) names.add(name);
+  }
+  if (names.size > 1) return null;
+  const name = names.values().next().value ?? workspaceFolderName(ref, projectId, project);
+  if (!name) return null;
+  const header = Array.from(list.querySelectorAll(':scope > [data-testid="sidebar-project-folder"]:not([inert]) button[data-sidebar-row][aria-expanded]'))
+    .find(button => button.dataset.sidebarRow === name && !button.closest("[inert]"));
+  const label = (header?.querySelector(".truncate") ?? header)?.textContent.trim();
+  return label ? { name, label } : null;
 }
 
 function openProjectDraft(ref, projectId, page = window, project, threads = []) {
@@ -824,7 +930,7 @@ function openProjectDraft(ref, projectId, page = window, project, threads = []) 
   return true;
 }
 
-return { routeRef, sameRef, hostAccessRoute, openHostAccess, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, openProjectDraft };
+return { routeRef, sameRef, hostAccessRoute, openHostAccess, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, resolveUnpinFolder, openProjectDraft };
 })();
 modules["src/adapters/notifications.mjs"] = (() => {
 const { navigateChecked } = modules["src/adapters/navigation.js"];

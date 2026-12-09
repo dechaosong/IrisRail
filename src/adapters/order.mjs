@@ -1,4 +1,5 @@
 import { timeMs } from "./metrics.mjs";
+import { realRows, slots } from "./selectors.js";
 
 export const validOrderKey = value => typeof value === "string" && /^0?[a-z]*[b-z]$/.test(value);
 
@@ -72,10 +73,8 @@ function orderAnchors(ordered, keys, excluded) {
   return anchors.reverse();
 }
 
-export function planReorder(ids, from, to, keys) {
-  const ordered = reorderItems(ids, from, to);
-  if (ordered === ids) return [];
-  const visible = new Set(ids);
+function assignOrderKeys(ordered, to, keys) {
+  const visible = new Set(ordered);
   const reserved = new Set([...keys].filter(([id, key]) => !visible.has(id) && key).map(([, key]) => key));
 
   // Preserve as many existing keys as possible. Prefer moving only the requested row when both plans preserve the same number.
@@ -99,6 +98,18 @@ export function planReorder(ids, from, to, keys) {
   return changes;
 }
 
+export function planReorder(ids, from, to, keys) {
+  const ordered = reorderItems(ids, from, to);
+  return ordered === ids ? [] : assignOrderKeys(ordered, to, keys);
+}
+
+export function planPin(pinned, id, to, keys) {
+  if (pinned.includes(id) || !Number.isInteger(to) || to < 0 || to > pinned.length) return [];
+  const ordered = pinned.slice();
+  ordered.splice(to, 0, id);
+  return assignOrderKeys(ordered, to, keys);
+}
+
 export function planMove(ids, moved, direction, keys) {
   const from = ids.indexOf(moved);
   return Math.abs(direction) === 1 ? planReorder(ids, from, from + direction, keys) : [];
@@ -114,4 +125,97 @@ export function saveFolderOrder(visible, saved, ordered) {
   const slots = visible.filter(id => !savedSet.has(id)).concat(saved);
   let index = 0;
   return slots.map(id => visibleSet.has(id) ? ordered[index++] : id);
+}
+
+export function insertFolderThread(saved, id, { ids, to }) {
+  if (!Array.isArray(ids) || ids.includes(id) || new Set(ids).size !== ids.length ||
+      !Number.isInteger(to) || to < 0 || to > ids.length) return null;
+  const order = saveFolderOrder(ids, saved.filter(peer => peer !== id), ids);
+  const index = to < ids.length ? order.indexOf(ids[to]) : ids.length ? order.indexOf(ids.at(-1)) + 1 : 0;
+  order.splice(index, 0, id);
+  return order;
+}
+
+function appendMissing(order, ids) {
+  const known = new Set(order), extra = [];
+  for (const id of ids) {
+    if (known.has(id)) continue;
+    known.add(id);
+    extra.push(id);
+  }
+  return extra.length ? order.concat(extra) : order;
+}
+
+function unpinOrder(saved, job) {
+  return appendMissing(insertFolderThread(saved, job.key, job.placement), job.extraIds);
+}
+
+export function folderUnpinOrders(read, write) {
+  const pending = new Map(), placements = new WeakMap(), unsaved = new Map();
+  function withLocalOrders(saved) {
+    let orders = saved;
+    for (const [name, { previous, next }] of unsaved) {
+      const current = saved[name] ?? [];
+      if (previous.length === current.length && previous.every((id, index) => id === current[index])) {
+        orders = { ...orders, [name]: next };
+      } else unsaved.delete(name); // A subsequent saved reorder takes precedence.
+    }
+    return orders;
+  }
+  function save(name, update) {
+    const all = read(), before = withLocalOrders(all)[name] ?? [], next = update(before);
+    if (!next) return false;
+    if (next === before) return true;
+    try {
+      write({ ...all, [name]: next });
+      unsaved.delete(name);
+    } catch (error) {
+      unsaved.set(name, { previous: all[name] ?? [], next });
+      throw error;
+    }
+    return true;
+  }
+  return {
+    pending, withLocalOrders,
+    begin(key, name, placement, pinnedAt) {
+      const job = { key, name, placement, pinnedAt, extraIds: [], confirmed: false };
+      pending.set(key, job);
+      // The row drag may still be waiting for "Show more" after the live shell catches up.
+      if (placement) placements.set(placement, job);
+      return job;
+    },
+    commit(job) {
+      job.confirmed = true;
+      if (job.placement) save(job.name, saved => unpinOrder(saved, job));
+    },
+    cancel(job) {
+      pending.delete(job.key);
+      if (job.placement) placements.delete(job.placement);
+    },
+    extend(key, name, placement, ids) {
+      const job = placements.get(placement);
+      if (!job || job.name !== name || job.key !== key || !Array.isArray(ids)) return false;
+      if (job.confirmed) return save(name, saved => saved.includes(key) ? appendMissing(saved, ids) : null);
+      job.extraIds = appendMissing(job.extraIds, ids);
+      return true;
+    }
+  };
+}
+
+export function folderUnpinView(sidebar, threads, saved, pending) {
+  let visibleThreads = threads, orders = saved;
+  for (const job of pending.values()) {
+    if (job.placement && !job.confirmed) orders = { ...orders, [job.name]: unpinOrder(orders[job.name] ?? [], job) };
+  }
+  for (const row of pending.size ? realRows(sidebar) : []) {
+    const key = row.dataset.threadItem, job = pending.get(key);
+    if (!job || row.querySelector(slots.button)?.dataset.sidebarParent !== job.name) continue;
+    // The host may commit its replacement before either dispatch or the shell update.
+    const thread = threads.get(key);
+    if (thread?.pinnedAt === job.pinnedAt) {
+      if (visibleThreads === threads) visibleThreads = new Map(threads);
+      visibleThreads.set(key, { ...thread, pinnedAt: null });
+    }
+  }
+  return { threads: visibleThreads, orders };
 }

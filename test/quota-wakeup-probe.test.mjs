@@ -13,7 +13,7 @@ async function transport(t) {
   const secondary = antigravityProfile("secondary", stateDir);
   const secondaryToken = join(secondary, "antigravity-oauth-token");
   const savedSettings = JSON.stringify({ useG1Credits: true, userPreference: 7 });
-  const log = join(dir,"sent"), scenario = join(dir,"scenario");
+  const log = join(dir,"sent"), scenario = join(dir,"scenario"), tasks = [];
   await mkdir(release, {recursive:true}); await mkdir(profile,{recursive:true});
   await writeFile(join(install,"active.json"),JSON.stringify({releaseId:"fixture"}));
   await mkdir(secondary, {recursive:true});
@@ -69,6 +69,7 @@ else throw Error('unexpected');send({id,result});});`;
   async function launchTask(task, signal, verifyLogin) {
     await verifyLogin();
     assert.equal(task.effortId, "thought_level");
+    tasks.push(task);
     await appendFile(log, task.model + "\n");
     const shape = await readFile(scenario, "utf8");
     if (shape === "hang") await new Promise((_, reject) => {
@@ -78,7 +79,7 @@ else throw Error('unexpected');send({id,result});});`;
     if (shape === "ambiguous") throw new Error("T3 launch receipt lost");
     return { threadId: "visible-thread" };
   }
-  return { token, scenario,
+  return { token, scenario, tasks,
     async checkIsolation() {
       assert.equal(await readFile(join(profile, "settings.json"), "utf8"), savedSettings);
       const home = await readFile(join(dir, "last-home"), "utf8");
@@ -93,7 +94,9 @@ test("official ACP fixtures bind fresh login, pool description and selectable mo
   assert.equal(binding.account,accountKey("one@fixture.invalid"));
   assert.deepEqual(binding.models,{gemini:"gemini-flash","claude-gpt":"claude-sonnet"});
   assert.equal(await f.sent(), ""); await assert.rejects(binding.send("gemini"));
-  await f.run(async ({send}) => { await send("claude-gpt"); await assert.rejects(send("gemini")); });
+  await f.run(async ({send}) => { await send("claude-gpt", ["five"], "prior-thread"); await assert.rejects(send("gemini")); });
+  assert.deepEqual(f.tasks, [{ instanceId: "primary", pool: "claude-gpt", model: "claude-sonnet",
+    effortId: "thought_level", windows: ["five"], previousThreadId: "prior-thread" }]);
   assert.equal(await f.sent(), "claude-sonnet\n");
   for (const shape of ["noIdentity","conflict","fallback","settingsFallback"]) {
     await writeFile(f.scenario,shape); let visits=0;

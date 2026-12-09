@@ -7,6 +7,7 @@ import { rowStatus } from "./attention.js";
 import { commandNames } from "./row-commands.js";
 import { showRowShortcuts } from "../adapters/native-menu.mjs";
 import { t } from "./i18n.js";
+import { folderDropTargets } from "./folder-drop.js";
 
 function formatDuration(milliseconds) {
   const seconds = Math.floor(milliseconds / 1000);
@@ -237,22 +238,64 @@ export function sidebarOrdering() {
   };
 }
 
-export function rowDrag(page, sidebar, currentGroup, commit) {
+const pinHeader = '[data-testid="sidebar-pinned-header"]', pinDivider = '[data-testid="sidebar-pinned-divider"]';
+
+function pinnedSection(list) {
+  const header = list.querySelector(`:scope > ${pinHeader}:not([inert])`);
+  const divider = list.querySelector(`:scope > ${pinDivider}:not([inert])`);
+  if (!header || !divider) return null;
+  const rows = [];
+  for (let item = header.nextElementSibling; item; item = item.nextElementSibling) {
+    if (item === divider) return { header, divider, rows };
+    if (item.matches(slots.row) && item.checkVisibility({ visibilityProperty: true })) rows.push(item);
+  }
+  return null;
+}
+
+export function rowDrag(page, sidebar, currentGroup, commit, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder }) {
   const line = element(page.document, "div", "ir-row-drop");
-  let drag, landing;
+  const shifts = new Map();
+  let drag, landing, pendingTransfer;
+  function clearShifts() {
+    for (const animation of shifts.values()) animation.cancel();
+    shifts.clear();
+  }
   function finishLanding() {
     if (!landing) return;
     landing.animation.cancel();
     delete landing.row.dataset.irisrailLanding;
     landing = null;
   }
-  function cancel() {
-    finishLanding();
+  function clearPreview(list, children) {
+    list.removeAttribute("data-irisrail-preview");
+    for (const item of children) item.style.removeProperty("--ir-preview-order");
+  }
+  function clearTransferSize(row) {
+    delete row.dataset.irisrailPinTransfer;
+    delete row.dataset.irisrailUnpinTransfer;
+    delete row.dataset.irisrailUnpinHold;
+    row.style.removeProperty("--ir-pin-inset");
+  }
+  function clearTransfer(pending, restore = false) {
+    if (!pending || pending !== pendingTransfer) return;
+    pending.resize.disconnect();
+    if (restore) pending.targets?.restore();
+    pending.folderHeader?.removeAttribute("data-irisrail-pin-folder");
+    clearPreview(pending.list, pending.children);
+    clearTransferSize(pending.row);
+    pending.row.style.removeProperty("--ir-row-drag-y");
+    pendingTransfer = null;
+  }
+  function endDrag(keepPreview = false) {
     if (!drag) return;
     const { events, handle, pointer, row, group, scroll } = drag;
     scroll?.stop();
-    group.list.removeAttribute("data-irisrail-preview");
-    for (const item of drag.children) item.style.removeProperty("--ir-preview-order");
+    drag.pins?.header.removeAttribute("data-irisrail-pin-label");
+    drag.targets?.end(keepPreview);
+    if (!keepPreview) {
+      clearPreview(group.list, drag.children);
+      clearTransferSize(row);
+    }
     delete row.dataset.irisrailDragging;
     row.style.removeProperty("--ir-row-drag-y");
     drag = null;
@@ -260,27 +303,90 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
     line.remove();
     if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
   }
+  function cancel() {
+    finishLanding();
+    clearShifts();
+    clearTransfer(pendingTransfer, true);
+    endDrag();
+  }
+  function visualOrder(children) {
+    return children.slice().sort((left, right) => Number(page.getComputedStyle(left).order) - Number(page.getComputedStyle(right).order));
+  }
   function validate() {
+    if (pendingTransfer && (!pendingTransfer.list.isConnected ||
+        (!pendingTransfer.row.isConnected && !pendingTransfer.revealing))) clearTransfer(pendingTransfer);
     if (!drag) return;
     const current = currentGroup(drag.row);
-    if (sidebar() === drag.side && current?.list === drag.group.list && current.name === drag.group.name &&
-        current.list.isConnected && current.list.children.length === drag.children.length &&
-        drag.children.every((row, index) => row === current.list.children[index]) &&
-        current.rows.length === drag.group.rows.length && current.rows.every((row, index) =>
+    if (sidebar() !== drag.side || current?.list !== drag.group.list || current.name !== drag.group.name ||
+        !current.list.isConnected || current.rows.length !== drag.group.rows.length || !current.rows.every((row, index) =>
           row === drag.group.rows[index] && row.dataset.threadItem === drag.ids[index] &&
           row.querySelector(slots.button)?.dataset.sidebarParent === drag.parents[index] &&
-          row.checkVisibility({ visibilityProperty: true }))) return true;
-    cancel();
+          row.checkVisibility({ visibilityProperty: true }))) { cancel(); return; }
+    const children = current.list.children;
+    if (children.length === drag.children.length && drag.children.every((item, index) => item === children[index])) return true;
+    // The host mounts and retires folder rows when hover opens or closes a
+    // project. Keep the captured pin, but resolve its destination again.
+    if (!drag.targets || !drag.pinSection.divider.isConnected || !drag.pinSection.header.isConnected) { cancel(); return; }
+    clearPreview(current.list, drag.children);
+    clearTransferSize(drag.row);
+    drag.children = [...children];
+    drag.baseline = visualOrder(drag.children);
+    drag.drop = drag.to = drag.point = undefined;
+    return true;
   }
-  function place(event) {
-    if (!validate()) return;
-    const area = drag.side.getBoundingClientRect();
-    const { clientX: x, clientY: y } = event;
+  function preview(layout) {
+    layout.forEach((item, index) => item.style.setProperty("--ir-preview-order", index));
+    drag.group.list.dataset.irisrailPreview = "";
+  }
+  function animatePreview(change) {
+    if (page.matchMedia("(prefers-reduced-motion: reduce)").matches) { change(); return; }
+    const { row, side, children } = drag, area = side.getBoundingClientRect();
+    const positions = new Map();
+    for (const item of children) {
+      if (item === row || item.inert) continue;
+      const box = item.getBoundingClientRect();
+      if (box.height && box.bottom >= area.top && box.top < area.bottom) positions.set(item, box.top);
+    }
+    clearShifts();
+    change();
+    for (const [item, oldTop] of positions) {
+      const distance = oldTop - item.getBoundingClientRect().top;
+      if (Math.abs(distance) < .5) continue;
+      const animation = item.animate([{ translate: `0 ${distance}px` }, { translate: "0 0" }],
+        { duration: 130, easing: "cubic-bezier(.2,.8,.25,1)" });
+      shifts.set(item, animation);
+      animation.onfinish = () => { if (shifts.get(item) === animation) shifts.delete(item); };
+    }
+  }
+  function placeInPins(y) {
+    const { pins, row, baseline } = drag;
+    const top = pins.header.getBoundingClientRect().top;
+    const origin = top - pins.header.offsetTop;
+    if (y < top || y > origin + pins.divider.offsetTop + 2) return false;
+    // The grip crosses a header's midpoint. All of its expanded links belong to that
+    // header, even while the whole block is animating to another slot.
+    const before = pins.rows.find(item => {
+      const head = (item.querySelector(slots.button) ?? item).getBoundingClientRect();
+      const inset = head.top - item.getBoundingClientRect().top;
+      return y < origin + item.offsetTop + inset + head.height / 2;
+    });
+    const to = before ? pins.rows.indexOf(before) : pins.rows.length;
+    if (drag.pinTo !== to) animatePreview(() => {
+      const layout = baseline.filter(item => item !== row);
+      layout.splice(layout.indexOf(before ?? pins.divider), 0, row);
+      if (pins.rows.length) row.style.setProperty("--ir-pin-inset", page.getComputedStyle(pins.rows[0]).paddingTop);
+      row.dataset.irisrailPinTransfer = "";
+      drag.pinTo = to;
+      preview(layout);
+    });
+    return true;
+  }
+  function placeInGroup(x, y, area) {
     const { group, row, from } = drag;
     const origin = row.getBoundingClientRect();
     const siblings = group.rows.filter(item => item !== row);
-    const top = Math.min(origin.top, siblings[0].getBoundingClientRect().top);
-    const bottom = Math.max(origin.bottom, siblings.at(-1).getBoundingClientRect().bottom);
+    const top = Math.min(origin.top, siblings[0]?.getBoundingClientRect().top ?? origin.top);
+    const bottom = Math.max(origin.bottom, siblings.at(-1)?.getBoundingClientRect().bottom ?? origin.bottom);
     const pointedRow = page.document.elementFromPoint(x, y)?.closest("li[data-thread-item]");
     const inside = x >= area.left && x < area.right && y >= top - 16 && y <= bottom + 16 &&
       (!pointedRow || group.rows.includes(pointedRow));
@@ -294,41 +400,255 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
       const layout = drag.baseline.slice();
       const ordered = reorderItems(group.rows, from, to);
       group.slots.forEach((slot, index) => { layout[slot] = ordered[index]; });
-      layout.forEach((item, index) => item.style.setProperty("--ir-preview-order", index));
-      group.list.dataset.irisrailPreview = "";
+      preview(layout);
     }
+    return inside;
+  }
+  function placeInFolder(drop) {
+    const { row, baseline, group, from } = drag;
+    const previous = drag.drop;
+    drag.drop = drop;
+    if (drop?.kind === "slot") {
+      const { peers, to } = drop;
+      if (previous?.kind === "slot" && previous.to === to && previous.peers.length === peers.length &&
+          peers.every((item, index) => item === previous.peers[index])) return;
+      animatePreview(() => {
+        const layout = baseline.filter(item => item !== row);
+        const index = peers[to] ? layout.indexOf(peers[to]) : layout.indexOf(peers.at(-1)) + 1;
+        layout.splice(index, 0, row);
+        row.style.setProperty("--ir-pin-inset", page.getComputedStyle(peers[0]).paddingTop);
+        row.dataset.irisrailUnpinTransfer = "";
+        drag.to = from;
+        preview(layout);
+      });
+    } else if (previous?.kind === "slot" || (drop && drag.to !== from)) {
+      animatePreview(() => {
+        clearTransferSize(row);
+        clearPreview(group.list, drag.children);
+        drag.to = from;
+      });
+    }
+  }
+  function place(event) {
+    if (!validate()) return;
+    const area = drag.side.getBoundingClientRect();
+    const { clientX: x, clientY: y } = event;
+    const { group, row, from } = drag;
+    const inSidebar = x >= area.left && x < area.right && y >= area.top && y < area.bottom;
+    const inPins = drag.pins && inSidebar && placeInPins(y);
+    const drop = drag.targets && inSidebar ? drag.targets.at(y, drag.baseline, drag.drop) : undefined;
+    if (drag.targets) {
+      placeInFolder(drop);
+      drag.targets.show(drop, y);
+    }
+    drag.point = { x, y };
+    let inside = false;
+    if (!inPins && drag.pinTo !== undefined) animatePreview(() => {
+      drag.pinTo = undefined;
+      drag.to = undefined;
+      clearTransferSize(row);
+      clearPreview(group.list, drag.children);
+      inside = placeInGroup(x, y, area);
+    });
+    else if (!inPins && !drop) inside = placeInGroup(x, y, area);
+    const { to } = drag;
     const box = row.getBoundingClientRect();
-    row.style.setProperty("--ir-row-drag-y", `${inside ? y - drag.grabY - box.top : 0}px`);
-    if (to === from) line.remove();
+    const inset = inPins || drop?.kind === "slot" ? parseFloat(page.getComputedStyle(row).paddingTop) - drag.startInset : 0;
+    row.style.setProperty("--ir-row-drag-y", `${inside || ((drag.pins || drag.targets) && inSidebar) ? y - drag.grabY - box.top - inset : 0}px`);
+    if (!inPins && drop?.kind !== "slot" && (to === from || drop)) line.remove();
     else {
-      const edge = to > from ? box.bottom : box.top;
+      const edge = !inPins && to > from ? box.bottom : box.top;
       Object.assign(line.style, { left: `${box.left + 4}px`, width: `${box.width - 8}px`, top: `${edge}px` });
       if (!line.isConnected) drag.side.append(line);
     }
   }
+  function land(row, head, from) {
+    const offset = from - head.getBoundingClientRect().top;
+    if (!head.isConnected || Math.abs(offset) <= .5 || page.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    finishLanding();
+    row.dataset.irisrailLanding = "";
+    const animation = row.animate({ "--ir-row-drag-y": [`${offset}px`, "0px"] },
+      { duration: 130, easing: "cubic-bezier(.2,.8,.25,1)" });
+    landing = { row, animation };
+    animation.onfinish = () => { if (landing?.animation === animation) finishLanding(); };
+  }
+  function settleTransferMoves(pin, card) {
+    const reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for (const item of pin.list.children) {
+      if (item.inert) continue;
+      const from = pin.tops.get(item) ?? (item === card ? pin.tops.get(pin.row) : undefined);
+      const top = item.offsetTop, remaining = from === undefined ? 0 : from - top;
+      let matched = false;
+      const frames = [{ transform: `translateY(${remaining}px)` }, { transform: "translateY(0px)" }];
+      for (const animation of item.getAnimations()) {
+        const hostFrames = animation.effect?.getKeyframes();
+        if (hostFrames?.length !== 2 || !hostFrames[0].transform?.startsWith("translateY(") ||
+            hostFrames[1].transform !== "translateY(0px)") continue;
+        matched = true;
+        if (reduceMotion) animation.finish();
+        else if (from === undefined && hostFrames[0].opacity !== undefined) {
+          animation.effect.setKeyframes([{ opacity: 0 }, { opacity: 1 }]);
+        } else if (Math.abs(remaining) < 1) animation.finish();
+        else animation.effect.setKeyframes(frames);
+      }
+      if (!pin.positioned && !matched && Math.abs(remaining) >= 1 && !reduceMotion) {
+        item.animate(frames, { duration: 150, easing: "ease-out" });
+      }
+      // Newly revealed rows are already in their intended slots when the
+      // host runs a second list animation for the actual unpin.
+      if (from === undefined) pin.tops.set(item, top);
+    }
+  }
+  function transfer(head, liftedTop) {
+    const { row, group, children, folder, targets, drop, pins, pinTo } = drag;
+    const placement = drop?.kind === "slot" ? { ids: drop.peers.map(item => item.dataset.threadItem), to: drop.to } : null;
+    const positioned = !folder || !!placement;
+    // T3 also retires the source folder heading if its last row was pinned.
+    const folderHeader = folder ? null : children.find(item => item.firstElementChild?.dataset.sidebarRow === group.name);
+    if (folderHeader) folderHeader.setAttribute("data-irisrail-pin-folder", "");
+    const pending = { row, key: row.dataset.threadItem, list: group.list, children, folderHeader, folder, targets, placement, positioned,
+      peers: placement && new Map(drop.peers.map(item => [item.dataset.threadItem, item])) };
+    pendingTransfer = pending;
+    endDrag(true);
+    if (!positioned) {
+      row.dataset.irisrailUnpinHold = "";
+      row.style.setProperty("--ir-row-drag-y", `${liftedTop - head.getBoundingClientRect().top}px`);
+    }
+    const measure = () => {
+      if (pendingTransfer !== pending || !head.isConnected || head.matches(folderKind) === !!folder) return;
+      pending.headHeight = head.getBoundingClientRect().height;
+      pending.tops = new Map(pending.children.map(item => [item, item.offsetTop]));
+      if (!positioned) pending.tops.set(row, head.getBoundingClientRect().top - group.list.getBoundingClientRect().top);
+    };
+    measure();
+    pending.resize = new page.ResizeObserver(measure);
+    for (const item of [head, row, group.list]) pending.resize.observe(item);
+    const isCurrent = () => pendingTransfer === pending && sidebar()?.contains(row) && !row.closest("[inert]") &&
+      row.dataset.threadItem === pending.key;
+    const operation = folder ? unpinAt(row, folder, placement, isCurrent, () => {
+      pending.dispatched = true;
+      // Reveal the seventh slot before the native update can retire a visible
+      // neighbour with an open drawer (or omit the returned thread entirely).
+      if (placement) pending.revealing = targets.showMore();
+    }) : pinAt(row, pins.rows, pinTo);
+    void operation.then(ok => {
+      if (ok) pending.confirmed = true;
+      else if (pendingTransfer === pending) {
+        const from = head.getBoundingClientRect().top;
+        finishLanding();
+        clearShifts();
+        clearTransfer(pending, true);
+        land(row, head, from);
+      }
+    });
+    if (positioned) land(row, head, liftedTop);
+  }
   return {
+    settle(mutations, renderOrdering, transferRelations) {
+      const pin = pendingTransfer;
+      if (!pin || !mutations.some(record => record.type === "childList" &&
+          (record.target === pin.list || record.target.dataset?.threadItem === pin.key))) return;
+      const folderRows = pin.folder && realRows(pin.list).filter(item => item.parentElement === pin.list &&
+        item.querySelector(slots.button)?.dataset.sidebarParent === pin.folder.name);
+      const card = pin.folder ? folderRows.find(item => item.dataset.threadItem === pin.key) :
+        pinnedSection(pin.list)?.rows.find(item => item.dataset.threadItem === pin.key);
+      // With exactly six rows there was no "Show more" until unpinning added
+      // the seventh. Open the new control during the host's first commit.
+      if (pin.dispatched && pin.placement && !pin.revealing && !pin.row.isConnected &&
+          (!card || folderRows.filter(item => pin.peers.has(item.dataset.threadItem)).length < pin.peers.size) && pin.targets.showMore()) {
+        pin.revealing = true;
+        return;
+      }
+      if (pin.dispatched && pin.placement && pin.revealing) {
+        const extra = folderRows.filter(item => item.dataset.threadItem !== pin.key && !pin.peers.has(item.dataset.threadItem));
+        if (extra.length) extendUnpinOrder(pin.key, pin.folder, pin.placement, extra.map(item => item.dataset.threadItem));
+        if (pin.row.isConnected && pin.row.querySelector(slots.button)?.matches(cardKind)) {
+          if (extra.some(item => !item.style.getPropertyValue("--ir-preview-order"))) {
+            const layout = visualOrder([...pin.list.children].filter(item => !item.inert && !extra.includes(item)));
+            const peers = new Set([pin.row, ...pin.peers.values()]);
+            layout.splice(layout.findLastIndex(item => peers.has(item)) + 1, 0, ...extra);
+            layout.forEach((item, index) => item.style.setProperty("--ir-preview-order", index));
+            pin.children = layout;
+            settleTransferMoves(pin);
+          }
+          return;
+        }
+      }
+      const head = card?.querySelector(slots.button);
+      if (!head || head.matches(folderKind) !== !!pin.folder) return;
+      // A newly mounted content-visibility:auto row reports its intrinsic
+      // placeholder height for the first paint, even with the drawer attached.
+      // Measure the whole block before discounting the host's FLIP transforms.
+      card.dataset.irisrailMeasuring = "";
+      transferRelations(pin.row, card);
+      const replacements = new Set([card]);
+      if (pin.peers) for (const peer of folderRows) {
+        const previous = pin.peers.get(peer.dataset.threadItem);
+        if (!previous || previous === peer) continue;
+        transferRelations(previous, peer);
+        peer.dataset.irisrailMeasuring = "";
+        replacements.add(peer);
+        pin.tops.set(peer, pin.tops.get(previous));
+      }
+      clearTransfer(pin);
+      if (pin.folder || pin.list.hasAttribute("data-irisrail-ordered")) renderOrdering();
+      // Resize the replacement's header in normal flow so its entire drawer
+      // and the rows below it follow the same motion.
+      const height = head.getBoundingClientRect().height, reduceMotion = page.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const measured = () => { for (const item of replacements) delete item.dataset.irisrailMeasuring; };
+      if (Math.abs(pin.headHeight - height) > .5 && !reduceMotion) {
+        const resize = head.animate([
+          { height: `${pin.headHeight}px`, overflow: "clip", boxSizing: "border-box" },
+          { height: `${height}px`, overflow: "clip", boxSizing: "border-box" }
+        ], { duration: 160, easing: "ease-in-out" });
+        resize.onfinish = resize.oncancel = measured;
+      } else page.requestAnimationFrame(() => page.requestAnimationFrame(measured));
+      if (landing?.row === pin.row && pin.row !== card) {
+        delete pin.row.dataset.irisrailLanding;
+        card.dataset.irisrailLanding = "";
+        landing.animation.effect.target = card;
+        landing.row = card;
+      }
+      settleTransferMoves(pin, card);
+    },
     start(event, row, lifted) {
-      if (drag || event.button !== 0 || !event.isPrimary) return;
+      if (drag || event.button !== 0 || !event.isPrimary || (pendingTransfer && !pendingTransfer.confirmed)) return;
+      clearTransfer(pendingTransfer);
+      clearShifts();
       const group = currentGroup(row);
-      if (!group || group.rows.length < 2) return;
+      if (!group) return;
+      const pinSection = pinnedSection(group.list);
+      const pins = pinSection && canPin(row) ? pinSection : null;
+      const folder = pinSection && unpinFolder(row);
+      if (group.rows.length < 2 && !pins && !folder) return;
       event.stopPropagation();
       const handle = event.currentTarget, head = handle.parentElement, pointer = event.pointerId, events = new AbortController();
       const from = group.rows.indexOf(row);
       const children = [...group.list.children];
-      finishLanding();
-      drag = { handle, pointer, events, row, group, side: sidebar(), from, to: from,
-        startX: event.clientX, startY: event.clientY, grabY: event.clientY - row.getBoundingClientRect().top, children,
-        baseline: children.slice().sort((left, right) => Number(page.getComputedStyle(left).order) - Number(page.getComputedStyle(right).order)),
+      let grabY = event.clientY - row.getBoundingClientRect().top;
+      if (landing?.row === row) {
+        // Catch a returning card where its grip is painted. The row's layout
+        // slot stays at the destination throughout the landing animation.
+        landing.animation.pause();
+        grabY -= parseFloat(page.getComputedStyle(row).getPropertyValue("--ir-row-drag-y")) || 0;
+      } else finishLanding();
+      const side = sidebar(), targets = folder && folderDropTargets(page, group.list, side, row, pinSection, folder);
+      drag = { handle, pointer, events, row, group, pins, pinSection, folder, targets, side, from, to: from,
+        startX: event.clientX, startY: event.clientY, grabY, children,
+        startInset: parseFloat(page.getComputedStyle(row).paddingTop), baseline: visualOrder(children),
         ids: group.rows.map(item => item.dataset.threadItem), parents: group.rows.map(item => item.querySelector(slots.button)?.dataset.sidebarParent) };
       const on = (type, run) => page.addEventListener(type, run, { capture: true, signal: events.signal });
       on("pointermove", move => {
         if (move.pointerId !== pointer) return;
         if (!drag.active) {
           if (Math.hypot(move.clientX - drag.startX, move.clientY - drag.startY) < 5) return;
+          finishLanding();
           drag.active = true;
           lifted();
           handle.setPointerCapture(pointer);
           row.dataset.irisrailDragging = "true";
+          if (pins && !pins.rows.length) pins.header.dataset.irisrailPinLabel = t(page.document, "置顶会话");
+          targets?.start();
           drag.scroll = dragScrolling(group.list, place, { boundary: drag.side });
         }
         move.stopPropagation(); move.preventDefault();
@@ -336,21 +656,19 @@ export function rowDrag(page, sidebar, currentGroup, commit) {
       });
       on("pointerup", up => {
         if (up.pointerId !== pointer) return;
-        if (!drag.active) { cancel(); return; }
+        if (!drag.active) { endDrag(); landing?.animation.play(); return; }
         up.stopPropagation();
         const liftedTop = head.getBoundingClientRect().top;
-        place(up);
+        if (!validate()) return;
+        if (up.clientX !== drag.point?.x || up.clientY !== drag.point?.y) place(up);
         if (!drag) return;
-        const { to } = drag;
-        cancel();
-        if (to !== from) void commit(row, to);
-        const offset = liftedTop - head.getBoundingClientRect().top;
-        if (head.isConnected && Math.abs(offset) > .5 && !page.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          row.dataset.irisrailLanding = "";
-          const animation = row.animate({ "--ir-row-drag-y": [`${offset}px`, "0px"] },
-            { duration: 130, easing: "cubic-bezier(.2,.8,.25,1)" });
-          landing = { row, animation };
-          animation.onfinish = () => { if (landing?.animation === animation) finishLanding(); };
+        const { to, pinTo, drop } = drag;
+        if (pinTo !== undefined || (drop && drop.kind !== "foreign")) {
+          transfer(head, liftedTop);
+        } else {
+          cancel();
+          if (!drop && to !== from) void commit(row, to);
+          land(row, head, liftedTop);
         }
       });
       on("pointercancel", event => { if (event.pointerId === pointer) cancel(); });
@@ -536,7 +854,7 @@ export function rowTools(document, act, startDrag) {
         const model = options(row), slot = statusSlot(target);
         const first = target.firstElementChild, fallback = first?.matches("div.flex, div.items-center, div.contents") ? first : target;
         let ui = entries.get(row);
-        if (!flags.actions && !model.sortable) { if (ui) remove(ui); continue; }
+        if (!flags.actions && !model.draggable) { if (ui) remove(ui); continue; }
         if (!ui) { ui = make(row, target); entries.set(row, ui); resize.observe(row); }
         ui.model = model;
         if (ui.slot !== slot) {
@@ -544,13 +862,13 @@ export function rowTools(document, act, startDrag) {
           ui.slot = slot;
           if (slot) resize.observe(slot);
         }
-        if (model.sortable && ui.grip.parentNode !== target) target.append(ui.grip);
-        if (!model.sortable && ui.grip.isConnected) ui.grip.remove();
+        if (model.draggable && ui.grip.parentNode !== target) target.append(ui.grip);
+        if (!model.draggable && ui.grip.isConnected) ui.grip.remove();
         if (flags.actions && (slot ? slot.previousElementSibling !== ui.host : ui.host.parentElement !== fallback)) {
           if (slot) slot.before(ui.host); else fallback.append(ui.host);
         }
         if (!flags.actions && ui.host.isConnected) { if (openEntry === ui) closeMenu(); ui.host.remove(); }
-        setRowAttribute(row, "data-irisrail-sortable", model.sortable && "true");
+        setRowAttribute(row, "data-irisrail-sortable", model.draggable && "true");
         setRowAttribute(target, "aria-keyshortcuts", model.sortable ?
           [ui.originalKeys, "Alt+ArrowUp Alt+ArrowDown"].filter(Boolean).join(" ") : ui.originalKeys);
         if (ui.iconOrder !== flags.rowIcons.join(",")) {

@@ -1,6 +1,6 @@
 const english = {
   "重置后激活额度窗口": "Activate quota windows after reset", "7 天": "7 days",
-  "窗口到期后，本机会用所选模型池的额度发送一个简短任务。任务会出现在左栏，同时到期只发送一次。": "When a window resets, this device sends a short task using the selected model pool’s quota. The task appears in the sidebar. One task covers simultaneous resets.",
+  "窗口到期后，会用该账号和模型池的额度，在同一条 Scratch 会话发送简短任务。两窗同时到期只发一次。会话已归档或删除时会新建。": "After a reset, a short task uses this account and model pool’s quota in the same Scratch conversation. Simultaneous resets send one message. Archiving or deleting the conversation starts a new one at the next activation.",
   "正在保存…": "Saving…",
   "等待窗口到期": "Waiting for the window to expire", "窗口已由正常使用激活": "Activated by regular use",
   "任务已发送，等待新的截止时间": "Task sent, waiting for the new reset time", "已读到新的截止时间": "New reset time confirmed",
@@ -57,7 +57,9 @@ const english = {
   "快捷图标": "Shortcut icons", "按选择顺序显示，空间不足的图标移入 ⋯。": "Icons follow selection order. Extra icons move into ⋯ when space is tight.",
   "⋯ 中的原生快捷项": "T3 shortcuts in ⋯", "追加 IrisRail 操作": "Append IrisRail actions",
   "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。": "Keep every T3 menu item and append applicable IrisRail actions.",
-  "拖动会话左侧短条调整组内顺序。聚焦会话后可按 Alt＋↑ / ↓ 移动。": "Drag the stripe on the left to reorder within a group. Focus a conversation and press Alt+↑ / ↓ to move it.",
+  "拖动左侧短条或按 Alt＋↑ / ↓ 可调整组内顺序。在配对桌面版，可拖到置顶区，或拖回原项目取消置顶。展开的子任务和侧聊随会话一起移动。": "Drag the left stripe or press Alt+↑ / ↓ to reorder within a group. On a paired desktop, drag a conversation into the pinned section or back to its project to unpin it. Expanded subtasks and side chats move with it.",
+  "此会话属于「{project}」": "This conversation belongs to “{project}”",
+  "取消置顶，返回「{project}」": "Unpin and return to “{project}”",
   "⋯ 菜单": "⋯ menu", "快捷操作设置": "Shortcut settings", "收尾会话": "Settle conversation", "取消会话收尾": "Unsettle conversation",
   "跟随 T3 语言": "Use T3 language", "已设为快捷图标": "Already a shortcut icon",
   "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。": "Click to select actions. Drag a selected action to any cell to reorder, or use Alt + ← / →.",

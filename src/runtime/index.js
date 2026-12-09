@@ -1,17 +1,17 @@
 import { slots, realRows, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
-import { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, subagentNavigation } from "../adapters/navigation.js";
+import { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, resolveUnpinFolder, subagentNavigation } from "../adapters/navigation.js";
 import { rightThreadEvents } from "../adapters/right-panel.mjs";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
 import { groupExecutionChildren, groupRelations, groupUsageChildren, relationSource } from "../adapters/subagents.mjs";
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
-import { activeOrderKey, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
+import { activeOrderKey, folderUnpinOrders, folderUnpinView, insertFolderThread, planPin, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
 import { bindAutoHistory } from "../adapters/turn-history.mjs";
-import { bindHostRowMenu, shortcutIds } from "../adapters/host-menu.mjs";
+import { bindHostRowMenu, confirmRowUnpin, shortcutIds } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
@@ -107,8 +107,8 @@ export function install(page = window, desktop) {
   }
   syncRootSettings();
   let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map();
-  let lastHref, previousKey, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
-  let meter, sampledSecond, measuredDetail, textTurn, textStart, tps, chart;
+  let lastHref, previousRoute, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
+  let meter, sampledSecond, measuredDetail, textTurn, textStart, firstTurnSince, tps, chart;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
   const observedPreferences = {};
   const preferences = () => nativeSettings(storage, observedPreferences);
@@ -121,8 +121,8 @@ export function install(page = window, desktop) {
   }
   const clock = sharedClock(() => {
     render();
-    const ref = current(), now = Date.now();
-    if ((flags.hud || relations.wantsReply(previousKey)) && ref?.threadId && isRunning(threads.get(previousKey)) && now - detailRefreshAt >= 1500) {
+    const ref = current(), key = previousRoute?.key, now = Date.now();
+    if ((flags.hud || relations.wantsReply(key)) && ref?.threadId && isRunning(threads.get(key)) && now - detailRefreshAt >= 1500) {
       detailRefreshAt = now;
       void watches.get(ref.environmentId)?.tracker.refreshDetail(ref, connectionGeneration(ref.environmentId));
     }
@@ -367,7 +367,15 @@ export function install(page = window, desktop) {
   const ordering = sidebarOrdering(), optimistic = new Map();
   const fullSession = selectedRelationHistory((ref, signal) => readHistory(ref, signal, "throughput"), render);
   let groups = new Map(), folderOrders = loadValue(storage, folderOrderKey, {});
-  const drag = rowDrag(page, sidebar, sortableGroup, reorder);
+  function readFolderOrders() {
+    folderOrders = loadValue(storage, folderOrderKey, {});
+    return folderOrders;
+  }
+  const unpins = folderUnpinOrders(readFolderOrders, next => {
+    storage.setItem(folderOrderKey, JSON.stringify(next));
+    folderOrders = next;
+  });
+  const drag = rowDrag(page, sidebar, sortableGroup, reorder, { canPin, pinAt, unpinFolder, unpinAt, extendUnpinOrder });
   const right = subagentNavigation(page, notify);
   let pendingSideAction, replyView;
   const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,
@@ -415,7 +423,8 @@ export function install(page = window, desktop) {
       if (id === "filter-by-project" || id === "project-settings") return !!thread?.projectId;
       return true;
     }
-    return { extras, labels, tips, applicable, allowUnread: paired && unread, shortcuts: flags.menuActions, sortable: !!group,
+    return { extras, labels, tips, applicable, allowUnread: paired && unread, shortcuts: flags.menuActions,
+      draggable: !!group, sortable: !!group && group.rows.length > 1,
       disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || stopped || (paired && !unread),
         branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
   }
@@ -469,12 +478,120 @@ export function install(page = window, desktop) {
     const prefs = preferences(), side = sidebar();
     return { boring: prefs.boring || !!side?.querySelector(slots.folder), working: prefs.working || !!side?.querySelector(slots.working) };
   }
+  function renderOrdering(side = sidebar()) {
+    // T3 passes through the home route with the same sidebar while moving to a new draft.
+    const supported = flags.order && (composerRoute(page.location.href) || appLocation().pathname === "/");
+    const view = folderUnpinView(supported ? side : null, threads, unpins.withLocalOrders(folderOrders), unpins.pending);
+    groups = ordering.render(supported ? side : null, view.threads, layout(), view.orders, pendingOrder);
+  }
   function sortableGroup(row) {
     const group = groups.get(row);
-    if (!flags.order || !row.isConnected || !group || group.rows.length < 2) return null;
-    if (group.name.startsWith("folder:")) return group;
+    if (!flags.order || !row.isConnected || !group) return null;
+    if (group.name.startsWith("folder:")) return group.rows.length >= 2 || canPin(row) ? group : null;
     const pending = optimistic.get(group.name);
-    return (!pending || pending.confirmed) && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId)) ? group : null;
+    if (pending && !pending.confirmed) return null;
+    if (group.rows.length >= 2 && group.rows.every(item => connection(splitKey(item.dataset.threadItem)?.environmentId))) return group;
+    if (!unpinFolder(row)) return null;
+    return { ...group, rows: [row], slots: [group.slots[group.rows.indexOf(row)]] };
+  }
+  function unpinFolder(row) {
+    const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
+    if (disposed || !flags.order || !ref || !row.isConnected || row.closest("[inert]") || groups.get(row)?.name !== "pinned" ||
+        !thread?.pinnedAt || thread.archivedAt || busy.has(key) || unpins.pending.has(key) ||
+        (optimistic.has("pinned") && !optimistic.get("pinned").confirmed) ||
+        !connection(ref.environmentId)) return null;
+    const list = row.parentElement;
+    const header = list.querySelector(':scope > [data-testid="sidebar-pinned-header"]:not([inert])');
+    const divider = list.querySelector(':scope > [data-testid="sidebar-pinned-divider"]:not([inert])');
+    if (!header || !divider || !(header.compareDocumentPosition(row) & page.Node.DOCUMENT_POSITION_FOLLOWING) ||
+        !(row.compareDocumentPosition(divider) & page.Node.DOCUMENT_POSITION_FOLLOWING)) return null;
+    const project = frames.get(ref.environmentId)?.shell?.projects?.find(item => item.id === thread.projectId);
+    return resolveUnpinFolder(page, row, ref, thread.projectId, project, threads);
+  }
+  async function unpinAt(row, folder, placement, isCurrent, onDispatch) {
+    const key = row.dataset.threadItem, ref = splitKey(key), name = folder?.name;
+    if (!name) return false;
+    let job;
+    const validDrop = () => {
+      if (!isCurrent() || row.dataset.threadItem !== key || name !== unpinFolder(row)?.name) return false;
+      if (placement === null) return true;
+      if (!placement || !insertFolderThread([], key, placement)) return false;
+      const peers = realRows(row.parentElement).filter(peer => peer.parentElement === row.parentElement &&
+        peer.querySelector(slots.button)?.dataset.sidebarParent === name && peer.checkVisibility({ visibilityProperty: true }));
+      peers.sort((left, right) => Number(page.getComputedStyle(left).order) - Number(page.getComputedStyle(right).order));
+      return peers.length === placement.ids.length && peers.every((peer, i) => placement.ids[i] === peer.dataset.threadItem);
+    };
+    try {
+      if (!validDrop()) return false;
+      if (!await confirmRowUnpin(page, row, threads.get(key).title, locale(document, flags.lang), subscriptions.signal) || !validDrop()) return false;
+      job = unpins.begin(key, name, placement, threads.get(key).pinnedAt);
+      busy.add(key);
+      tools.rememberReorderFocus(row);
+      onDispatch?.();
+      await dispatchReliable(ref, "thread.unpin", undefined, isCurrent);
+      unpins.commit(job);
+      clearNotice();
+      return true;
+    } catch (error) {
+      if (job?.confirmed) {
+        notifyUnpinOrderError(error);
+        return true;
+      }
+      notify(error.message);
+      return false;
+    } finally {
+      if (job) {
+        busy.delete(key);
+        if (!job.confirmed) unpins.cancel(job);
+        else if (threads.get(key)?.pinnedAt !== job.pinnedAt) unpins.pending.delete(key);
+        refresh(true);
+        render();
+      }
+    }
+  }
+  function extendUnpinOrder(key, folder, placement, extraIds) {
+    if (disposed) return false;
+    try { return unpins.extend(key, folder?.name, placement, extraIds); }
+    catch (error) { notifyUnpinOrderError(error); return true; }
+  }
+  function notifyUnpinOrderError(error) {
+    const message = locale(document, flags.lang) === "en" ?
+      "Thread unpinned. Could not save the folder order." : "已取消置顶，但未能保存项目排序。";
+    notify(`${message} ${error.message}`);
+  }
+  function canPin(row) {
+    const group = groups.get(row), key = row.dataset.threadItem, thread = threads.get(key);
+    return flags.order && group?.name.startsWith("folder:") && thread && !thread.pinnedAt && !thread.archivedAt &&
+      !busy.has(key) && !optimistic.has("pinned") && !!connection(splitKey(key)?.environmentId) &&
+      !!group.list.querySelector(':scope > [data-testid="sidebar-pinned-header"]:not([inert])') &&
+      !!group.list.querySelector(':scope > [data-testid="sidebar-pinned-divider"]:not([inert])');
+  }
+  async function pinAt(row, pinnedRows, to) {
+    if (!canPin(row)) return false;
+    const key = row.dataset.threadItem, ids = pinnedRows.map(item => item.dataset.threadItem);
+    if (ids.some(id => !threads.get(id)?.pinnedAt)) return false;
+    const keys = new Map([...threads].filter(([, thread]) => thread.pinnedAt).map(([id, thread]) => [id, thread.pinOrderKey]));
+    const changes = planPin(ids, key, to, keys);
+    const move = changes.find(change => change.id === key);
+    if (!move || changes.some(change => !connection(splitKey(change.id)?.environmentId))) return false;
+    busy.add(key);
+    tools.rememberReorderFocus(row);
+    try {
+      // Resolve legacy ties before the host mounts the card in its destination slot.
+      for (const change of changes) {
+        if (change !== move) await dispatchReliable(splitKey(change.id), "thread.pin.reorder", change.orderKey);
+      }
+      await dispatchReliable(splitKey(key), "thread.pin", move.orderKey);
+      clearNotice();
+      return true;
+    } catch (error) {
+      notify(error.message);
+      return false;
+    } finally {
+      busy.delete(key);
+      refresh(true);
+      render();
+    }
   }
   async function reorder(row, to) {
     const group = sortableGroup(row);
@@ -487,7 +604,7 @@ export function install(page = window, desktop) {
     if (name.startsWith("folder:")) {
       try {
         const saved = loadValue(storage, folderOrderKey, {});
-        const next = { ...saved, [name]: saveFolderOrder(ids, saved[name] ?? [], ordered) };
+        const next = { ...saved, [name]: saveFolderOrder(ids, unpins.withLocalOrders(saved)[name] ?? [], ordered) };
         storage.setItem(folderOrderKey, JSON.stringify(next));
         folderOrders = next;
         clearNotice();
@@ -630,12 +747,13 @@ export function install(page = window, desktop) {
       Promise.resolve(desktop.wake?.()).then(check);
     });
   }
-  async function dispatchReliable(ref, type, options) {
+  async function dispatchReliable(ref, type, options, isCurrent) {
     const commandId = page.crypto.randomUUID();
     try { return await dispatch(ref, type, options, commandId); }
     catch (error) {
       if (!desktop || (error?.status !== 401 && (error?.status || connection(ref.environmentId)))) throw error;
       if (!await waitConnection(ref.environmentId, true)) throw new Error(desktopUnavailable(ref.environmentId));
+      if (isCurrent && !isCurrent()) throw new Error(t(document, "已取消"));
       return dispatch(ref, type, options, commandId);
     }
   }
@@ -950,6 +1068,7 @@ export function install(page = window, desktop) {
   function measureOutput(ref, key, thread, detail, now) {
     const enabled = flags.hud && flags.tps && !document.hidden && !!ref?.threadId;
     if (!enabled) {
+      firstTurnSince = undefined;
       stream.select(null); meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
       return;
     }
@@ -974,8 +1093,15 @@ export function install(page = window, desktop) {
     if (currentTurn) textStart = start;
     else if (Number.isFinite(runStart)) textStart = runStart;
     else if (nextTurn !== textTurn) textStart = now;
+    // A draft can render its first answer before the desktop reports the new
+    // thread. Attribute those observed changes only after confirming its age and run.
+    if (firstTurnSince !== undefined && thread) {
+      const fresh = timeMs(thread.createdAt) >= firstTurnSince;
+      if (fresh && nextTurn) stream.flush((tokens, at) => meter.addText(nextTurn, textStart, tokens, at));
+      if (!fresh || nextTurn || thread.latestRunCompletedAt != null) firstTurnSince = undefined;
+    }
     textTurn = nextTurn;
-    stream.select(nextTurn ? ref : null, nextTurn);
+    stream.select(nextTurn || (firstTurnSince !== undefined && !flags.powerSave) ? ref : null, nextTurn);
     if (detail !== measuredDetail) {
       measuredDetail = detail;
       const responseAt = timeMs(turn?.responseAt);
@@ -1017,9 +1143,11 @@ export function install(page = window, desktop) {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
     const thread = threads.get(key);
-    if (key !== previousKey) {
+    if (key !== previousRoute?.key) {
       if (textTurn) stream.flush((tokens, at) => meter.addText(textTurn, textStart, tokens, at));
-      stream.select(null); previousKey = key;
+      stream.select(null);
+      firstTurnSince = ref?.threadId && ref.environmentId === previousRoute?.environmentId ? previousRoute.draftAt : undefined;
+      previousRoute = { key, environmentId: ref?.environmentId, draftAt: ref?.draftId ? Date.now() : undefined };
       meter = textTurn = measuredDetail = sampledSecond = tps = chart = undefined;
       detailRefreshAt = -Infinity;
     }
@@ -1033,9 +1161,7 @@ export function install(page = window, desktop) {
         thread?.activeRunId, thread?.latestRunCompletedAt, thread?.lastVisitedAt, thread?.pendingRuntimeRequest,
         entry?.status, entry?.childKey, entry?.request]) : rowFeedback.get(key)?.authority;
     }, new Map(waiting.map(entry => [entry.key, entry])));
-    // T3 passes through the home route with the same sidebar while moving to a new draft.
-    const orderSidebar = flags.order && (composerRoute(page.location.href) || appLocation().pathname === "/");
-    groups = ordering.render(orderSidebar ? side : null, threads, layout(), folderOrders, pendingOrder);
+    renderOrdering(side);
     drag.validate();
     const hudFrame = usageFrame(visible, ref?.environmentId ?? accountEnvironment(), selected);
     let session = visible?.detail?.sessionOutput;
@@ -1089,6 +1215,10 @@ export function install(page = window, desktop) {
       recentQuotas.save(environmentId, frame.quotas);
     }
     collectThreads();
+    if (frame.shellSource === "live") {
+      for (const [key, job] of unpins.pending) if (job.confirmed && splitKey(key).environmentId === environmentId &&
+        threads.get(key)?.pinnedAt !== job.pinnedAt) unpins.pending.delete(key);
+    }
     const background = () => document.hidden || !document.hasFocus();
     notifications.accept(frame, { enabled: flags.notify, background: background(), nativeMode: preferences().notificationMode,
       canDeliver: () => !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
@@ -1170,6 +1300,7 @@ export function install(page = window, desktop) {
     });
   }
   function hostChanged(mutations) {
+    drag.settle(mutations, renderOrdering, relations.transferRow);
     ordering.settleMoves(mutations);
     stream.observe(mutations, Date.now());
     if (pendingFrame || mutations?.every(record => root.contains(record.target) || record.target.closest?.("[data-irisrail-host], [data-irisrail-menu]") || (record.type === "childList" &&

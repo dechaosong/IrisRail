@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { accountOverview, projectionMetrics, sessionOutput, quotaWindows, subscriptionView } from "../src/adapters/metrics.mjs";
 import { createTpsMeter, formatTps, textTokenEstimate } from "../src/adapters/throughput.mjs";
-import { orderKeyBetween, activeOrderKey, planMove, planReorder, folderVisualOrder, saveFolderOrder, validOrderKey, manualSection } from "../src/adapters/order.mjs";
+import { orderKeyBetween, activeOrderKey, planMove, planPin, planReorder, folderVisualOrder, saveFolderOrder, validOrderKey, manualSection } from "../src/adapters/order.mjs";
 import { sample, bounded } from "./fixtures.mjs";
 
 test("session throughput weights fully measured runs and reports their share of finished runs", () => {
@@ -236,6 +236,23 @@ test("folder ordering keeps filtered threads and puts new arrivals before known 
   const next = saveFolderOrder(["a:new", "a:one", "a:two"], saved, ["a:two", "a:one", "a:new"]);
   assert.deepEqual(next, ["a:two", "a:one", "a:hidden", "a:new"]);
   assert.deepEqual(folderVisualOrder(["a:one", "a:new", "a:hidden", "a:two"], next), next);
+});
+
+test("pinning into an empty or occupied slot preserves distinct keys and reserves hidden pins", () => {
+  assert.deepEqual(planPin([], "new", 0, new Map()), [{ id: "new", orderKey: "n" }]);
+  for (const existing of [["b", "n"], ["d", "d"], [null, null]]) {
+    for (const to of [0, 1, 2]) {
+      const ids = ["first", "last"], keys = new Map([["first", existing[0]], ["last", existing[1]], ["hidden", "h"]]);
+      const changes = planPin(ids, "new", to, keys);
+      assert.ok(changes.every(({ id, orderKey }) => id !== "hidden" && orderKey !== "h" && validOrderKey(orderKey)));
+      if (existing[0] === "b") assert.deepEqual(changes.map(change => change.id), ["new"]);
+      for (const { id, orderKey } of changes) keys.set(id, orderKey);
+      const ordered = ids.toSpliced(to, 0, "new").map(id => keys.get(id));
+      assert.ok(ordered[0] < ordered[1] && ordered[1] < ordered[2]);
+    }
+  }
+  assert.deepEqual(planPin(["a"], "a", 1, new Map()), []);
+  assert.deepEqual(planPin(["a"], "b", -1, new Map()), []);
 });
 
 test("managed quota status wins over cached proxy metadata and terminal accounts expose no windows", () => {

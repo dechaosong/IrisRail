@@ -151,7 +151,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
   function wakeupControls() {
     const box = el("details", "ir-wakeup"), title = el("summary");
     title.append(el("span", "ir-setting-label", "重置后激活额度窗口"), icon(document, "chevron"));
-    const hint = el("p", "ir-setting-hint", "窗口到期后，本机会用所选模型池的额度发送一个简短任务。任务会出现在左栏，同时到期只发送一次。");
+    const hint = el("p", "ir-setting-hint", "窗口到期后，会用该账号和模型池的额度，在同一条 Scratch 会话发送简短任务。两窗同时到期只发一次。会话已归档或删除时会新建。");
     const pools = el("div", "ir-wakeup-pools"), message = el("output", "ir-note");
     message.setAttribute("aria-live", "polite");
     box.append(title, hint, pools, message);

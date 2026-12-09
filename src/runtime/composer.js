@@ -615,8 +615,11 @@ export function createComposer(document, actions, side = false) {
     const cache = flags.cache && (cacheRate != null ? pct(cacheRate) : hasConversation ? "—" : "");
     const speed = flags.tps && (tpsText || (hasConversation ? "— tok/s" : ""));
     const percent = flags.context ? context?.usedPercent : null;
+    // The thread route exists before its first usage snapshot.
+    const contextHint = flags.context && selection && percent == null ?
+      (context?.usedTokens != null ? `上下文已用 ${tokens(context.usedTokens)} tokens` : "上下文用量暂无数据") : "";
     const stale = account?.refreshFailed && !refreshing;
-    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, waitingHint, cache, percent, side && percent == null && context?.usedTokens, flags.quotaMode, stale]);
+    const next = JSON.stringify([flags.hud, quotas, quotaLabel, speed, waitingHint, cache, percent, contextHint, flags.quotaMode, stale]);
     if (signature !== next) {
       signature = next; parts = [];
       if (flags.hud) {
@@ -636,9 +639,9 @@ export function createComposer(document, actions, side = false) {
           node.title = waitingHint || "最近 5 秒的输出速度"; parts.push(node);
         }
         if (percent != null) parts.push(part("context", "", pct(percent), percent));
-        else if (side) {
+        else if (contextHint) {
           const node = part("context", "", context?.usedTokens != null ? compact(context.usedTokens) : "—", 0);
-          node.title = context?.usedTokens != null ? `${tokens(context.usedTokens)} tokens` : "上下文用量暂无数据";
+          node.title = contextHint;
           parts.push(node);
         }
       }
@@ -648,7 +651,7 @@ export function createComposer(document, actions, side = false) {
       }
       fill(probe, parts);
       summary.setAttribute("aria-label", ["打开用量明细", quotaLabel, ...quotas.map(item => `${windowKind(item) === "week" ? "周" : "5h"} ${flags.quotaMode === "used" ? "已用" : "剩余"} ${pct(percentOf(item, flags))}`), flags.hud && speed ? tpsText || "输出速度暂无数据" : "", flags.hud && speed && waitingHint,
-        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && percent != null ? `上下文已用 ${pct(percent)}` : ""].filter(Boolean).join("，"));
+        flags.hud && cache ? cacheRate == null ? "缓存命中暂无数据" : `缓存 ${cache}` : "", flags.hud && (percent != null ? `上下文已用 ${pct(percent)}` : contextHint)].filter(Boolean).join("，"));
     }
     if (panel.matches(":popover-open")) detail();
     layout();
