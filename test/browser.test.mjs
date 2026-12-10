@@ -582,11 +582,20 @@ test("a read pinned card keeps clickable shortcuts through repeated native hover
     await page.press("Tab");
     assert.deepEqual(await page.evaluate(visibleRowActions, "pinned-tools"), actions, `${width}px, keyboard`);
     await clickRowControl(page, moreAction, "pinned-tools");
-    assert.equal(await page.evaluate(() => document.querySelector('#pinned-tools [data-irisrail-host="row"]').shadowRoot
-      .querySelectorAll('[role=menu] [data-command="branch"]').length), Number(!actions.includes("branch")));
+    assert.deepEqual(await page.evaluate(() => {
+      const root = document.querySelector('#pinned-tools [data-irisrail-host="row"]').shadowRoot;
+      return [root.querySelectorAll('[role=menu] [data-command="branch"]').length,
+        root.querySelector('[role=menu] [data-command="pin"]')?.textContent ?? null];
+    }), [Number(!actions.includes("branch")), "取消置顶"]);
     await page.press("Escape");
     await page.evaluate(() => document.querySelector("textarea").focus());
   }
+  await installHostMenu(page, true);
+  await page.evaluate(() => { hostItems.splice(1, 0, { id: "unpin", label: "取消置顶" }); });
+  await clickRowControl(page, moreAction, "pinned-tools");
+  assert.ok(await page.evaluate(() => lastMenu.items.some(item => item.id === "unpin" && item.label === "取消置顶")));
+  await page.evaluate(() => chooseItem("unpin"));
+  await page.waitFor("置顶行更多菜单执行原生取消置顶", () => hostResult === "unpin");
 }, { paired: true, threads: base => [{ ...base, id: "pinned-tools", pinnedAt: 2, lastVisitedAt: "2026-11-02T00:00:00Z",
   latestRunStartedAt: "2026-11-01T00:00:00Z", latestRunCompletedAt: "2026-11-01T02:00:00Z" }] }));
 

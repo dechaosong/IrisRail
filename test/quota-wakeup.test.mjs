@@ -551,3 +551,29 @@ test("busy or unverifiable targets and ambiguous dispatch receipts never fall th
     assert.deepEqual(host.writes.slice(1), afterWrite ? ["orchestration.dispatchCommand"] : [], shape);
   }
 });
+
+test("restarting or refreshing after an OAuth token rotation preserves the same account's switch and still drops a different account", async t => {
+  for (const login of ["one", "another"]) {
+    const f = await fixture(t);
+    f.data = packet(reading(.8, origin + week));
+    const before = await f.configure("one", "week");
+    assert.equal(before.wakeup.gemini.week, true);
+    assert.equal(f.reads.length, 1);
+
+    // Simulate OAuth token refresh (file rotated) followed by daemon restart / plugin update.
+    await f.switchLogin("one", login);
+    f.service.close();
+    f.service = f.open();
+
+    const after = await f.service.refresh("one");
+    assert.notEqual(after.quotaScope, before.quotaScope);
+    assert.equal(after.wakeup.gemini.week, login === "one");
+    assert.equal(f.reads.length, 2);
+    assert.deepEqual(f.sends, []);
+
+    // Subsequent refreshes after rebind should not trigger additional ACP reads.
+    const again = await f.service.refresh("one");
+    assert.equal(again.wakeup.gemini.week, login === "one");
+    assert.equal(f.reads.length, 2);
+  }
+});

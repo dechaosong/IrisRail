@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v2.0.3](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.3) · Tested with stable T3 Code <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v2.0.4](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.4) · Tested with stable T3 Code <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## Side-by-side preview
 
@@ -89,7 +89,7 @@ Open **T3 Settings → Appearance → IrisRail** or click the gear icon in Usage
 
 - **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). Row shortcuts default to Archive, Mark unread and Create chat branch (up to 3 icons; overflow moves into `⋯`), can be reordered, and can include **Export Markdown** (uses full thread history when available, noting scope if only visible messages are exported).
 - Drag the left stripe or press `Alt + ↑ / ↓` to reorder conversations within a group. On a paired desktop, drag a conversation from its folder into the pinned section to pin it. Drag it back to a specific spot in its project to unpin it. Drop on a collapsed project heading to restore its usual order, or hover to open the folder and choose a spot. Expanded subtasks and side chats move with their parent. If you release over a different folder, the conversation stays pinned and a notification names its folder.
-- Desktop archiving gives you 8 seconds to undo. **Background alerts** are off by default and notify on approvals, questions, failures and ordinary completions while keeping successful scheduled runs quiet.
+- Desktop archiving gives you 8 seconds to undo. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. **Background alerts** are off by default and notify on approvals, questions, failures and ordinary completions while keeping successful scheduled runs quiet.
 - **Turn details** (**Composer → Turn details**, both off by default and preserved across preset changes): **Allow collapsing failed or stopped turns** hides tool calls, progress and recovered retries while keeping your prompts, final reply, final error and pending requests visible; **Automatically load earlier turns** fetches older turns page by page via T3 history pagination.
 - **HTML files and browser tabs** (**Composer → HTML files and browser tabs**, on by default): controls the extra macOS desktop **Open in system browser** entry on `.html` / `.htm` message files and right-pane web or HTML tabs. HTTP(S) links in messages always use T3’s native menu.
 
@@ -102,7 +102,7 @@ All three installs share the same sidebar, composer HUD, session analysis and us
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v2.0.3 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.4 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +111,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v2.0.3.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail-edge-v2.0.3.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v2.0.4.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.4/irisrail-edge-v2.0.4.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.4/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

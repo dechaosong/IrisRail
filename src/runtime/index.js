@@ -207,6 +207,22 @@ export function install(page = window, desktop) {
     return composerSelection(route, state, detail, thread);
   }
   const localEnvironment = () => document.documentElement.dataset.irisrailHostEnv || desktop?.status().environmentId || sameOrigin.localEnvironment();
+  const isLocalQuotaEnv = env => {
+    if (!desktop) return false;
+    if (!flags.multiEnvSupport || !env) return true;
+    const hostEnv = desktop.status().environmentId || localEnvironment();
+    return !hostEnv || env === hostEnv;
+  };
+  const environmentLabel = (key, parentKey) => {
+    const childEnv = splitKey(key)?.environmentId, parentEnv = splitKey(parentKey)?.environmentId;
+    if (!childEnv) return null;
+    const hostEnv = localEnvironment();
+    if (childEnv === parentEnv && (!hostEnv || childEnv === hostEnv)) return null;
+    const name = frames.get(childEnv)?.config?.environmentName;
+    if (name) return name;
+    if (hostEnv && childEnv === hostEnv) return "本机";
+    return childEnv.length > 14 ? childEnv.slice(0, 12) + "…" : childEnv;
+  };
   function current() {
     const route = composerRoute(page.location.href);
     if (!route?.draftId) return route;
@@ -309,10 +325,12 @@ export function install(page = window, desktop) {
       const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
       const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
       const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
-      const verified = desktop ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed : sameOrigin.verified(id);
+      const localManaged = isLocalQuotaEnv(id);
+      const verified = localManaged ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed :
+        (candidate?.config?.providers?.length ? true : sameOrigin.verified(id));
       const frame = verified ? candidate : null;
       const custom = currentSources(frame) ?? [];
-      const list = accountOverview(frame && { ...frame, custom }, !!desktop).map(account => {
+      const list = accountOverview(frame && { ...frame, custom }, localManaged).map(account => {
         const key = JSON.stringify([id, account.instanceId]), failure = refreshFailures.get(key);
         return { ...account, refreshing: account.refreshing || refreshing.has(key),
           refreshFailed: account.refreshFailed || !!(failure && failure.quotaScope === account.quotaScope && failure.checkedAt === account.checkedAt) };
@@ -409,7 +427,9 @@ export function install(page = window, desktop) {
     const stopped = thread?.status === "interrupted" || thread?.status === "cancelled";
     const unread = !running && !stopped && (paired ? canMarkUnread(thread, state) : !desktopWindow);
     const extras = ref ? ["branch"] : [], labels = {}, tips = {};
-    if (thread?.pinnedAt) labels.pin = "取消置顶";
+    const target = row.querySelector(slots.button);
+    if (thread?.pinnedAt || (!thread && (target?.dataset.sidebarParent === "pinned" ||
+        target?.querySelector("button .lucide-pin, button .lucide-pin-off")))) labels.pin = "取消置顶";
     if (thread?.settledAt) labels.settle = "取消会话收尾";
     if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
     if (running) tips.unread = "会话运行中，完成后可标为未读";
@@ -851,7 +871,20 @@ export function install(page = window, desktop) {
           return;
         }
         await archiveThread(ref, {
-          thread: () => threads.get(key), confirmArchive: preferences().confirmArchive, routeRevision: () => routeRevision,
+          thread: () => threads.get(key), confirmArchive: preferences().confirmArchive,
+          guardScheduledArchive: flags.scheduledArchiveGuard === true,
+          isScheduled: async currentThread => {
+            if (currentThread?.creationSource === "scheduled_task") return true;
+            const detail = sameRef(frame?.ref, ref) ? frame?.detail : null;
+            if (detail?.scheduledRuns?.length) return true;
+            if (Array.isArray(detail?.scheduledRuns) && detail.sequence >= (frame?.shell?.sequence ?? 0)) return false;
+            try {
+              const snapshot = await readHistory(ref, subscriptions.signal);
+              return snapshot?.projection?.messages?.some(item => item.threadId === ref.threadId && item.role === "user" && item.scheduledTaskId) === true;
+            } catch { return false; }
+          },
+          confirmScheduled: title => page.confirm(t(document, `「${title}」绑定了定时任务。归档会阻断定时投递，建议改用「暂缓」保持静默。仍要归档吗？`)),
+          routeRevision: () => routeRevision,
           confirm: title => page.confirm(t(document, `归档「${title}」？`)), href: () => page.location.href, current,
           dispatch: dispatchReliable, undo: undo => { clearNotice(); notify("已归档会话", undo); },
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
@@ -1022,6 +1055,7 @@ export function install(page = window, desktop) {
     return { count: children.length, reported, syncing, total: knownTotal ? total : null, cacheRate: input ? 100 * cached / input : null };
   }
   function usageFrame(visible, env, selected) {
+    if (!isLocalQuotaEnv(env)) return visible ? { ...visible, custom: currentSources(visible), canRefreshQuota: false, canRetryQuota: false } : visible;
     const sameConnection = visible?.connectionGeneration === connectionGeneration(env);
     const quotas = sameConnection ? visible?.quotas : staleQuotas(visible?.quotas, !connectionGeneration(env));
     const refreshKey = JSON.stringify([env, selected?.instanceId]), account = quotas?.[selected?.instanceId];
@@ -1071,7 +1105,7 @@ export function install(page = window, desktop) {
       canRefreshDetail: !!generation || (!desktop && sameOrigin.verified(env)), detailPending: entry.pending };
     sideView.hud.mount(pane);
     sideView.hud.render(childFrame, model, null, { ...flags, hud: true, quota: true, cache: true, context: true, tps: false },
-      !!desktop, refreshing.has(JSON.stringify([env, model?.instanceId])), thread, null);
+      isLocalQuotaEnv(env), refreshing.has(JSON.stringify([env, model?.instanceId])), thread, null);
   }
   function measureOutput(ref, key, thread, detail, now) {
     const enabled = flags.hud && flags.tps && !document.hidden && !!ref?.threadId;
@@ -1171,14 +1205,15 @@ export function install(page = window, desktop) {
     }, new Map(waiting.map(entry => [entry.key, entry])));
     renderOrdering(side);
     drag.validate();
-    const hudFrame = usageFrame(visible, ref?.environmentId ?? accountEnvironment(), selected);
+    const hudEnv = ref?.environmentId ?? accountEnvironment();
+    const hudFrame = usageFrame(visible, hudEnv, selected);
     let session = visible?.detail?.sessionOutput;
     if (ref?.threadId && flags.hud && flags.tps && hud.isOpen() && !document.hidden && visible?.detail?.sessionHistoryKey) {
       const revision = JSON.stringify([connectionGeneration(ref.environmentId), visible.detail.sessionHistoryKey]);
       session = fullSession.select(key, revision, value => value)?.value;
     } else fullSession.clear();
     hud.render({ ...hudFrame, ref },
-      selected, tps, flags, !!desktop,
+      selected, tps, flags, isLocalQuotaEnv(hudEnv),
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
       chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
     syncSideUsage(ref);
@@ -1188,7 +1223,7 @@ export function install(page = window, desktop) {
     syncMenu();
     const rows = realRows(side);
     relations.render(rows, { threads, groups: related, routeKey: key, flags,
-      activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers });
+      activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers, environmentLabel });
     tools.render(rows, flags, rowModel);
     syncClock();
   }

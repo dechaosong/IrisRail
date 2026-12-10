@@ -393,7 +393,12 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     await entry.pending;
     if (closed || (providers.get(id) !== provider && entries.get(id) !== entry) || entry.controller?.signal.aborted) throw new Error("账号配置已更换");
     if (wake?.scope(id) !== entry.wakeScope) throw new Error("账号配置已更换");
-    return entry.wakeScope ? wake.present(id, entry.value) : entry.value;
+    if (entry.wakeScope) {
+      await wake.rebind?.(id, entry.wakeScope);
+      if (closed || wake?.scope(id) !== entry.wakeScope) throw new Error("账号配置已更换");
+      return wake.present(id, entry.value);
+    }
+    return entry.value;
   }
   function snapshot(activeInstanceId, stale = false) {
     return closed ? {} : Object.fromEntries([...providers.values()].map(provider => {

@@ -47,7 +47,8 @@ export function settingsStore(storage) {
     const { turnProgress, hideLocalMachine, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, autoHistory: false, projectHeaderHighlight: false, ...appearanceDefaults,
+      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
+      scheduledArchiveGuard: false, multiEnvSupport: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -229,6 +230,8 @@ const hints = {
   projectHeaderHighlight: "为项目名添加底色。收起时颜色更淡。",
   extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
   order: "拖动左侧短条或按 Alt＋↑ / ↓ 可调整组内顺序。在配对桌面版，可拖到置顶区，或拖回原项目取消置顶。展开的子任务和侧聊随会话一起移动。",
+  scheduledArchiveGuard: "归档绑定了定时任务的会话前弹窗确认，提醒归档会阻断定时投递，建议改用暂缓。",
+  multiEnvSupport: "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
@@ -403,6 +406,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   sub.append(bar, hint, choices);
   syncers.push(updatePicks);
   feature(rowActions, "extendMenu", "追加 IrisRail 操作");
+  feature(rowActions, "scheduledArchiveGuard", "归档定时任务前提醒");
   const related = section(panels[1], "子任务与关联聊天");
   related.classList.add("ir-related-settings");
   feature(related, "subagents");
@@ -415,6 +419,8 @@ function settingsCard(document, store, actions, prefix, foreground) {
     sideColorRow.hidden = !flags.subagents || (!flags.subtaskTint && !flags.subtaskStripe);
   });
   feature(related, "sideChatUnread");
+  const multiEnv = section(panels[1], "多环境");
+  feature(multiEnv, "multiEnvSupport", "多环境侧栏标签与远端额度");
   const notifications = section(panels[1], "通知");
   feature(notifications, "notify");
   const idleTime = choiceGroup(document, "静息会话时间", [

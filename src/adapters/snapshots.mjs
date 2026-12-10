@@ -144,7 +144,9 @@ export function configData(config) {
   const labelOf = label => typeof label === "string" && !label.includes("@") ? label : undefined;
   const windows = values => (values ?? []).map(({ id, kind, label, usedPercent, resetsAt, modelIds, windowDurationMins }) =>
     ({ id, kind, label: labelOf(label), usedPercent, resetsAt, modelIds, windowDurationMins }));
+  const environmentName = labelOf(config?.environmentName ?? config?.environment?.name ?? config?.machineName);
   return {
+    ...(environmentName && { environmentName }),
     paletteBinding: paletteBinding(config?.keybindings),
     providers: (config?.providers ?? []).map(provider => {
       const displayName = labelOf(provider.displayName ?? provider.name);

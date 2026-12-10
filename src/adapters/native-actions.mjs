@@ -35,7 +35,12 @@ export function actionClient(connectionFor) {
 export async function archiveThread(ref, options) {
   const thread = options.thread();
   if (!thread || isRunning(thread)) return "blocked";
-  if (options.confirmArchive && !await options.confirm(thread.title)) return "cancelled";
+  let confirmed = false;
+  if (options.guardScheduledArchive && await options.isScheduled?.(thread)) {
+    if (!await options.confirmScheduled(thread.title)) return "cancelled";
+    confirmed = true;
+  }
+  if (!confirmed && options.confirmArchive && !await options.confirm(thread.title)) return "cancelled";
   const currentThread = options.thread();
   if (!currentThread || isRunning(currentThread)) return "blocked";
   const href = options.href();
