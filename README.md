@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v2.0.3](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.3) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v2.0.4](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.4) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 实机对比
 
@@ -89,7 +89,7 @@
 
 - **外观与行尾操作**：主会话与子任务的状态底色和左侧亮条可分别在 25%–175% 间微调（默认 100%），侧聊与分支也可按需启用子任务状态色；**突出显示项目标题** 默认关闭，开启后可选预设色或自选颜色。行尾默认提供归档、标为未读、创建聊天分支（最多 3 个，空间不足自动收进 `⋯`），可调整顺序或加入 **导出 Markdown**（优先导出完整历史，仅可见消息时会在文件内注明）。
 - 拖动会话左侧短条或按 `Alt + ↑ / ↓` 可调整组内顺序。在配对的桌面版，把会话从文件夹拖到置顶区即可置顶，拖回原项目可选定插入位置。若项目已折叠，直接放在标题上按原顺序放回，悬停片刻则会展开。展开的子任务和侧聊跟随父会话移动。在其他文件夹松手时，会话会留在置顶区，弹窗会提示应拖回哪个文件夹。
-- 桌面归档提供 8 秒撤销。后台提醒默认关闭，开启后对审批、提问、失败和普通会话完成发出提醒，定时任务成功完成时保持静默。
+- 桌面归档提供 8 秒撤销；可在 **会话栏** 按需开启 **归档定时任务前提醒**（默认关闭）与 **多环境侧栏标签与远端额度**（默认关闭，跨环境子任务与关联聊天显示环境标签，并在切换到远端环境时回退显示官方限额）。后台提醒默认关闭，开启后对审批、提问、失败和普通会话完成发出提醒，定时任务成功完成时保持静默。
 - **会话过程**（**输入框 → 会话过程**，两项均默认关闭且切换预设时保留）：**允许折叠失败或停止的回合** 可点击「本轮失败」或「本轮已停止」收起工具调用、进度与已恢复重试，保留用户输入、最终回答、最终错误与待处理请求；**自动加载更早的轮次** 通过 T3 历史分页逐步补齐早期对话。
 - **HTML 文件与浏览器标签**（**输入框 → HTML 文件与浏览器标签**，默认开启）：控制 macOS 桌面版对消息内 HTML 文件与右栏网页 / HTML 标签的外部浏览器补充入口；正文 HTTP(S) 链接始终走 T3 原生菜单。
 
@@ -102,7 +102,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v2.0.3 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.4 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +111,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v2.0.3.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail-edge-v2.0.3.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v2.0.4.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.4/irisrail-edge-v2.0.4.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.3/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.4/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

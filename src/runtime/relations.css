@@ -75,3 +75,5 @@
 .ir-preview-toggle { width: 100%; min-height: 24px; padding: 2px 8px; border-radius: 5px; text-align: start; }
 .ir-preview-list { max-height: min(28vh, 210px); overflow: auto; overscroll-behavior: contain; padding-inline-start: 12px; }
 .ir-preview-list .ir-rel-item { min-height: 23px; padding-inline: 8px; }
+.ir-rel-env { flex: none; max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 0 5px; border-radius: 4px; font-size: 10px; line-height: 1.5; color: var(--ir-dim); background: var(--ir-soft); }

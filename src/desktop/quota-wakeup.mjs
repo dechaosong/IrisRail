@@ -207,7 +207,7 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
     route.controller.abort();
     route.controller = new AbortController();
     clearTimer(route.timer);
-    route.timer = route.binding = route.display = route.unbound = null;
+    route.timer = route.binding = route.display = route.unbound = route.rebindScope = null;
   }
   function enabled(route) { return store.settings(route.key); }
   function schedule(route, wait = poll) {
@@ -373,6 +373,37 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
       try { schedule(route, wait); } catch { route.binding = null; }
     }
   }
+  function rebind(id, scope) {
+    const route = routes.get(id);
+    if (!live || closed || !route || !scope) return;
+    let saved;
+    try { saved = enabled(route); } catch { return; }
+    if (!saved.length || saved.some(row => row.scope === scope)) return;
+    const current = context(id);
+    if (!current || current.scope !== scope) return;
+    if (current.expectedAccount && saved.every(row => row.account === current.expectedAccount)) {
+      try { store.bind(route.key, current.expectedAccount, scope); } catch { return; }
+      changed();
+      return;
+    }
+    if (route.rebindScope === scope && route.rebindPromise) return route.rebindPromise;
+    route.rebindScope = scope;
+    const task = enqueue(route, async signal => {
+      const latest = context(id);
+      if (!latest || latest.scope !== scope) return;
+      const rows = enabled(route);
+      if (!rows.length || rows.some(row => row.scope === scope)) return;
+      await examine(route, signal, latest, false);
+    }).then(() => {
+      if (!closed && routes.get(id) === route) changed();
+    }, () => {
+      if (route.rebindScope === scope) route.rebindScope = null;
+    }).finally(() => {
+      if (route.rebindPromise === task) route.rebindPromise = null;
+    });
+    route.rebindPromise = task;
+    return task;
+  }
   function present(id, value) {
     const route = routes.get(id);
     if (!live || !route) return value;
@@ -386,8 +417,13 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
       if (value.status === "ready" && !value.refreshFailed && keys.length && (!binding || binding.supported.includes(pool))) available[pool] = keys;
     }
     route.display = { scope: value.quotaScope, available };
-    let settings;
-    try { settings = enabled(route).filter(row => row.scope === value.quotaScope); } catch { return value; }
+    let all;
+    try { all = enabled(route); } catch { return value; }
+    let settings = all.filter(row => row.scope === value.quotaScope);
+    if (!settings.length && all.length) {
+      void rebind(id, value.quotaScope);
+      try { settings = enabled(route).filter(row => row.scope === value.quotaScope); } catch { return value; }
+    }
     const wakeup = {};
     for (const pool of pools) {
       const config = settings.find(item => item.pool === pool);
@@ -412,7 +448,7 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
     }
     return Object.keys(wakeup).length ? { ...value, wakeup } : value;
   }
-  return { present,
+  return { present, rebind,
     sync(id, eligible, changedBinding = false, expectedAccount) {
       let route = routes.get(id);
       if (route && (!eligible || changedBinding)) { cancel(route); routes.delete(id); route = null; }

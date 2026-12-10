@@ -715,12 +715,12 @@ export function rowTools(document, act, startDrag) {
     const nativeActions = slot?.querySelector(":scope > .items-stretch:has(> button)");
     const controls = [...target.querySelectorAll("button")].filter(node => node.offsetWidth &&
       (nativeActions?.contains(node) || page.getComputedStyle(node).pointerEvents !== "none"));
-    const native = new Set();
+    const native = new Set(), slotNative = new Set();
     for (const button of controls) {
       if (button.querySelector(".lucide-pin,.lucide-pin-off")) native.add("pin");
       else if (slot?.contains(button)) {
-        if (button.querySelector(".lucide-check,.lucide-undo2")) native.add("settle");
-        if (button.querySelector(".lucide-clock,.lucide-alarm-clock-off")) native.add("snooze");
+        if (button.querySelector(".lucide-check,.lucide-undo2")) { native.add("settle"); slotNative.add("settle"); }
+        if (button.querySelector(".lucide-clock,.lucide-alarm-clock-off")) { native.add("snooze"); slotNative.add("snooze"); }
       }
     }
     const bounds = slot?.getBoundingClientRect();
@@ -746,7 +746,7 @@ export function rowTools(document, act, startDrag) {
     host.style.marginInlineEnd = overhang ? `${overhang}px` : "";
     more.hidden = space < iconWidth + fixedTitleWidth;
     let remaining = Math.max(0, Math.floor((toolbarSpace - iconWidth) / (iconWidth + 1)));
-    entry.direct = native;
+    entry.direct = slotNative;
     for (const [id, button] of buttons) {
       button.hidden = !model.applicable(id) || native.has(id) || remaining === 0;
       if (!button.hidden) { remaining--; entry.direct.add(id); }

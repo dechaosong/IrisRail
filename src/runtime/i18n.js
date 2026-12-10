@@ -242,7 +242,13 @@ const english = {
   "下载 Markdown": "Download Markdown", "仅导出当前可见消息": "Only currently visible messages will be exported",
   "此会话没有可导出的消息": "This conversation has no messages to export", "Markdown 已保存": "Markdown saved",
   "已请求下载 Markdown": "Markdown download requested", "此窗口无法打开保存选择器，可通过下载保存。": "The save picker is unavailable in this window. Use Download to save.",
-  "保存失败，请重试或选择其他位置。": "Could not save. Try again or choose another location."
+  "保存失败，请重试或选择其他位置。": "Could not save. Try again or choose another location.",
+  "归档定时任务前提醒": "Confirm archiving scheduled threads",
+  "归档绑定了定时任务的会话前弹窗确认，提醒归档会阻断定时投递，建议改用暂缓。": "Ask before archiving a thread tied to a scheduled task, warning that archiving blocks scheduled runs and suggesting Snooze instead.",
+  "多环境": "Multi-environment",
+  "多环境侧栏标签与远端额度": "Multi-environment sidebar badges and remote quota",
+  "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。": "Show environment badges on cross-environment subtasks and related chats, and fall back to remote provider limits when viewing remote threads.",
+  "本机": "Local"
 };
 
 const patterns = [
@@ -276,6 +282,7 @@ const patterns = [
   [/预计提前耗尽/g, "Expected to run out early"], [/距重置 /g, "Until reset "], [/额度已耗尽/g, "Quota exhausted"],
   [/立即刷新 /g, "Refresh "], [/上下文已用 /g, "Context used "],
   [/归档「(.+?)」？/g, "Archive “$1”?"],
+  [/「(.+?)」绑定了定时任务。归档会阻断定时投递，建议改用「暂缓」保持静默。仍要归档吗？/g, "“$1” is tied to a scheduled task. Archiving blocks scheduled runs—use Snooze to silence it instead. Archive anyway?"],
   [/(\d+) 个待清理会话/g, (_, count) => `${count} conversation${count === "1" ? "" : "s"} pending cleanup`],
   [/清理完成：已清除 (\d+) 个已删会话的 (\d+) 条明细，释放 ([\d.]+ (?:MB|KB|B))/g,
     (_, threads, records, space) => `Removed ${records} record${records === "1" ? "" : "s"} from ${threads} deleted conversation${threads === "1" ? "" : "s"} and reclaimed ${space}`],

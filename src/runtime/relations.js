@@ -102,7 +102,7 @@ function summaryCounts(jobs) {
 export function createRelations(document, { rightOpen, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, canLocateRun, openRun, onRead, generationFor }) {
   const entries = new Map(), expanded = new Map(), readTokens = new Map(), runInstances = new Map();
   const preview = shadowHost(document, "task-preview");
-  let threads = new Map(), groups = new Map(), rows = [], flags = {}, providers, routeKey, activeChild;
+  let threads = new Map(), groups = new Map(), rows = [], flags = {}, providers, environmentLabel, routeKey, activeChild;
   let previewIdentity, previewOpen, restOpen = false, previewSignature, pendingFocus, contextMenu;
   const storeKey = key => `irisrail.relationRead.v1:${key}`;
   const epoch = key => generationFor?.(splitKey(key).environmentId);
@@ -189,8 +189,9 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
       const tone = rank === "results" || rank === "history" ? "completed" : status;
       const accent = job ? { review: "waiting-approval", running: "running", results: "completed", failure: "failed", other: "thread-wait" }[rank] :
         status === "idle" ? null : status;
+      const envLabel = flags.multiEnvSupport ? environmentLabel?.(key, parentKey) : null;
       return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),
-        accent,
+        accent, ...(envLabel && { envLabel }),
         unreadReply: kind === "chats" && flags.sideChatUnread && sideReads.unread(key, thread, replies.get(key), key === activeChild || key === routeKey),
         label, sideChat: thread.relationshipToParent === "side_chat",
         current: key === activeChild && parentKey === routeKey };
@@ -315,6 +316,11 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
     const name = plain("span", item.title, "ir-rel-title");
     name.title = item.title;
     node.append(mark, name);
+    if (item.envLabel) {
+      const env = plain("small", item.envLabel, "ir-rel-env");
+      env.title = item.envLabel;
+      node.append(env);
+    }
     if (item.accent) node.dataset.status = item.accent;
     if (item.unreadReply) {
       node.dataset.unreadReply = "";
@@ -527,7 +533,7 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
     render(nextRows, state) {
       if (routeKey !== state.routeKey) closeContextMenu();
       if (routeKey !== state.routeKey || !state.flags.subagents) pendingFocus = null;
-      ({ threads, groups, routeKey, flags, providers, activeChild } = state);
+      ({ threads, groups, routeKey, flags, providers, environmentLabel, activeChild } = state);
       rows = nextRows;
       for (const key of runInstances.keys()) if (!threads.has(key)) runInstances.delete(key);
       validate(); refresh();
