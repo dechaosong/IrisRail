@@ -48,7 +48,7 @@ On a paired Mac, open a single account overview from any local thread to compare
 | **Subscription quotas** | View provider limits and connect your own quota service under **Settings → Agent providers → Add HTTP source**. | Compare accounts and model pools on a paired Mac, see individual Codex reset-card expiry dates and available credits, and forecast usage per window. Antigravity supports opt-in activation after reset for each pool. |
 | **Turn details** | Turn messages, tool calls, errors and history pagination. | Two opt-in toggles (off by default): manually collapse activity inside an individual failed or stopped turn (keeping the final error visible), and automatically load earlier turns page by page in long threads. |
 | **Open in system browser** (macOS desktop) | **Open in system browser** for HTTP(S) links inside messages. | Adds the same action to `.html` / `.htm` files in messages and to web and HTML file tabs in the right pane; opens local HTML from its original path on a paired Mac (preserving relative styles, scripts and images), and keeps the current tab selected when right-clicking a background tab. |
-| **Desktop maintenance & privacy** (macOS desktop) | Manage authorized clients and telemetry. Control background checks for model tools in **Settings → Maintenance → Provider update checks**. | Update IrisRail in the current window with automatic rollback, inspect local connections and network listeners, block telemetry domains, and back up SQLite before reclaiming space from deleted, stopped threads. |
+| **Desktop maintenance & privacy** (macOS desktop) | Manage authorized clients and telemetry. Control background checks for model tools in **Settings → Maintenance → Provider update checks**. | Update IrisRail in the current window with automatic rollback, inspect local connections and network listeners, and block telemetry domains. |
 
 ## Key features
 
@@ -152,7 +152,7 @@ Model calls and sign-in are handled by T3 and your chosen provider. IrisRail col
 | **Desktop window attachment** | The daemon verifies that the target is a T3 main window before injecting the runtime. |
 | **Quotas & updates** | macOS desktop can query provider services through the local Codex and Antigravity CLIs. Update checks read public GitHub Releases; downloaded updates are stored in `~/Library/Application Support/IrisRail/releases/`. |
 | **Browser extension permissions** | The Edge extension requests `scripting`, `storage` and the default hosts above. Self-hosted origins use `optional_host_permissions` and are only granted when you add them. |
-| **Privacy & local cleanup** | On desktop, inspect external access grants and optionally block T3 telemetry domains in attached windows. Cleaning up deleted, stopped threads backs up SQLite first and keeps the two latest backups. |
+| **Privacy & maintenance** | On desktop, inspect external access grants and optionally block T3 telemetry domains in attached windows. |
 
 ## Development and compatibility
 

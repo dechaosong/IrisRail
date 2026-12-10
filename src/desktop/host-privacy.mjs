@@ -54,7 +54,7 @@ async function listeningOnLoopback(origin, exec) {
 
 export async function createHostPrivacy({ dir, stateDir, origin, telemetry, changed, exec = execute, bind = listeningOnLoopback }) {
   const path = join(dir, "host-privacy.json"), settingsPath = join(stateDir, "settings.json");
-  const db = hostDatabase({ dir, stateDir, exec });
+  const db = hostDatabase({ stateDir, exec });
   let { value } = await fileState(path), tail = Promise.resolve(), desired = value.blockTelemetry === true;
   const launchctl = args => exec("/bin/launchctl", args, { timeout: 5000 });
   async function getEnv(key) {
@@ -87,7 +87,7 @@ export async function createHostPrivacy({ dir, stateDir, origin, telemetry, chan
   }
   async function status() {
     const { value: settings } = await fileState(settingsPath);
-    const [database, loopbackOnly] = await Promise.all([db.inspect().catch(() => ({ databaseBytes: null, deletedThreads: null, externalPairs: null })),
+    const [database, loopbackOnly] = await Promise.all([db.inspect().catch(() => ({ externalPairs: null })),
       bind(origin(), exec).catch(() => null)]);
     return { blockTelemetry: value.blockTelemetry === true,
       loopbackOnly, linkedEnvironmentsEnabled: settings.linkedEnvironmentsEnabled === true, ...database };
@@ -97,14 +97,9 @@ export async function createHostPrivacy({ dir, stateDir, origin, telemetry, chan
     network: async () => ({ loopbackOnly: await bind(origin(), exec) }),
     status,
     update(body, valid) {
-      if (Object.keys(body).length !== 1 || (typeof body.blockTelemetry !== "boolean" && body.clean !== true)) throw new Error("invalid_privacy_action");
+      if (Object.keys(body).length !== 1 || typeof body.blockTelemetry !== "boolean") throw new Error("invalid_privacy_action");
       const work = tail.then(async () => {
         if (!valid()) throw new Error("window");
-        if (body.clean) {
-          const result = await db.clean();
-          changed();
-          return { ...await status(), cleanup: result };
-        }
         await apply(body.blockTelemetry);
         changed();
         return status();

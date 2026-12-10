@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { selectLanguage, withChat } from "./browser-fixture.mjs";
@@ -55,7 +55,7 @@ test("language and connection details fit narrow and wide modal and inline setti
 
 test("privacy failures stay beside the affected controls and can be retried in place", t => withChat(t, async (page, fixture) => {
   let failing = true, writes = 0;
-  const state = { blockTelemetry: false, externalPairs: 0, databaseBytes: 1024, deletedThreads: 0 };
+  const state = { blockTelemetry: false, externalPairs: 0 };
   fixture.control.hostPrivacy = body => {
     if (body) writes++;
     if (failing) return { error: body ? "host_settings_changed" : "host_unavailable" };
@@ -73,7 +73,7 @@ test("privacy failures stay beside the affected controls and can be retried in p
   failing = true;
   await page.click(toggle, "modal");
   await page.waitFor("冲突只提示在操作的开关旁", selector => ui("modal", selector).closest(".ir-setting-row").innerText.includes("宿主设置刚刚发生变化") &&
-    !ui("modal", ".ir-host-maintenance").closest(".ir-setting-row").querySelector(".ir-host-callout"), toggle);
+    !ui("modal", ".ir-setting-row:has(.ir-grant-count) .ir-host-callout"), toggle);
   failing = false;
   await page.click(toggle, "modal");
   await page.waitFor("成功时移除之前的冲突提示", selector => ui("modal", selector).getAttribute("aria-checked") === "true" &&
@@ -104,18 +104,12 @@ test("the access link crosses a real isolated world and reports router failures"
     location.hash === "#authorized-clients" && document.getElementById("authorized-clients")?.checkVisibility());
 }, { paired: true }));
 
-test("Edge host controls intercept telemetry and safely purge a temporary T3 database", { timeout: 30000 }, async t => {
+test("Edge host controls intercept telemetry, read external grants and omit local storage cleanup", { timeout: 30000 }, async t => {
   const dir = await temporary(t), stateDir = await temporary(t), db = join(stateDir, "statev2.sqlite");
   const sqlite = async sql => (await run("/usr/bin/sqlite3", ["-init", "/dev/null", db, sql])).stdout.trim();
   const settings = '{"enableProviderUpdateChecks":false,"fixture":1}';
   await writeFile(join(stateDir, "settings.json"), settings);
   await sqlite(`
-    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT);
-    INSERT INTO orchestration_v2_projection_threads VALUES ('old','2026-01-01'), ('live', NULL);
-    CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT);
-    INSERT INTO orchestration_v2_projection_runs VALUES ('live','running');
-    CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, content BLOB);
-    INSERT INTO orchestration_v2_projection_messages VALUES ('old',randomblob(70000)), ('live','keep');
     CREATE TABLE auth_sessions (client_ip_address TEXT, expires_at TEXT, revoked_at TEXT);
   `);
   await withChat(t, async (page, fixture) => {
@@ -143,14 +137,9 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
         else environment.delete(key);
       }
     });
-    const cleanup = Promise.withResolvers();
-    t.after(cleanup.resolve);
     fixture.control.network = host.network;
     fixture.control.hostPrivacy = async body => {
-      try {
-        if (body?.clean) await cleanup.promise;
-        return await (body ? host.update(body, () => true) : host.status());
-      }
+      try { return await (body ? host.update(body, () => true) : host.status()); }
       catch (error) { return { error: error.message }; }
     };
     await page.click(".ir-hud", "hud");
@@ -160,11 +149,13 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
       .map(node => node.textContent).join("|") === "运行中|已接入|已配对|仅本机地址");
     await page.evaluate(() => { fixtureConnected = false; document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")); });
     await page.click('[aria-label="隐私与维护"]', "modal");
-    await page.waitFor("未配对时仍显示真实授权与清理信息", () => ui("modal", ".ir-grant-count").textContent === "未发现有效记录" &&
-      ui("modal", ".ir-host-maintenance").innerText.includes("1 个待清理会话"));
+    await page.waitFor("未配对时仍显示真实授权信息且不包含本机存储清理", () => {
+      const panel = ui("modal", '[role=tabpanel]:not([hidden])');
+      return ui("modal", ".ir-grant-count").textContent === "未发现有效记录" &&
+        !panel.innerText.includes("本机存储") && !panel.innerText.includes("清理已删会话残留");
+    });
     const block = '[aria-label="拦截 T3 遥测上报"]';
     const update = '[aria-label="后台检查模型工具更新"]';
-    const clean = '[aria-label="立即清理并压缩"]';
     assert.equal(await page.evaluate(block => ui("modal", block).getAttribute("aria-checked"), block), "false");
     await page.click(block, "modal");
     await page.waitFor("遥测已拦截", block => ui("modal", block).getAttribute("aria-checked") === "true", block);
@@ -174,42 +165,12 @@ test("Edge host controls intercept telemetry and safely purge a temporary T3 dat
       return [fetchBlocked, beacon, telemetryAttempts.length];
     }), [true, false, 0]);
     assert.equal(await page.evaluate(update => !!ui("modal", update), update), false);
-    const loading = await page.evaluate(clean => {
-      const button = ui("modal", clean);
-      button.click();
-      return [button.disabled, button.getAttribute("aria-busy"), button.innerText, ui("modal", ".ir-host-callout").innerText];
-    }, clean);
-    assert.deepEqual(loading, [true, "true", "正在备份并清理…", "正在安全备份数据库并清理软删除残留，请稍候…"]);
     await selectLanguage(page, "modal", "en");
-    await page.waitFor("英文清理状态与待清理计数", () => {
+    await page.waitFor("英文隐私面板无本地存储清理项", () => {
       const panel = ui("modal", '[role=tabpanel]:not([hidden])');
-      return panel.innerText.includes("Clean up deleted conversations") &&
-        panel.innerText.includes("1 conversation pending cleanup") &&
-        panel.innerText.includes("Backing up the database and clearing data from deleted conversations…") &&
-        ui("modal", '[aria-label="Backing up and cleaning…"]')?.disabled &&
-        !panel.innerText.includes("Markdown");
+      return panel.innerText.includes("Block T3 telemetry") && !panel.innerText.includes("Clean up deleted conversations");
     });
-    cleanup.resolve();
-    await page.waitFor("清理成功时更新待清理数，顶部轻提示可见", () => {
-      const status = ui("modal", ".ir-host-callout"), toast = ui("modal", ".ir-notice:popover-open");
-      return status.dataset.tone === "success" && status.innerText.includes("Removed 1 record from 1 deleted conversation") &&
-        ui("modal", ".ir-host-maintenance").innerText.includes("0 conversations pending cleanup") &&
-        toast?.checkVisibility() && toast.innerText.includes(status.innerText);
-    });
-    await page.resize(540);
-    assert.ok(await page.evaluate(() => {
-      const panel = ui("modal", '[role=tabpanel]:not([hidden])'), callout = ui("modal", ".ir-host-callout");
-      const frame = panel.getBoundingClientRect(), box = callout.getBoundingClientRect();
-      return panel.scrollWidth <= panel.clientWidth && box.left >= frame.left + 12 && box.right <= frame.right - 12 &&
-        callout.parentElement.classList.contains("ir-setting-row");
-    }));
     await selectLanguage(page, "modal", "zh");
-    await page.waitFor("恢复中文结果和常态按钮", clean => !ui("modal", clean)?.disabled &&
-      ui("modal", ".ir-host-callout").innerText.includes("已清除 1 个已删会话的 1 条明细") &&
-      ui("modal", ".ir-host-maintenance").innerText.includes("0 个待清理会话"), clean);
-    assert.equal(await sqlite("SELECT content FROM orchestration_v2_projection_messages;"), "keep");
-    assert.equal(await sqlite("SELECT status FROM orchestration_v2_projection_runs WHERE thread_id='live';"), "running");
-    assert.equal((await readdir(join(dir, "backups"))).length, 1);
     await page.click(block, "modal");
     await page.waitFor("已恢复桌面遥测开关", block => ui("modal", block).getAttribute("aria-checked") === "false", block);
     assert.deepEqual(telemetry, [true, false]);
