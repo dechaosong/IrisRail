@@ -482,8 +482,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(connectionTab));
   privacyCopy.append(privacyReason, privacyHint);
   const privacyRow = el("div", "ir-setting-row"); privacyRow.append(privacyCopy, privacyAction); privacyState.append(privacyRow);
-  const storageHeading = el("h3", "ir-section-title", "本机存储"), storagePanel = el("div", "ir-setting-section");
-  panels[privacyTab].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls, storageHeading, storagePanel);
+  panels[privacyTab].append(el("h3", "ir-section-title", "隐私与维护"), privacyState, privacyControls);
   const updates = updateSettings(document, panels[privacyTab], prefix, actions.pluginUpdates, () => store.get().lang);
   const grants = el("span", "ir-grant-count");
   const access = control(document, "在 T3 查看授权", "在 T3 查看授权", async () => {
@@ -494,14 +493,12 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const grantRow = settingRow(privacyControls, "外部访问授权", "", access);
   grantRow.querySelector(".ir-setting-label").append(grants);
   const grantHint = grantRow.querySelector(".ir-setting-hint");
-  const diskStatus = element(document, "small", "ir-note");
   const hostMessage = el("div", "ir-host-callout"), hostText = el("output");
   hostText.setAttribute("aria-live", "polite");
   const retryHost = control(document, "重新读取", "重新读取本机设置", () => inspectHost());
   hostMessage.append(hostText, retryHost);
   hostMessage.hidden = true;
-  let host, hostBusy = false, cleaning = false, connected, inspected, networkOnly, epoch = 0, networkRequest;
-  const mb = size => (size / 1048576).toFixed(1) + " MB";
+  let host, hostBusy = false, connected, inspected, networkOnly, epoch = 0, networkRequest;
   function showHostMessage(row, message, tone, retry = false) {
     row.append(hostMessage);
     hostMessage.hidden = false;
@@ -509,43 +506,23 @@ function settingsCard(document, store, actions, prefix, foreground) {
     hostText.textContent = message;
     retryHost.hidden = !retry;
   }
-  function cleanupMessage({ removed, removedThreads, releasedBytes, deferredCompaction, compactionFailed }) {
-    const space = releasedBytes < 1024 ? `${releasedBytes} B` : releasedBytes < 1048576 ? `${(releasedBytes / 1024).toFixed(1)} KB` : mb(releasedBytes);
-    const reclaimed = `已回收 ${space}`;
-    if (deferredCompaction || compactionFailed) {
-      const warning = deferredCompaction ? "数据库正忙，请在空闲时再次压缩回收空间。" : "数据库压缩失败，请重试。";
-      const cleared = removed ? `已清除 ${removed} 条已删会话残留记录。` : "";
-      return [`${cleared}${warning} ${reclaimed}`, "warning"];
-    }
-    if (removed) return [`✓ 清理完成：已清除 ${removedThreads} 个已删会话的 ${removed} 条明细，释放 ${space}`, "success"];
-    if (host.deletedThreads) return [`仍有已删会话正在运行，待会话结束后可清理其残留。 ${reclaimed}`, "warning"];
-    return [`✓ ${reclaimed}`, "success"];
-  }
   async function inspectHost(body, feedbackRow = grantRow) {
     if (hostBusy || !actions.hostConnected()) return;
     hostBusy = true;
     const revision = epoch;
-    cleaning = body?.clean === true;
-    if (cleaning) showHostMessage(feedbackRow, "正在安全备份数据库并清理软删除残留，请稍候…", "busy");
-    else hostMessage.hidden = true;
+    hostMessage.hidden = true;
     sync();
     try {
       const result = await actions.hostPrivacy(body);
       if (revision !== epoch) return;
       host = result;
-      if (cleaning) {
-        const [message, tone] = cleanupMessage(host.cleanup);
-        showHostMessage(feedbackRow, message, tone);
-        actions.notify(message, null, card.closest("dialog[open]"));
-      }
     } catch (error) {
       if (revision !== epoch) return;
       if (!body) host = null;
-      const message = cleaning ? "清理未完成，请重试。" : error.code === "host_settings_changed"
+      const message = error.code === "host_settings_changed"
         ? "宿主设置刚刚发生变化，请重试" : "宿主状态暂不可用";
-      showHostMessage(feedbackRow, message, "warning", !cleaning);
-      if (cleaning) actions.notify(message, null, card.closest("dialog[open]"));
-    } finally { if (revision === epoch) { hostBusy = cleaning = false; sync(); } }
+      showHostMessage(feedbackRow, message, "warning", true);
+    } finally { if (revision === epoch) { hostBusy = false; sync(); } }
   }
   const telemetryLabel = "拦截 T3 遥测上报";
   const telemetry = control(document, "", telemetryLabel, () => inspectHost({ blockTelemetry: !host.blockTelemetry }, telemetryRow));
@@ -556,33 +533,17 @@ function settingsCard(document, store, actions, prefix, foreground) {
     telemetry.disabled = hostBusy || !actions.hostConnected() || !host;
     telemetry.setAttribute("aria-checked", String(host?.blockTelemetry === true));
   });
-  const cleanLabel = "立即清理并压缩", busyLabel = "正在备份并清理…";
-  const clean = control(document, "", cleanLabel, () => inspectHost({ clean: true }, cleanRow));
-  const cleanText = element(document, "span", "", cleanLabel), spinner = icon(document, "refresh");
-  spinner.setAttribute("hidden", "");
-  clean.removeAttribute("title");
-  clean.append(spinner, cleanText);
-  const maintenance = element(document, "div", "ir-host-maintenance");
-  maintenance.append(clean, diskStatus);
-  const cleanRow = settingRow(storagePanel, "清理已删会话残留", "先备份，再清理已删除且已停止运行的会话明细，最后压缩数据库。", maintenance);
   function syncHostControls() {
     const next = actions.hostConnected();
     if (connected !== next) {
       connected = next; epoch++; host = networkOnly = networkRequest = inspected = null;
-      hostBusy = cleaning = false; hostMessage.hidden = true; message.textContent = "";
+      hostBusy = false; hostMessage.hidden = true; message.textContent = "";
     }
     const count = host?.externalPairs;
     grants.textContent = count == null ? hostBusy ? "正在读取…" : "暂时无法读取" : count ? `${count} 条有效授权` : "未发现有效记录";
     grantHint.textContent = count == null ? "可在 T3 查看客户端及其权限。" : count ?
       "这些客户端仍可按已授予的权限连接，例如查看对话。可在 T3 核对或撤销。" : "仅统计 T3 记为网络地址的有效授权。完整列表可在 T3 查看。";
     grants.title = "按有效授权记录计数。同一设备可有多条记录，也可能离线。";
-    clean.disabled = hostBusy || !connected || host?.deletedThreads == null;
-    clean.setAttribute("aria-busy", String(cleaning));
-    clean.setAttribute("aria-label", cleaning ? busyLabel : cleanLabel);
-    cleanText.textContent = cleaning ? busyLabel : cleanLabel;
-    spinner.toggleAttribute("hidden", !cleaning);
-    diskStatus.textContent = [host?.databaseBytes == null ? "" : `数据库占用 ${mb(host.databaseBytes)}`,
-      host?.deletedThreads == null ? "" : `${host.deletedThreads} 个待清理会话`].filter(Boolean).join(" · ");
   }
   body.append(preset, tabBar.group, ...panels); card.append(top, body);
   function sync() {
@@ -622,9 +583,9 @@ function settingsCard(document, store, actions, prefix, foreground) {
     diagnosticValues.forEach((node, index) => { node.textContent = values[index]; });
     networkHint.textContent = network == null ? "等待读取本机 T3 的监听信息。" : network ? "T3 仅在本机地址监听。" :
       "同一网络上的设备可以尝试连接。能否连通取决于网络和防火墙，读取会话仍需相应权限。";
-    privacyState.hidden = online; privacyControls.hidden = storagePanel.hidden = storageHeading.hidden = !online;
+    privacyState.hidden = online; privacyControls.hidden = !online;
     privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
-    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权、遥测和本机存储。" : "启动本机服务后可查看访问授权并维护本机存储。";
+    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权和遥测设置。" : "启动本机服务后可查看访问授权并管理遥测设置。";
     privacyAction.hidden = web;
     const inspect = visible && online && (!panels[privacyTab].hidden ? "privacy" : !panels[connectionTab].hidden && paired ?
       `network:${status.environmentId}:${status.connectionGeneration}` : null);

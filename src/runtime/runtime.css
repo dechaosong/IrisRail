@@ -473,10 +473,6 @@ svg { display: block; flex: none; }
   .ir-settings-head > svg:first-child { width: 20px; height: 20px; }
   .ir-settings-head .ir-version { padding-inline: 4px; }
 }
-.ir-host-maintenance { display: grid; gap: 4px; justify-items: end; margin-inline-start: auto; text-align: end; }
-.ir-host-maintenance button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; background: var(--ir-soft); }
-.ir-host-maintenance button[aria-busy=true] { opacity: .82; }
-.ir-host-maintenance button[aria-busy=true] svg { animation: ir-refresh .8s linear infinite; }
 .ir-host-callout { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
   flex: 1 0 100%; min-width: 0; padding: 8px 10px; border-radius: 7px; font-size: 12px;
   overflow-wrap: anywhere; color: var(--foreground); background: var(--ir-soft); }
