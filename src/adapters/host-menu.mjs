@@ -114,32 +114,43 @@ export function hostUnpinFolder(page, row, projectId) {
   return folder === undefined ? committedUnpinFolder(row, projectId) : folder;
 }
 
-async function confirmUnpin(page, message) {
+async function confirmDialog(page, message, checkUnpinSetting = true) {
   const host = await readHostApi(page);
-  let settings;
-  if (host?.api.persistence?.getClientSettings) {
-    try { settings = await host.api.persistence.getClientSettings(); } catch {}
-  } else if (["http:", "https:"].includes(page.location.protocol)) {
-    // An empty web profile uses T3's default (off). An unreadable setting asks.
-    try { settings = JSON.parse(page.localStorage.getItem("t3code:client-settings:v1") ?? "{}"); } catch {}
+  if (checkUnpinSetting) {
+    let settings;
+    if (host?.api.persistence?.getClientSettings) {
+      try { settings = await host.api.persistence.getClientSettings(); } catch {}
+    } else if (["http:", "https:"].includes(page.location.protocol)) {
+      // An empty web profile uses T3's default (off). An unreadable setting asks.
+      try { settings = JSON.parse(page.localStorage.getItem("t3code:client-settings:v1") ?? "{}"); } catch {}
+    }
+    if (settings && typeof settings === "object" && (settings.confirmThreadUnpin ?? false) === false) return true;
   }
-  if (settings && typeof settings === "object" && (settings.confirmThreadUnpin ?? false) === false) return true;
   return host?.api.dialogs?.confirm ? host.api.dialogs.confirm(message) : page.confirm(message);
 }
 
-export async function confirmRowUnpin(page, row, title, language, signal) {
+async function requestHostConfirm(page, target, message, signal, always = false) {
+  const requestId = page.crypto.randomUUID(), result = Promise.withResolvers(), listeners = new AbortController();
+  try {
+    if (signal?.aborted) return false;
+    signal?.addEventListener("abort", () => result.resolve(false), { signal: listeners.signal });
+    target.addEventListener(`${confirmResult}:${requestId}`, event => result.resolve(event.detail === "yes"), { signal: listeners.signal });
+    const direct = target.dispatchEvent(new page.CustomEvent(confirmRequest, { bubbles: true, cancelable: true,
+      detail: JSON.stringify({ requestId, message, ...(always && { always: true }) }) }));
+    return direct ? await confirmDialog(page, message, !always) : await result.promise;
+  } finally { listeners.abort(); }
+}
+
+export function confirmRowUnpin(page, row, title, language, signal) {
   const message = language === "en" ?
     `Unpin thread "${title ?? "this thread"}"?\nThis will move the thread out of your pinned section.` :
     `取消置顶会话“${title ?? "此会话"}”？\n这会将会话移出置顶区域。`;
-  const requestId = page.crypto.randomUUID(), result = Promise.withResolvers(), listeners = new AbortController();
-  try {
-    if (signal.aborted) return false;
-    signal.addEventListener("abort", () => result.resolve(false), { signal: listeners.signal });
-    row.addEventListener(`${confirmResult}:${requestId}`, event => result.resolve(event.detail === "yes"), { signal: listeners.signal });
-    const direct = row.dispatchEvent(new page.CustomEvent(confirmRequest, { bubbles: true, cancelable: true,
-      detail: JSON.stringify({ requestId, message }) }));
-    return direct ? await confirmUnpin(page, message) : await result.promise;
-  } finally { listeners.abort(); }
+  return requestHostConfirm(page, row, message, signal, false);
+}
+
+export function confirmHostDialog(page, message, signal) {
+  const target = page.document?.documentElement ?? page.document;
+  return requestHostConfirm(page, target, message, signal, true);
 }
 
 export function bindHostRowMenu(page, signal, externalBrowserMenus) {
@@ -164,14 +175,15 @@ export function bindHostRowMenu(page, signal, externalBrowserMenus) {
     if (folder !== undefined) row.dispatchEvent(new page.CustomEvent(folderResult, { detail: JSON.stringify(folder) }));
   }, { signal });
   document.addEventListener(confirmRequest, event => {
-    const row = event.target;
-    if (!row.dataset?.threadItem || event.defaultPrevented) return;
+    const target = event.target;
+    if (event.defaultPrevented) return;
     let request;
     try { request = JSON.parse(event.detail); } catch { return; }
     if (typeof request?.requestId !== "string" || typeof request.message !== "string") return;
+    if (!request.always && !target?.dataset?.threadItem) return;
     event.preventDefault();
-    const reply = ok => row.dispatchEvent(new page.CustomEvent(`${confirmResult}:${request.requestId}`, { detail: ok ? "yes" : "no" }));
-    void confirmUnpin(page, request.message).then(reply, () => reply(false));
+    const reply = ok => target.dispatchEvent(new page.CustomEvent(`${confirmResult}:${request.requestId}`, { detail: ok ? "yes" : "no" }));
+    void confirmDialog(page, request.message, !request.always).then(reply, () => reply(false));
   }, { signal });
   async function connect(candidates) {
     if (preparing || restore || signal.aborted) return;

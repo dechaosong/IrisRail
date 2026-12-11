@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { bindHostRowMenu, confirmRowUnpin, showWrongFolderNotice } from "../src/adapters/host-menu.mjs";
+import { bindHostRowMenu, confirmHostDialog, confirmRowUnpin, showWrongFolderNotice } from "../src/adapters/host-menu.mjs";
 import { resolveUnpinFolder } from "../src/adapters/navigation.js";
 import { buildCommand } from "../src/adapters/native-actions.mjs";
 import { folderUnpinOrders, folderUnpinView, folderVisualOrder, insertFolderThread } from "../src/adapters/order.mjs";
@@ -242,4 +242,11 @@ test("host persistence controls the native dialog, including when the settings r
   api.persistence.getClientSettings = async () => { throw new Error("unavailable"); };
   assert.equal(await confirm(), false);
   assert.deepEqual(calls, Array(2).fill('Unpin thread "Example"?\nThis will move the thread out of your pinned section.'));
+
+  // confirmHostDialog always calls host.api.dialogs.confirm regardless of confirmThreadUnpin.
+  const hostCalls = [];
+  api.persistence.getClientSettings = async () => ({ confirmThreadUnpin: false });
+  api.dialogs.confirm = message => { hostCalls.push(message); return true; };
+  assert.equal(await confirmHostDialog(page, "Archive thread \"Demo\"?\nThis thread is tied to a scheduled task.", new AbortController().signal), true);
+  assert.deepEqual(hostCalls, ["Archive thread \"Demo\"?\nThis thread is tied to a scheduled task."]);
 });

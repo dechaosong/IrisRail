@@ -159,6 +159,20 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     const views = new Map();
     const statusNames = { watching: "等待窗口到期", alreadyUsed: "窗口已由正常使用激活", submitted: "任务已发送，等待新的截止时间",
       confirmed: "已读到新的截止时间", uncertain: "发送结果待确认，本次不再重发" };
+    const windowLabels = { week: "7 天", five: "5 小时" };
+    function statusText(policy) {
+      if (!policy.status) return "";
+      const unstarted = Array.isArray(policy.unstarted) ? policy.unstarted.filter(key => policy[key]) : [];
+      if (policy.status === "watching" && unstarted.length) {
+        const active = ["week", "five"].filter(key => policy[key] && !unstarted.includes(key));
+        if (!active.length) {
+          return unstarted.length === 2 ? "7 天和 5 小时窗口尚未启动，发一次消息后开始计时"
+            : `${windowLabels[unstarted[0]]}窗口尚未启动，发一次消息后开始计时`;
+        }
+        return `等待 ${windowLabels[active[0]]}窗口到期；${windowLabels[unstarted[0]]}窗口尚未启动，需先发一次消息`;
+      }
+      return statusNames[policy.status] ?? "";
+    }
     for (const pool of ["gemini", "claude-gpt"]) {
       const group = el("fieldset"), caption = el("legend", "", pool === "gemini" ? "Gemini" : "Claude / GPT");
       const options = el("div", "ir-wakeup-options"), state = el("small", "ir-note");
@@ -240,7 +254,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
           toggle.setAttribute("aria-disabled", String(!!change?.pending));
           toggle.setAttribute("aria-busy", String(saving));
         }
-        state.textContent = statusNames[policy.status] ?? "";
+        state.textContent = statusText(policy);
         state.hidden = !state.textContent;
       }
     }

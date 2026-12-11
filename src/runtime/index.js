@@ -11,7 +11,7 @@ import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, native
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
 import { bindAutoHistory } from "../adapters/turn-history.mjs";
-import { bindHostRowMenu, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
+import { bindHostRowMenu, confirmHostDialog, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
@@ -883,9 +883,11 @@ export function install(page = window, desktop) {
               return snapshot?.projection?.messages?.some(item => item.threadId === ref.threadId && item.role === "user" && item.scheduledTaskId) === true;
             } catch { return false; }
           },
-          confirmScheduled: title => page.confirm(t(document, `「${title}」绑定了定时任务。归档会阻断定时投递，建议改用「暂缓」保持静默。仍要归档吗？`)),
+          confirmScheduled: title => confirmHostDialog(page,
+            t(document, `归档会话“${title}”？\n此会话绑定了定时任务。归档会阻断定时投递，建议改用「暂缓」保持静默。`),
+            subscriptions.signal),
           routeRevision: () => routeRevision,
-          confirm: title => page.confirm(t(document, `归档「${title}」？`)), href: () => page.location.href, current,
+          confirm: title => confirmHostDialog(page, t(document, `归档会话“${title}”？`), subscriptions.signal), href: () => page.location.href, current,
           dispatch: dispatchReliable, undo: undo => { clearNotice(); notify("已归档会话", undo); },
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
