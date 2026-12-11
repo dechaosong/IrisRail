@@ -3,6 +3,11 @@ const english = {
   "窗口到期后，会用该账号和模型池的额度，在同一条 Scratch 会话发送简短任务。两窗同时到期只发一次。会话已归档或删除时会新建。": "After a reset, a short task uses this account and model pool’s quota in the same Scratch conversation. Simultaneous resets send one message. Archiving or deleting the conversation starts a new one at the next activation.",
   "正在保存…": "Saving…",
   "等待窗口到期": "Waiting for the window to expire", "窗口已由正常使用激活": "Activated by regular use",
+  "5 小时窗口尚未启动，发一次消息后开始计时": "5h window not started yet. Send a message to start the timer.",
+  "7 天窗口尚未启动，发一次消息后开始计时": "7d window not started yet. Send a message to start the timer.",
+  "7 天和 5 小时窗口尚未启动，发一次消息后开始计时": "7d and 5h windows not started yet. Send a message to start the timer.",
+  "等待 7 天窗口到期；5 小时窗口尚未启动，需先发一次消息": "Waiting for 7d reset; 5h window not started until you send a message.",
+  "等待 5 小时窗口到期；7 天窗口尚未启动，需先发一次消息": "Waiting for 5h reset; 7d window not started until you send a message.",
   "任务已发送，等待新的截止时间": "Task sent, waiting for the new reset time", "已读到新的截止时间": "New reset time confirmed",
   "发送结果待确认，本次不再重发": "Delivery unconfirmed, no repeat for this reset", "未保存，请刷新此账号后重试。": "Could not save. Refresh this account and try again.",
   "会话底色深浅": "Conversation tint", "会话亮条亮度": "Conversation bar brightness",
@@ -270,8 +275,9 @@ const patterns = [
   [/已过 (\d+%)/g, "$1 elapsed"], [/节奏充裕/g, "On pace"],
   [/预计提前耗尽/g, "Expected to run out early"], [/距重置 /g, "Until reset "], [/额度已耗尽/g, "Quota exhausted"],
   [/立即刷新 /g, "Refresh "], [/上下文已用 /g, "Context used "],
-  [/归档「(.+?)」？/g, "Archive “$1”?"],
-  [/「(.+?)」绑定了定时任务。归档会阻断定时投递，建议改用「暂缓」保持静默。仍要归档吗？/g, "“$1” is tied to a scheduled task. Archiving blocks scheduled runs—use Snooze to silence it instead. Archive anyway?"]
+  [/归档会话“(.+?)”？\n此会话绑定了定时任务。归档会阻断定时投递，建议改用「暂缓」保持静默。/g,
+    'Archive thread "$1"?\nThis thread is tied to a scheduled task. Archiving blocks scheduled runs—use Snooze to silence it instead.'],
+  [/归档会话“(.+?)”？/g, 'Archive thread "$1"?']
 ];
 
 export function locale(document, choice) {

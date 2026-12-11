@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v2.0.4](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.4) · Tested with stable T3 Code <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v2.0.5](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.5) · Tested with stable T3 Code <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## Side-by-side preview
 
@@ -102,7 +102,7 @@ All three installs share the same sidebar, composer HUD, session analysis and us
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v2.0.4 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.5 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +111,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v2.0.4.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.4/irisrail-edge-v2.0.4.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v2.0.5.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.5/irisrail-edge-v2.0.5.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.4/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.5/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

@@ -577,3 +577,19 @@ test("restarting or refreshing after an OAuth token rotation preserves the same 
     assert.equal(f.reads.length, 2);
   }
 });
+
+test("present reports unstarted 100% rolling windows distinctly from active waiting windows", async t => {
+  const f = await fixture(t);
+  f.data = packet(reading(.015, origin + 2 * 24 * 60 * minute), reading(1, origin + five - 1000));
+  await f.configure("one", "week");
+  const mixed = await f.configure("one", "five");
+  assert.equal(mixed.wakeup.gemini.status, "watching");
+  assert.deepEqual(mixed.wakeup.gemini.unstarted, ["five"]);
+
+  // Once the 5h window receives usage, it gets a fixed deadline and is no longer unstarted.
+  f.time += 2 * minute;
+  f.data = packet(reading(.014, origin + 2 * 24 * 60 * minute), reading(.95, f.time + five));
+  const active = await f.service.refresh("one");
+  assert.equal(active.wakeup.gemini.status, "watching");
+  assert.equal(active.wakeup.gemini.unstarted, undefined);
+});

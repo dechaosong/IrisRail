@@ -433,12 +433,25 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
         const state = store.state(config.account, pool);
         detail.status = state.status ?? "watching";
         detail.windows = {};
+        const prefix = pool === "gemini" ? "gemini" : "3p";
+        const unstarted = [];
         for (const key of windows) {
           const track = state[key];
-          if (!detail[key] || !track?.attempt) continue;
+          if (!detail[key]) continue;
+          const bucket = value.pools?.[pool]?.windows?.find(item => item.id === key) ??
+            value.pools?.default?.windows?.find(item => item.id === `${prefix}-${key === "week" ? "weekly" : "5h"}`);
+          const reset = Date.parse(bucket?.resetsAt) || 0;
+          const checked = typeof value.checkedAt === "number" ? value.checkedAt : (Date.parse(value.checkedAt) || now());
+          const hasDeadline = Boolean(track?.deadline >= config[key] && track.deadline > (track.handled ?? 0));
+          const nearHorizon = reset > 0 && Math.abs(reset - checked - duration[key]) <= settle;
+          if (!hasDeadline && (track?.sample?.rolling === true || (bucket?.remainingPercent === 100 && (!reset || nearHorizon)))) {
+            unstarted.push(key);
+          }
+          if (!track?.attempt) continue;
           const { at, oldDeadline, submittedAt, confirmedAt, newDeadline } = track.attempt;
           detail.windows[key] = { attemptedAt: at, oldDeadline, submittedAt, confirmedAt, newDeadline };
         }
+        if (unstarted.length) detail.unstarted = unstarted;
         const attempts = Object.values(detail.windows);
         const latestAt = Math.max(...attempts.map(attempt => attempt.attemptedAt));
         if (attempts.some(attempt => attempt.attemptedAt === latestAt && attempt.confirmedAt) &&

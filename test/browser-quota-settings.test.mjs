@@ -688,3 +688,23 @@ test("a linked conversation or Appearance machine explains quota scope without d
   await page.waitFor("切回本机恢复账号和来源", () => ui("settings", ".ir-accounts").childElementCount > 0 &&
     ui("settings", ".ir-legacy-source").checkVisibility());
 }, { paired: true }));
+
+test("AGY wakeup clearly explains unstarted rolling windows in both languages", t => withChat(t, async (page, fixture) => {
+  const account = prepareWakeup(fixture);
+  account.wakeup.gemini = { week: true, five: true, status: "watching", unstarted: ["five"], windows: {} };
+  await openAppearanceQuota(page);
+  await page.click('[aria-label="Antigravity"]', "settings");
+  await page.click(`${wakeup} summary`, "settings");
+  await page.waitFor("中英文显示混合未启动提示", sel =>
+    ui("settings", `${sel} [data-pool=gemini] small`)?.textContent === "等待 7 天窗口到期；5 小时窗口尚未启动，需先发一次消息", wakeup);
+  await selectLanguage(page, "settings", "en");
+  await page.waitFor("英文显示混合未启动提示", sel =>
+    ui("settings", `${sel} [data-pool=gemini] small`)?.textContent === "Waiting for 7d reset; 5h window not started until you send a message.", wakeup);
+  account.wakeup.gemini = { week: false, five: true, status: "watching", unstarted: ["five"], windows: {} };
+  await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await page.waitFor("单开 5 小时未启动提示", sel =>
+    ui("settings", `${sel} [data-pool=gemini] small`)?.textContent === "5h window not started yet. Send a message to start the timer.", wakeup);
+  await selectLanguage(page, "settings", "zh");
+  await page.waitFor("中文单开 5 小时未启动提示", sel =>
+    ui("settings", `${sel} [data-pool=gemini] small`)?.textContent === "5 小时窗口尚未启动，发一次消息后开始计时", wakeup);
+}, { paired: true }));

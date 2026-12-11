@@ -241,7 +241,7 @@ svg { display: block; flex: none; }
 .ir-wakeup-options .ir-switch { flex: none; }
 .ir-wakeup-options .ir-switch[aria-checked=false] span { background: light-dark(var(--background), var(--ir-dim)); }
 .ir-wakeup-options [aria-disabled=true] { cursor: wait; }
-.ir-wakeup fieldset > small { display: block; overflow-wrap: anywhere; }
+.ir-wakeup fieldset > small { display: block; margin-top: 2px; line-height: 1.45; overflow-wrap: anywhere; }
 .ir-wakeup output { display: block; margin-top: 6px; }
 .ir-wakeup output[data-warning=true] { color: var(--destructive, var(--foreground)); }
 .ir-wakeup output:empty { display: none; }
