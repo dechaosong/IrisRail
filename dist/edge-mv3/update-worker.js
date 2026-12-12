@@ -66,7 +66,12 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
     if (!checking) {
       checking = Promise.resolve().then(async () => {
         let fields;
-        try { fields = { ...await lookup(), error: null }; }
+        try {
+          const found = await lookup();
+          const release = found.release && !found.release.notes && state.release?.tag === found.release.tag && state.release.notes
+            ? { ...found.release, notes: state.release.notes } : found.release;
+          fields = { ...found, release, error: null };
+        }
         catch (error) { fields = { error: /^(?:rate_limit|invalid_release|HTTP \d{3})$/.test(error.message) ? error.message : "network" }; }
         await patch({ ...fields, checkedAt: now() });
       }).finally(() => { checking = null; changed(); });

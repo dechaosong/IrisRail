@@ -114,7 +114,7 @@ return { composerKey, composerRoute, composerState, reasoningEffort, modelSlug, 
 modules["src/adapters/right-panel.mjs"] = (() => {
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 
-const assetPattern = /\/assets\/(?:(?:rightPanelStore|issuePresentation)-[\w-]+|collapsible-DDFZ63O2)\.js$/;
+const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation|collapsible)-[\w-]+\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -273,10 +273,10 @@ const rowMenuEvents = {
 const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-// 0.1.15 main-BhaM5q58 imports BC from this exact chunk. Keep the minified
-// alias tied to its release asset instead of invoking arbitrary module exports.
-const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-DymrpUg7)\.js$/;
-const localApiExport = { toast: "S", presentation: "L", diffRendering: "BC" };
+// Stable releases rename the shared host API chunk and its minified getter alias.
+// Keep each alias tied to its audited release asset instead of invoking arbitrary exports.
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg))\.js$/;
+const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw" };
 const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
 
 function selectedLeaf(items, id) {
@@ -315,7 +315,7 @@ async function hostStore(page, pattern, accepts) {
 }
 
 function hostComposerStore(page) {
-  return hostStore(page, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/,
+  return hostStore(page, /\/assets\/(?:button|utils|diffRendering)-[\w-]+\.js$/,
     state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
 }
 
@@ -323,8 +323,8 @@ async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
       const bundle = await import(asset);
-      const chunk = new URL(asset).pathname.split("/").pop().split("-")[0];
-      const read = bundle[localApiExport[chunk]];
+      const file = new URL(asset).pathname.split("/").pop(), chunk = file.split("-")[0];
+      const read = bundle[localApiExport[file] ?? localApiExport[chunk]];
       const api = read?.();
       if (typeof api?.contextMenu?.show === "function") return { api, asset };
     } catch {}
@@ -4576,407 +4576,10 @@ function bindLocalHtmlClient(page, desktop, enabled, signal) {
 
 return { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
 })();
-modules["src/adapters/turn-process.mjs"] = (() => {
-const stopped = new Set(["failed", "interrupted", "cancelled"]);
-const tools = new Set(["reasoning", "command_execution", "file_change", "file_search", "web_search", "dynamic_tool", "todo_list"]);
-const steer = new Set(["steer", "promoted_queued_to_steer"]);
-
-function localItem(projected, threadId) {
-  if (projected?.visibility === "local" && projected.item?.threadId === threadId &&
-      (!projected.sourceThreadId || projected.sourceThreadId === threadId)) return projected.item;
-}
-
-function completedChild(item) {
-  return item?.status === "completed" && (item.type === "subagent" || (item.type === "notification" &&
-    item.outcome === "completed" && ["delegated_task", "subagent"].includes(item.source?.kind)));
-}
-
-function workOwner(entry, threadId) {
-  const item = localItem(entry?.projectedItem, threadId);
-  if (!item?.runId || item.runId !== entry.runId || entry.questionAnswer || entry.requestKind) return;
-  if (tools.has(item.type) || completedChild(item) ||
-      (item.type === "error" && item.retry && item.status === "completed")) return item.runId;
-}
-
-function workGroupOwner(row, timeline, indexById, threadId) {
-  const start = indexById.get(row.groupId?.slice("work-group:".length));
-  if (start === undefined || !row.runId) return;
-  // T3 can filter entries out of a work group. Check every member up to its
-  // recorded end, including when the user has already opened the details.
-  for (let i = start; i < timeline.length; i++) {
-    const entry = timeline[i].entry;
-    if (workOwner(entry, threadId) !== row.runId) return;
-    if (row.historyEndOrdinal == null) return row.hiddenCount === 1 ? row.runId : undefined;
-    const ordinal = entry.projectedItem.item.ordinal;
-    if (ordinal === row.historyEndOrdinal) return row.runId;
-    if (ordinal == null || ordinal > row.historyEndOrdinal) return;
-  }
-}
-
-function isProcessMessage(message, item, threadId) {
-  if (message.streaming || item.streaming || message.attachments?.length || item.attachments?.length) return false;
-  if (item.type === "assistant_message") return message.role === "assistant" &&
-    item.phase === "commentary" && item.delivery !== "async";
-  return item.type === "user_message" && message.role === "user" && item.createdBy === "agent" && !item.context?.records?.length &&
-    !!item.senderThreadId && item.senderThreadId !== threadId && steer.has(item.inputIntent);
-}
-
-function entryItem(entry, threadId) {
-  return localItem(entry?.projectedItem ?? entry?.entry?.projectedItem, threadId);
-}
-
-// T3 supplies Effect DateTime.Utc on projected items/runs and ISO strings on summaries/messages.
-function timestamp(value) {
-  if (typeof value === "string") {
-    // Date.parse silently rolls February 30 into March, and accepts local dates.
-    const day = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1];
-    if (!day) return;
-    const ms = Date.parse(value), midnight = Date.parse(`${day}T00:00:00Z`);
-    if (Number.isFinite(ms) && Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(day)) return ms;
-  } else {
-    const ms = value?.epochMilliseconds;
-    if (Number.isSafeInteger(ms) && Math.abs(ms) <= 8.64e15) return ms;
-  }
-}
-
-function terminalStatus(item) {
-  if (item.type === "error" && item.parentItemId === null && item.status === "failed" &&
-      !item.id?.startsWith("turn-item:runtime-request-delivery-failure:")) return "failed";
-  if (item.type === "run_interrupt_result" && ["completed", "interrupted", "cancelled"].includes(item.status)) return "interrupted";
-}
-
-// With no attempt/node metadata after paging, T3's provider failure ID still identifies
-// its terminal row (including numbered Codex retry episodes). Other parentless errors
-// can be ordinary request delivery failures on the same run.
-function providerFailureItem(item) {
-  if (!item.providerTurnId || typeof item.id !== "string") return false;
-  const native = /^turn-item:provider:[^:]+:native-item:([^:]+)$/.exec(item.id)?.[1];
-  const key = encodeURIComponent(`terminal-failure:${item.providerTurnId}`);
-  return native === key || (native?.startsWith(key) && /^%3A\d+$/.test(native.slice(key.length)));
-}
-
-function matchesStop(status, eventStatus) {
-  return status === eventStatus || (status === "cancelled" && eventStatus === "interrupted");
-}
-
-// Older pages contain items without their run record. A root failure can carry
-// retry counts too; the item's status distinguishes an exhausted retry from a
-// recovered one. A later final reply or a superseded attempt owns no failure.
-function stoppedRuns(props, source, threadId) {
-  const known = new Map(props.runs.filter(run => run.threadId === threadId).map(run => [run.id, run]));
-  const latest = props.latestRun;
-  if (latest?.runId && !known.has(latest.runId)) known.set(latest.runId, { ...latest, threadId, id: latest.runId });
-  const unavailable = new Set(source.filter(row => row.kind === "turn-fold").map(row => row.runId));
-  const attempts = new Map(), historical = new Map(), terminal = new Map(), visibleStarts = new Map();
-  for (const entry of props.timelineEntries) {
-    const { attempt } = entry, item = entryItem(entry, threadId);
-    if (attempt && item?.runId && item.runId === attempt.runId && attempt.attemptOrdinal > (attempts.get(item.runId)?.attemptOrdinal ?? 0)) {
-      attempts.set(item.runId, attempt);
-    }
-  }
-  for (const entry of props.timelineEntries) {
-    const item = entryItem(entry, threadId);
-    if (!item?.runId) continue;
-    const id = item.runId, run = known.get(id), attempt = attempts.get(id);
-    if (entry.attempt && (entry.attempt.status === "superseded" || entry.attempt.runId !== id ||
-        (attempt && entry.attempt.id !== attempt.id) || (run?.activeAttemptId && entry.attempt.id !== run.activeAttemptId))) continue;
-    if (entry.message?.streaming) unavailable.add(id);
-    if (run && !stopped.has(run.status)) continue;
-    if (!visibleStarts.has(id) && (tools.has(item.type) ||
-        (item.type === "assistant_message" && item.phase === "commentary" && item.delivery !== "async"))) {
-      const start = timestamp(item.startedAt) ?? timestamp(entry.createdAt);
-      if (start !== undefined) visibleStarts.set(id, start);
-    }
-    const status = terminalStatus(item);
-    if (status) {
-      if (attempt && !matchesStop(attempt.status, status)) continue;
-      const linkedAttempt = entry.attempt ?? (item.nodeId && item.nodeId === attempt?.rootNodeId ? attempt : undefined);
-      if (run?.activeAttemptId && linkedAttempt && run.activeAttemptId !== linkedAttempt.id) continue;
-      const rootNode = linkedAttempt?.rootNodeId ?? run?.rootNodeId;
-      if (rootNode && item.nodeId !== rootNode) continue;
-      historical.set(id, status);
-      if (item.type === "run_interrupt_result" || providerFailureItem(item) ||
-          (item.nodeId && item.nodeId === rootNode)) {
-        terminal.set(id, { status, at: timestamp(linkedAttempt?.completedAt) ?? timestamp(item.completedAt) });
-      }
-    } else if (item.type === "assistant_message" && item.phase === "final_answer" && item.delivery !== "async" && item.status === "completed") {
-      historical.delete(id);
-      terminal.delete(id);
-    }
-  }
-  for (const [id, status] of historical) if (!known.has(id)) known.set(id, { id, threadId, status });
-  const groups = new Map();
-  for (const run of known.values()) {
-    if (stopped.has(run.status) && !unavailable.has(run.id) && run.id !== props.runningRunId &&
-        !(run.id === latest?.runId && (props.isWorking || latest.status !== run.status))) {
-      const summary = latest?.runId === run.id ? latest : undefined;
-      const started = timestamp(run.startedAt) ?? timestamp(summary?.startedAt);
-      const completed = timestamp(run.completedAt) ?? timestamp(summary?.completedAt);
-      const attempt = attempts.get(run.id), marker = terminal.get(run.id);
-      const attemptEnd = attempt && run.activeAttemptId === attempt.id && matchesStop(run.status, attempt.status)
-        ? timestamp(attempt.completedAt) : undefined;
-      const end = completed ?? attemptEnd ?? (marker && matchesStop(run.status, marker.status) ? marker.at : undefined);
-      groups.set(run.id, { run, started, end, exact: started !== undefined && completed !== undefined,
-        visibleStart: visibleStarts.get(run.id), hide: new Set(), partial: new Map() });
-    }
-  }
-  return groups;
-}
-
-function turnProcessRows(props, source, choices) {
-  const controls = new Map(), result = { rows: source, controls };
-  const scope = props.displayThreadKey ?? props.routeThreadKey, prefix = `${props.activeThreadEnvironmentId}:`;
-  if (!scope?.startsWith(prefix) || props.syncing || props.detailBehindShell || props.findExpanded) return result;
-  const threadId = scope.slice(prefix.length), timeline = props.timelineEntries;
-  const groups = stoppedRuns(props, source, threadId);
-  const citedId = props.citationRequest?.citation?.messageId;
-  if (citedId) {
-    const cited = timeline.find(entry => entry.id === citedId || entry.message?.id === citedId);
-    if (cited) groups.delete(cited.message?.runId ?? cited.runId ?? cited.proposedPlan?.runId ?? entryItem(cited, threadId)?.runId);
-  }
-  if (!groups.size) return result;
-  const indexById = new Map(timeline.map((entry, i) => [entry.id, i]));
-  for (const row of source) {
-    if (row.kind === "message" || row.kind === "assistant-meta") {
-      const item = localItem(row.projectedItem ?? timeline[indexById.get(row.message.id)]?.projectedItem, threadId);
-      const group = groups.get(item?.runId);
-      if (!group || row.message.runId !== item.runId) continue;
-      if (row.kind === "message" && row.message.role === "user" &&
-          (group.run.userMessageId ? row.message.id === group.run.userMessageId :
-            !group.prompt && ["turn_start", "queued_turn"].includes(row.message.inputIntent))) group.prompt = row;
-      else if (isProcessMessage(row.message, item, threadId)) group.hide.add(row.id);
-    } else if (row.kind === "work" && row.groupedEntries?.length) {
-      const group = groups.get(workOwner(row.groupedEntries[0], threadId));
-      if (group && row.groupedEntries.every(entry => workOwner(entry, threadId) === group.run.id)) group.hide.add(row.id);
-    } else if (row.kind === "work-toggle") {
-      groups.get(workGroupOwner(row, timeline, indexById, threadId))?.hide.add(row.id);
-    } else if (row.kind === "context-compaction" && !row.active && !row.failed) {
-      groups.get(entryItem(timeline[indexById.get(row.id)], threadId)?.runId)?.hide.add(row.id);
-    } else if (row.kind === "event" && ["subagent", "notification"].includes(row.projectedItem.item.type)) {
-      const group = groups.get(localItem(row.projectedItem, threadId)?.runId);
-      if (!group) continue;
-      const members = row.subagents ?? [row.projectedItem];
-      const remaining = members.filter(member => {
-        const item = localItem(member, threadId);
-        return item?.runId !== group.run.id || !completedChild(item);
-      });
-      if (!remaining.length) group.hide.add(row.id);
-      else if (remaining.length < members.length) group.partial.set(row.id, { ...row, projectedItem: remaining[0], subagents: remaining });
-    }
-  }
-  const hidden = new Set(), replacements = new Map();
-  for (const { run, prompt, hide, partial, started, end, exact, visibleStart } of groups.values()) {
-    if (!prompt || (!hide.size && !partial.size)) continue;
-    const choiceKey = JSON.stringify([scope, run.id]), collapsed = choices.has(choiceKey);
-    // A queued prompt can predate all work. Only a regular turn-start message can
-    // bound a visible interval in the absence of a run start or visible activity.
-    const promptStart = prompt.message.inputIntent === "turn_start" ? timestamp(prompt.message.createdAt) : undefined;
-    const start = started ?? visibleStart ?? promptStart;
-    const elapsed = end !== undefined && start !== undefined && end >= start ? end - start : undefined;
-    controls.set(prompt.id, { run, choiceKey, collapsed, elapsed, exact, end });
-    if (collapsed) {
-      for (const id of hide) hidden.add(id);
-      for (const [id, row] of partial) replacements.set(id, row);
-    }
-  }
-  if (hidden.size || replacements.size) result.rows = source.filter(row => !hidden.has(row.id)).map(row => replacements.get(row.id) ?? row);
-  return result;
-}
-
-return { turnProcessRows };
-})();
-modules["src/adapters/turn-fold-view.mjs"] = (() => {
-const { hostComponents } = modules["src/adapters/host-components.mjs"];
-const { findHostAssets } = modules["src/adapters/host-menu.mjs"];
-const { turnProcessRows } = modules["src/adapters/turn-process.mjs"];
-
-const turnViewEvent = "irisrail:turn-view:v1";
-const rowSelector = "[data-timeline-row-id]";
-const styleText = `
-.ir-turn-controls{display:flex;align-items:center;border-bottom:1px solid var(--border);padding:.25rem 0 .5rem;color:var(--muted-foreground);font:inherit}
-.ir-turn-controls button{background:none;border:0;border-radius:var(--radius-md,5px);color:var(--muted-foreground);cursor:pointer;display:inline-flex;align-items:center;gap:.25rem;padding:0 .25rem;font:inherit;font-size:var(--text-sm,.875rem);line-height:1.625;font-variant-numeric:tabular-nums}
-.ir-turn-controls button:hover{color:var(--foreground)}
-.ir-turn-controls button:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
-.ir-turn-controls button::after{content:"";width:.38rem;height:.38rem;margin-inline:.18rem;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
-.ir-turn-controls button[aria-expanded=true]::after{transform:rotate(45deg)}`;
-
-// T3 0.1.14 passes useStableRows' result to LegendList, Find and the minimap.
-// Project at that boundary so offscreen rows also stop taking up scroll space.
-// The source and host map stay intact. A changed source first rebuilds native
-// stable rows, including when an active run finishes or history pages arrive.
-function timelineBinding(scroll) {
-  for (const component of hostComponents(scroll)) {
-    const props = component.memoizedProps;
-    if (!Array.isArray(props.timelineEntries) || !Array.isArray(props.runs)) continue;
-    const list = props.listRef?.current;
-    if (list?.getScrollableNode?.() !== scroll) continue;
-    const data = list.getState?.().data;
-    for (let hook = component.memoizedState; hook; hook = hook.next) {
-      const state = hook.memoizedState;
-      if (state?.identity === (props.displayThreadKey ?? props.routeThreadKey) && Array.isArray(state.source) &&
-          Array.isArray(data) && state.stable?.result === data && state.stable.byId instanceof Map && typeof hook.queue?.dispatch === "function") {
-        return { props, state, dispatch: hook.queue.dispatch, list };
-      }
-    }
-  }
-  return null;
-}
-
-const sameRows = (a, b) => a === b || (a.length === b.length && a.every((row, i) => row === b[i]));
-function duration(elapsed, en) {
-  const seconds = Math.round(elapsed / 1000);
-  const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
-  return [hours && (en ? `${hours}h` : `${hours} 小时`), minutes && (en ? `${minutes}m` : `${minutes} 分`),
-    (rest || seconds === 0) && (en ? `${rest}s` : `${rest} 秒`)].filter(Boolean).join(" ");
-}
-
-const clockOptions = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" };
-const clocks = new Map();
-function foldLabel({ run, elapsed, exact, end }, en) {
-  const failed = run.status === "failed", label = en ? (failed ? "Failed" : "Stopped") : (failed ? "本轮失败" : "本轮已停止");
-  if (elapsed !== undefined) {
-    const span = duration(elapsed, en);
-    if (exact) return en ? `${label} after ${span}` : `${label} · 工作了 ${span}`;
-    return en ? `${label} · visible interval ≈ ${span}` : `${label} · 可见区间约 ${span}`;
-  }
-  if (end === undefined) return `${label} · ${en ? "duration unknown" : "耗时未知"}`;
-  const locale = en ? "en-US" : "zh-CN";
-  if (!clocks.has(locale)) clocks.set(locale, new Intl.DateTimeFormat(locale, clockOptions));
-  return `${label}${en ? " at " : "于 "}${clocks.get(locale).format(end)}`;
-}
-
-function bindTurnView(page, signal) {
-  const doc = page.document, choices = new Set(), panes = new Map(), mounted = new Map();
-  const style = doc.createElement("style");
-  style.textContent = styleText;
-  let frame, observer, fold = false, en = false, revision = 0;
-  let flushSync;
-  async function prepareCollapsedUpdates() {
-    // This audited T3 0.1.14 chunk exports the host's ReactDOM factory as i.
-    // Other builds keep the existing frame-based reconciliation.
-    const [url] = findHostAssets(page, /\/assets\/with-selector-CCfo26Df\.js$/);
-    if (!url) return;
-    try { flushSync = (await import(url)).i().flushSync; } catch {}
-  }
-  function schedule() {
-    if (!frame && !signal.aborted && fold) frame = page.requestAnimationFrame(render);
-  }
-  function onMutations() {
-    // New host data temporarily includes the hidden rows. Waiting another
-    // frame lets the virtual list paint and scroll through those rows.
-    if (flushSync && choices.size) {
-      for (const [scroll, pane] of panes) {
-        const list = pane.listRef.current;
-        if (pane.projected && scroll.isConnected && list?.getScrollableNode() === scroll && list.getState().data !== pane.rows) {
-          flushSync(render);
-          return;
-        }
-      }
-    }
-    schedule();
-  }
-  function restore(binding) {
-    if (!binding) return;
-    const { state, dispatch } = binding;
-    dispatch(current => {
-      if (current.identity !== state.identity) return current;
-      const result = current.source.map(row => current.stable.byId.get(row.id) ?? row);
-      return sameRows(current.stable.result, result) ? current : { ...current, stable: { ...current.stable, result } };
-    });
-  }
-  function mount(row, info, binding) {
-    const label = foldLabel(info, en);
-    const signature = JSON.stringify([info.choiceKey, info.collapsed, label]);
-    const old = mounted.get(row);
-    if (old?.signature === signature && row.nextElementSibling === old.el) return;
-    const hadFocus = old?.el.contains(doc.activeElement);
-    old?.el.remove();
-    const el = doc.createElement("div"), button = doc.createElement("button");
-    el.className = "ir-turn-controls"; el.dataset.irisrailHost = "turn-process";
-    button.type = "button"; button.dataset.irTurnAction = "fold"; button.dataset.scrollAnchorIgnore = "";
-    button.setAttribute("aria-expanded", String(!info.collapsed)); button.textContent = label;
-    const action = en ? (info.collapsed ? "Expand activity" : "Collapse activity") : (info.collapsed ? "展开过程" : "收起过程");
-    button.title = `${label} · ${action}`; button.setAttribute("aria-label", button.title);
-    button.addEventListener("click", () => {
-      if (!info.collapsed && !flushSync) void prepareCollapsedUpdates();
-      if (info.collapsed) choices.delete(info.choiceKey); else choices.add(info.choiceKey);
-      if (!binding.props.isWorking || !binding.list.getState().isFollowingEnd) {
-        binding.list.cancelScroll?.();
-        binding.list.anchorVisibleContent?.({ key: row.dataset.timelineRowId });
-      }
-      revision++; render();
-    });
-    el.append(button); row.after(el);
-    mounted.set(row, { signature, el });
-    if (hadFocus) button.focus({ preventScroll: true });
-  }
-  function render() {
-    page.cancelAnimationFrame(frame); frame = 0;
-    const keep = new Set(), visiblePanes = new Set();
-    for (const scroll of fold ? doc.querySelectorAll(".messages-timeline-scroll") : []) {
-      const binding = timelineBinding(scroll);
-      if (!binding) continue;
-      const { state, props, dispatch } = binding;
-      visiblePanes.add(scroll);
-      let pane = panes.get(scroll);
-      if (pane?.dispatch !== dispatch || pane.identity !== state.identity) {
-        pane = { dispatch, identity: state.identity, listRef: props.listRef }; panes.set(scroll, pane);
-      }
-      const inputs = [state.source, state.stable.byId, props.runs, props.timelineEntries, props.runningRunId,
-        props.latestRun?.runId, props.latestRun?.status, props.latestRun?.startedAt, props.latestRun?.completedAt, props.isWorking, props.syncing, props.detailBehindShell,
-        props.findExpanded, props.citationRequest, revision];
-      if (!pane.inputs || inputs.some((v, i) => v !== pane.inputs[i])) {
-        const source = state.source.map(row => state.stable.byId.get(row.id) ?? row);
-        const projection = turnProcessRows(props, source, choices);
-        const actual = sameRows(state.stable.result, projection.rows) ? state.stable.result : projection.rows;
-        pane.projected = projection.rows !== source;
-        pane.inputs = inputs; pane.rows = actual; pane.controls = projection.controls;
-      }
-      if (state.stable.result !== pane.rows) {
-        const desired = pane.rows;
-        dispatch(current => current === state ? { ...current, stable: { ...current.stable, result: desired } } : current);
-      }
-      for (const row of scroll.querySelectorAll(rowSelector)) {
-        const control = pane.controls.get(row.dataset.timelineRowId);
-        if (control) { mount(row, control, binding); keep.add(row); }
-      }
-    }
-    for (const [row, entry] of mounted) if (!keep.has(row)) { entry.el.remove(); mounted.delete(row); }
-    for (const scroll of panes.keys()) if (!visiblePanes.has(scroll)) {
-      if (scroll.isConnected && !fold) restore(timelineBinding(scroll));
-      panes.delete(scroll);
-    }
-  }
-  function configure() {
-    const root = doc.querySelector("body > #irisrail-root:not([data-paused])");
-    const value = root?.dataset.turnView ?? "";
-    fold = value.includes("f"); en = root?.dataset.turnLanguage === "en";
-    revision++;
-    if (fold) {
-      if (!observer) {
-        observer = new page.MutationObserver(onMutations);
-        observer.observe(doc.body, { childList: true, subtree: true, characterData: true, attributes: true,
-          attributeFilter: ["data-timeline-row-id", "aria-expanded", "data-streaming", "hidden"] });
-        root.append(style);
-      }
-      schedule();
-    } else {
-      observer?.disconnect(); observer = null;
-      render(); style.remove();
-    }
-  }
-  doc.addEventListener(turnViewEvent, configure, { signal });
-  signal.addEventListener("abort", () => {
-    observer?.disconnect(); fold = false; render(); choices.clear(); style.remove();
-  }, { once: true });
-  configure();
-}
-
-return { turnViewEvent, foldLabel, bindTurnView };
-})();
 modules["src/adapters/turn-history.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
-const { turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
+
+const turnViewEvent = "irisrail:turn-view:v1";
 
 const timelineSelector = ".messages-timeline-scroll";
 const surfaceSelector = `${timelineSelector},[data-thread-find-bar],[data-side-chat-pane]`;
@@ -5184,7 +4787,7 @@ function bindAutoHistory(page, signal) {
   configure();
 }
 
-return { bindAutoHistory };
+return { turnViewEvent, bindAutoHistory };
 })();
 modules["src/adapters/notifications.mjs"] = (() => {
 const { navigateChecked } = modules["src/adapters/navigation.js"];
@@ -5276,8 +4879,6 @@ const english = {
   "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。": "Right-click an HTML file in a message, or a web page or HTML tab in the right pane, to open it in your default browser.",
   "未能在外部浏览器中打开": "Could not open in the external browser",
   "会话过程": "Turn details",
-  "允许折叠失败或停止的回合": "Allow collapsing failed or stopped turns",
-  "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。": "Manually collapse a turn’s activity when T3 has no control for collapsing the whole turn.",
   "自动加载更早的轮次": "Automatically load earlier turns",
   "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。": "Load earlier turns page by page when you open a chat. Long conversations may take a while.",
   "回答下方": "Below replies", "显示本轮 token 用量": "Show token usage per reply",
@@ -10156,7 +9757,12 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
     if (!checking) {
       checking = Promise.resolve().then(async () => {
         let fields;
-        try { fields = { ...await lookup(), error: null }; }
+        try {
+          const found = await lookup();
+          const release = found.release && !found.release.notes && state.release?.tag === found.release.tag && state.release.notes
+            ? { ...found.release, notes: state.release.notes } : found.release;
+          fields = { ...found, release, error: null };
+        }
         catch (error) { fields = { error: /^(?:rate_limit|invalid_release|HTTP \d{3})$/.test(error.message) ? error.message : "network" }; }
         await patch({ ...fields, checkedAt: now() });
       }).finally(() => { checking = null; changed(); });
@@ -10178,7 +9784,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "2.0.5";
+const version = "2.0.6";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -12425,10 +12031,10 @@ function normalizeChoices(settings) {
 function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null);
-    const { turnProgress, hideLocalMachine, ...saved } = stored ?? {};
+    const { turnProgress, turnFold, hideLocalMachine, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
+      autoHistory: false, projectHeaderHighlight: false,
       scheduledArchiveGuard: false, multiEnvSupport: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
@@ -12445,7 +12051,7 @@ function settingsStore(storage) {
     normalizeChoices(result);
     if (["mutedSchedules", "relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
-    } else if (turnProgress !== undefined || hideLocalMachine !== undefined) {
+    } else if (turnProgress !== undefined || turnFold !== undefined || hideLocalMachine !== undefined) {
       storage.setItem(storageKey, JSON.stringify(saved));
     }
     return withIdleFlags(result);
@@ -12596,7 +12202,6 @@ const hints = {
   externalBrowser: "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。",
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
-  turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
   autoHistory: "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。",
   replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
   sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
@@ -12708,7 +12313,6 @@ function settingsCard(document, store, actions, prefix, foreground) {
   for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
   feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
   const turnDetails = section(panels[0], "会话过程");
-  feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
   feature(turnDetails, "autoHistory", "自动加载更早的轮次");
   if (actions.status().desktopWindow) feature(section(panels[0], "HTML 文件与浏览器标签"), "externalBrowser", "在系统浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
@@ -14184,8 +13788,7 @@ const { activeOrderKey, folderUnpinOrders, folderUnpinView, insertFolderThread, 
 const { isRunning, actionClient, archiveThread, buildCommand } = modules["src/adapters/native-actions.mjs"];
 const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } = modules["src/adapters/native-menu.mjs"];
 const { bindLocalHtmlClient } = modules["src/adapters/local-html-client.mjs"];
-const { bindTurnView, turnViewEvent } = modules["src/adapters/turn-fold-view.mjs"];
-const { bindAutoHistory } = modules["src/adapters/turn-history.mjs"];
+const { bindAutoHistory, turnViewEvent } = modules["src/adapters/turn-history.mjs"];
 const { bindHostRowMenu, confirmHostDialog, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } = modules["src/adapters/host-menu.mjs"];
 const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { accountOverview, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
@@ -14273,7 +13876,7 @@ function install(page = window, desktop) {
     paintSidebar(appearanceStyle, flags);
     root.toggleAttribute("data-project-header-highlight", flags.projectHeaderHighlight === true);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在系统浏览器中打开") : "";
-    const value = (flags.turnFold === true ? "f" : "") + (flags.autoHistory === true ? "h" : "");
+    const value = flags.autoHistory === true ? "h" : "";
     const language = locale(document, flags.lang);
     if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
       root.dataset.turnView = value; root.dataset.turnLanguage = language;
@@ -14291,7 +13894,6 @@ function install(page = window, desktop) {
   bindLocalHtmlClient(page, desktop, () => flags.externalBrowser, subscriptions.signal);
   if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
     bindHostRowMenu(page, subscriptions.signal);
-    bindTurnView(page, subscriptions.signal);
     bindAutoHistory(page, subscriptions.signal);
   }
   const clock = sharedClock(() => {

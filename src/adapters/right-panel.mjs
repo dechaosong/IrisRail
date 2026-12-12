@@ -1,6 +1,6 @@
 import { composerRoute } from "./selection.mjs";
 
-const assetPattern = /\/assets\/(?:(?:rightPanelStore|issuePresentation)-[\w-]+|collapsible-DDFZ63O2)\.js$/;
+const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation|collapsible)-[\w-]+\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 export const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",

@@ -124,6 +124,22 @@ test("0.1.15 signs against the selected environment and accepts only its asset U
   for (grant of [host + relative, environment + "/account", "/api/assets/../../account", "https://user@workspace.example:8443" + relative, null]) {
     await assert.rejects(run(), /Invalid asset URL/);
   }
+  grant = environment + relative;
+  const runtime16 = {
+    Ii: id => id === ref.environmentId && { httpBaseUrl: environment },
+    bw: registry,
+    Yr: { createUrl: input => ({ input }) },
+    vE: (received, atom) => {
+      assert.equal(received, registry);
+      assert.deepEqual(atom.input, { environmentId: ref.environmentId,
+        input: { resource: { _tag: "workspace-file", threadId: ref.threadId, path: "/project/guide.html" } } });
+      return { _tag: "Success", value: { relativeUrl: grant } };
+    }
+  };
+  const files16 = { "diffRendering-C4CKImKg.js": runtime16,
+    "collapsible-W_gtMjcM.js": { $_: (path, cwd) => ({ relativePath: path.slice(cwd.length + 1) }) } };
+  assert.equal(await htmlAssetUrl({ ref, cwd: "/project", path: "/project/guide.html" },
+    `${host}/assets/diffRendering-C4CKImKg.js`, url => files16[new URL(url).pathname.split("/").at(-1)]), environment + relative);
 });
 
 test("setting defaults on for existing preferences and persists independently across presets", () => {

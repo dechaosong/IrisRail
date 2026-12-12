@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v2.0.5](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.5) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.15`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v2.0.6](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.6) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.16`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 实机对比
 
@@ -46,7 +46,7 @@
 | **侧聊与分支** | 选中回复正文在右栏发起侧聊、将侧聊添加到主对话、删除侧聊，以及在原生右栏查看子任务。 | 在侧栏父会话下归拢侧聊与分支、标记侧聊未读回复（加粗与绿点）、从最近稳定检查点一键创建聊天分支并返回来源会话，以及在右栏显示当前侧聊或子任务自己的上下文、额度和缓存读数。 |
 | **输入框与用量** | 模型选择、审批模式与发送控制。 | 模型旁实时展示套餐额度、缓存命中率、最近 5 秒输出速度与可选上下文圆环；明细面板提供上下文占比、`/compact` 快捷填入、近 3 分钟速度曲线、子任务合计用量与可选单条回答 token 明细；独有的 **会话分析** 与 **用量统计**。 |
 | **套餐配额** | 查看提供方限额，在 **设置 → 智能体提供方 → 添加 HTTP 来源** 接入自己的额度服务。 | 在已配对的 Mac 上同屏比较账号和模型池，查看 Codex 每张重置卡的到期时间、可用点数和窗口消耗预测。Antigravity 可按模型池设置重置后激活。 |
-| **会话过程** | 展示回合消息、工具调用、错误与历史分页。 | 两个默认关闭的可选开关：手动折叠单次失败或已停止回合的中间过程（保留最终错误），以及打开长会话后自动逐页加载更早轮次。 |
+| **会话过程** | 展示回合消息、工具调用、失败与历史中断回合折叠及历史分页。 | 默认关闭的可选开关：打开长会话后自动逐页加载更早轮次。 |
 | **系统浏览器打开**（macOS 桌面版） | 消息内 HTTP(S) 网页链接提供 **在系统浏览器中打开**。 | 为消息里的 `.html` / `.htm` 文件和右栏的网页、HTML 标签补上同名操作；配对本机时从原位置打开本地 HTML（保留相对路径样式、脚本和图片），右键后台标签时保持当前标签选中。 |
 | **本机维护与隐私**（macOS 桌面版） | 管理授权客户端和遥测，在 **设置 → 维护 → 提供方更新检查** 控制模型工具的后台检查。 | 在窗口内更新 IrisRail，失败时自动回滚。查看本机连接与监听范围，拦截遥测域名。 |
 
@@ -90,7 +90,7 @@
 - **外观与行尾操作**：主会话与子任务的状态底色和左侧亮条可分别在 25%–175% 间微调（默认 100%），侧聊与分支也可按需启用子任务状态色；**突出显示项目标题** 默认关闭，开启后可选预设色或自选颜色。行尾默认提供归档、标为未读、创建聊天分支（最多 3 个，空间不足自动收进 `⋯`），可调整顺序或加入 **导出 Markdown**（优先导出完整历史，仅可见消息时会在文件内注明）。
 - 拖动会话左侧短条或按 `Alt + ↑ / ↓` 可调整组内顺序。在配对的桌面版，把会话从文件夹拖到置顶区即可置顶，拖回原项目可选定插入位置。若项目已折叠，直接放在标题上按原顺序放回，悬停片刻则会展开。展开的子任务和侧聊跟随父会话移动。在其他文件夹松手时，会话会留在置顶区，弹窗会提示应拖回哪个文件夹。
 - 桌面归档提供 8 秒撤销；可在 **会话栏** 按需开启 **归档定时任务前提醒**（默认关闭）与 **多环境侧栏标签与远端额度**（默认关闭，跨环境子任务与关联聊天显示环境标签，并在切换到远端环境时回退显示官方限额）。后台提醒默认关闭，开启后对审批、提问、失败和普通会话完成发出提醒，定时任务成功完成时保持静默。
-- **会话过程**（**输入框 → 会话过程**，两项均默认关闭且切换预设时保留）：**允许折叠失败或停止的回合** 可点击「本轮失败」或「本轮已停止」收起工具调用、进度与已恢复重试，保留用户输入、最终回答、最终错误与待处理请求；**自动加载更早的轮次** 通过 T3 历史分页逐步补齐早期对话。
+- **会话过程**（**输入框 → 会话过程**，默认关闭且切换预设时保留）：**自动加载更早的轮次** 通过 T3 历史分页逐步补齐早期对话。
 - **HTML 文件与浏览器标签**（**输入框 → HTML 文件与浏览器标签**，默认开启）：控制 macOS 桌面版对消息内 HTML 文件与右栏网页 / HTML 标签的外部浏览器补充入口；正文 HTTP(S) 链接始终走 T3 原生菜单。
 
 ## 安装
@@ -102,7 +102,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v2.0.5 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.6 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +111,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v2.0.5.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.5/irisrail-edge-v2.0.5.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v2.0.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.6/irisrail-edge-v2.0.6.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.5/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.6/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

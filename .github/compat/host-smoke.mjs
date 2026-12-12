@@ -14,7 +14,6 @@ import { hostDatabase } from "../../src/desktop/host-database.mjs";
 import { telemetryEnvironment } from "../../src/desktop/host-privacy.mjs";
 import { testEdgeExecutable } from "../../test/edge.mjs";
 import { checkReleaseBridges } from "./release-bridges.mjs";
-import { checkTurnFold } from "./turn-fold-smoke.mjs";
 import { checkInterface } from "./ui-smoke.mjs";
 
 const [directory, tag] = process.argv.slice(2);
@@ -84,8 +83,7 @@ try {
   const projection = shellData(await reader.shell(new URLSearchParams()));
   assert.ok(threads.every(item => projection.threads.some(thread => thread.id === item.id)));
   const database = await hostDatabase({ dir, stateDir: state, exec: execute }).inspect();
-  assert.equal(database.deletedThreads, 0);
-  assert.ok(database.databaseBytes > 0);
+  assert.equal(database.externalPairs, 0);
   console.log(`${tag}: live descriptor, protocol v2, config stream, shell, bounded detail, full history and SQLite passed`);
   const { chromium } = await import(pathToFileURL(join(bundle, "node_modules/playwright-core/index.mjs")).href);
   const browser = await chromium.launch({ channel: "msedge", executablePath: testEdgeExecutable,
@@ -97,7 +95,6 @@ try {
     const options = { browser, origin, cookieForOrigin, environmentId: descriptor.environmentId, threads, dir };
     await checkReleaseBridges({ ...options, htmlFile });
     await checkInterface(options);
-    await checkTurnFold({ ...options, threadId: threads[0].id, database: join(state, "statev2.sqlite") });
   } finally { await browser.close(); }
 } finally {
   rpc?.close();

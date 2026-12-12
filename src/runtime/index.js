@@ -9,8 +9,7 @@ import { activeOrderKey, folderUnpinOrders, folderUnpinView, insertFolderThread,
 import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
-import { bindTurnView, turnViewEvent } from "../adapters/turn-fold-view.mjs";
-import { bindAutoHistory } from "../adapters/turn-history.mjs";
+import { bindAutoHistory, turnViewEvent } from "../adapters/turn-history.mjs";
 import { bindHostRowMenu, confirmHostDialog, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
 import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
@@ -98,7 +97,7 @@ export function install(page = window, desktop) {
     paintSidebar(appearanceStyle, flags);
     root.toggleAttribute("data-project-header-highlight", flags.projectHeaderHighlight === true);
     root.dataset.externalBrowserLabel = flags.externalBrowser ? t(document, "在系统浏览器中打开") : "";
-    const value = (flags.turnFold === true ? "f" : "") + (flags.autoHistory === true ? "h" : "");
+    const value = flags.autoHistory === true ? "h" : "";
     const language = locale(document, flags.lang);
     if (root.dataset.turnView !== value || root.dataset.turnLanguage !== language) {
       root.dataset.turnView = value; root.dataset.turnLanguage = language;
@@ -116,7 +115,6 @@ export function install(page = window, desktop) {
   bindLocalHtmlClient(page, desktop, () => flags.externalBrowser, subscriptions.signal);
   if (!desktopWindow && !globalThis.chrome?.runtime?.id && !page[Symbol.for("irisrail.navigation.dispose")]) {
     bindHostRowMenu(page, subscriptions.signal);
-    bindTurnView(page, subscriptions.signal);
     bindAutoHistory(page, subscriptions.signal);
   }
   const clock = sharedClock(() => {

@@ -44,10 +44,10 @@ function normalizeChoices(settings) {
 export function settingsStore(storage) {
   const read = () => {
     const stored = loadValue(storage, storageKey, null);
-    const { turnProgress, hideLocalMachine, ...saved } = stored ?? {};
+    const { turnProgress, turnFold, hideLocalMachine, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
-      turnFold: false, autoHistory: false, projectHeaderHighlight: false,
+      autoHistory: false, projectHeaderHighlight: false,
       scheduledArchiveGuard: false, multiEnvSupport: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
@@ -64,7 +64,7 @@ export function settingsStore(storage) {
     normalizeChoices(result);
     if (["mutedSchedules", "relationPlacement", "exportMarkdown", "rowArchive", "rowUnread", "subagentExpand", "fiveBudget", "weekBudget", "tpm", "inbox"].some(key => Object.hasOwn(saved, key))) {
       storage.setItem(storageKey, JSON.stringify(result));
-    } else if (turnProgress !== undefined || hideLocalMachine !== undefined) {
+    } else if (turnProgress !== undefined || turnFold !== undefined || hideLocalMachine !== undefined) {
       storage.setItem(storageKey, JSON.stringify(saved));
     }
     return withIdleFlags(result);
@@ -215,7 +215,6 @@ const hints = {
   externalBrowser: "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。",
   hud: "在模型选择器旁查看当前会话的用量。", quota: "跟随当前账号与模型，显示套餐的可用额度。", context: "圆环表示本轮上下文已占用的比例。",
   tps: "输入框显示当前速率，点开明细可看均值。", cache: "显示累计输入中从缓存读取的比例。",
-  turnFold: "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。",
   autoHistory: "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。",
   replyUsage: "点击原生时间旁的用量，查看本轮主模型的回执。",
   sideUsage: "在右栏显示当前侧聊或子任务的上下文、账号额度和缓存命中率。",
@@ -327,7 +326,6 @@ function settingsCard(document, store, actions, prefix, foreground) {
   for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
   feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
   const turnDetails = section(panels[0], "会话过程");
-  feature(turnDetails, "turnFold", "允许折叠失败或停止的回合");
   feature(turnDetails, "autoHistory", "自动加载更早的轮次");
   if (actions.status().desktopWindow) feature(section(panels[0], "HTML 文件与浏览器标签"), "externalBrowser", "在系统浏览器中打开");
   feature(section(panels[0], "输入框上方"), "composerSubtasks");
