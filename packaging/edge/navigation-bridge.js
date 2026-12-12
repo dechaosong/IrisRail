@@ -4,7 +4,6 @@ import { bindNotifications } from "../../src/adapters/notifications.mjs";
 import { bindHostRowMenu, hostComposerStore, hostConfirmsSideChatDelete, hostStore } from "../../src/adapters/host-menu.mjs";
 import { hostAccessRoute, navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
-import { bindTurnView } from "../../src/adapters/turn-fold-view.mjs";
 import { bindAutoHistory } from "../../src/adapters/turn-history.mjs";
 
 export function startBridge() {
@@ -29,7 +28,6 @@ function bindBridge() {
   const listeners = new AbortController(), { signal } = listeners;
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal, externalBrowserMenus);
-  bindTurnView(self, signal);
   bindAutoHistory(self, signal);
   let store, uiStore, unsubscribe, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
@@ -170,7 +168,7 @@ function bindBridge() {
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
     if (!uiStore) {
-      uiStore = await hostStore(self, /\/assets\/(?:(?:issuePresentation|uiStateStore)-[\w-]+|collapsible-DDFZ63O2)\.js$/, state => typeof state?.markThreadUnread === "function");
+      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore|collapsible)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
     }
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);

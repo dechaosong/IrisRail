@@ -179,10 +179,12 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
       store.setState({ draftsByThreadKey: { ...state.draftsByThreadKey, [id]: { ...previous, activeProvider: provider,
         modelSelectionByProvider: { ...previous?.modelSelectionByProvider, [provider]: { instanceId: provider, model } } } } });
       return { published: JSON.parse(document.documentElement.dataset.irisrailSelection),
+        draftThreadKey: state.draftThreadsByThreadKey[id]?.threadId ? `${state.draftThreadsByThreadKey[id].environmentId}:${state.draftThreadsByThreadKey[id].threadId}` : undefined,
         persisted: localStorage.getItem("t3code:composer-drafts:v1")?.includes(model) === true, id, model, provider };
     });
     assert.equal(selection.persisted, false, "draft change precedes persistence");
-    assert.deepEqual(selection.published, { draftId: selection.id, environmentId, instanceId: selection.provider, model: selection.model });
+    assert.deepEqual(selection.published, { draftId: selection.id, environmentId, instanceId: selection.provider, model: selection.model,
+      ...(selection.draftThreadKey && { draftThreadKey: selection.draftThreadKey }) });
     console.log("Release bridge: in-memory unread timestamp and unpersisted draft model passed");
 
     const editor = page.getByRole("textbox", { name: /New thread|新建会话|新会话/i });

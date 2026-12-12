@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bindAutoHistory } from "../src/adapters/turn-history.mjs";
-import { turnViewEvent } from "../src/adapters/turn-fold-view.mjs";
+import { bindAutoHistory, turnViewEvent } from "../src/adapters/turn-history.mjs";
+import { settingsStore } from "../src/runtime/settings.js";
 
 // Only the committed React path, the external store, and the native paging
 // callbacks are represented. Virtual rows are deliberately inaccessible.
@@ -192,4 +192,16 @@ test("a reader who returns to live follow before the prepend can follow that pag
     assert.equal(ends, returnWhen === "loading" ? 1 : 0, returnWhen);
     ui.lifetime.abort();
   }
+});
+
+test("retired turnFold settings migrate cleanly while preserving autoHistory and other preferences", () => {
+  const data = new Map();
+  const storage = { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
+  const key = "irisrail.settings.v1";
+  data.set(key, JSON.stringify({ turnFold: true, turnProgress: true, autoHistory: true, otherClientSetting: ["keep"] }));
+  const restored = settingsStore(storage);
+  assert.equal(restored.get().turnFold, undefined);
+  assert.equal(restored.get().turnProgress, undefined);
+  assert.equal(restored.get().autoHistory, true);
+  assert.deepEqual(JSON.parse(data.get(key)), { autoHistory: true, otherClientSetting: ["keep"] });
 });

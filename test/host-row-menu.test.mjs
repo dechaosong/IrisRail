@@ -8,7 +8,8 @@ import { servePage, withEdge } from "./edge.mjs";
 const releases = [
   ["0.1.13", "toast-CuwWVZD5.js", "S"],
   ["0.1.14", "presentation-q1oCasyZ.js", "L"],
-  ["0.1.15", "diffRendering-DymrpUg7.js", "BC"]
+  ["0.1.15", "diffRendering-DymrpUg7.js", "BC"],
+  ["0.1.16", "diffRendering-C4CKImKg.js", "Cw"]
 ];
 
 test("a t3code window skips DOM menu replay before a host environment has been published", async () => {

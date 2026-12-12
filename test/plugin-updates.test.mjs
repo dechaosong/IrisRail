@@ -50,6 +50,10 @@ test("daily checks, manual retry and skip preferences share one result across co
   fail = false; await action("check"); assert.equal(saved.error, null);
   await action("daily", { enabled: true }); await action("due"); assert.equal(calls, 3);
   now += dayMs; await action("due"); assert.equal(calls, 4);
+  const redirectFallback = createReleaseTracker({ saved, now: () => now + dayMs, save: value => { saved = value; },
+    lookup: async () => ({ release: { tag, version: target, notes: "" }, source: releasePage + "/latest" }) });
+  await redirectFallback.act({ action: "check" });
+  assert.equal(saved.release.notes, release.notes);
 });
 
 test("desktop activation waits for the requesting window, rolls back on mismatch and persists a successful retry", async t => {

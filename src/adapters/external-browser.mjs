@@ -50,6 +50,10 @@ const assetBindings = {
   "diffRendering-DymrpUg7.js": {
     runtime: "diffRendering-DymrpUg7.js", execute: "sT", registry: "AC", environment: "Xr", connection: "Li", absoluteGrant: true,
     media: "collapsible-DDFZ63O2.js", fileReference: "b_"
+  },
+  "diffRendering-C4CKImKg.js": {
+    runtime: "diffRendering-C4CKImKg.js", execute: "vE", registry: "bw", environment: "Yr", connection: "Ii", absoluteGrant: true,
+    media: "collapsible-W_gtMjcM.js", fileReference: "$_"
   }
 };
 

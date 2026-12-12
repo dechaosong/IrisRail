@@ -1,5 +1,6 @@
 import { hostComponents } from "./host-components.mjs";
-import { turnViewEvent } from "./turn-fold-view.mjs";
+
+export const turnViewEvent = "irisrail:turn-view:v1";
 
 const timelineSelector = ".messages-timeline-scroll";
 const surfaceSelector = `${timelineSelector},[data-thread-find-bar],[data-side-chat-pane]`;

@@ -24,8 +24,6 @@ const english = {
   "右击消息中的 HTML 文件或右栏的网页、HTML 标签，可用系统默认浏览器打开。": "Right-click an HTML file in a message, or a web page or HTML tab in the right pane, to open it in your default browser.",
   "未能在外部浏览器中打开": "Could not open in the external browser",
   "会话过程": "Turn details",
-  "允许折叠失败或停止的回合": "Allow collapsing failed or stopped turns",
-  "当 T3 没有整轮折叠按钮时，可手动收起该回合的过程。": "Manually collapse a turn’s activity when T3 has no control for collapsing the whole turn.",
   "自动加载更早的轮次": "Automatically load earlier turns",
   "打开会话后自动逐页加载早期轮次。较长的会话可能需要一些时间。": "Load earlier turns page by page when you open a chat. Long conversations may take a while.",
   "回答下方": "Below replies", "显示本轮 token 用量": "Show token usage per reply",

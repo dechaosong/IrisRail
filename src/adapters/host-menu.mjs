@@ -6,10 +6,10 @@ export const rowMenuEvents = {
 export const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
   settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
   "project-settings": ["project-settings"], delete: ["delete"] };
-// 0.1.15 main-BhaM5q58 imports BC from this exact chunk. Keep the minified
-// alias tied to its release asset instead of invoking arbitrary module exports.
-const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-DymrpUg7)\.js$/;
-const localApiExport = { toast: "S", presentation: "L", diffRendering: "BC" };
+// Stable releases rename the shared host API chunk and its minified getter alias.
+// Keep each alias tied to its audited release asset instead of invoking arbitrary exports.
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg))\.js$/;
+const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw" };
 const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
 
 function selectedLeaf(items, id) {
@@ -48,7 +48,7 @@ export async function hostStore(page, pattern, accepts) {
 }
 
 export function hostComposerStore(page) {
-  return hostStore(page, /\/assets\/(?:(?:button|utils)-[\w-]+|diffRendering-DymrpUg7)\.js$/,
+  return hostStore(page, /\/assets\/(?:button|utils|diffRendering)-[\w-]+\.js$/,
     state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
 }
 
@@ -56,8 +56,8 @@ export async function readHostApi(page, candidates) {
   for (const asset of findHostAssets(page, hostApiAsset, candidates)) {
     try {
       const bundle = await import(asset);
-      const chunk = new URL(asset).pathname.split("/").pop().split("-")[0];
-      const read = bundle[localApiExport[chunk]];
+      const file = new URL(asset).pathname.split("/").pop(), chunk = file.split("-")[0];
+      const read = bundle[localApiExport[file] ?? localApiExport[chunk]];
       const api = read?.();
       if (typeof api?.contextMenu?.show === "function") return { api, asset };
     } catch {}
