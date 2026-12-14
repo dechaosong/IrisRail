@@ -220,7 +220,8 @@ export function usageStats(document, panel, actions) {
   const attempts = new Map();
   let index, timeZone, historyMode, lastEnvironment;
   let scope = null, identity = null, controller = null, lang = null;
-  let project = "", model = "", period = "7", day = "";
+  let archivedShell = null, archivedStatus = "idle", archiveController = null, archiveToken = 0;
+  let archiveFilter = "all", project = "", model = "", period = "7", day = "";
   let group = "session", sortKey = "input", sortDesc = true;
   let paused = false;
   let sessionToken = 0, runToken = 0, mountedConnected = false;
@@ -261,25 +262,46 @@ export function usageStats(document, panel, actions) {
   }
 
   function catalog(source = actions.scope()) {
-    const rawThreads = Array.isArray(source?.threads) ? source.threads : [];
-    const rawProjects = Array.isArray(source?.projects) ? source.projects : [];
-    const seen = new Set();
-    const threads = rawThreads
-      .filter(t => t?.id && !t.deletedAt && !t.archivedAt && !seen.has(t.id) && seen.add(t.id))
-      .sort((a, b) => (timeMs(b.updatedAt) || 0) - (timeMs(a.updatedAt) || 0));
+    const rawActive = Array.isArray(source?.threads) ? source.threads : [];
+    const rawArchived = Array.isArray(archivedShell?.threads) ? archivedShell.threads : [];
+    const projectMap = new Map();
+    for (const p of Array.isArray(archivedShell?.projects) ? archivedShell.projects : []) {
+      if (p?.id) projectMap.set(p.id, p);
+    }
+    for (const p of Array.isArray(source?.projects) ? source.projects : []) {
+      if (p?.id) projectMap.set(p.id, p);
+    }
+    const seen = new Set(), activeIds = new Set(), threads = [];
+    for (const t of rawActive) {
+      if (!t?.id || t.deletedAt || t.archivedAt || seen.has(t.id)) continue;
+      seen.add(t.id);
+      activeIds.add(t.id);
+      threads.push({ ...t, _archived: false });
+    }
+    for (const t of rawArchived) {
+      if (!t?.id || t.deletedAt || seen.has(t.id)) continue;
+      seen.add(t.id);
+      threads.push({ ...t, _archived: true });
+    }
+    threads.sort((a, b) => (timeMs(b.updatedAt) || 0) - (timeMs(a.updatedAt) || 0));
     const revisions = new Map(threads.map(t => {
       const stamp = JSON.stringify([t.updatedAt, t.latestRunId,
       t.latestRunRequestedAt, t.latestRunStartedAt, t.latestRunCompletedAt, t.activeRunId, t.activityRunStatus,
       t.status, t.itemCount, t.activeProviderThreadId]);
-      // Earlier indexes omitted native child turns that own a node but no run.
-      return [t.id, t.relationshipToParent === "subagent" ? `child-turns-v2:${stamp}` : stamp];
+      // Bump revision prefix so cached indexes recompute totals including partial receipts.
+      return [t.id, t.relationshipToParent === "subagent" ? `receipts-v3:child:${stamp}` : `receipts-v3:${stamp}`];
     }));
-    return { ...source, projects:rawProjects, threads, revisions };
+    return { ...source, projects:[...projectMap.values()], threads, activeIds, revisions };
   }
 
   function clear() {
     sessionToken++;
+    archiveToken++;
     stop();
+    archiveController?.abort();
+    archiveController = null;
+    archivedShell = null;
+    archivedStatus = "idle";
     clearPointerFlushTimer();
     listeners?.abort();
     listeners = null;
@@ -296,8 +318,14 @@ export function usageStats(document, panel, actions) {
     page.replaceChildren();
   }
 
+  function archiveMatches(thread) {
+    if (archiveFilter === "active") return !thread._archived;
+    if (archiveFilter === "archived") return thread._archived;
+    return true;
+  }
+
   function candidates() {
-    return scope ? scope.threads.filter(t => !project || project === t.projectId) : [];
+    return scope ? scope.threads.filter(t => archiveMatches(t) && (!project || project === t.projectId)) : [];
   }
 
   function needsUpdate(thread) {
@@ -384,6 +412,14 @@ export function usageStats(document, panel, actions) {
     });
   }
 
+  function onArchiveChange(nextArchive, focusId) {
+    archiveFilter = ["active", "archived"].includes(nextArchive) ? nextArchive : "all";
+    stop();
+    if (!index?.loaded) return;
+    if (!paused && unreadCandidates().length > 0) void start(focusId);
+    else render(focusId, { force: true });
+  }
+
   function onProjectChange(nextProject, focusId, resetSubFilters = true) {
     project = nextProject;
     if (resetSubFilters) day = model = "";
@@ -395,8 +431,49 @@ export function usageStats(document, panel, actions) {
 
   function acceptCatalog(next) {
     scope = catalog(next);
-    if (project && !scope.partial && !scope.threads.some(t => t.projectId === project)) project = "";
-    if (index?.loaded && !scope.partial) index.prune(scope.revisions);
+    const catalogComplete = !scope.partial && archivedStatus !== "loading" && archivedStatus !== "idle";
+    if (project && catalogComplete && !scope.threads.some(t => t.projectId === project)) project = "";
+    if (index?.loaded && !scope.partial && archivedStatus === "loaded") index.prune(scope.revisions);
+  }
+
+  async function loadArchived(environmentId) {
+    archiveController?.abort();
+    archiveController = null;
+    if (typeof actions.readArchived !== "function" || !environmentId) {
+      archivedShell = null;
+      archivedStatus = "unavailable";
+      return;
+    }
+    const work = new AbortController();
+    archiveController = work;
+    const mySession = sessionToken, myToken = ++archiveToken;
+    archivedStatus = "loading";
+    try {
+      const result = await actions.readArchived(environmentId, work.signal);
+      if (work.signal.aborted || mySession !== sessionToken || myToken !== archiveToken || !isAlive()) return;
+      if (result && Array.isArray(result.threads)) {
+        archivedShell = result;
+        archivedStatus = "loaded";
+      } else {
+        archivedShell = null;
+        archivedStatus = "unavailable";
+      }
+    } catch {
+      if (work.signal.aborted || mySession !== sessionToken || myToken !== archiveToken || !isAlive()) return;
+      archivedShell = null;
+      archivedStatus = "failed";
+    } finally {
+      if (archiveController === work) archiveController = null;
+    }
+  }
+
+  async function refreshArchived(environmentId) {
+    const mySession = sessionToken;
+    await loadArchived(environmentId);
+    if (mySession !== sessionToken || !isAlive()) return;
+    acceptCatalog(actions.scope());
+    if (index?.loaded && !paused && !controller && unreadCandidates().length) void start();
+    else if (!controller) render();
   }
 
   async function openIndex(next, focus = null) {
@@ -407,11 +484,13 @@ export function usageStats(document, panel, actions) {
     timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     historyMode = actions.index.mode();
     index = actions.index.forScope(next.environmentId, timeZone, historyMode);
+    const mySession = sessionToken, loading = index;
+    const waitIndex = !loading.loaded ? loading.ready : null;
+    const waitArchive = loadArchived(next.environmentId);
     acceptCatalog(next);
-    if (!index.loaded) {
+    if (waitIndex || archivedStatus === "loading") {
       render(focus);
-      const mySession = sessionToken, loading = index;
-      await loading.ready;
+      await Promise.all([waitIndex, waitArchive]);
       if (mySession !== sessionToken || index !== loading || !isAlive()) return;
       acceptCatalog(actions.scope());
     }
@@ -636,9 +715,10 @@ export function usageStats(document, panel, actions) {
       periodButtons.set(val, b);
     }
     const selects = element(document, "div", "ir-st-selects");
+    const archivePicker = makePersistentSelect("archive", value => { onArchiveChange(value, "archive"); });
     const projectPicker = makePersistentSelect("project", value => { onProjectChange(value, "project", true); });
     const modelPicker = makePersistentSelect("model", value => { model = value; render("model", { force: true }); });
-    selects.append(projectPicker.wrap, modelPicker.wrap);
+    selects.append(archivePicker.wrap, projectPicker.wrap, modelPicker.wrap);
     filterBar.append(periodPills, selects);
 
     // --- 3. Persistent Scope & Progress Strip ---
@@ -730,7 +810,7 @@ export function usageStats(document, panel, actions) {
 
     shell = {
       heading, env, modePicker, reloadBtn, reloadText,
-      periodPills, periodButtons, projectPicker, modelPicker,
+      periodPills, periodButtons, archivePicker, projectPicker, modelPicker,
       statusLine, queueBtn, dayPicker, clearDayBtn, progressTrack, progressFill,
       dataBody, kpiCards, covDetails, covTitle, covBrief, covBody,
       chartSlot, groupPills, groupButtons, countEl, tableSlot
@@ -759,7 +839,7 @@ export function usageStats(document, panel, actions) {
 
     // --- Scope & filter computations ---
     const projects = new Map(scope.projects.map(p => [p.id, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1) ?? p.id]));
-    const projectIds = [...new Set(scope.threads.map(t => t.projectId).filter(Boolean))];
+    const projectIds = [...new Set(scope.threads.filter(archiveMatches).map(t => t.projectId).filter(Boolean))];
     const today = new Date(), upper = dayKey(today.getTime());
     let lower = "";
     if (period !== "all") {
@@ -831,6 +911,7 @@ export function usageStats(document, panel, actions) {
     const recordLimited = scopedLoaded.filter(item => limitFor(item) === "max_records").length;
     const cutShort = scopedLoaded.some(item => item.data.truncated);
     const childCount = results.filter(g => g.thread.parentThreadId).length;
+    const archivedMatched = results.filter(g => g.thread._archived).length;
     const sortedAvailable = [...availableDays].sort();
 
     // Date range caption
@@ -858,7 +939,7 @@ export function usageStats(document, panel, actions) {
     const reloadLabel = l("检查更新", "Check for updates");
     setLabel(s.reloadBtn, reloadLabel);
     if (s.reloadText.data !== reloadLabel) s.reloadText.data = reloadLabel;
-    s.reloadBtn.hidden = !!controller || !index.loaded;
+    s.reloadBtn.hidden = !!controller || !index.loaded || archivedStatus === "loading";
 
     // --- 2. Update Persistent Filters ---
     s.periodPills.setAttribute("aria-label", l("日期范围", "Date range"));
@@ -879,6 +960,11 @@ export function usageStats(document, panel, actions) {
     syncSelect(s.modePicker, l("统计来源", "History coverage"), [
       ["recent", l("近期快照", "Recent snapshots")], ["full", l("完整历史", "Full history")]
     ], historyMode);
+    syncSelect(s.archivePicker, l("会话状态", "Session scope"), [
+      ["all", l("全部会话", "All sessions")],
+      ["active", l("仅未归档", "Active only")],
+      ["archived", l("仅已归档", "Archived only")]
+    ], archiveFilter);
     const projectList = [...projectIds];
     if (project && !projectList.includes(project)) projectList.push(project);
     syncSelect(
@@ -908,10 +994,15 @@ export function usageStats(document, panel, actions) {
       scopeParts.push(l(`命中 ${results.length} 个`, `${results.length} matched`));
     }
     if (!index.loaded) scopeParts.push(l("正在打开已保存的统计…", "Opening saved totals…"));
+    else if (archivedStatus === "loading" && archiveFilter !== "active") scopeParts.push(l("正在读取已归档列表…", "Loading archived list…"));
     else if (controller) scopeParts.push(l("读取中…", "Reading…"));
     else if (unread > 0) scopeParts.push(l("已停止", "Stopped"));
+    if (archivedStatus === "failed" && archiveFilter !== "active") scopeParts.push(l("归档列表读取失败", "Archived list failed"));
     if (stale) scopeParts.push(l(`${stale} 个沿用上次统计`, `${stale} using previous totals`));
-    const scopeText = `${scopeParts.join(" · ")}${childCount ? l(`（含 ${childCount} 个子任务）`, ` (${childCount} child)`) : ""}`;
+    const extras = [];
+    if (archiveFilter === "all" && archivedMatched) extras.push(l(`${archivedMatched} 个已归档`, `${archivedMatched} archived`));
+    if (childCount) extras.push(l(`${childCount} 个子任务`, `${childCount} child`));
+    const scopeText = `${scopeParts.join(" · ")}${extras.length ? l(`（含 ${extras.join("、")}）`, ` (${extras.join(", ")})`) : ""}`;
 
     if (force || !hasSelectionIn(s.statusLine)) {
       setText(s.statusLine, scopeText);
@@ -996,7 +1087,7 @@ export function usageStats(document, panel, actions) {
     const bodyFocusKey = activeInBody ? active.dataset.usageFocus : null;
 
     // --- 4. Four top-row KPI cards ---
-    const unreadOnly = !scopedLoaded.length && (unread > 0 || failed > 0 || scope.partial);
+    const unreadOnly = !scopedLoaded.length && (unread > 0 || failed > 0 || scope.partial || (archivedStatus === "loading" && archiveFilter !== "active"));
     const kpiDefs = [
       {
         label: l("累计输入", "Total input"),
@@ -1004,7 +1095,7 @@ export function usageStats(document, panel, actions) {
         missing: overall.input == null,
         title: overall.input != null
           ? `${num(overall.input)} tokens`
-          : l("暂无完整主模型回执", "No complete main-model receipts")
+          : l("暂无主模型回执", "No main-model receipts")
       },
       {
         label: l("加权缓存命中", "Weighted cache hit"),
@@ -1023,7 +1114,7 @@ export function usageStats(document, panel, actions) {
         missing: overall.output == null,
         title: overall.output != null
           ? `${num(overall.output)} tokens`
-          : l("暂无完整主模型回执", "No complete main-model receipts")
+          : l("暂无主模型回执", "No main-model receipts")
       },
       {
         label: l("原生压缩", "Compactions"),
@@ -1045,11 +1136,18 @@ export function usageStats(document, panel, actions) {
 
     // --- 5. Collapsible coverage details (exact totals + all real caveats) ---
     setText(s.covTitle, l("统计覆盖", "Coverage"));
+    const overallPartial = overall.partial ?? 0;
+    const overallCounted = overall.full + overallPartial;
     const covBriefText = overall.calls > 0
-      ? l(
-          `${overall.full}/${overall.calls} 个模型回合有完整回执 · ${overall.cacheCalls} 个有缓存读数`,
-          `${overall.full}/${overall.calls} model turns with complete receipts · ${overall.cacheCalls} with cache counts`
-        )
+      ? overallPartial > 0
+        ? l(
+            `${overallCounted}/${overall.calls} 个模型回合有回执（含 ${overallPartial} 个部分回执） · ${overall.cacheCalls} 个有缓存读数`,
+            `${overallCounted}/${overall.calls} model turns with receipts (${overallPartial} partial) · ${overall.cacheCalls} with cache counts`
+          )
+        : l(
+            `${overall.full}/${overall.calls} 个模型回合有完整回执 · ${overall.cacheCalls} 个有缓存读数`,
+            `${overall.full}/${overall.calls} model turns with complete receipts · ${overall.cacheCalls} with cache counts`
+          )
       : controller && !scopedLoaded.length
         ? l("正在读取会话用量…", "Reading session usage…")
         : unreadOnly
@@ -1059,24 +1157,31 @@ export function usageStats(document, panel, actions) {
           : controller
             ? l("已读记录中暂无匹配的模型回合，正在继续读取…", "Still reading. No matching model turns yet.")
             : l("已读记录中没有匹配的模型回合", "No matching model turns in the loaded records");
-    const hasCaveat = unread > 0 || failed > 0 || scope.partial || missing > 0 || cropped > 0 || byteLimited > 0 || recordLimited > 0 || undated > 0 || !index.persistent;
+    const archiveGap = archiveFilter !== "active" && (archivedStatus === "failed" || archivedStatus === "unavailable");
+    const hasCaveat = unread > 0 || failed > 0 || scope.partial || archiveGap || missing > 0 || cropped > 0 || byteLimited > 0 || recordLimited > 0 || undated > 0 || !index.persistent;
     setText(s.covBrief, `${covBriefText}${hasCaveat ? l(" · 含缺口说明", " · notes") : ""}`);
 
     const covNodes = [];
     covNodes.push(el("p", "", historyMode === "full"
-      ? l("按 T3 保存的完整会话历史统计。下次打开时复用已有结果，只更新新增或有变化的会话。", "Uses the full session histories saved by T3. Reopening updates new or changed sessions.")
-      : l("按 T3 的近期快照统计。要计入更早的回合，请在上方选择「完整历史」。", "Uses recent T3 snapshots. Select Full history above to include earlier turns.")));
+      ? l("按 T3 保存的完整会话历史统计，默认包含未归档与已归档会话。下次打开时复用已有结果，只更新新增或有变化的会话。", "Uses the full session histories saved by T3, including both active and archived sessions by default. Reopening updates new or changed sessions.")
+      : l("按 T3 的近期快照统计，默认包含未归档与已归档会话。要计入更早的回合，请在上方选择「完整历史」。", "Uses recent T3 snapshots, including both active and archived sessions by default. Select Full history above to include earlier turns.")));
     if (!index.persistent) covNodes.push(el("p", "", l("本机存储不可用，统计暂存于当前窗口。", "Local storage is unavailable. Totals are kept in this window.")));
-    if (overall.full > 0) {
-      covNodes.push(el("p", "", l(
-        `完整主模型回执共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overall.full} / ${overall.calls} 个模型回合。`,
-        `Complete receipts cover ${overall.full} of ${overall.calls} model turns and record ${num(overall.input)} input and ${num(overall.output)} output tokens.`
-      )));
+    if (overallCounted > 0) {
+      covNodes.push(el("p", "", overallPartial > 0
+        ? l(
+            `主模型回执共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overallCounted} / ${overall.calls} 个模型回合（其中完整回执 ${overall.full} 个、部分回执 ${overallPartial} 个，如中断或失败前已记录的用量）。`,
+            `Main-model receipts cover ${overallCounted} of ${overall.calls} model turns (${overall.full} complete, ${overallPartial} partial such as interrupted or failed turns) and record ${num(overall.input)} input and ${num(overall.output)} output tokens.`
+          )
+        : l(
+            `完整主模型回执共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overall.full} / ${overall.calls} 个模型回合。`,
+            `Complete receipts cover ${overall.full} of ${overall.calls} model turns and record ${num(overall.input)} input and ${num(overall.output)} output tokens.`
+          )));
+      const receiptWord = overallPartial > 0 ? l("条回执", "receipts") : l("条完整回执", "complete receipts");
       if (overall.cacheInput) {
-        const missingCacheInput = Math.max(0, overall.input - overall.cacheInput);
+        const missingCacheInput = Math.max(0, (overall.input ?? 0) - overall.cacheInput);
         covNodes.push(el("p", "", l(
-          `缓存读取 ${num(overall.cached)} ÷ 含缓存字段输入 ${num(overall.cacheInput)} = ${rate(overall.rate)}（${overall.cacheCalls} / ${overall.full} 条完整回执）。${missingCacheInput ? `另有 ${num(missingCacheInput)} 输入 tokens 缺少缓存字段，未计入命中率。` : ""}`,
-          `Cache read ${num(overall.cached)} / ${num(overall.cacheInput)} = ${rate(overall.rate)} (${overall.cacheCalls} / ${overall.full} complete receipts).${missingCacheInput ? ` ${num(missingCacheInput)} additional input tokens lack cache fields and are excluded from the hit rate.` : ""}`
+          `缓存读取 ${num(overall.cached)} ÷ 含缓存字段输入 ${num(overall.cacheInput)} = ${rate(overall.rate)}（${overall.cacheCalls} / ${overallCounted} ${receiptWord}）。${missingCacheInput ? `另有 ${num(missingCacheInput)} 输入 tokens 缺少缓存字段，未计入命中率。` : ""}`,
+          `Cache read ${num(overall.cached)} / ${num(overall.cacheInput)} = ${rate(overall.rate)} (${overall.cacheCalls} / ${overallCounted} ${receiptWord}).${missingCacheInput ? ` ${num(missingCacheInput)} additional input tokens lack cache fields and are excluded from the hit rate.` : ""}`
         )));
       } else if (overall.cacheCalls) {
         covNodes.push(el("p", "", l(
@@ -1085,33 +1190,49 @@ export function usageStats(document, panel, actions) {
         )));
       } else {
         covNodes.push(el("p", "", l(
-          "当前范围的完整回执缺少缓存读取字段，缓存命中率显示为 —（不按 0% 计）。",
-          "Complete receipts in this range lack cache read counts; cache hit rate is shown as — (never faked as 0%)."
+          "当前范围的回执缺少缓存读取字段，缓存命中率显示为 —（不按 0% 计）。",
+          "Receipts in this range lack cache read counts; cache hit rate is shown as — (never faked as 0%)."
         )));
       }
       covNodes.push(el("p", "", overall.written != null
         ? l(`缓存写入 ${num(overall.written)} tokens。`, `Cache write: ${num(overall.written)} tokens.`)
-        : l("部分或全部完整回执缺少缓存写入字段，缓存写入显示为 —。", "Some or all complete receipts omit cache write counts; cache write is unknown (—).")));
+        : l("部分或全部回执缺少缓存写入字段，缓存写入显示为 —。", "Some or all receipts omit cache write counts; cache write is unknown (—).")));
     } else {
       covNodes.push(el("p", "", l(
-        `仅累计完整的主模型回执（${overall.full} / ${overall.calls}）。`,
-        `Only complete main-model receipts are summed (${overall.full} / ${overall.calls}).`
+        `累计已记录的主模型回执（完整与部分回执，当前 ${overallCounted} / ${overall.calls}）。`,
+        `Sums recorded main-model receipts (complete and partial; currently ${overallCounted} / ${overall.calls}).`
       )));
     }
     covNodes.push(el("p", "", l(
       "按模型回合完成的本地日期统计，缺少完成时间时取开始日期。",
       "Model turns use the local completion date, or the start date when completion time is missing."
     )));
+    const scopeKind = archiveFilter === "active"
+      ? l("未归档会话", "unarchived sessions")
+      : archiveFilter === "archived"
+        ? l("已归档会话", "archived sessions")
+        : l("会话", "sessions");
     if (unread > 0) {
       covNodes.push(el("p", "", controller
         ? l(
-            `正在自动读取剩余 ${unread} 个未归档会话，当前仅统计已读取的 ${scopedLoaded.length} / ${totalCandidates} 个会话，未读取会话不按 0 计入。`,
-            `Still reading ${unread} remaining unarchived sessions; totals currently cover ${scopedLoaded.length} / ${totalCandidates} loaded sessions and unread sessions are not treated as zero.`
+            `正在自动读取剩余 ${unread} 个${scopeKind}，当前仅统计已读取的 ${scopedLoaded.length} / ${totalCandidates} 个会话，未读取会话不按 0 计入。`,
+            `Still reading ${unread} remaining ${scopeKind}; totals currently cover ${scopedLoaded.length} / ${totalCandidates} loaded sessions and unread sessions are not treated as zero.`
           )
         : l(
-            `已停止自动读取，当前仅统计已读取的 ${scopedLoaded.length} / ${totalCandidates} 个未归档会话，未读取会话不按 0 计入。`,
-            `Automatic reading is stopped; totals cover the ${scopedLoaded.length} / ${totalCandidates} loaded unarchived sessions and unread sessions are not treated as zero.`
+            `已停止自动读取，当前仅统计已读取的 ${scopedLoaded.length} / ${totalCandidates} 个${scopeKind}，未读取会话不按 0 计入。`,
+            `Automatic reading is stopped; totals cover the ${scopedLoaded.length} / ${totalCandidates} loaded ${scopeKind} and unread sessions are not treated as zero.`
           )));
+    }
+    if (archivedStatus === "failed" && archiveFilter !== "active") {
+      covNodes.push(el("p", "", l(
+        "未能读取已归档会话列表，当前仅统计未归档会话。可点击右上角「检查更新」重试。",
+        "Could not load archived sessions; totals currently cover active sessions only. Click Check for updates to retry."
+      )));
+    } else if (archivedStatus === "unavailable" && archiveFilter !== "active") {
+      covNodes.push(el("p", "", l(
+        "当前连接暂不支持读取已归档会话列表，仅统计未归档会话。",
+        "Archived sessions are unavailable on this connection; totals currently cover active sessions only."
+      )));
     }
     if (failed) covNodes.push(el("p", "", l(`${failed} 个会话读取失败。有上次统计的沿用上次结果，其余待重试。`, `${failed} sessions failed to update. Previous totals are retained where available.`)));
     if (scope.partial) covNodes.push(el("p", "", l("会话列表来自缓存或已被裁剪。", "The session list is cached or cropped.")));
@@ -1170,11 +1291,11 @@ export function usageStats(document, panel, actions) {
         if (parts.unknown > 0) legend.append(dotItem("unknown", `${l("缓存信息缺失", "Cache unavailable")} ${fmtTokens(parts.unknown)}`));
         box.append(toggle, legend);
       } else if (a?.input === 0) {
-        box.append(el("p", "ir-st-caption", l("完整回执记录的输入为 0 tokens。", "Complete receipts recorded 0 input tokens.")));
+        box.append(el("p", "ir-st-caption", l("回执记录的输入为 0 tokens。", "Receipts recorded 0 input tokens.")));
       } else if (a && (a.calls || buckets.some(b => b.events))) {
         box.append(el("p", "ir-st-caption", l(
-          `${targetDay} 已有记录，但缺少完整输入回执。`,
-          `${targetDay} has records, but no complete input receipts.`
+          `${targetDay} 已有记录，但缺少输入回执。`,
+          `${targetDay} has records, but no input receipts.`
         )));
       } else {
         const emptyDayText = controller && !scopedLoaded.length
@@ -1318,6 +1439,13 @@ export function usageStats(document, panel, actions) {
     }
     s.chartSlot.replaceChildren(chartFrag);
 
+    const receiptSummary = totals => {
+      const partial = totals.partial ?? 0, counted = totals.full + partial;
+      return partial > 0
+        ? l(`${counted}/${totals.calls} 个模型回合有回执（含 ${partial} 部分）`, `${counted}/${totals.calls} model turns with receipts (${partial} partial)`)
+        : l(`${totals.full}/${totals.calls} 个模型回合有完整回执`, `${totals.full}/${totals.calls} model turns with complete receipts`);
+    };
+
     // --- 7. Grouping pills & aligned breakdown table ---
     let rows = [];
     if (group === "session") {
@@ -1332,11 +1460,12 @@ export function usageStats(document, panel, actions) {
         const relText = g.thread.relationshipToParent === "side_chat"
           ? l("侧聊", "Side chat")
           : g.thread.parentThreadId ? l("子任务", "Child") : "";
+        const archText = g.thread._archived ? l("已归档", "Archived") : "";
         return {
           kind: "session",
           key: g.thread.id,
           title: g.thread.title || g.thread.id,
-          sub: [modelText, projText, relText].filter(Boolean).join(" · "),
+          sub: [modelText, projText, relText, archText].filter(Boolean).join(" · "),
           totals: g.totals,
           events: g.events
         };
@@ -1359,10 +1488,7 @@ export function usageStats(document, panel, actions) {
           kind: "model",
           key: id,
           title: id === "?" ? l("未知或多个模型", "Unknown or mixed") : id,
-          sub: l(
-            `${rec.threads.size} 个会话 · ${totals.full}/${totals.calls} 个模型回合有完整回执`,
-            `${rec.threads.size} sessions · ${totals.full}/${totals.calls} model turns with complete receipts`
-          ),
+          sub: `${l(`${rec.threads.size} 个会话`, `${rec.threads.size} sessions`)} · ${receiptSummary(totals)}`,
           totals,
           events: rec.events
         };
@@ -1380,10 +1506,7 @@ export function usageStats(document, panel, actions) {
           kind: "project",
           key: id,
           title: id ? (projects.get(id) ?? id) : l("未归属项目", "No project"),
-          sub: l(
-            `${items.length} 个会话 · ${totals.full}/${totals.calls} 个模型回合有完整回执`,
-            `${items.length} sessions · ${totals.full}/${totals.calls} model turns with complete receipts`
-          ),
+          sub: `${l(`${items.length} 个会话`, `${items.length} sessions`)} · ${receiptSummary(totals)}`,
           totals,
           events: items.reduce((n, g) => n + g.events, 0)
         };
@@ -1426,11 +1549,11 @@ export function usageStats(document, panel, actions) {
             ? l("已读取会话在当前筛选下暂无记录，仍在继续读取…", "No matching records in loaded sessions yet; still reading…")
             : l("当前筛选没有记录。", "No records match these filters.");
       empty.append(el("span", "", emptyTableText));
-      if (period !== "7" || project || model || day) {
+      if (period !== "7" || archiveFilter !== "all" || project || model || day) {
         const resetBtn = button(l("重置筛选", "Reset filters"), () => {
-          const changedProject = !!project;
-          period = "7"; day = model = project = ""; group = "session"; sortKey = "input"; sortDesc = true;
-          if (changedProject) onProjectChange("", "period-7", false);
+          const changedScope = !!project || archiveFilter !== "all";
+          period = "7"; archiveFilter = "all"; day = model = project = ""; group = "session"; sortKey = "input"; sortDesc = true;
+          if (changedScope) onProjectChange("", "period-7", false);
           else render("period-7", { force: true });
         });
         resetBtn.className = "ir-st-link";
@@ -1527,7 +1650,7 @@ export function usageStats(document, panel, actions) {
         const exactInput = num(row.totals.input);
         amountCell.title = row.totals.input != null
           ? `${exactInput} tokens`
-          : l("无完整输入回执", "No complete input receipts");
+          : l("无输入回执", "No input receipts");
         const valSpan = el("span", "ir-st-amount-val", compactInput);
         if (row.totals.input == null) amountCell.dataset.dim = "true";
         amountCell.append(valSpan);
@@ -1578,13 +1701,16 @@ export function usageStats(document, panel, actions) {
       lang = language;
       if (lastEnvironment !== next.environmentId) {
         lastEnvironment = next.environmentId;
-        period = "7"; day = project = model = "";
+        period = "7"; archiveFilter = "all"; day = project = model = "";
         group = "session"; sortKey = "input"; sortDesc = true;
       }
       void openIndex(next);
     } else if (scope.sequence !== next.sequence || scope.partial !== next.partial) {
       lang = language;
+      const prevActiveIds = scope.activeIds;
       acceptCatalog(next);
+      const lostActive = prevActiveIds && [...prevActiveIds].some(id => !scope.activeIds.has(id));
+      if (lostActive && typeof actions.readArchived === "function") void refreshArchived(next.environmentId);
       if (index.loaded && !paused && !controller && unreadCandidates().length) void start();
       else if (!controller) render();
     } else if (language !== lang) {

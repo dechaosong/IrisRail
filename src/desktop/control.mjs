@@ -145,7 +145,7 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         result = { environmentId: await session.pair(body.environmentId) };
         break;
       case "/v1/view": {
-        if (body.detailOnly === true && body.usageAnalysis === true) {
+        if ((body.detailOnly === true && body.usageAnalysis === true) || body.archivedOnly === true) {
           const disconnected = new AbortController();
           const cancel = () => disconnected.abort();
           response.once("close", cancel);

@@ -54,14 +54,14 @@ On a paired Mac, open a single account overview from any local thread to compare
 
 ### Session analysis and usage statistics
 
-Click the reading beside the model picker and choose **View session analysis** to inspect the active conversation (or the side chat / subtask when opened from the right pane). Choose **All session usage** or open **IrisRail Settings → Usage statistics** to compare unarchived sessions (including subtasks) across the current environment.
+Click the reading beside the model picker and choose **View session analysis** to inspect the active conversation (or the side chat / subtask when opened from the right pane). Choose **All session usage** or open **IrisRail Settings → Usage statistics** to compare all sessions across the current environment (including active, archived and subtask sessions by default, with an archive scope filter).
 
 | Session analysis | Usage statistics |
 | --- | --- |
 | [![Session analysis showing turn-by-turn context growth with drill-down into input composition and tool outputs](docs/images/features/en/session-analysis.png)](docs/images/features/en/session-analysis.png) | [![Usage statistics summarizing daily input, weighted cache hit rate and per-session totals by date, project and model](docs/images/features/en/usage-statistics.png)](docs/images/features/en/usage-statistics.png) |
 
 - **Session analysis**: select any point on the **Overview** context chart to see window usage and growth since the previous comparable turn. Open **Turns & tools** to inspect input, cache reads, output and recorded command output text (categories inferred from visible text are marked as estimates; tool output sizes are in bytes). Compare cache hits and recorded compactions in **Cache & compaction**, or click **Load full history** when a recent snapshot is missing earlier turns.
-- **Usage statistics** supports date, project and model filters. Reopening the page shows saved totals first and reads new or changed sessions. **Coverage** lists turns with complete receipts and cache readings. The hit rate is weighted by input tokens. Select a day and a session to jump to its largest comparable context increase that day. Going back preserves your filters. Switch from **Recent snapshots** to **Full history** for older turns.
+- **Usage statistics** supports date, archive scope, project and model filters, defaulting to all active and archived sessions. Reopening the page shows saved totals first and reads new or changed sessions. **Coverage** lists counted complete and partial main-model receipts (including interrupted or failed turns that recorded token usage) alongside cache readings. The hit rate is weighted by input tokens. Select a day and a session to jump to its largest comparable context increase that day. Going back preserves your filters. Switch from **Recent snapshots** to **Full history** for older turns.
 
 ### Live throughput, per-reply usage and right-pane readings
 

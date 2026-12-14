@@ -71,21 +71,29 @@ test("command excerpts are opt-in, ranked by UTF-8 bytes and compared only with 
     assert.equal(match.sameLines, lines);
   }
 });
-test("counts all attributable main-model receipts without a final answer, keeps partial fields and missing attempts distinct", () => {
+test("counts attributable complete and partial main-model receipts without a final answer and keeps missing attempts distinct", () => {
   const raw = replySnapshot(), p = raw.projection;
   p.turnItems = p.visibleTurnItems = []; raw.hasMoreHistory = false;
   const t = p.providerTurns[0]; t.status = "failed"; t.model = "m";
   t.turnTokenUsage.cacheCreationTokens = 0;
   p.providerTurns.push({ ...t, id:"partial", turnTokenUsage:{ usageScope:"main_agent", usageStatus:"partial", inputTokens:50 } },
+    { ...t, id:"partial-cached", turnTokenUsage:{ usageScope:"main_agent", usageStatus:"partial", inputTokens:200, cachedInputTokens:100, outputTokens:15 } },
     { ...t, id:"uncached-field-absent", turnTokenUsage:{ usageScope:"main_agent", usageStatus:"complete", inputTokens:100, outputTokens:40 } },
     { ...t, id:"wrong-provider", providerThreadId:"foreign" }, { ...t, id:"command", turnTokenUsage:{...t.turnTokenUsage,localCommand:true} },
     { ...t, id:"dropped", promptDropped:true }, { ...t, id:"child", turnTokenUsage:{...t.turnTokenUsage,usageScope:"subagent"} });
   p.attempts.push({...p.attempts[0],id:"missing",providerTurnId:"absent"});
   const data = projectUsage(raw, ref);
-  assert.deepEqual(data.rows.map(r => r.id), ["absent", "turn-1", "partial", "uncached-field-absent"]);
-  assert.equal(data.rows.find(r => r.id === "partial").input, 50); assert.equal(data.cropped, false);
-  assert.deepEqual(receiptTotals(data.rows), { full:2, calls:4, input:10100, output:4240, cached:6400, cacheCalls:1,
-    cacheInput:10000, rate:64, written:null });
+  assert.deepEqual(data.rows.map(r => r.id), ["absent", "turn-1", "partial", "partial-cached", "uncached-field-absent"]);
+  assert.equal(data.rows.find(r => r.id === "partial").input, 50);
+  assert.equal(data.rows.find(r => r.id === "partial").partial, true);
+  assert.equal(data.rows.find(r => r.id === "partial-cached").partial, true);
+  assert.equal(data.cropped, false);
+  assert.deepEqual(receiptTotals(data.rows), { full:2, partial:2, calls:5, input:10350, output:4255, cached:6500, cacheCalls:2,
+    cacheInput:10200, rate:100 * 6500 / 10200, written:null });
+  assert.deepEqual(combineReceiptTotals([
+    { calls:1, full:1, input:100, output:40, cached:80, cacheCalls:1, cacheInput:100, rate:80, written:10 },
+    { calls:1, full:0, partial:1, input:50, output:null, cached:null, cacheCalls:0, cacheInput:null, rate:null, written:null }
+  ]), { calls:2, full:1, partial:1, input:150, output:40, cached:80, cacheCalls:1, cacheInput:100, rate:80, written:null });
   assert.equal(projectUsage(raw, { ...ref, threadId:"parent" }), null);
   assert.equal(projectUsage({ ...raw, environmentId:"other" }, ref), null);
 });
@@ -242,10 +250,10 @@ test("local day and reported model scope precede selection; gaps and native-sess
   assert.deepEqual(a.rows.map(r => [r.id,r.delta]), [["r2",undefined],["r4",undefined],["r5",45],["r7",undefined],["r8",undefined]]);
   assert.equal(a.selectedId, "r5"); assert.equal(a.selectedBy, "growth"); assert.equal(a.scopeTotals.input, 26);
   const b = projectUsage(raw, ref, { ...options, scope:{...options.scope,model:"b"} });
-  assert.equal(b.selectedId,"r9"); assert.equal(b.selectedBy,"input"); assert.equal(b.scopeTotals.input,3); assert.equal(b.scopeTotals.full,2);
+  assert.equal(b.selectedId,"r9"); assert.equal(b.selectedBy,"input"); assert.equal(b.scopeTotals.input,12); assert.equal(b.scopeTotals.full,2); assert.equal(b.scopeTotals.partial,1);
   assert.equal(b.rows.find(r => r.id === "r9").input,9);
   const stats = projectUsage(raw, ref, {statistics:true,timeZone:options.timeZone});
-  assert.deepEqual(stats.buckets.map(b => [b.day,b.model,b.input]), [["2026-12-04","a",1],["2026-12-05","a",26],["2026-12-05","b",3]]);
+  assert.deepEqual(stats.buckets.map(b => [b.day,b.model,b.input]), [["2026-12-04","a",1],["2026-12-05","a",26],["2026-12-05","b",12]]);
   assert.deepEqual(combineReceiptTotals(stats.buckets), a.totals);
 });
 
@@ -1042,4 +1050,61 @@ test("omitted tool hydration honors in-turn compaction, same-ms ordinals, file_c
   includeReadToolOutput(scoped.rows, rowNeeded[0], 60);
   assert.deepEqual(scoped.rows[0].composition, { system:null, dialogue:0, tool:15, other:385 });
   assert.equal(scoped.rows[0].inputBoundary.omittedTools, 0);
+});
+
+test("paired daemon and same-origin connection fetch archived shell snapshots over RPC", { timeout:5000 }, async t => {
+  const { createSession } = await import("../src/desktop/session.mjs");
+  const { controlApi, windowCredentials, windowHeader } = await import("../src/desktop/control.mjs");
+  const { EventEmitter } = await import("node:events"), { Readable } = await import("node:stream");
+  const origin = "http://127.0.0.1:12346";
+  const archivedPayload = {
+    schemaVersion:2, snapshotSequence:77,
+    projects:[{ id:"proj-arch", workspaceRoot:"/tmp/archived-repo" }],
+    threads:[{ id:"arch-1", projectId:"proj-arch", title:"Archived task", status:"completed", archivedAt:"2026-12-10T08:00:00Z", updatedAt:"2026-12-10T08:00:00Z" }]
+  };
+  const rpcTags = [];
+  class MockSocket {
+    constructor() {
+      this.readyState = 0;
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      if (frame._tag !== "Request") return;
+      rpcTags.push(frame.tag);
+      if (frame.tag === "orchestration.getArchivedShellSnapshot") {
+        queueMicrotask(() => this.onmessage?.({ data:JSON.stringify({ _tag:"Exit", requestId:frame.id, exit:{ _tag:"Success", value:archivedPayload } }) }));
+      }
+    }
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  const fetcher = async url => {
+    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId:"fixture", orchestrationProtocolVersion:2 });
+    if (url.pathname === "/api/auth/websocket-ticket") return Response.json({ ticket:"tok" });
+    return new Response(null, { status:404 });
+  };
+  const session = createSession({
+    store:{ get:() => ({ origin, environmentId:"fixture", expiresAt:Date.now()+30000, token:"synthetic" }) },
+    settingsReader:async () => ({}), fetcher, Socket:MockSocket
+  });
+  t.after(session.close);
+  await session.restore();
+  const keys = windowCredentials(), key = keys.issue("synthetic"), api = controlApi({ keys, session });
+  const body = JSON.stringify({ environmentId:"fixture", archivedOnly:true });
+  const req = Object.assign(Readable.from([Buffer.from(body)]), { method:"POST", url:"/v1/view", headers:{ [windowHeader]:key, "content-type":"application/json" } });
+  const res = Object.assign(new EventEmitter(), { setHeader() {} });
+  const reply = await api(req, res, (status, payload) => ({ status, payload }));
+  assert.equal(reply.status, 200);
+  const parsed = JSON.parse(reply.payload);
+  assert.equal(parsed.archivedShell.sequence, 77);
+  assert.deepEqual(parsed.archivedShell.threads.map(item => [item.id, item.projectId, item.archivedAt]), [["arch-1", "proj-arch", "2026-12-10T08:00:00Z"]]);
+  assert.deepEqual(parsed.archivedShell.projects, [{ id:"proj-arch", workspaceRoot:"/tmp/archived-repo" }]);
+
+  const web = sameOriginConnection({ location:new URL(origin), WebSocket:MockSocket }, fetcher);
+  t.after(web.close);
+  const link = await web("fixture", new AbortController().signal);
+  const webArchived = await link.archivedShell(new AbortController().signal);
+  assert.equal(webArchived.sequence, 77);
+  assert.equal(webArchived.threads[0].id, "arch-1");
+  assert.ok(rpcTags.filter(tag => tag === "orchestration.getArchivedShellSnapshot").length >= 2);
 });

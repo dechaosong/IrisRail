@@ -1,4 +1,4 @@
-import { httpReader } from "./snapshots.mjs";
+import { httpReader, shellData } from "./snapshots.mjs";
 import { applyConfig, createRpc } from "./rpc.mjs";
 import { readThreadUsage } from "./usage-analysis.mjs";
 
@@ -29,6 +29,11 @@ export function sameOriginConnection(page, fetcher = page.fetch.bind(page), chan
     const reader = httpReader(page.location.origin, fetcher);
     const turnItem = (threadId, itemId, signal) => transport().request("orchestration.getTurnItem", { threadId, itemId }, null, false, signal);
     return { ...reader, environmentId, turnItem,
+      archivedShell: signal => transport().request("orchestration.getArchivedShellSnapshot", {}, null, false, signal).then(snapshot => {
+        const parsed = shellData(snapshot);
+        if (!parsed) throw new Error("invalid_archived_shell");
+        return parsed;
+      }),
       usage: (ref, options, signal) => ref?.environmentId === environmentId && ref?.threadId
         ? readThreadUsage(reader, ref, options, turnItem, signal) : Promise.resolve(null),
       fork: command => transport().request("orchestration.dispatchCommand", command), limits: (detail, cached) => ({ config: live ?? cached }) };

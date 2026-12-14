@@ -296,6 +296,16 @@ export function install(page = window, desktop) {
     if (!sameRef(ref, result) || !usable) throw new Error("usage_unavailable");
     return result;
   }
+  async function readArchived(environmentId, lifetime) {
+    if (!environmentId) return null;
+    const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(12000)].filter(Boolean));
+    const link = connection(environmentId) ?? await sameOrigin(environmentId, signal);
+    if (!link || link.environmentId !== environmentId) return null;
+    const result = link.view ? (await link.view({ environmentId, archivedOnly: true }, signal))?.archivedShell :
+      link.archivedShell ? await link.archivedShell(signal) : null;
+    signal.throwIfAborted();
+    return Array.isArray(result?.threads) ? result : null;
+  }
   const inspector = usageInspector(document, { read:readUsage, lang:usageLanguage });
   function inspectComposer(ref, options, valid) {
     const generation = connectionGeneration(ref.environmentId);
@@ -308,7 +318,7 @@ export function install(page = window, desktop) {
     }, title:thread?.title, project:project?.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
       valid:() => valid() && connectionGeneration(ref.environmentId) === generation });
   }
-  const usage = { read:readUsage, inspect:inspector.open, lang:usageLanguage, index:usageIndex(page), scope() {
+  const usage = { read:readUsage, readArchived, inspect:inspector.open, lang:usageLanguage, index:usageIndex(page), scope() {
     const environmentId = accountEnvironment(), frame = frames.get(environmentId);
     const generation = connectionGeneration(environmentId);
     const shell = frame?.connectionGeneration === generation ? frame?.shell : null;

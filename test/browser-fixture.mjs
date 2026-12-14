@@ -415,6 +415,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       const status = await control.view?.(body, response);
       if (status && typeof status === "object") return response.end(JSON.stringify(status));
       if (status) return response.writeHead(status).end("{}");
+      if (body.archivedOnly) return response.end(JSON.stringify({ archivedShell: shellData(control.archived ?? { snapshotSequence: data.snapshotSequence, threads: [], projects: [] }) }));
       if (body.detailOnly) return response.end(JSON.stringify({ detail: threadData(details.get(body.threadId) ?? detail, body.threadId) }));
       if (body.shellOnly) return response.end(JSON.stringify({ shell: shellData(data) }));
       if (body.instanceId === "cold") coldRead = true;

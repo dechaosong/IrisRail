@@ -1016,3 +1016,108 @@ test("antigravity fallback when native evidence is unavailable and async turn sw
   assert.match(revisit.text, /3 个检查点/);
   assert.equal(revisit.fits, true);
 }, {paired:true}));
+
+test("usage statistics includes archived sessions and partial receipts by default, filters by scope, and skips pruning on archive fetch failure", {timeout:30000}, t => withChat(t, async (page, fixture) => {
+  const nowIso = new Date().toISOString();
+  const archivedThread = {
+    ...fixture.data.threads[0], id:"arch-1", projectId:"arch-project", title:"Archived work",
+    archivedAt:nowIso, updatedAt:nowIso, itemCount:5
+  };
+  fixture.control.archived = {
+    snapshotSequence:fixture.data.snapshotSequence,
+    projects:[{ id:"arch-project", workspaceRoot:"/tmp/archived-repo" }],
+    threads:[archivedThread]
+  };
+  const makePartial = (id, fullInput, partialInput, model) => {
+    const raw = sample(id, fullInput, model), p = raw.projection, base = p.providerTurns[0];
+    p.providerTurns.push({
+      ...base, id:"turn-partial", ordinal:2, status:"interrupted",
+      turnTokenUsage:{ usageScope:"main_agent", usageStatus:"partial", inputTokens:partialInput, cachedInputTokens:Math.round(partialInput * 0.5), outputTokens:30 }
+    });
+    return raw;
+  };
+  const raws = new Map([
+    ["thread:1", makePartial("thread:1", 10000, 5000, "primary")],
+    ["arch-1", sample("arch-1", 40000, "arch-model")]
+  ]);
+  let failArchived = false;
+  const statCalls = [];
+  fixture.control.view = body => {
+    if (body.archivedOnly && failArchived) return 503;
+    if (!body.usageAnalysis) return;
+    if (body.usageOptions?.statistics) statCalls.push(body.threadId);
+    return { usageAnalysis:projectUsage(raws.get(body.threadId), body, body.usageOptions) };
+  };
+
+  await page.click(hud, "hud");
+  await page.click(all, "hud");
+  await page.waitFor("both active and archived sessions loaded", () =>
+    ui("modal", ".ir-st-scope")?.innerText.includes("已读取 2 / 2") &&
+    ui("modal", '[data-usage-focus="arch-1"]')?.checkVisibility());
+
+  const initial = await page.evaluate(() => {
+    const panel = ui("modal", ".ir-stats");
+    const kpis = [...panel.querySelectorAll(".ir-st-kpi")].map(k => k.title);
+    return {
+      archiveFilter:panel.querySelector('[data-usage-focus="archive"]').value,
+      scope:panel.querySelector(".ir-st-scope").innerText,
+      cov:panel.querySelector(".ir-st-coverage summary").innerText,
+      archSub:panel.querySelector('[data-usage-focus="arch-1"] .ir-st-sub').innerText,
+      kpis,
+      rows:[...panel.querySelectorAll(".ir-usage-line")].map(r => r.dataset.usageFocus)
+    };
+  });
+  assert.equal(initial.archiveFilter, "all");
+  assert.match(initial.scope, /含 1 个已归档/);
+  assert.match(initial.cov, /3\/3 个模型回合有回执（含 1 个部分回执）/);
+  assert.match(initial.archSub, /archived-repo.*已归档/);
+  assert.equal(initial.kpis[0], "55,000 tokens");
+  assert.deepEqual(initial.rows, ["arch-1", "thread:1"]);
+
+  // Filter to active only -> only active (10000 + 5000 partial = 15,000).
+  const pickArchive = value => page.evaluate(value => {
+    const s = ui("modal", '[data-usage-focus="archive"]');
+    s.value = value;
+    s.dispatchEvent(new Event("change"));
+  }, value);
+  await pickArchive("active");
+  await page.waitFor("active-only totals", () => ui("modal", ".ir-st-kpi")?.title === "15,000 tokens");
+  assert.deepEqual(await page.evaluate(() => [...ui("modal", ".ir-stats").querySelectorAll(".ir-usage-line")].map(r => r.dataset.usageFocus)), ["thread:1"]);
+
+  // Filter to archived only -> 40,000 tokens, drill into archived session analysis.
+  await pickArchive("archived");
+  await page.waitFor("archived-only totals", () => ui("modal", ".ir-st-kpi")?.title === "40,000 tokens");
+  await page.click('[data-usage-focus="arch-1"]', "modal");
+  await page.waitFor("archived session drilldown", () => ui("usage-analysis", ".ir-session-title")?.textContent === "Archived work");
+  await page.press("Escape");
+  await page.waitFor("returned to archived row", () => ui("modal", '[data-usage-focus="arch-1"]')?.matches(":focus"));
+
+  // English & 320px narrow check without overflow.
+  await pickArchive("all");
+  await page.click('[data-lang="en"]', "modal");
+  await page.resize(320);
+  const narrow = await page.evaluate(() => {
+    const d = ui("modal", "dialog");
+    return {
+      fits:d.scrollWidth <= d.clientWidth,
+      scope:d.querySelector(".ir-st-scope").innerText,
+      cov:d.querySelector(".ir-st-coverage summary").innerText,
+      archSub:d.querySelector('[data-usage-focus="arch-1"] .ir-st-sub').innerText
+    };
+  });
+  assert.equal(narrow.fits, true);
+  assert.match(narrow.scope, /1 archived/);
+  assert.match(narrow.cov, /3\/3 model turns with receipts \(1 partial\)/);
+  assert.match(narrow.archSub, /Archived/);
+
+  // Reload while archived endpoint fails -> shows note and does NOT prune cached archived entry when it recovers.
+  await page.resize(1000);
+  const callsBeforeFail = statCalls.length;
+  failArchived = true;
+  await page.click('[data-usage-focus="reload"]', "modal");
+  await page.waitFor("archive failure notice", () => ui("modal", ".ir-st-scope")?.innerText.includes("Archived list failed"));
+  failArchived = false;
+  await page.click('[data-usage-focus="reload"]', "modal");
+  await page.waitFor("archived list restored from cache", () => ui("modal", ".ir-st-scope")?.innerText.includes("Read 2 / 2"));
+  assert.equal(statCalls.length, callsBeforeFail);
+}, {paired:true}));

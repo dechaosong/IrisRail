@@ -351,6 +351,15 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
         if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
         return { usageAnalysis };
       }
+      if (ref.archivedOnly === true) {
+        const signal = AbortSignal.any([requestSignal, lifetime.signal, AbortSignal.timeout(10000)].filter(Boolean));
+        const snapshot = await authorized(rpc.request("orchestration.getArchivedShellSnapshot", {}, null, false, signal));
+        signal.throwIfAborted();
+        if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+        const archivedShell = shellData(snapshot);
+        if (!archivedShell) throw new Error("不兼容的归档快照");
+        return { archivedShell };
+      }
       if (ref.detailOnly === true) {
         const detail = await readDetail(ref.threadId);
         if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
