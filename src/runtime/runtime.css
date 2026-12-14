@@ -39,6 +39,10 @@ svg { display: block; flex: none; }
   margin: 0; inset: auto; position: fixed; border: 1px solid var(--ir-line); color: var(--foreground);
   background: var(--ir-glass); backdrop-filter: blur(18px); box-shadow: var(--ir-surface-shadow); border-radius: 14px;
 }
+.ir-detail, .ir-modal, .ir-row-menu, .ir-export, .ir-notice,
+.ir-detail button, .ir-modal button, .ir-row-menu button, .ir-export button, .ir-notice button {
+  -webkit-app-region: no-drag; app-region: no-drag;
+}
 .ir-detail, .ir-modal {
   background: var(--popover); color: var(--popover-foreground, var(--foreground));
   border-color: var(--border); border-radius: 10px; backdrop-filter: none;

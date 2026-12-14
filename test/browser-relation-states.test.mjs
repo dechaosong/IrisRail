@@ -397,3 +397,29 @@ test("opening Usage details positions the toolbar using the translated quota not
   assert.equal(bounds.initialHeight, bounds.localizedHeight);
   assert.ok(Math.abs(bounds.gap - 6) <= 1, `gap above the composer ${bounds.gap}px`);
 }, { preferences: { lang: "en" } }));
+
+test("floating overlays and toolbar buttons opt out of desktop window drag regions", t => withChat(t, async page => {
+  await page.click(".ir-hud", "hud");
+  const regions = await page.evaluate(() => {
+    const read = node => {
+      const style = getComputedStyle(node);
+      return style.appRegion || style.webkitAppRegion;
+    };
+    const panel = ui("hud", ".ir-detail");
+    const buttons = [...panel.querySelectorAll(".ir-detail-head button")];
+    const modal = ui("modal", ".ir-modal");
+    const notice = ui("notices", ".ir-notice");
+    return {
+      panel: read(panel),
+      buttons: buttons.map(read),
+      modal: read(modal),
+      notice: read(notice)
+    };
+  });
+  assert.equal(regions.panel, "no-drag");
+  assert.ok(regions.buttons.length >= 2 && regions.buttons.every(value => value === "no-drag"));
+  assert.equal(regions.modal, "no-drag");
+  assert.equal(regions.notice, "no-drag");
+  await page.click(".ir-detail-head button:last-of-type", "hud");
+  await page.waitFor("header gear opens settings modal", () => ui("modal", ".ir-modal")?.open === true);
+}, { paired: true }));
