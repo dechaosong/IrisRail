@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v2.0.6](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.6) · Tested with stable T3 Code <!-- t3-stable -->`0.1.16`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v2.0.7](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.7) · Tested with stable T3 Code <!-- t3-stable -->`0.1.16`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## Side-by-side preview
 
@@ -54,14 +54,14 @@ On a paired Mac, open a single account overview from any local thread to compare
 
 ### Session analysis and usage statistics
 
-Click the reading beside the model picker and choose **View session analysis** to inspect the active conversation (or the side chat / subtask when opened from the right pane). Choose **All session usage** or open **IrisRail Settings → Usage statistics** to compare unarchived sessions (including subtasks) across the current environment.
+Click the reading beside the model picker and choose **View session analysis** to inspect the active conversation (or the side chat / subtask when opened from the right pane). Choose **All session usage** or open **IrisRail Settings → Usage statistics** to compare all sessions across the current environment (including active, archived and subtask sessions by default, with an archive scope filter).
 
 | Session analysis | Usage statistics |
 | --- | --- |
 | [![Session analysis showing turn-by-turn context growth with drill-down into input composition and tool outputs](docs/images/features/en/session-analysis.png)](docs/images/features/en/session-analysis.png) | [![Usage statistics summarizing daily input, weighted cache hit rate and per-session totals by date, project and model](docs/images/features/en/usage-statistics.png)](docs/images/features/en/usage-statistics.png) |
 
 - **Session analysis**: select any point on the **Overview** context chart to see window usage and growth since the previous comparable turn. Open **Turns & tools** to inspect input, cache reads, output and recorded command output text (categories inferred from visible text are marked as estimates; tool output sizes are in bytes). Compare cache hits and recorded compactions in **Cache & compaction**, or click **Load full history** when a recent snapshot is missing earlier turns.
-- **Usage statistics** supports date, project and model filters. Reopening the page shows saved totals first and reads new or changed sessions. **Coverage** lists turns with complete receipts and cache readings. The hit rate is weighted by input tokens. Select a day and a session to jump to its largest comparable context increase that day. Going back preserves your filters. Switch from **Recent snapshots** to **Full history** for older turns.
+- **Usage statistics** supports date, archive scope, project and model filters, defaulting to all active and archived sessions. Reopening the page shows saved totals first and reads new or changed sessions. **Coverage** lists counted complete and partial main-model receipts (including interrupted or failed turns that recorded token usage) alongside cache readings. The hit rate is weighted by input tokens. Select a day and a session to jump to its largest comparable context increase that day. Going back preserves your filters. Switch from **Recent snapshots** to **Full history** for older turns.
 
 ### Live throughput, per-reply usage and right-pane readings
 
@@ -102,7 +102,7 @@ All three installs share the same sidebar, composer HUD, session analysis and us
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v2.0.6 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.7 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +111,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v2.0.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.6/irisrail-edge-v2.0.6.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v2.0.7.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.7/irisrail-edge-v2.0.7.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.6/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.7/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v2.0.6](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.6) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.16`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v2.0.7](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.7) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.16`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 实机对比
 
@@ -54,14 +54,14 @@
 
 ### 会话分析与用量统计
 
-点模型选择器旁的用量读数，选择 **查看会话分析** 可分析当前会话（在右栏侧聊或子任务中打开则对应右栏会话）；选择 **所有会话用量** 或进入 **IrisRail 设置 → 用量统计** 可横向比较当前环境中未归档的会话（含子任务）。
+点模型选择器旁的用量读数，选择 **查看会话分析** 可分析当前会话（在右栏侧聊或子任务中打开则对应右栏会话）；选择 **所有会话用量** 或进入 **IrisRail 设置 → 用量统计** 可横向比较当前环境中所有会话（默认包含未归档、已归档与子任务，也可按归档状态筛选）。
 
 | 会话分析 | 用量统计 |
 | --- | --- |
 | [![会话分析显示逐轮上下文占用曲线，并可下钻单轮输入构成与工具输出](docs/images/features/zh/session-analysis.png)](docs/images/features/zh/session-analysis.png) | [![用量统计按日期、项目与模型汇总输入用量、加权缓存命中率与各会话明细](docs/images/features/zh/usage-statistics.png)](docs/images/features/zh/usage-statistics.png) |
 
 - **会话分析**：在 **概览** 的上下文曲线上点选任意一轮，查看该轮窗口占用与相对上一可比较回合的增幅；进入 **回合与工具** 查看输入、缓存读取、输出及已记录的命令输出原文（按可见正文拆出的类别会标注为估算，工具输出大小以字节计）；在 **缓存与压缩** 对比各轮缓存读数与压缩记录。近期快照缺少早期回合时，可点 **加载完整历史** 补齐。
-- **用量统计**支持按日期、项目或模型筛选。重新打开时先显示已保存结果，再读取新增或有变化的会话。**统计覆盖**列出有完整回执和缓存读数的轮数，命中率按输入 token 加权。点选日期和会话可定位当天上下文增长最多的可比较回合，返回后保留筛选。需要早期记录时可从 **近期快照** 切换为 **完整历史**。
+- **用量统计**支持按日期、归档状态、项目或模型筛选，默认汇总未归档与已归档的全部会话。重新打开时先显示已保存结果，再读取新增或有变化的会话。**统计覆盖**列出已计入的完整与部分主模型回执（含中断或失败前已记录用量的回合）及缓存读数，命中率按输入 token 加权。点选日期和会话可定位当天上下文增长最多的可比较回合，返回后保留筛选。需要早期记录时可从 **近期快照** 切换为 **完整历史**。
 
 ### 实时速度、单条回答与右栏读数
 
@@ -102,7 +102,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v2.0.6 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.7 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +111,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v2.0.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.6/irisrail-edge-v2.0.6.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v2.0.7.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.7/irisrail-edge-v2.0.7.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.6/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.7/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

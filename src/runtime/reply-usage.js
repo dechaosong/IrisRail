@@ -9,7 +9,7 @@ const styles = `
 .ir-reply-usage:is(:hover,:focus-visible,[aria-expanded=true]) { color: var(--foreground, CanvasText); background: var(--muted, ButtonFace); }
 .ir-reply-usage:focus-visible { outline: 2px solid var(--ring, Highlight); outline-offset: 1px; }
 .ir-reply-usage + p { flex-shrink: 0; }
-#ir-reply-detail { position: fixed; inset: auto; z-index: 10000; box-sizing: border-box; margin: 0; width: max-content; max-width: min(18rem,calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 10px 12px; border: 1px solid var(--border, GrayText); border-radius: var(--radius, 6px); background: var(--popover, Canvas); color: var(--popover-foreground, CanvasText); font: inherit; font-size: 12px; line-height: 1.5; box-shadow: 0 3px 14px #0002; }
+#ir-reply-detail { position: fixed; inset: auto; z-index: 10000; box-sizing: border-box; margin: 0; width: max-content; max-width: min(18rem,calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 10px 12px; border: 1px solid var(--border, GrayText); border-radius: var(--radius, 6px); background: var(--popover, Canvas); color: var(--popover-foreground, CanvasText); font: inherit; font-size: 12px; line-height: 1.5; box-shadow: 0 3px 14px #0002; -webkit-app-region: no-drag; app-region: no-drag; }
 #ir-reply-detail dl { display: grid; grid-template-columns: auto auto; gap: 3px 16px; margin: 0; }
 #ir-reply-detail dt, #ir-reply-detail p { color: var(--muted-foreground, GrayText); }
 #ir-reply-detail dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }

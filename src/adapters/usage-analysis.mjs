@@ -13,23 +13,28 @@ const maxRows = 200;
 
 export function receiptTotals(rows) {
   const full = rows.filter(row => row.complete);
-  const cache = full.filter(row => row.cached != null);
+  const partial = rows.filter(row => !row.complete && row.partial);
+  const counted = [...full, ...partial];
+  const withInput = counted.filter(row => row.input != null);
+  const withOutput = counted.filter(row => row.output != null);
+  const cache = withInput.filter(row => row.cached != null);
   const add = (list, key) => list.length ? list.reduce((n, row) => n + row[key], 0) : null;
   const cacheInput = add(cache, "input"), cached = add(cache, "cached");
-  return { calls: rows.length, full: full.length, input: add(full, "input"), output: add(full, "output"),
+  return { calls: rows.length, full: full.length, partial: partial.length, input: add(withInput, "input"), output: add(withOutput, "output"),
     cached, cacheCalls: cache.length, cacheInput, rate: cacheInput ? 100 * cached / cacheInput : null,
-    written: full.every(row => row.written != null) ? add(full, "written") : null };
+    written: withInput.length && withInput.every(row => row.written != null) ? add(withInput, "written") : null };
 }
 
-// Combine disjoint date/model buckets. Unknown cache writes on any full
-// receipt make the combined write count unknown as well.
+// Combine disjoint date/model buckets. Unknown cache writes on any counted
+// input receipt make the combined write count unknown as well.
 export function combineReceiptTotals(parts) {
   const sum = key => parts.reduce((n, part) => n + (part[key] ?? 0), 0);
-  const full = sum("full"), cacheCalls = sum("cacheCalls");
+  const full = sum("full"), partial = sum("partial"), cacheCalls = sum("cacheCalls");
+  const hasInput = parts.some(p => p.input != null), hasOutput = parts.some(p => p.output != null);
   const cacheInput = cacheCalls ? sum("cacheInput") : null, cached = cacheCalls ? sum("cached") : null;
-  return { calls:sum("calls"), full, input:full ? sum("input") : null, output:full ? sum("output") : null,
+  return { calls:sum("calls"), full, partial, input:hasInput ? sum("input") : null, output:hasOutput ? sum("output") : null,
     cached, cacheCalls, cacheInput, rate:cacheInput ? 100 * cached / cacheInput : null,
-    written:full && parts.every(p => !p.full || p.written != null) ? sum("written") : null };
+    written:hasInput && parts.every(p => p.input == null || p.written != null) ? sum("written") : null };
 }
 
 // Dates belong to the viewing window, including when the paired daemon projects them.
@@ -89,11 +94,13 @@ function turnRow(turn, run) {
   const input = measured ? count(r.inputTokens) : null, output = measured ? count(r.outputTokens) : null;
   const cached = measured ? count(r.cachedInputTokens) : null, written = measured ? count(r.cacheCreationTokens) : null;
   const models = Array.isArray(r?.models) ? [...new Set(r.models.map(modelName).filter(Boolean))] : [];
+  const complete = measured && r.usageStatus === "complete" && input != null && output != null;
+  const partial = measured && !complete && (input != null || output != null);
   return { id: turn.id, runId: run?.id ?? null, run: run?.ordinal ?? null, turn: count(turn.ordinal), at: stamp(turn.completedAt ?? turn.startedAt),
     requestedModel: modelName(run?.modelSelection?.model),
     model: models.length > 1 ? null : models[0] ?? modelName(turn.model),
     ...(models.length > 1 && { mixedModels: true }),
-    complete: measured && r.usageStatus === "complete" && input != null && output != null, input, output,
+    complete, ...(partial && { partial: true }), input, output,
     cached: cached != null && cached <= input && input != null ? cached : null,
     written: written != null && input != null && written + (cached ?? 0) <= input ? written : null,
     used: count(turn.tokenUsage?.usedTokens), max: count(turn.tokenUsage?.maxTokens), tools: {} };
