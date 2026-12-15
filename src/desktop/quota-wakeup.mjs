@@ -124,17 +124,22 @@ function wakeupStore(file) {
 
 // A full bucket can have either a fixed real deadline or a projection of now + duration.
 // Only compare independent samples, retaining the first one across frequent UI refreshes.
-function observe(state, key, bucket, at) {
+function observe(state, key, bucket, at, expiredDeadline = 0) {
   const reset = Date.parse(bucket.resetsAt) || 0, prior = state.sample;
   const full = bucket.remainingPercent === 100;
   const independent = prior && at - prior.at >= settle;
   const nearHorizon = (end, time) => Math.abs(end - time - duration[key]) <= settle;
   const rolling = full && prior?.full && independent && nearHorizon(prior.reset, prior.at) && nearHorizon(reset, at) &&
     Math.abs(reset - prior.reset - (at - prior.at)) <= jitter;
-  const fixed = full && prior?.full && independent && prior.reset === reset;
-  if (!prior || independent || prior.full !== full) state.sample = { reset, full, at };
+  // After a window expires, Antigravity can temporarily report 100% with a pre-rolled
+  // oldDeadline + duration placeholder before switching to a rolling now + duration projection.
+  const ghost = Boolean(expiredDeadline && full && reset > at && Math.abs(reset - (expiredDeadline + duration[key])) <= jitter);
+  const fixed = full && prior?.full && independent && prior.reset === reset && !ghost;
+  if (!prior || independent || prior.full !== full || (prior.ghost && !ghost)) state.sample = { reset, full, at };
+  if (ghost) state.sample.ghost = true;
   if (reset > at + duration[key] + settle) return "unknown";
   if (reset > at && (!full || fixed || prior?.full === false && prior.reset === reset)) {
+    if (!full) delete state.inferred;
     if (reset > (state.handled ?? 0)) {
       state.deadline = reset;
       if (state.attempt && !state.attempt.confirmedAt && reset > state.attempt.oldDeadline && at >= state.attempt.at) {
@@ -144,10 +149,13 @@ function observe(state, key, bucket, at) {
     }
     return "active";
   }
-  // Rechecking the same projected deadline via ACP does not erase the two independent
-  // observations that established its drift. A later fixed deadline still wins above.
+  // Rechecking a projected rolling deadline via ACP takes real time, so the live
+  // now + duration clock can advance slightly without erasing the proven drift.
+  // A later fixed deadline still wins above.
   if (rolling) state.sample.rolling = true;
-  if (full && (!reset || rolling || (prior?.rolling && prior.reset === reset && !independent))) return "unused";
+  const stillRolling = Boolean(prior?.rolling && !independent && nearHorizon(reset, at) &&
+    reset >= prior.reset - jitter && reset <= prior.reset + Math.max(0, at - prior.at) + jitter);
+  if (full && (!reset || rolling || stillRolling)) return "unused";
   return "unknown";
 }
 
@@ -155,49 +163,88 @@ function inspectPool(state, reading, settings, at, maySend) {
   const due = [];
   let unused = false;
   let userActive = false;
+  let confirmedActive = false;
+  const inferredTracks = [];
   for (const key of windows) {
     if (settings[key] == null) continue;
     const matches = reading.windows.filter(bucket => bucket.id === key);
     if (matches.length !== 1) continue;
-    const track = state[key] ??= {}, old = track.deadline;
-    const expired = old >= settings[key] && old > (track.handled ?? 0) && at >= old + settle;
-    const result = observe(track, key, matches[0], at);
+    const track = state[key] ??= {}, bucket = matches[0];
+    let old = track.deadline;
+    let expired = old >= settings[key] && old > (track.handled ?? 0) && at >= old + settle;
+    const result = observe(track, key, bucket, at, expired ? old : 0);
+    // If an expired deadline was only treated as alreadyUsed from a 100% fixed reading
+    // (never observed < 100%) and the server later switches to an unstarted rolling or
+    // resetless state, roll back that unconfirmed assumption so activation can run.
+    if (!expired && result === "unused" && track.inferred) {
+      const { oldDeadline, prevHandled } = track.inferred;
+      delete track.inferred;
+      if (oldDeadline >= settings[key] && oldDeadline > (prevHandled ?? 0) &&
+          at >= oldDeadline + settle && track.attempt?.oldDeadline !== oldDeadline) {
+        old = track.deadline = oldDeadline;
+        if (prevHandled == null) delete track.handled;
+        else track.handled = prevHandled;
+        expired = true;
+      }
+    }
+    const sibling = reading.windows.find(item => item.id !== key && windows.includes(item.id));
+    const siblingStart = sibling && Date.parse(sibling.resetsAt) - duration[sibling.id];
+    if (track.inferred && sibling?.remainingPercent < 100 &&
+        siblingStart >= track.inferred.oldDeadline && siblingStart <= at) {
+      delete track.inferred;
+    }
     if (expired) {
-      due.push([key, old]);
+      const prevHandled = track.handled;
+      due.push([key, old, prevHandled]);
       // The sibling can prove normal use even if a tiny request still rounds to 100% here.
-      const sibling = reading.windows.find(bucket => bucket.id !== key && windows.includes(bucket.id));
-      const siblingStart = sibling && Date.parse(sibling.resetsAt) - duration[sibling.id];
-      if (result === "active" || (sibling?.remainingPercent < 100 && siblingStart >= old && siblingStart <= at)) {
+      const siblingActive = Boolean(sibling?.remainingPercent < 100 && siblingStart >= old && siblingStart <= at);
+      if (result === "active" || siblingActive) {
         track.handled = old;
+        if (result === "active" && bucket.remainingPercent === 100 && !siblingActive) {
+          track.inferred = { oldDeadline: old, prevHandled };
+          inferredTracks.push(track);
+        } else {
+          delete track.inferred;
+          confirmedActive = true;
+        }
         userActive = true;
       }
       if (result === "unused") unused = true;
     }
   }
   if (userActive) {
-    for (const [key, old] of due) state[key].handled = old;
+    if (confirmedActive) {
+      for (const track of inferredTracks) delete track.inferred;
+    }
+    for (const [key, old, prevHandled] of due) {
+      const track = state[key];
+      if (!confirmedActive && !track.inferred) track.inferred = { oldDeadline: old, prevHandled };
+      track.handled = old;
+    }
     state.status = "alreadyUsed";
     return;
   }
   if (!unused) return;
   // A reset in one window cannot supply subscription quota while its sibling is exhausted.
   if (reading.windows.some(bucket => windows.includes(bucket.id) && bucket.remainingPercent === 0)) return;
-  if (!maySend) return due; // A cheap usage read can request verification, but cannot reserve or send.
+  if (!maySend) return due.map(([key, old]) => [key, old]); // A cheap usage read can request verification, but cannot reserve or send.
 
   // A prompt reaches the whole pool. Cover a known sibling reset even when another
   // instance owns its switch, or its settling minute ends just after this one.
+  const reserved = due.map(([key, old]) => [key, old]);
   for (const key of windows) {
     const track = state[key];
-    if (track?.deadline <= at && track.deadline > (track.handled ?? 0) && !due.some(([id]) => id === key)) {
-      due.push([key, track.deadline]);
+    if (track?.deadline <= at && track.deadline > (track.handled ?? 0) && !reserved.some(([id]) => id === key)) {
+      reserved.push([key, track.deadline]);
     }
   }
-  for (const [key, oldDeadline] of due) {
+  for (const [key, oldDeadline] of reserved) {
+    delete state[key].inferred;
     state[key].handled = oldDeadline;
     state[key].attempt = { oldDeadline, at };
   }
   state.status = "uncertain";
-  return due;
+  return reserved;
 }
 
 export function createQuotaWakeup({ file, environmentId, now, changed, context, inspect, readQuota, parse, setTimer = setTimeout, clearTimer = clearTimeout }) {
@@ -232,7 +279,7 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
         const track = state[key];
         if (track?.deadline >= setting[key] && track.deadline > (track.handled ?? 0)) {
           const left = track.deadline + settle - now();
-          wait = Math.min(wait, left > 0 ? left : settle);
+          wait = Math.min(wait, left > 0 ? left : (track.sample?.ghost ? poll : settle));
         }
       }
     }
@@ -308,9 +355,12 @@ export function createQuotaWakeup({ file, environmentId, now, changed, context, 
               if (!observed?.deadline) continue;
               const track = state[key] ??= {};
               if (observed.deadline >= (track.deadline ?? 0) && observed.sample?.at >= (track.sample?.at ?? 0)) {
+                const advanced = observed.deadline > (track.deadline ?? 0);
                 track.deadline = observed.deadline;
                 track.sample = observed.sample;
                 track.handled = Math.max(track.handled ?? 0, observed.handled ?? 0);
+                if (observed.inferred) track.inferred = observed.inferred;
+                else if (advanced || observed.sample?.full === false) delete track.inferred;
               }
             }
           });
