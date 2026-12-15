@@ -689,3 +689,85 @@ test("T3 0.1.14 native Antigravity windows keep Claude and Gemini apart before a
   quotas.update({ type: "snapshot", config: { providers: [provider] } });
   assert.equal(subscriptionView({ config: frame.config, quotas: quotas.snapshot() }, { instanceId: "agy", model: "claude-opus" }, true).five, undefined);
 });
+
+test("loopback Codex bridges with requires_openai_auth=false probe local ChatGPT quota, credits and forget cache on sign-out", async t => {
+  const launch = (...launchArgs) => ({ config: { launchArgs } });
+  const magpieRoute = instanceRoute({
+    config: {
+      launchArgs: '-c "model_provider=\\"sample-bridge\\"" -c "model_providers.sample-bridge.base_url=\\"http://127.0.0.1:3425/v1\\"" -c "model_providers.sample-bridge.requires_openai_auth=false"'
+    }
+  });
+  assert.equal(magpieRoute.proxy, false);
+  assert.equal(magpieRoute.loopbackBridge, true);
+  assert.equal(magpieRoute.bridgeNoAuth, true);
+  assert.equal(instanceRoute(launch('-c', 'model_provider="sample-bridge"', '-c', 'model_providers.sample-bridge.base_url="http://127.0.0.1:3425/v1"', '-c', 'model_providers.sample-bridge.requires_openai_auth=true')).bridgeNoAuth, undefined);
+  assert.equal(instanceRoute(launch('-c', 'model_provider="sample-bridge"', '-c', 'model_providers.sample-bridge.base_url="http://127.0.0.1:3425/v1"', '-c', 'model_providers.other.requires_openai_auth=false')).bridgeNoAuth, undefined);
+  assert.equal(instanceRoute(launch('-c', 'model_provider="sample-bridge"', '-c', 'model_providers.sample-bridge.base_url="https://gateway.fixture.invalid/v1"', '-c', 'model_providers.sample-bridge.requires_openai_auth=false')).bridgeNoAuth, undefined);
+
+  const dir = await temporary(t);
+  const quotaCacheFile = join(dir, "quota-cache.json");
+  let probeResult = {
+    account: reply.account,
+    limits: {
+      ...limits,
+      rateLimitsByLimitId: { codex: { ...limits.rateLimitsByLimitId.codex, planType: "promax", credits: { hasCredits: true, balance: "19626.44" } } },
+      rateLimitResetCredits: { availableCount: 1, credits: [{ status: "available", expiresAt: null }] }
+    }
+  };
+  const probe = t.mock.fn(async () => probeResult);
+  let now = Date.parse("2026-12-15T09:00:00Z");
+  const open = () => {
+    const service = createProviderQuotas({
+      environmentId: "local",
+      quotaCacheFile,
+      now: () => now,
+      settingsReader: () => ({
+        bridge: { proxy: false, loopbackBridge: true, bridgeNoAuth: true, binary: "/fixture/codex", home: "/fixture/home" },
+        strict: { proxy: false, loopbackBridge: true, binary: "/fixture/codex", home: "/fixture/home" },
+        apiKeyBridge: { proxy: false, loopbackBridge: true, bridgeNoAuth: true, binary: "/fixture/codex", home: "/fixture/home" }
+      }),
+      codexProbe: probe
+    });
+    t.after(service.close);
+    service.update({ type: "snapshot", config: { providers: [
+      { instanceId: "bridge", driver: "codex", displayName: "Sample Bridge", enabled: true, auth: { status: "unknown" }, usageLimits: { unavailable: { reason: "unsupported" } } },
+      { instanceId: "strict", driver: "codex", displayName: "Strict Bridge", enabled: true, auth: { status: "unknown" } },
+      { instanceId: "apiKeyBridge", driver: "codex", displayName: "API Key Bridge", enabled: true, auth: { status: "authenticated", type: "apiKey" } }
+    ] } });
+    return service;
+  };
+
+  const service = open();
+  const initial = await service.view();
+  assert.equal(initial.strict.status, "unverified");
+  assert.equal(initial.apiKeyBridge.status, "proxy");
+  assert.equal(initial.bridge.status, "idle");
+
+  const ready = await service.refresh("bridge");
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.plan, "Pro 套餐");
+  assert.equal(ready.creditsBalance, 19626.44);
+  assert.equal(ready.resetCredits, 1);
+  assert.equal(ready.pools.default.windows.length, 2);
+  await service.flushCache();
+
+  // Probe without a verified ChatGPT account key is still rejected as unverified.
+  now += 6000;
+  probeResult = { account: {}, limits };
+  const anon = await service.refresh("bridge");
+  assert.equal(anon.status, "unverified");
+  assert.equal(anon.pools, undefined);
+  assert.equal(anon.creditsBalance, undefined);
+
+  // Signing out of local Codex clears the on-disk cache.
+  now += 6000;
+  probeResult = { unauthenticated: true };
+  assert.equal((await service.refresh("bridge")).status, "unauthenticated");
+  await service.flushCache();
+  service.close();
+
+  const restarted = open();
+  const afterSignOut = await restarted.view();
+  assert.equal(afterSignOut.bridge.status, "idle");
+  assert.equal(afterSignOut.bridge.pools, undefined);
+});
