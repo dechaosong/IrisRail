@@ -9810,7 +9810,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "2.0.7";
+const version = "2.0.8";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {

@@ -42,10 +42,11 @@ export function instanceRoute(instance = {}) {
   const authority = /^https?:\/\/(\[[^\]]+\]|[^:/?#]+)(?::\d+)?(?:[/?#]|$)/i.exec(target)?.[1].toLowerCase();
   const direct = url && url.hostname === authority && !url.username && !url.password;
   const loopbackBridge = Boolean(direct && ["127.0.0.1", "localhost", "[::1]"].includes(authority));
+  const bridgeNoAuth = Boolean(loopbackBridge && assignments.get(`model_providers.${provider}.requires_openai_auth`)?.toLowerCase() === "false");
   const official = direct && ["https://api.openai.com", "https://chatgpt.com"].includes(url.origin);
   const proxy = !(loopbackBridge || official || ((base == null || base === "" || (typeof base === "string" && !target)) && provider === "openai"));
   const home = environmentValue(variables, "CODEX_HOME");
-  return { proxy, loopbackBridge, binary: expand(config.binaryPath?.trim()), shadowHome: expand(config.shadowHomePath?.trim()),
+  return { proxy, loopbackBridge, ...(bridgeNoAuth && { bridgeNoAuth: true }), binary: expand(config.binaryPath?.trim()), shadowHome: expand(config.shadowHomePath?.trim()),
     home: expand(config.homePath?.trim() || (typeof home === "string" && home.trim()) || undefined) };
 }
 

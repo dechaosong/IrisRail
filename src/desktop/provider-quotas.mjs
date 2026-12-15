@@ -56,10 +56,10 @@ function codexResetCards(summary) {
   return { resetCredits: summary.availableCount, resetCreditExpiries: dates.slice(0, summary.availableCount) };
 }
 
-export function codexQuota(provider, response, loopbackBridge = false, now = Date.now()) {
+export function codexQuota(provider, response, loopbackBridge = false, now = Date.now(), bridgeNoAuth = false) {
   if (response?.unauthenticated) return { status: "unauthenticated" };
   if (response?.interactionRequired) return { status: "interactionRequired" };
-  if (loopbackBridge && (!provider.account || !response?.account?.key)) return { status: "unverified" };
+  if (loopbackBridge && ((!bridgeNoAuth && !provider.account) || !response?.account?.key)) return { status: "unverified" };
   if (provider.account && response?.account?.key && provider.account !== response.account.key) {
     return { status: "externalUsage", externalUsage };
   }
@@ -81,7 +81,8 @@ export function codexQuota(provider, response, loopbackBridge = false, now = Dat
   if (nativeFresh && cards.resetCredits === provider.credits?.resetCredits && cards.resetCreditExpiries?.length === 0 &&
       provider.credits?.resetCreditExpiries?.length) cards.resetCreditExpiries = provider.credits.resetCreditExpiries;
   const sameAccount = provider.workspace ? provider.workspace === result?.accountId :
-    provider.account && provider.account === response?.account?.key;
+    provider.account ? provider.account === response?.account?.key :
+    Boolean(bridgeNoAuth && response?.account?.key);
   // A legacy single-bucket response may omit limitId. In a multi-bucket
   // response, require the Codex map key or an explicit Codex limitId.
   const codexBucket = result?.rateLimitsByLimitId?.codex;
@@ -301,14 +302,16 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const wakeScope = agy ? wake?.scope(instanceId) : undefined;
     const diskKey = wakeScope || (disk || scoped) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
     const base = { instanceId, driver, label, ...(scoped && { quotaScope: diskKey }) };
-    const codex = driver === "codex" && provider.enabled && provider.auth === "authenticated" && provider.type === "chatgpt";
+    const bridgeCodex = driver === "codex" && provider.enabled && Boolean(route?.loopbackBridge && route?.bridgeNoAuth) &&
+      (!provider.auth || provider.auth === "unknown") && !provider.type;
+    const codex = driver === "codex" && provider.enabled && ((provider.auth === "authenticated" && provider.type === "chatgpt") || bridgeCodex);
     let entry = entries.get(instanceId);
     const signature = JSON.stringify([route, wakeScope]);
     if (entry && entry.signature !== signature) { discard(instanceId); entry = null; }
     const restricted = route?.proxy || ["apiKey", "customEndpoint"].includes(provider.type) || driver === "magpie" ? "proxy" :
       !provider.enabled || (provider.auth === "unauthenticated" && !agy) ? "unauthenticated" :
       provider.auth === "interactionRequired" ? "interactionRequired" :
-      driver === "codex" && (!route || !codex || (route.loopbackBridge && !provider.account)) ? "unverified" : null;
+      driver === "codex" && (!route || !codex || (route.loopbackBridge && !route.bridgeNoAuth && !provider.account)) ? "unverified" : null;
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
     const native = !route?.loopbackBridge && (provider.windows.length || provider.credits.resetCredits != null || provider.credits.creditsBalance != null) ? { ...base, status: "ready", plan: planLabel(provider.plan),
       checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
@@ -328,7 +331,7 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       codex && (!nativeFresh || entry?.pending || force) ?
         async signal => {
           const response = await sharedCodex(provider, route, signal);
-          return codexQuota(providers.get(instanceId) ?? provider, response, route.loopbackBridge, now());
+          return codexQuota(providers.get(instanceId) ?? provider, response, route.loopbackBridge, now(), route.bridgeNoAuth);
         } : null;
     const loggedOut = provider.auth === "unauthenticated";
     const fallback = loggedOut ? { ...base, status: "unauthenticated" } :
@@ -374,7 +377,7 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
       }
       entry.expires = result.status === "ready" ? quotaFreshUntil(entry.value) : now() + failureTtl;
       if (result.status === "ready") disk?.save(diskKey, entry.value);
-      else if (agy && blocked(result.status)) disk?.forget(diskKey);
+      else if ((agy || route?.bridgeNoAuth) && blocked(result.status)) disk?.forget(diskKey);
     }, () => {
       if (signal.aborted) return;
       if (entry.value.status === "ready") entry.value = { ...entry.value, stale: true, refreshFailed: true };
