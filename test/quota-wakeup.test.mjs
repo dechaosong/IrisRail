@@ -593,3 +593,115 @@ test("present reports unstarted 100% rolling windows distinctly from active wait
   assert.equal(active.wakeup.gemini.status, "watching");
   assert.equal(active.wakeup.gemini.unstarted, undefined);
 });
+
+test("pre-rolled oldDeadline + duration ghost deadlines do not suppress activation when the window turns rolling", async t => {
+  const f = await fixture(t);
+  const old = origin + 30 * minute;
+  const weekEnd = origin + 5 * 24 * 60 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(.91, old));
+  await f.configure("one", "five");
+
+  // Window expires; Antigravity temporarily reports 100% with exact old + 5h across multiple polls.
+  f.time = old + minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, old + five));
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+  assert.equal(f.service.snapshot().one.wakeup.gemini.status, "watching");
+  assert.equal([...f.timers][0]?.at, f.time + 5 * minute);
+
+  f.time += 5 * minute;
+  await f.tick();
+  f.time += 16 * minute;
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "watching");
+
+  // Server drops the ghost deadline and switches to rolling now + 5h.
+  f.time += 55 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+  assert.equal([...f.timers][0]?.at, f.time + minute);
+
+  f.time += minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  await f.tick();
+  assert.deepEqual(f.sends, [["one", "gemini"]]);
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "submitted");
+});
+
+test("real usage during a pre-rolled ghost period still marks alreadyUsed without sending", async t => {
+  const f = await fixture(t);
+  const old = origin + 30 * minute;
+  const weekEnd = origin + 5 * 24 * 60 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(.91, old));
+  await f.configure("one", "five");
+
+  f.time = old + minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, old + five));
+  await f.tick();
+  f.time += 5 * minute;
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+
+  // User starts using the pool; remaining drops below 100%.
+  f.time += 5 * minute;
+  f.data = packet(reading(.84, weekEnd), reading(.95, f.time + five));
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "alreadyUsed");
+});
+
+test("an unconfirmed 100% fixed deadline rolls back alreadyUsed if the server later reports rolling 100%", async t => {
+  const f = await fixture(t);
+  const old = origin + 30 * minute;
+  const weekEnd = origin + 5 * 24 * 60 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(.91, old));
+  await f.configure("one", "five");
+
+  // Non-exact 100% fixed placeholder (off by 2 minutes from old + 5h).
+  const bogus = old + five + 2 * minute;
+  f.time = old + minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, bogus));
+  await f.tick();
+  f.time += 5 * minute;
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "alreadyUsed");
+
+  // Server later stops reporting that placeholder and switches to rolling now + 5h.
+  f.time += 40 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+
+  f.time += 5 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  await f.tick();
+  assert.deepEqual(f.sends, [["one", "gemini"]]);
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "submitted");
+});
+
+test("live rolling deadline advancing during ACP verification still triggers activation", async t => {
+  const f = await fixture(t);
+  const old = origin + 30 * minute;
+  const weekEnd = origin + 5 * 24 * 60 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(.91, old));
+  await f.configure("one", "five");
+
+  f.time = old + minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  await f.tick();
+  assert.deepEqual(f.sends, []);
+
+  // Ordinary poll confirms rolling; ACP takes 4 seconds during which resetsAt advances by 4 seconds.
+  f.time += 5 * minute;
+  f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  f.before = () => {
+    f.time += 4000;
+    f.data = packet(reading(.85, weekEnd), reading(1, f.time + five));
+  };
+  await f.tick();
+  assert.deepEqual(f.sends, [["one", "gemini"]]);
+  assert.equal((await f.service.refresh("one")).wakeup.gemini.status, "submitted");
+});

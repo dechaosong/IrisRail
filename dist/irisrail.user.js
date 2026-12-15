@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IrisRail
 // @namespace    io.github.dechaosong.irisrail
-// @version      2.0.8
+// @version      2.0.9
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -9822,7 +9822,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "2.0.8";
+const version = "2.0.9";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
