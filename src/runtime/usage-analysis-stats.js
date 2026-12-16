@@ -284,12 +284,14 @@ export function usageStats(document, panel, actions) {
       threads.push({ ...t, _archived: true });
     }
     threads.sort((a, b) => (timeMs(b.updatedAt) || 0) - (timeMs(a.updatedAt) || 0));
+    const recoveryTag = source?.localRecovery ? "codex-v1" : "t3";
     const revisions = new Map(threads.map(t => {
       const stamp = JSON.stringify([t.updatedAt, t.latestRunId,
       t.latestRunRequestedAt, t.latestRunStartedAt, t.latestRunCompletedAt, t.activeRunId, t.activityRunStatus,
       t.status, t.itemCount, t.activeProviderThreadId]);
-      // Bump revision prefix so cached indexes recompute totals including partial receipts.
-      return [t.id, t.relationshipToParent === "subagent" ? `receipts-v3:child:${stamp}` : `receipts-v3:${stamp}`];
+      // Encode receipt-recovery capability and version so browser/remote caches
+      // stay isolated from desktop-recovered totals and refresh cleanly on upgrade.
+      return [t.id, t.relationshipToParent === "subagent" ? `receipts-v4:${recoveryTag}:child:${stamp}` : `receipts-v4:${recoveryTag}:${stamp}`];
     }));
     return { ...source, projects:[...projectMap.values()], threads, activeIds, revisions };
   }
@@ -1137,12 +1139,17 @@ export function usageStats(document, panel, actions) {
     // --- 5. Collapsible coverage details (exact totals + all real caveats) ---
     setText(s.covTitle, l("统计覆盖", "Coverage"));
     const overallPartial = overall.partial ?? 0;
-    const overallCounted = overall.full + overallPartial;
+    const overallRecovered = overall.recovered ?? 0;
+    const overallCounted = overall.full + overallPartial + overallRecovered;
+    const overallMissing = Math.max(0, overall.calls - overallCounted);
+    const covExtras = [];
+    if (overallPartial > 0) covExtras.push(l(`${overallPartial} 个部分回执`, `${overallPartial} partial`));
+    if (overallRecovered > 0) covExtras.push(l(`${overallRecovered} 个本机补算`, `${overallRecovered} recovered locally`));
     const covBriefText = overall.calls > 0
-      ? overallPartial > 0
+      ? covExtras.length
         ? l(
-            `${overallCounted}/${overall.calls} 个模型回合有回执（含 ${overallPartial} 个部分回执） · ${overall.cacheCalls} 个有缓存读数`,
-            `${overallCounted}/${overall.calls} model turns with receipts (${overallPartial} partial) · ${overall.cacheCalls} with cache counts`
+            `${overallCounted}/${overall.calls} 个模型回合有回执（含 ${covExtras.join("、")}） · ${overall.cacheCalls} 个有缓存读数`,
+            `${overallCounted}/${overall.calls} model turns with receipts (${covExtras.join(", ")}) · ${overall.cacheCalls} with cache counts`
           )
         : l(
             `${overall.full}/${overall.calls} 个模型回合有完整回执 · ${overall.cacheCalls} 个有缓存读数`,
@@ -1163,20 +1170,35 @@ export function usageStats(document, panel, actions) {
 
     const covNodes = [];
     covNodes.push(el("p", "", historyMode === "full"
-      ? l("按 T3 保存的完整会话历史统计，默认包含未归档与已归档会话。下次打开时复用已有结果，只更新新增或有变化的会话。", "Uses the full session histories saved by T3, including both active and archived sessions by default. Reopening updates new or changed sessions.")
-      : l("按 T3 的近期快照统计，默认包含未归档与已归档会话。要计入更早的回合，请在上方选择「完整历史」。", "Uses recent T3 snapshots, including both active and archived sessions by default. Select Full history above to include earlier turns.")));
+      ? l("统计范围为当前 T3 环境的完整会话历史（默认包含未归档与已归档会话，不含 T3 之外的独立 CLI 工具）。下次打开时复用已有结果，只更新新增或有变化的会话。", "Scoped to full session histories in the current T3 environment (active and archived sessions by default; excludes standalone CLI tools outside T3). Reopening updates new or changed sessions.")
+      : l("统计范围为当前 T3 环境的近期快照（默认包含未归档与已归档会话，不含 T3 之外的独立 CLI 工具）。要计入更早的回合，请在上方选择「完整历史」。", "Scoped to recent snapshots in the current T3 environment (active and archived sessions by default; excludes standalone CLI tools outside T3). Select Full history above to include earlier turns.")));
     if (!index.persistent) covNodes.push(el("p", "", l("本机存储不可用，统计暂存于当前窗口。", "Local storage is unavailable. Totals are kept in this window.")));
     if (overallCounted > 0) {
-      covNodes.push(el("p", "", overallPartial > 0
+      const breakdownParts = [l(`T3 完整回执 ${overall.full} 个`, `${overall.full} complete`)];
+      if (overallPartial > 0) breakdownParts.push(l(`T3 部分回执 ${overallPartial} 个`, `${overallPartial} partial`));
+      if (overallRecovered > 0) breakdownParts.push(l(`本机日志补算 ${overallRecovered} 个`, `${overallRecovered} recovered locally`));
+      if (overallMissing > 0) breakdownParts.push(l(`仍缺回执 ${overallMissing} 个`, `${overallMissing} missing`));
+      covNodes.push(el("p", "", (overallPartial > 0 || overallRecovered > 0 || overallMissing > 0)
         ? l(
-            `主模型回执共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overallCounted} / ${overall.calls} 个模型回合（其中完整回执 ${overall.full} 个、部分回执 ${overallPartial} 个，如中断或失败前已记录的用量）。`,
-            `Main-model receipts cover ${overallCounted} of ${overall.calls} model turns (${overall.full} complete, ${overallPartial} partial such as interrupted or failed turns) and record ${num(overall.input)} input and ${num(overall.output)} output tokens.`
+            `当前环境已记录主模型用量共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overallCounted} / ${overall.calls} 个模型回合（${breakdownParts.join("，")}）。`,
+            `Recorded main-model usage covers ${overallCounted} of ${overall.calls} model turns (${breakdownParts.join(", ")}) with ${num(overall.input)} input and ${num(overall.output)} output tokens.`
           )
         : l(
             `完整主模型回执共输入 ${num(overall.input)}、输出 ${num(overall.output)} tokens，覆盖 ${overall.full} / ${overall.calls} 个模型回合。`,
             `Complete receipts cover ${overall.full} of ${overall.calls} model turns and record ${num(overall.input)} input and ${num(overall.output)} output tokens.`
           )));
-      const receiptWord = overallPartial > 0 ? l("条回执", "receipts") : l("条完整回执", "complete receipts");
+      if (overallRecovered > 0) {
+        covNodes.push(el("p", "", l(
+          "本机日志补算仅对 T3 缺少回执的已结束 Codex 回合按原生回合 ID 从本机会话日志精确恢复，不与 T3 回执重复计数；若 T3 后续补发回执，会自动以 T3 回执为准。",
+          "Local log recovery fills only finished Codex turns missing a T3 receipt by matching native turn IDs without double counting; official T3 receipts take precedence whenever present."
+        )));
+      } else if (!scope.localRecovery && overallMissing > 0) {
+        covNodes.push(el("p", "", l(
+          "当前连接未启用本机守护进程补算，T3 缺失回执的回合暂按未知计入。",
+          "Local daemon receipt recovery is unavailable on this connection; turns missing a T3 receipt remain uncounted."
+        )));
+      }
+      const receiptWord = (overallPartial > 0 || overallRecovered > 0) ? l("条回执", "receipts") : l("条完整回执", "complete receipts");
       if (overall.cacheInput) {
         const missingCacheInput = Math.max(0, (overall.input ?? 0) - overall.cacheInput);
         covNodes.push(el("p", "", l(
@@ -1199,8 +1221,8 @@ export function usageStats(document, panel, actions) {
         : l("部分或全部回执缺少缓存写入字段，缓存写入显示为 —。", "Some or all receipts omit cache write counts; cache write is unknown (—).")));
     } else {
       covNodes.push(el("p", "", l(
-        `累计已记录的主模型回执（完整与部分回执，当前 ${overallCounted} / ${overall.calls}）。`,
-        `Sums recorded main-model receipts (complete and partial; currently ${overallCounted} / ${overall.calls}).`
+        `累计已记录的主模型回执（完整、部分与本机补算回执，当前 ${overallCounted} / ${overall.calls}）。`,
+        `Sums recorded main-model receipts (complete, partial, and locally recovered; currently ${overallCounted} / ${overall.calls}).`
       )));
     }
     covNodes.push(el("p", "", l(
@@ -1440,9 +1462,12 @@ export function usageStats(document, panel, actions) {
     s.chartSlot.replaceChildren(chartFrag);
 
     const receiptSummary = totals => {
-      const partial = totals.partial ?? 0, counted = totals.full + partial;
-      return partial > 0
-        ? l(`${counted}/${totals.calls} 个模型回合有回执（含 ${partial} 部分）`, `${counted}/${totals.calls} model turns with receipts (${partial} partial)`)
+      const partial = totals.partial ?? 0, recovered = totals.recovered ?? 0, counted = totals.full + partial + recovered;
+      const extras = [];
+      if (partial > 0) extras.push(l(`${partial} 部分`, `${partial} partial`));
+      if (recovered > 0) extras.push(l(`${recovered} 补算`, `${recovered} recovered`));
+      return extras.length
+        ? l(`${counted}/${totals.calls} 个模型回合有回执（含 ${extras.join("、")}）`, `${counted}/${totals.calls} model turns with receipts (${extras.join(", ")})`)
         : l(`${totals.full}/${totals.calls} 个模型回合有完整回执`, `${totals.full}/${totals.calls} model turns with complete receipts`);
     };
 
@@ -1705,7 +1730,7 @@ export function usageStats(document, panel, actions) {
         group = "session"; sortKey = "input"; sortDesc = true;
       }
       void openIndex(next);
-    } else if (scope.sequence !== next.sequence || scope.partial !== next.partial) {
+    } else if (scope.sequence !== next.sequence || scope.partial !== next.partial || scope.localRecovery !== next.localRecovery) {
       lang = language;
       const prevActiveIds = scope.activeIds;
       acceptCatalog(next);

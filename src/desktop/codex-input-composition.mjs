@@ -742,17 +742,10 @@ async function scanRolloutJsonl(filePath, query, signal) {
   };
 }
 
-export async function readCodexInputComposition(
-  { home, sessionId, turnId, input, cached, output, at } = {},
-  signal
-) {
+export async function resolveCodexRolloutPath(home, sessionId, signal) {
   signal?.throwIfAborted();
   if (typeof home !== "string" || !home.trim()) return null;
-  if (!isUuid(sessionId) || !isUuid(turnId)) return null;
-  if (!isNonNegInt(input)) return null;
-  if (cached != null && (!isNonNegInt(cached) || cached > input)) return null;
-  if (output != null && !isNonNegInt(output)) return null;
-  if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return null;
+  if (!isUuid(sessionId)) return null;
 
   const realHome = await realpath(resolve(home)).catch(() => null);
   signal?.throwIfAborted();
@@ -770,6 +763,22 @@ export async function readCodexInputComposition(
 
   const filePath = await locateRolloutFile(realHome, realSessions, realArchived, sessionId, signal);
   signal?.throwIfAborted();
+  return filePath ?? null;
+}
+
+export async function readCodexInputComposition(
+  { home, sessionId, turnId, input, cached, output, at } = {},
+  signal
+) {
+  signal?.throwIfAborted();
+  if (typeof home !== "string" || !home.trim()) return null;
+  if (!isUuid(sessionId) || !isUuid(turnId)) return null;
+  if (!isNonNegInt(input)) return null;
+  if (cached != null && (!isNonNegInt(cached) || cached > input)) return null;
+  if (output != null && !isNonNegInt(output)) return null;
+  if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return null;
+
+  const filePath = await resolveCodexRolloutPath(home, sessionId, signal);
   if (!filePath) return null;
 
   return scanRolloutJsonl(filePath, { sessionId, turnId, input, cached, output, at }, signal);

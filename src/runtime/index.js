@@ -322,7 +322,8 @@ export function install(page = window, desktop) {
     const environmentId = accountEnvironment(), frame = frames.get(environmentId);
     const generation = connectionGeneration(environmentId);
     const shell = frame?.connectionGeneration === generation ? frame?.shell : null;
-    return { generation, environmentId, sequence:shell?.sequence, partial:!shell || frame.shellSource !== "live" || frame.shellCropped || frame.shellOmitsIdleSubagents,
+    const localRecovery = Boolean(desktop && connection(environmentId));
+    return { generation, environmentId, localRecovery, sequence:shell?.sequence, partial:!shell || frame.shellSource !== "live" || frame.shellCropped || frame.shellOmitsIdleSubagents,
       threads:shell?.threads ?? [], projects:shell?.projects ?? [] };
   } };
   const center = createSettings(document, settings, {

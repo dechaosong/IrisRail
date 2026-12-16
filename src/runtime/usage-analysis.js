@@ -301,13 +301,16 @@ export function usageUI(document, lang) {
     const fields = [[l("总输入", "Total input"), a.input], [l("缓存读取", "Cache read"), a.cached],
       [l("缓存写入", "Cache write"), a.written], [l("输出", "Output"), a.output]];
     figures(parent, fields.map(([key, n]) => [key, n >= 100000 ? compact(n) : num(n), num(n)]));
-    const partial = a.partial ?? 0, counted = a.full + partial;
-    const coverage = note(partial
-      ? l(`已计入回执 ${counted} / ${a.calls}（含 ${partial} 条部分回执） · 加权缓存命中 ${rate(a.rate)}`,
-          `Counted receipts ${counted} / ${a.calls} (${partial} partial) · Weighted cache hit ${rate(a.rate)}`)
+    const partial = a.partial ?? 0, recovered = a.recovered ?? 0, counted = a.full + partial + recovered;
+    const extras = [];
+    if (partial > 0) extras.push(l(`${partial} 条部分回执`, `${partial} partial`));
+    if (recovered > 0) extras.push(l(`${recovered} 条本机补算`, `${recovered} recovered locally`));
+    const coverage = note(extras.length
+      ? l(`已计入回执 ${counted} / ${a.calls}（含 ${extras.join("、")}） · 加权缓存命中 ${rate(a.rate)}`,
+          `Counted receipts ${counted} / ${a.calls} (${extras.join(", ")}) · Weighted cache hit ${rate(a.rate)}`)
       : l(`完整回执 ${a.full} / ${a.calls} · 加权缓存命中 ${rate(a.rate)}`,
           `Complete receipts ${a.full} / ${a.calls} · Weighted cache hit ${rate(a.rate)}`));
-    coverage.title = partial
+    coverage.title = extras.length
       ? l(`按有缓存字段的 ${a.cacheCalls} 条回执的输入量加权。`, `Weighted by input across ${a.cacheCalls} receipts with cache counts.`)
       : l(`按有缓存字段的 ${a.cacheCalls} 条完整回执的输入量加权。`, `Weighted by input across ${a.cacheCalls} complete receipts with cache counts.`);
     parent.append(coverage);
@@ -1226,7 +1229,7 @@ export function usageInspector(document, actions) {
           arrows.append(item);
         }
         stepper.append(arrows);
-        pane.append(note(`${when(row.at)} · ${row.model ?? l("模型未报告或涉及多个模型", "Model unknown or mixed")} · ${row.complete ? l("完整回执", "Complete receipt") : row.partial ? l("部分回执（已计入累计）", "Partial receipt (included in totals)") : l("缺少回执", "Missing receipt")}`));
+        pane.append(note(`${when(row.at)} · ${row.model ?? l("模型未报告或涉及多个模型", "Model unknown or mixed")} · ${row.complete ? l("完整回执", "Complete receipt") : row.partial ? l("部分回执（已计入累计）", "Partial receipt (included in totals)") : row.recovered ? l("本机日志补算（已计入累计）", "Recovered from local log (included in totals)") : l("缺少回执", "Missing receipt")}`));
         if (v.fromStats && !v.picked && row.id === data.selectedId) {
           if (data.selectedBy === "growth") pane.append(note(l("已定位到所选范围内上下文增长最多的模型回合。", "Selected the model turn with the largest context increase in this range.")));
           if (data.selectedBy === "input") pane.append(note(l("所选范围内没有可比较的正增长，已定位到有输入记录的一轮。", "No comparable positive increase in this range. Selected a request with reported input.")));
@@ -1383,14 +1386,16 @@ export function usageInspector(document, actions) {
 
       const weightedSource = v.scope ? data.scopeTotals : data.totals;
       const weightedPartial = weightedSource.partial ?? 0;
-      const weightedCounted = weightedSource.full + weightedPartial;
+      const weightedRecovered = weightedSource.recovered ?? 0;
+      const weightedNonComplete = weightedPartial + weightedRecovered;
+      const weightedCounted = weightedSource.full + weightedNonComplete;
       ratesSec.append(note(v.scope
-        ? weightedPartial
+        ? weightedNonComplete
           ? l(`所选范围加权命中 ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedCounted} 条回执含缓存字段`,
             `Selection weighted hit ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedCounted} receipts with cache counts`)
           : l(`所选范围加权命中 ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} 条完整回执含缓存字段`,
             `Selection weighted hit ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} complete receipts with cache counts`)
-        : weightedPartial
+        : weightedNonComplete
           ? l(`会话加权命中 ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedCounted} 条回执含缓存字段`,
             `Session weighted hit ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedCounted} receipts with cache counts`)
           : l(`会话加权命中 ${rate(weightedSource.rate)} · ${weightedSource.cacheCalls} / ${weightedSource.full} 条完整回执含缓存字段`,

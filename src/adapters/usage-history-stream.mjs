@@ -22,6 +22,7 @@ const schemas = {
     runs: { kind: "array", item: { kind: "object", schema: "run" } },
     attempts: { kind: "array", item: { kind: "object", schema: "attempt" } },
     nodes: { kind: "array", item: { kind: "object", schema: "node" } },
+    providerThreads: { kind: "array", item: { kind: "object", schema: "providerThread" } },
     providerTurns: { kind: "array", item: { kind: "object", schema: "providerTurn" } },
     turnItems: { kind: "array", item: { kind: "object", schema: "turnItem" } },
     visibleTurnItems: { kind: "array", item: { kind: "object", schema: "visibleTurnItem" } }
@@ -46,6 +47,14 @@ const schemas = {
     completedAt: "scalar"
   },
   node: { id: "scalar", threadId: "scalar", runId: "scalar", kind:"scalar", providerThreadId:"scalar", providerTurnId:"scalar" },
+  nativeRef: { driver: "scalar", nativeId: "scalar", strength: "scalar" },
+  providerThread: {
+    id: "scalar",
+    appThreadId: "scalar",
+    driver: "scalar",
+    providerInstanceId: "scalar",
+    nativeThreadRef: { kind: "object", schema: "nativeRef" }
+  },
   providerTurn: {
     id: "scalar",
     nodeId: "scalar",
@@ -53,10 +62,13 @@ const schemas = {
     runAttemptId: "scalar",
     providerThreadId: "scalar",
     ordinal: "scalar",
+    status: "scalar",
     model: "scalar",
     startedAt: "scalar",
     completedAt: "scalar",
     promptDropped: "scalar",
+    nativeThreadRef: { kind: "object", schema: "nativeRef" },
+    nativeTurnRef: { kind: "object", schema: "nativeRef" },
     turnTokenUsage: { kind: "object", schema: "turnTokenUsage" }
   },
   turnTokenUsage: {
@@ -130,6 +142,7 @@ function createUsageSnapshotParser(ref, maxRecords) {
       return item.visibility === "local" && item.item?.type === "compaction" &&
         item.item.status === "completed" && (!ref?.threadId || item.sourceThreadId === ref.threadId);
     }
+    if (name === "providerThreads") return Boolean(item.id && (!ref?.threadId || !item.appThreadId || item.appThreadId === ref.threadId));
     if (name === "nodes") return Boolean(item.id && (item.runId || (item.kind === "root_turn" && item.providerTurnId)) &&
       (!ref?.threadId || item.threadId === ref.threadId));
     return true;

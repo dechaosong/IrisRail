@@ -346,9 +346,12 @@ export function createComposer(document, actions, side = false) {
     if (receipts) {
       const label = receipts.cropped ? (english ? "Snapshot totals" : "快照内累计") : (english ? "Session totals" : "会话累计");
       snapshotLabel.textContent = label;
-      const partial = receipts.partial ?? 0, counted = receipts.full + partial;
-      coverage.textContent = partial
-        ? english ? `${counted}/${receipts.calls} receipts (${partial} partial)` : `${counted}/${receipts.calls} 条回执（含 ${partial} 条部分）`
+      const partial = receipts.partial ?? 0, recovered = receipts.recovered ?? 0, counted = receipts.full + partial + recovered;
+      const extras = [];
+      if (partial) extras.push(english ? `${partial} partial` : `${partial} 条部分`);
+      if (recovered) extras.push(english ? `${recovered} recovered` : `${recovered} 条补算`);
+      coverage.textContent = extras.length
+        ? english ? `${counted}/${receipts.calls} receipts (${extras.join(", ")})` : `${counted}/${receipts.calls} 条回执（含 ${extras.join("、")}）`
         : `${receipts.full}/${receipts.calls} ${english ? "complete receipts" : "条完整回执"}`;
       coverage.title = english ? `${receipts.cacheCalls} with cache counts · ${receipts.missingRuns} runs without requests` :
         `${receipts.cacheCalls} 条有缓存字段 · ${receipts.missingRuns} 个回合缺少请求记录`;
