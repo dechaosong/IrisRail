@@ -136,7 +136,9 @@ async function bootFixture(paired, liveStore, hostMode, cachedDetail, cachedShel
     connection: id => fixtureConnected && !fixtureOffline && !fixtureConnecting && !fixtureReconnect && ["a", "b"].includes(id) ?
       { environmentId: id, generation: fixtureGeneration, view: (ref, signal) => request("view", ref, signal),
         listScheduledTasks: signal => request("schedules", { environmentId: id }, signal),
-        history: (threadId, signal) => request("history", { environmentId: id, threadId }, signal), dispatch: command => request("command", command) } : null,
+        history: (threadId, signal) => request("history", { environmentId: id, threadId }, signal),
+        recoverBatch: (items, text, signal) => request("recover-batch", { environmentId: id, items, text }, signal),
+        dispatch: command => request("command", command) } : null,
     wake() { fixtureWakeCalls++; return window.fixtureWake?.() ?? Promise.resolve(this.status()); },
     request, close() {}
   };
@@ -308,7 +310,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
   if (paired) runtime = runtime.replace('modules["src/runtime/index.js"].boot();', 'if (!document.querySelector("#irisrail-root")) modules["src/runtime/index.js"].install(window, window.fixtureDesktop);');
   const bridge = await readFile(new URL("../dist/edge-mv3/navigation-bridge.js", import.meta.url));
   const detail = bounded(), details = new Map(), requests = [];
-  const data = shell(), commands = [], refreshes = [], views = [];
+  const data = shell(), commands = [], refreshes = [], views = [], recoveries = [];
   if (threads) data.threads.push(...threads(data.threads[0]));
   const extension = typeof mv3 === "string" ? mv3 : mv3 ? fileURLToPath(new URL("../dist/edge-mv3", import.meta.url)) : null;
   const week = { kind: "weekly", id: "week", label: "周", usedPercent: 11, remainingPercent: 89 };
@@ -378,6 +380,14 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         if (!accepted) response.statusCode = 409;
         return response.end(JSON.stringify({ ok: Boolean(accepted) }));
       }
+      if (path === "/fixture/recover-batch") {
+        recoveries.push(body);
+        const result = control.recoverBatch ? await control.recoverBatch(body) : {
+          results: (body.items ?? []).map(item => ({ threadId: item.threadId, expectedRunId: item.expectedRunId, outcome: "dispatched" }))
+        };
+        if (result?.status) { response.statusCode = result.status; return response.end(JSON.stringify(result.body ?? { error: "recover_failed" })); }
+        return response.end(JSON.stringify(result));
+      }
       if (path === "/fixture/refresh-quota") {
         refreshes.push(body);
         await control.refreshQuota?.(body);
@@ -442,7 +452,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
     if (!initialView) await page.waitFor("会话快照与官方周额度", (week, large, state, context) => ui("hud", ".ir-hud")?.textContent.includes(week) &&
       (context ? ui("hud", '.ir-hud [data-part="context"]')?.textContent === (large ? "46.5%" : "35%") : !ui("hud", '.ir-hud [data-part="context"]')) && document.querySelector("#live").dataset.irisrailState === state,
     paired ? "89%" : "59%", large, initialRowState, preferences?.context);
-    await run(page, { data, detail, details, config, quotas, commands, refreshes, views, requests, control, removedSideChats, historyReads });
+    await run(page, { data, detail, details, config, quotas, commands, refreshes, views, recoveries, requests, control, removedSideChats, historyReads });
   }, { extension });
   if (paired) assert.ok(views.length > 0);
   else assert.ok(requests.length >= 2 && requests.every(value => value === "2"));
