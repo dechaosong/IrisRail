@@ -275,6 +275,31 @@ test("recovery UI supports scattered failures, zh/en language switching, and 340
       ui("recovery", ".ir-recovery-input")?.value.includes("The previous run stopped due to an error.")
     );
 
+    // Verify nested T3 desktop layout (without data-slot="scroll-area" wrapper) mounts below topbar/toolbar, never overlapping y=0
+    await page.evaluate(() => {
+      const side = document.querySelector('[data-slot="sidebar-inner"]');
+      const nav = side.querySelector("nav");
+      const scroll = side.querySelector('[data-slot="scroll-area"]');
+      scroll.removeAttribute("data-slot");
+      const column = document.createElement("div");
+      column.style.cssText = "display:flex;flex-direction:column;flex:1;min-height:0";
+      const toolbar = document.createElement("div");
+      toolbar.id = "fixture-toolbar";
+      toolbar.style.height = "44px";
+      toolbar.textContent = "New thread";
+      column.append(nav, toolbar, scroll);
+      side.replaceChildren(column);
+    });
+    await page.waitFor("嵌套桌面布局中聚合条挂载在工具栏下方、滚动区上方", () => {
+      const host = document.querySelector('[data-irisrail-host="recovery"]');
+      const toolbar = document.getElementById("fixture-toolbar");
+      const viewport = document.querySelector('[data-slot="scroll-area-viewport"]');
+      if (!host || !toolbar || !viewport) return false;
+      const hostBox = host.getBoundingClientRect();
+      const barBox = toolbar.getBoundingClientRect();
+      return host.nextElementSibling === viewport.parentElement && hostBox.top >= barBox.bottom;
+    });
+
     // Verify narrow viewport fit (500px stacks below banner; 340px still stays inside viewport)
     await page.resize(500);
     await page.waitFor("500px 窄窗口下浮层完整位于视口内", () => {

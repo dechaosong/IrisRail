@@ -509,7 +509,7 @@ svg { display: block; flex: none; }
 @container (max-width: 380px) { .ir-update-glyph { display: none; } .ir-update-top { grid-template-columns: minmax(0,1fr) auto; } }
 @container (max-width: 255px) { .ir-update-top { grid-template-columns: 1fr; } .ir-update-apply { justify-self: start; } }
 
-:host([data-irisrail-host=recovery]) { display: block; flex: none; margin: 4px 8px 6px; min-width: 0; }
+:host([data-irisrail-host=recovery]) { display: block; flex: none; margin: 4px var(--sidebar-content-inset, 8px) 6px; min-width: 0; }
 .ir-recovery-banner {
   display: flex; align-items: center; gap: 7px; min-height: 32px; padding: 4px 6px 4px 9px;
   border-radius: 8px; border: 1px solid color-mix(in srgb, #ef4444 26%, var(--ir-line));

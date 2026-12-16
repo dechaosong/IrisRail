@@ -699,15 +699,30 @@ export function createRecovery(page, { sidebar, openThread, readDetail, dispatch
     if (open) close();
   }
 
+  function findMountTarget(side) {
+    const scrollArea = side.querySelector('[data-slot="scroll-area"]') ??
+      side.querySelector('[data-slot="scroll-area-viewport"]')?.parentElement;
+    if (scrollArea && scrollArea !== side && scrollArea.parentElement && side.contains(scrollArea.parentElement)) {
+      return { parent: scrollArea.parentElement, before: scrollArea };
+    }
+    const content = side.querySelector('[data-slot="sidebar-content"]');
+    if (content && side.contains(content)) {
+      return { parent: content, before: content.firstElementChild };
+    }
+    return null;
+  }
+
   function mount() {
     if (disposed) return;
     const side = sidebar();
     if (!side) return;
-    const scrollArea = side.querySelector('[data-slot="scroll-area"]');
-    if (scrollArea) {
-      if (host.parentNode !== side || host.nextElementSibling !== scrollArea) side.insertBefore(host, scrollArea);
-    } else if (host.parentNode !== side || side.firstElementChild !== host) {
-      side.prepend(host);
+    const target = findMountTarget(side);
+    if (!target) {
+      host.remove();
+      return;
+    }
+    if (host.parentNode !== target.parent || host.nextElementSibling !== target.before) {
+      target.parent.insertBefore(host, target.before);
     }
     layout();
   }
