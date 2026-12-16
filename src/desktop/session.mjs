@@ -4,7 +4,8 @@ import { promisify } from "node:util";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { access } from "node:fs/promises";
-import { buildCommand } from "../adapters/native-actions.mjs";
+import { buildCommand, isRunning } from "../adapters/native-actions.mjs";
+import { RECOVERY_MAX_BATCH, RECOVERY_MAX_PROMPT } from "../adapters/recovery.mjs";
 import { readThreadUsage } from "../adapters/usage-analysis.mjs";
 import { replyUsage } from "../adapters/reply-usage.mjs";
 import { sessionOutput } from "../adapters/metrics.mjs";
@@ -73,14 +74,29 @@ export function parseLocalPair(text) {
 }
 
 export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket,
-  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe, codexRecovery } = {}) {
+  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe, codexRecovery, recoveryStaggerMs = 400 } = {}) {
   let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
   let configLive, liveShell, shellLive, fallback, shellRevision = 0;
   let restoring, restoringEnvironment, restorePending = true;
   let lifetime = new AbortController();
-  const retries = new Set(), details = new Map();
+  const retries = new Set(), details = new Map(), recoveredRuns = new Set(), recoveringThreads = new Set();
   const inputs = requestInputSources({ stateDir, settingsReader, now });
   const recovery = codexRecovery ?? codexReceiptRecovery({ stateDir, settingsReader });
+  function waitSignal(ms, signal) {
+    if (!(ms > 0)) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(signal.reason ?? new Error("aborted")); return; }
+      const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error("aborted")); };
+      const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  function rememberRecovered(key) {
+    if (recoveredRuns.has(key)) return;
+    if (recoveredRuns.size >= 500) recoveredRuns.delete(recoveredRuns.values().next().value);
+    recoveredRuns.add(key);
+  }
   function reset(nextState) {
     generation++;
     clearTimeout(timer);
@@ -94,6 +110,8 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     configLive = shellLive = false;
     liveShell = fallback = null;
     details.clear();
+    recoveredRuns.clear();
+    recoveringThreads.clear();
     inputs.clear();
     recovery.clear?.();
     state = nextState;
@@ -429,6 +447,94 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       fallback = null;
       details.delete(threadId);
       return { ok: true };
+    },
+    async recoverBatch({ environmentId, items, text }, requestSignal) {
+      ensure(environmentId);
+      const trimmed = typeof text === "string" ? text.trim() : "";
+      if (!Array.isArray(items) || items.length === 0 || items.length > RECOVERY_MAX_BATCH ||
+          !trimmed || trimmed.length > RECOVERY_MAX_PROMPT ||
+          !items.every(item => item && typeof item === "object" && !Array.isArray(item) &&
+            typeof item.threadId === "string" && item.threadId.length > 0 &&
+            typeof item.expectedRunId === "string" && item.expectedRunId.length > 0)) {
+        throw Object.assign(new Error("invalid_recovery_batch"), { code: "invalid_recovery_batch" });
+      }
+      const epoch = connectionGeneration;
+      const terminal = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
+      const signal = requestSignal ? AbortSignal.any([requestSignal, lifetime.signal]) : lifetime.signal;
+      const results = [];
+      let dispatchedCount = 0;
+      for (const { threadId, expectedRunId } of items) {
+        if (signal.aborted || connectionGeneration !== epoch) break;
+        const runKey = `${environmentId}:${threadId}:${expectedRunId}`;
+        const threadKey = `${environmentId}:${threadId}`;
+        if (recoveredRuns.has(runKey) || recoveringThreads.has(threadKey)) {
+          results.push({ threadId, expectedRunId, outcome: "skipped_duplicate" });
+          continue;
+        }
+        recoveringThreads.add(threadKey);
+        try {
+          const itemSignal = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
+          const snapshot = await authorized(reader.detail(threadId, itemSignal));
+          if (signal.aborted || connectionGeneration !== epoch) break;
+          const projection = snapshot?.projection, thread = projection?.thread;
+          if (!projection || thread?.id !== threadId || thread.archivedAt || thread.deletedAt || thread.settledAt) {
+            results.push({ threadId, expectedRunId, outcome: "skipped_changed" });
+            continue;
+          }
+          const runs = Array.isArray(projection.runs) ? projection.runs.filter(run => run && (!run.threadId || run.threadId === threadId)) : [];
+          if (isRunning(thread) || runs.some(run => !terminal.has(run.status))) {
+            results.push({ threadId, expectedRunId, outcome: "skipped_running" });
+            continue;
+          }
+          const hasPending = Boolean(thread.pendingRuntimeRequest) ||
+            (projection.runtimeRequests ?? []).some(request => request?.status === "pending");
+          if (hasPending) {
+            results.push({ threadId, expectedRunId, outcome: "skipped_blocked" });
+            continue;
+          }
+          const latestRun = runs.length ? runs.reduce((best, item) => ((item.ordinal ?? 0) >= (best.ordinal ?? 0) ? item : best), runs[0]) : null;
+          const latestId = latestRun?.id ?? thread.latestRunId;
+          const latestStatus = latestRun?.status ?? thread.status;
+          if ((thread.latestRunId && thread.latestRunId !== expectedRunId) || latestId !== expectedRunId || latestStatus !== "failed") {
+            results.push({ threadId, expectedRunId, outcome: "skipped_changed" });
+            continue;
+          }
+          const modelSelection = thread.modelSelection ?? latestRun?.modelSelection;
+          if (!modelSelection || typeof modelSelection.instanceId !== "string" || !modelSelection.instanceId ||
+              typeof modelSelection.model !== "string" || !modelSelection.model) {
+            results.push({ threadId, expectedRunId, outcome: "skipped_blocked" });
+            continue;
+          }
+          if (dispatchedCount > 0 && recoveryStaggerMs > 0) {
+            await waitSignal(recoveryStaggerMs, signal);
+            if (signal.aborted || connectionGeneration !== epoch) break;
+          }
+          await authorized(rpc.request("orchestration.dispatchCommand", {
+            type: "message.dispatch",
+            commandId: randomUUID(),
+            createdBy: "user",
+            creationSource: "web",
+            threadId,
+            messageId: randomUUID(),
+            text: trimmed,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" }
+          }, null, false, itemSignal));
+          rememberRecovered(runKey);
+          dispatchedCount++;
+          details.delete(threadId);
+          fallback = null;
+          results.push({ threadId, expectedRunId, outcome: "dispatched" });
+        } catch (error) {
+          if (rejected(error)) throw error;
+          if (signal.aborted || connectionGeneration !== epoch) break;
+          results.push({ threadId, expectedRunId, outcome: "failed", error: error?.message || "dispatch_failed" });
+        } finally {
+          recoveringThreads.delete(threadKey);
+        }
+      }
+      return { results };
     }
   };
 }

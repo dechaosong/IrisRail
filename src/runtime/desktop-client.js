@@ -20,7 +20,7 @@ export function desktopClient(page, changed) {
           longPoll?.abort(); wakePoll?.();
           changed();
         }
-        const code = ["host-privacy", "command", "source"].includes(path) && (await reply.json().catch(() => null))?.error;
+        const code = ["host-privacy", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }
@@ -99,6 +99,7 @@ export function desktopClient(page, changed) {
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
         replyUsage: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "reply-usage" }, signal),
         sessionOutput: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "throughput" }, signal),
+        recoverBatch: (items, text, signal) => request("recover-batch", { environmentId, items, text }, signal),
         dispatch: command => request("command", { environmentId, command }) };
     },
     close() { stopped = true; key = null; renewal?.resolve(); probe?.resolve(null); abort.abort(); wakePoll?.(); if (page[symbol] === receive) delete page[symbol]; }

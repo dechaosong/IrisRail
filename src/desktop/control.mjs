@@ -1,6 +1,7 @@
 import { randomBytes, createHash } from "node:crypto";
 
 import { openLocalHtml } from "./external-html.mjs";
+import { RECOVERY_MAX_BATCH, RECOVERY_MAX_PROMPT } from "../adapters/recovery.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 export const windowHeader = "x-irisrail-window";
@@ -88,7 +89,7 @@ export function revisions() {
 
 export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -175,6 +176,29 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
           throw error;
         }
         break;
+      case "/v1/recover-batch": {
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+        if (typeof body.environmentId !== "string" || !body.environmentId ||
+            !Array.isArray(body.items) || body.items.length === 0 || body.items.length > RECOVERY_MAX_BATCH ||
+            !text || text.length > RECOVERY_MAX_PROMPT ||
+            !body.items.every(item => item && typeof item === "object" && !Array.isArray(item) &&
+              typeof item.threadId === "string" && item.threadId.length > 0 &&
+              typeof item.expectedRunId === "string" && item.expectedRunId.length > 0)) {
+          return send(400, '{"error":"invalid_recovery_batch"}');
+        }
+        const disconnected = new AbortController();
+        const cancel = () => disconnected.abort();
+        response.once("close", cancel);
+        try { result = await session.recoverBatch(body, AbortSignal.any([signal, disconnected.signal])); }
+        catch (error) {
+          if (response.destroyed || disconnected.signal.aborted) return;
+          if (!valid()) return unauthorized();
+          if (error.code === "invalid_recovery_batch") return send(400, JSON.stringify({ error: error.code }));
+          throw error;
+        } finally { response.off("close", cancel); }
+        if (response.destroyed || disconnected.signal.aborted) return;
+        break;
+      }
       case "/v1/refresh-quota":
         result = await session.refreshQuota(body);
         break;

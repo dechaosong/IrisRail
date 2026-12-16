@@ -3,6 +3,7 @@ import { modelSlug, reasoningEffort } from "./selection.mjs";
 import { snapshotReceiptTotals } from "./usage-analysis.mjs";
 import { replyUsageRevision } from "./reply-usage.mjs";
 import { projectionMetrics, sessionOutput, timeMs } from "./metrics.mjs";
+import { inspectFailureDetail } from "./recovery.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
 export const databaseName = "t3code:connection-runtime";
@@ -131,10 +132,12 @@ export function threadData(snapshot, threadId) {
     (projection.providerTurns ?? []).filter(turn => turn.completedAt).map(turn =>
       [turn.id, turn.turnTokenUsage?.usageStatus, turn.turnTokenUsage?.outputTokens])
   ]);
+  const latestFailure = inspectFailureDetail(snapshot, threadId);
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
     receiptTotals: snapshotReceiptTotals(snapshot, threadId), replyUsageRevision: replyUsageRevision(projection),
     ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
+    ...(latestFailure && { latestFailure }),
     ...(side && { sideReply: latestSideReply(projection) }),
     ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
   };

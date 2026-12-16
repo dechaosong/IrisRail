@@ -38,6 +38,7 @@ import { version } from "../version.mjs";
 import { isAntigravity, quotaCache, quotaFreshUntil, staleQuotas } from "../adapters/quota-cache.mjs";
 import { historyMessages, visibleMessages } from "../adapters/markdown.mjs";
 import { markdownExport } from "./export.js";
+import { createRecovery } from "./recovery.js";
 
 const rowCss = "__IRISRAIL_ROWS_CSS__";
 const excludedChat = '[data-slot="sidebar-inner"], [data-slot="composer-host"], [data-side-chat-pane], [data-settings-page-scroll], [data-irisrail-host], [inert], input, textarea, [contenteditable]';
@@ -905,7 +906,7 @@ export function install(page = window, desktop) {
     finally { busy.delete(key); refresh(true); render(); }
   }
 
-  function mount() { hud.mount(); center.mount(page); }
+  function mount() { hud.mount(); center.mount(page); recovery.mount(); }
   function visibleFrame(ref) {
     const frame = ref && frames.get(ref.environmentId);
     return frame?.ref.threadId === ref?.threadId ? frame : frame && { ...frame, detail: null };
@@ -1192,6 +1193,20 @@ export function install(page = window, desktop) {
     }
     replyView.sync(contexts, locale(document, flags.lang));
   }
+  const recovery = createRecovery(page, {
+    sidebar,
+    openThread: key => navigateThread(key, page),
+    readDetail: (environmentId, threadId, signal) => {
+      const link = connection(environmentId);
+      return link ? readLiveDetail(link, { environmentId, threadId }, signal) : Promise.resolve(null);
+    },
+    dispatchBatch: (environmentId, items, text, signal) => {
+      const link = connection(environmentId);
+      if (!link?.recoverBatch) return Promise.reject(new Error("当前环境暂不支持批量恢复"));
+      return link.recoverBatch(items, text, signal);
+    },
+    afterDispatch: () => refresh(true)
+  });
   function render() {
     if (disposed) return;
     const ref = current(), key = ref && `${ref.environmentId}:${ref.threadId}`;
@@ -1236,6 +1251,17 @@ export function install(page = window, desktop) {
     relations.render(rows, { threads, groups: related, routeKey: key, flags,
       activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers, environmentLabel });
     tools.render(rows, flags, rowModel);
+    const recoveryEnv = desktop?.status().environmentId ?? null;
+    const recoveryLink = recoveryEnv && connection(recoveryEnv);
+    recovery.render({
+      threads,
+      environmentId: recoveryEnv,
+      generation: recoveryEnv ? connectionGeneration(recoveryEnv) : null,
+      providers: recoveryEnv ? frames.get(recoveryEnv)?.config?.providers ?? [] : [],
+      lang: locale(document, flags.lang),
+      canRecover: Boolean(flags.batchRecovery === true && recoveryLink?.recoverBatch && !flags.powerSave),
+      now
+    });
     syncClock();
   }
   function collectThreads() {
@@ -1388,7 +1414,7 @@ export function install(page = window, desktop) {
   });
   const on = (target, type, callback, capture = false) => target.addEventListener(type, callback, { capture, signal: subscriptions.signal });
   on(document, "irisrail:external-browser-failed:v1", () => notify("未能在外部浏览器中打开"));
-  on(document, "scroll", hud.layout, true);
+  on(document, "scroll", () => { hud.layout(); recovery.layout(); }, true);
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
     flags = next;
@@ -1431,7 +1457,7 @@ export function install(page = window, desktop) {
     sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
-    drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
+    drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); recovery.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
   on(root, "irisrail:mode-change", dispose);

@@ -241,6 +241,9 @@ const english = {
   "多环境": "Multi-environment",
   "多环境侧栏标签与远端额度": "Multi-environment sidebar badges and remote quota",
   "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。": "Show environment badges on cross-environment subtasks and related chats, and fall back to remote provider limits when viewing remote threads.",
+  "失败恢复": "Failure recovery",
+  "侧栏失败聚合与批量恢复": "Sidebar failure banner and batch recovery",
+  "本机配对环境中同时有 2 个及以上失败会话时，在侧栏顶部显示聚合入口，并支持核查后错峰批量恢复。": "When 2 or more top-level threads fail in the paired local environment, show a sidebar banner to inspect and recover them in staggered batches.",
   "本机": "Local"
 };
 
