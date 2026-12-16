@@ -5351,6 +5351,9 @@ const english = {
   "多环境": "Multi-environment",
   "多环境侧栏标签与远端额度": "Multi-environment sidebar badges and remote quota",
   "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。": "Show environment badges on cross-environment subtasks and related chats, and fall back to remote provider limits when viewing remote threads.",
+  "失败恢复": "Failure recovery",
+  "侧栏失败聚合与批量恢复": "Sidebar failure banner and batch recovery",
+  "本机配对环境中同时有 2 个及以上失败会话时，在侧栏顶部显示聚合入口，并支持核查后错峰批量恢复。": "When 2 or more top-level threads fail in the paired local environment, show a sidebar banner to inspect and recover them in staggered batches.",
   "本机": "Local"
 };
 
@@ -12460,7 +12463,7 @@ function settingsStore(storage) {
     const preset = presets[saved.preset] ?? presets["完整增强"];
     const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
       autoHistory: false, projectHeaderHighlight: false,
-      scheduledArchiveGuard: false, multiEnvSupport: false, ...appearanceDefaults,
+      scheduledArchiveGuard: false, multiEnvSupport: false, batchRecovery: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
     for (const key of [...Object.keys(result), "preset"]) if (Object.hasOwn(saved, key)) result[key] = saved[key];
     if (!Object.hasOwn(saved, "rowStripe") && typeof saved.status === "boolean") result.rowStripe = saved.status;
@@ -12643,6 +12646,7 @@ const hints = {
   order: "拖动左侧短条或按 Alt＋↑ / ↓ 可调整组内顺序。在配对桌面版，可拖到置顶区，或拖回原项目取消置顶。展开的子任务和侧聊随会话一起移动。",
   scheduledArchiveGuard: "归档绑定了定时任务的会话前弹窗确认，提醒归档会阻断定时投递，建议改用暂缓。",
   multiEnvSupport: "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。",
+  batchRecovery: "本机配对环境中同时有 2 个及以上失败会话时，在侧栏顶部显示聚合入口，并支持核查后错峰批量恢复。",
   notify: "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
@@ -12829,6 +12833,8 @@ function settingsCard(document, store, actions, prefix, foreground) {
     sideColorRow.hidden = !flags.subagents || (!flags.subtaskTint && !flags.subtaskStripe);
   });
   feature(related, "sideChatUnread");
+  const batchRecovery = section(panels[1], "失败恢复");
+  feature(batchRecovery, "batchRecovery", "侧栏失败聚合与批量恢复");
   const multiEnv = section(panels[1], "多环境");
   feature(multiEnv, "multiEnvSupport", "多环境侧栏标签与远端额度");
   const notifications = section(panels[1], "通知");
@@ -16250,7 +16256,7 @@ function install(page = window, desktop) {
       generation: recoveryEnv ? connectionGeneration(recoveryEnv) : null,
       providers: recoveryEnv ? frames.get(recoveryEnv)?.config?.providers ?? [] : [],
       lang: locale(document, flags.lang),
-      canRecover: Boolean(recoveryLink?.recoverBatch && !flags.powerSave),
+      canRecover: Boolean(flags.batchRecovery === true && recoveryLink?.recoverBatch && !flags.powerSave),
       now
     });
     syncClock();

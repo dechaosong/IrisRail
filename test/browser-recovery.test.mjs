@@ -35,7 +35,37 @@ function failedDetail(id, runId, { error, items = [], runtimeRequests = [] } = {
   return snap;
 }
 
-test("recovery banner stays hidden for <2 top-level failures (even with failed subagents) and in unpaired mode", async t => {
+test("recovery banner defaults to off in settings, appears once opted in, and stays hidden for <2 top-level failures or unpaired mode", async t => {
+  await withChat(t, async page => {
+    assert.equal(await page.evaluate(() => {
+      const host = document.querySelector('[data-irisrail-host="recovery"]');
+      return !host || host.hidden;
+    }), true);
+
+    await page.click("button.ir-hud", "hud");
+    await page.waitFor("打开设置按钮可见", () => ui("hud", '[aria-label="打开设置"]')?.checkVisibility());
+    await page.click('[aria-label="打开设置"]', "hud");
+    await page.click('[role="tab"]:nth-child(2)', "modal");
+    await page.waitFor("默认关闭的批量恢复开关可见", () =>
+      ui("modal", '[data-setting="batchRecovery"]')?.getAttribute("aria-checked") === "false"
+    );
+    await page.click('[data-setting="batchRecovery"]', "modal");
+    await page.waitFor("开启后开关更新并显示聚合条", () =>
+      ui("modal", '[data-setting="batchRecovery"]')?.getAttribute("aria-checked") === "true" &&
+      !document.querySelector('[data-irisrail-host="recovery"]')?.hidden
+    );
+    await selectLanguage(page, "modal", "en");
+    await page.waitFor("英文设置文案正确", () =>
+      ui("modal", '[data-setting="batchRecovery"]')?.closest(".ir-setting-row")?.textContent.includes("Sidebar failure banner and batch recovery")
+    );
+  }, {
+    paired: true,
+    threads: base => [
+      failedThread(base, "f1"),
+      failedThread(base, "f2")
+    ]
+  });
+
   await withChat(t, async page => {
     const hidden = await page.evaluate(() => {
       const host = document.querySelector('[data-irisrail-host="recovery"]');
@@ -44,6 +74,7 @@ test("recovery banner stays hidden for <2 top-level failures (even with failed s
     assert.equal(hidden, true);
   }, {
     paired: true,
+    preferences: { batchRecovery: true },
     threads: base => [
       failedThread(base, "f1"),
       failedThread(base, "sub1", { relationshipToParent: "subagent", parentThreadId: base.id }),
@@ -59,6 +90,7 @@ test("recovery banner stays hidden for <2 top-level failures (even with failed s
     assert.equal(hidden, true);
   }, {
     paired: false,
+    preferences: { batchRecovery: true },
     threads: base => [
       failedThread(base, "f1"),
       failedThread(base, "f2")
@@ -200,6 +232,7 @@ test("Option A sidebar banner & anchored popover support burst clustering, lazy 
     await page.waitFor("按 Esc 收起浮层", () => !ui("recovery", ".ir-recovery-panel")?.matches(":popover-open"));
   }, {
     paired: true,
+    preferences: { batchRecovery: true },
     threads: base => [
       failedThread(base, "f1", { title: "Alpha 失败任务", latestRunCompletedAt: nowIso }),
       failedThread(base, "f2", { title: "Beta 失败任务", latestRunCompletedAt: oneSecEarlier }),
@@ -255,6 +288,7 @@ test("recovery UI supports scattered failures, zh/en language switching, and 340
     });
   }, {
     paired: true,
+    preferences: { batchRecovery: true },
     threads: base => [
       failedThread(base, "s1", { title: "Scattered 1", latestRunCompletedAt: t1 }),
       failedThread(base, "s2", { title: "Scattered 2", latestRunCompletedAt: t2, providerInstanceId: "sample-proxy" })

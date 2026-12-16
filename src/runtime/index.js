@@ -1259,7 +1259,7 @@ export function install(page = window, desktop) {
       generation: recoveryEnv ? connectionGeneration(recoveryEnv) : null,
       providers: recoveryEnv ? frames.get(recoveryEnv)?.config?.providers ?? [] : [],
       lang: locale(document, flags.lang),
-      canRecover: Boolean(recoveryLink?.recoverBatch && !flags.powerSave),
+      canRecover: Boolean(flags.batchRecovery === true && recoveryLink?.recoverBatch && !flags.powerSave),
       now
     });
     syncClock();
