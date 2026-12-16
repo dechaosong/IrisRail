@@ -14,13 +14,16 @@ const maxRows = 200;
 export function receiptTotals(rows) {
   const full = rows.filter(row => row.complete);
   const partial = rows.filter(row => !row.complete && row.partial);
-  const counted = [...full, ...partial];
+  const recovered = rows.filter(row => !row.complete && !row.partial && row.recovered);
+  const counted = [...full, ...partial, ...recovered];
   const withInput = counted.filter(row => row.input != null);
   const withOutput = counted.filter(row => row.output != null);
   const cache = withInput.filter(row => row.cached != null);
   const add = (list, key) => list.length ? list.reduce((n, row) => n + row[key], 0) : null;
   const cacheInput = add(cache, "input"), cached = add(cache, "cached");
-  return { calls: rows.length, full: full.length, partial: partial.length, input: add(withInput, "input"), output: add(withOutput, "output"),
+  return { calls: rows.length, full: full.length, partial: partial.length,
+    ...(recovered.length && { recovered: recovered.length }),
+    input: add(withInput, "input"), output: add(withOutput, "output"),
     cached, cacheCalls: cache.length, cacheInput, rate: cacheInput ? 100 * cached / cacheInput : null,
     written: withInput.length && withInput.every(row => row.written != null) ? add(withInput, "written") : null };
 }
@@ -29,10 +32,11 @@ export function receiptTotals(rows) {
 // input receipt make the combined write count unknown as well.
 export function combineReceiptTotals(parts) {
   const sum = key => parts.reduce((n, part) => n + (part[key] ?? 0), 0);
-  const full = sum("full"), partial = sum("partial"), cacheCalls = sum("cacheCalls");
+  const full = sum("full"), partial = sum("partial"), recovered = sum("recovered"), cacheCalls = sum("cacheCalls");
   const hasInput = parts.some(p => p.input != null), hasOutput = parts.some(p => p.output != null);
   const cacheInput = cacheCalls ? sum("cacheInput") : null, cached = cacheCalls ? sum("cached") : null;
-  return { calls:sum("calls"), full, partial, input:hasInput ? sum("input") : null, output:hasOutput ? sum("output") : null,
+  return { calls:sum("calls"), full, partial, ...(recovered && { recovered }),
+    input:hasInput ? sum("input") : null, output:hasOutput ? sum("output") : null,
     cached, cacheCalls, cacheInput, rate:cacheInput ? 100 * cached / cacheInput : null,
     written:hasInput && parts.every(p => p.input == null || p.written != null) ? sum("written") : null };
 }
@@ -89,18 +93,26 @@ function selectDetails(rows, scoped) {
   return { selectedId:selected?.id ?? null, selectedBy:scoped && best ? "growth" : inputRow ? "input" : null, rows:detail };
 }
 
-function turnRow(turn, run) {
+function turnRow(turn, run, localReceipt = null) {
   const r = turn.turnTokenUsage, measured = r?.usageScope === "main_agent" && ["complete", "partial"].includes(r.usageStatus);
-  const input = measured ? count(r.inputTokens) : null, output = measured ? count(r.outputTokens) : null;
-  const cached = measured ? count(r.cachedInputTokens) : null, written = measured ? count(r.cacheCreationTokens) : null;
-  const models = Array.isArray(r?.models) ? [...new Set(r.models.map(modelName).filter(Boolean))] : [];
+  const useLocal = !measured && localReceipt != null && count(localReceipt.input) != null && count(localReceipt.output) != null;
+  const input = measured ? count(r.inputTokens) : useLocal ? count(localReceipt.input) : null;
+  const output = measured ? count(r.outputTokens) : useLocal ? count(localReceipt.output) : null;
+  const cached = measured ? count(r.cachedInputTokens) : useLocal ? count(localReceipt.cached) : null;
+  const written = measured ? count(r.cacheCreationTokens) : useLocal ? count(localReceipt.written) : null;
+  const reportedModels = Array.isArray(r?.models) ? [...new Set(r.models.map(modelName).filter(Boolean))] : [];
+  const recoveredModels = useLocal && !reportedModels.length && !modelName(turn.model) && Array.isArray(localReceipt.models)
+    ? [...new Set(localReceipt.models.map(modelName).filter(Boolean))] : [];
+  const models = reportedModels.length ? reportedModels : recoveredModels;
   const complete = measured && r.usageStatus === "complete" && input != null && output != null;
   const partial = measured && !complete && (input != null || output != null);
   return { id: turn.id, runId: run?.id ?? null, run: run?.ordinal ?? null, turn: count(turn.ordinal), at: stamp(turn.completedAt ?? turn.startedAt),
     requestedModel: modelName(run?.modelSelection?.model),
     model: models.length > 1 ? null : models[0] ?? modelName(turn.model),
     ...(models.length > 1 && { mixedModels: true }),
-    complete, ...(partial && { partial: true }), input, output,
+    complete, ...(partial && { partial: true }),
+    ...(useLocal && { recovered: true, recoverySource: localReceipt.source ?? "local_codex" }),
+    input, output,
     cached: cached != null && cached <= input && input != null ? cached : null,
     written: written != null && input != null && written + (cached ?? 0) <= input ? written : null,
     used: count(turn.tokenUsage?.usedTokens), max: count(turn.tokenUsage?.maxTokens), tools: {} };
@@ -146,7 +158,7 @@ function analyzeSnapshot(snapshot, ref, totalsOnly, options = {}, wantCommands =
     owned.set(turn.id, null);
     if (turn.promptDropped || turn.turnTokenUsage?.localCommand || (turn.turnTokenUsage?.usageScope && turn.turnTokenUsage.usageScope !== "main_agent")) continue;
     if (turn.providerThreadId === active) windowReading(turn.tokenUsage, stamp(turn.tokenUsage?.updatedAt));
-    const row = turnRow(turn, run);
+    const row = turnRow(turn, run, options.recoveredReceipts?.get(turn.id) ?? null);
     row.stream = streamOf(turn.providerThreadId);
     const native = turn.nativeThreadRef;
     if (native?.nativeId) {
@@ -251,7 +263,10 @@ export async function readUsageHistoryStatistics(response, ref, options = {}, si
     ? await streamUsageHistorySnapshot(response, ref, effective, signal)
     : await response.json();
   signal?.throwIfAborted();
-  return projectUsage(snapshot, ref, effective);
+  const recoveredReceipts = typeof options.recoverReceipts === "function"
+    ? await options.recoverReceipts(snapshot, ref, signal) : null;
+  signal?.throwIfAborted();
+  return projectUsage(snapshot, ref, recoveredReceipts ? { ...effective, recoveredReceipts } : effective);
 }
 
 export async function readThreadUsage(reader, ref, options = {}, readItem, signal) {
@@ -261,11 +276,16 @@ export async function readThreadUsage(reader, ref, options = {}, readItem, signa
   const effective = { ...options, history };
   if (effective.statistics && history && typeof reader.historyResponse === "function") {
     const response = await reader.historyResponse(ref.threadId, signal);
-    return readUsageHistoryStatistics(response, ref, effective, signal);
+    return readUsageHistoryStatistics(response, ref,
+      typeof reader.recoverReceipts === "function" ? { ...effective, recoverReceipts: reader.recoverReceipts } : effective, signal);
   }
   const snapshot = await (history ? reader.history(ref.threadId, signal) : reader.detail(ref.threadId, signal));
   signal?.throwIfAborted();
-  const data = await readUsageProjection(snapshot, ref, effective, readItem, signal);
+  const recoveredReceipts = !options.outputFor && typeof reader.recoverReceipts === "function"
+    ? await reader.recoverReceipts(snapshot, ref, signal) : null;
+  signal?.throwIfAborted();
+  const data = await readUsageProjection(snapshot, ref,
+    recoveredReceipts ? { ...effective, recoveredReceipts } : effective, readItem, signal);
   if (data && options.visuals && !options.statistics && !options.outputFor) reader.rememberInputs?.(snapshot, ref, data);
   return data;
 }

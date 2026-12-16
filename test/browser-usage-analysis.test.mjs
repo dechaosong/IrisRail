@@ -1121,3 +1121,66 @@ test("usage statistics includes archived sessions and partial receipts by defaul
   await page.waitFor("archived list restored from cache", () => ui("modal", ".ir-st-scope")?.innerText.includes("Read 2 / 2"));
   assert.equal(statCalls.length, callsBeforeFail);
 }, {paired:true}));
+
+test("usage statistics and single-session drilldown display locally recovered receipts alongside T3 complete, partial, and missing turns", {timeout:30000}, t => withChat(t, async (page, fixture) => {
+  const raw = sample("thread:1", 10000, "codex/gpt-test"), p = raw.projection, base = p.providerTurns[0];
+  p.providerTurns.push(
+    { ...base, id:"turn-partial", ordinal:2, status:"interrupted",
+      turnTokenUsage:{ usageScope:"main_agent", usageStatus:"partial", inputTokens:4000, cachedInputTokens:2000, cacheCreationTokens:0, outputTokens:40, models:["codex/gpt-test"] } },
+    { ...base, id:"turn-recovered", ordinal:3, status:"interrupted", turnTokenUsage:undefined },
+    { ...base, id:"turn-missing", ordinal:4, status:"running", turnTokenUsage:undefined }
+  );
+  const recoveredReceipts = new Map([
+    ["turn-recovered", { input:20000, output:150, cached:16000, written:0, models:["codex/gpt-test"], source:"local_codex" }]
+  ]);
+  fixture.control.view = body => {
+    if (!body.usageAnalysis) return;
+    return { usageAnalysis:projectUsage(raw, body, { ...body.usageOptions, recoveredReceipts }) };
+  };
+
+  await page.click(hud, "hud");
+  await page.click(all, "hud");
+  await page.waitFor("recovered totals rendered", () => ui("modal", ".ir-st-kpi")?.title === "34,000 tokens");
+
+  // Open coverage disclosure and check Chinese breakdown
+  await page.click(".ir-st-coverage summary", "modal");
+  const zh = await page.evaluate(() => {
+    const panel = ui("modal", ".ir-stats");
+    return {
+      summary: panel.querySelector(".ir-st-coverage summary").innerText,
+      body: panel.querySelector(".ir-st-cov-body").innerText
+    };
+  });
+  assert.match(zh.summary, /3\/4 个模型回合有回执（含 1 个部分回执、1 个本机补算）/);
+  assert.match(zh.body, /T3 完整回执 1 个，T3 部分回执 1 个，本机日志补算 1 个，仍缺回执 1 个/);
+  assert.match(zh.body, /当前 T3 环境/);
+
+  // Drill into single-session Usage Details (opens on Tab 1 turn detail when fromStats=true)
+  await page.click('[data-usage-focus="thread:1"]', "modal");
+  await page.waitFor("turn picker visible", () => ui("usage-analysis", "select")?.checkVisibility());
+  await page.evaluate(() => {
+    const s = ui("usage-analysis", "select");
+    s.value = "2";
+    s.dispatchEvent(new Event("change"));
+  });
+  await page.waitFor("recovered turn badge shown", () => ui("usage-analysis", ".ir-analysis-dialog")?.innerText.includes("本机日志补算（已计入累计）"));
+
+  // Switch to Tab 0 (overview) and verify totals coverage consistency
+  await page.click(".ir-usage-tabs button:first-of-type", "usage-analysis");
+  await page.waitFor("session overview totals", () => ui("usage-analysis", ".ir-analysis-dialog")?.innerText.includes("已计入回执"));
+  const detailZh = await page.evaluate(() => ui("usage-analysis", ".ir-analysis-dialog").innerText);
+  assert.match(detailZh, /已计入回执 3 \/ 4（含 1 条部分回执、1 条本机补算）/);
+  await page.press("Escape");
+
+  // Switch language to English and verify coverage text
+  await page.click('[data-lang="en"]', "modal");
+  const en = await page.evaluate(() => {
+    const panel = ui("modal", ".ir-stats");
+    return {
+      summary: panel.querySelector(".ir-st-coverage summary").innerText,
+      body: panel.querySelector(".ir-st-cov-body").innerText
+    };
+  });
+  assert.match(en.summary, /3\/4 model turns with receipts \(1 partial, 1 recovered locally\)/);
+  assert.match(en.body, /1 complete, 1 partial, 1 recovered locally, 1 missing/);
+}, {paired:true}));

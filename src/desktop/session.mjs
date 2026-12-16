@@ -10,6 +10,7 @@ import { replyUsage } from "../adapters/reply-usage.mjs";
 import { sessionOutput } from "../adapters/metrics.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
 import { launchQuotaThread } from "./quota-wakeup.mjs";
+import { codexReceiptRecovery } from "./codex-receipt-recovery.mjs";
 import { requestInputSources } from "./request-input.mjs";
 import { applyShellEvent, httpReader, shellData, threadData } from "../adapters/snapshots.mjs";
 import { applyConfig, createRpc } from "../adapters/rpc.mjs";
@@ -72,13 +73,14 @@ export function parseLocalPair(text) {
 }
 
 export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket,
-  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe } = {}) {
+  now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe, codexRecovery } = {}) {
   let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
   let configLive, liveShell, shellLive, fallback, shellRevision = 0;
   let restoring, restoringEnvironment, restorePending = true;
   let lifetime = new AbortController();
   const retries = new Set(), details = new Map();
   const inputs = requestInputSources({ stateDir, settingsReader, now });
+  const recovery = codexRecovery ?? codexReceiptRecovery({ stateDir, settingsReader });
   function reset(nextState) {
     generation++;
     clearTimeout(timer);
@@ -93,6 +95,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     liveShell = fallback = null;
     details.clear();
     inputs.clear();
+    recovery.clear?.();
     state = nextState;
     changed();
   }
@@ -343,7 +346,8 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
           detail: (id, s) => authorized(reader.detail(id, s)),
           history: (id, s) => authorized(reader.history(id, s)),
           historyResponse: (id, s) => authorized(reader.historyResponse(id, s)),
-          rememberInputs: inputs.remember
+          rememberInputs: inputs.remember,
+          recoverReceipts: recovery.recover
         };
         const usageAnalysis = await readThreadUsage(authorizedReader, ref, { ...options, history },
           (threadId, itemId, s) => authorized(rpc.request("orchestration.getTurnItem", { threadId, itemId }, null, false, s)), signal);
