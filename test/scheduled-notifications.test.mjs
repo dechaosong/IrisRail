@@ -70,6 +70,49 @@ test("successful scheduled runs stay quiet across tasks, threads and environment
   assert.deepEqual(events.map(item => item.key), ["env:shared"]);
 });
 
+test("quiet completions never need detail and cannot deliver a pending completion alert", async () => {
+  const lookup = Promise.withResolvers();
+  let reads = 0;
+  const { send, events } = harness({ readDetail: () => { reads++; return lookup.promise; } });
+  const row = completed("auto", 100);
+  const pending = send([row]);
+  send([{ ...row, latestRunQuiet: true }]);
+  lookup.reject(new Error("offline"));
+  await pending;
+  await send([{ ...completed("next", 200), latestRunQuiet: true }]);
+  assert.equal(reads, 1);
+  assert.deepEqual(events, []);
+  send([{ ...row, latestRunQuiet: true, pendingRuntimeRequest: { kind: "command", id: "approval" } }]);
+  send([{ ...row, latestRunQuiet: true, status: "failed" }]);
+  assert.deepEqual(events.map(event => event.title), ["等待审批", "会话失败"]);
+});
+
+test("external actions alert once per mark, respect native delivery and keep real questions distinct", () => {
+  const { send, events } = harness();
+  const row = { ...completed("run", 100), needsUserAction: true, needsUserActionAt: 110, completionHeld: true };
+  send([row]);
+  send([{ ...row, latestRunId: "unrelated", updatedAt: 120 }]);
+  send([{ ...row, pendingRuntimeRequest: { kind: "user_input", id: "question" } }]);
+  send([row]);
+  send([{ ...row, needsUserActionAt: 130 }], {}, { nativeMode: "notifications" });
+  send([{ ...row, needsUserActionAt: 140 }]);
+  assert.deepEqual(events.map(event => event.title), ["需要我处理", "等待输入", "需要我处理"]);
+});
+
+test("an action wait belongs to its child even when siblings share one parent and mark time", () => {
+  const { send, events } = harness();
+  const parent = { id: threadId, status: "running" };
+  const child = id => ({ id, parentThreadId: threadId, relationshipToParent: "subagent", creationSource: "mcp",
+    status: "completed", needsUserAction: true, needsUserActionAt: 120 });
+  send([parent, child("first")]);
+  send([parent, child("second")]);
+  send([parent, child("first")]);
+  send([parent, child("third")], {}, { nativeMode: "notifications-and-sound" });
+  assert.deepEqual(events.map(({ key, title }) => [key, title]), [
+    ["env:shared", "需要我处理"], ["env:shared", "需要我处理"]
+  ]);
+});
+
 test("attention requests and failures retain their own delivery rules, including native coverage and stops", async () => {
   let reads = 0;
   const { send, events } = harness({ readDetail: () => { reads++; } });

@@ -98,6 +98,49 @@ test("recovery banner defaults to off in settings, appears once opted in, and st
   });
 });
 
+test("batch recovery follows the live sidebar environment filter and rechecks it before sending", async t => {
+  const latestRunCompletedAt = new Date().toISOString();
+  await withChat(t, async (page, { recoveries }) => {
+    await page.evaluate(async () => {
+      window.uiStore = (await import("/assets/uiStateStore-fixture.js")).r;
+      window.exclude = ids => uiStore.setState({ sidebarExcludedEnvironmentIds: ids });
+      window.banner = document.querySelector('[data-irisrail-host="recovery"]');
+      window.panel = ui("recovery", ".ir-recovery-panel");
+      window.submit = ui("recovery", ".ir-recovery-submit");
+    });
+    assert.equal(await page.evaluate(() => banner.hidden), false, "older host without a filter");
+    await page.evaluate(() => exclude(["a"]));
+    assert.equal(await page.evaluate(() => banner.hidden), true);
+    await page.evaluate(() => exclude(["other"]));
+    await page.click(".ir-recovery-toggle", "recovery");
+    assert.equal(await page.evaluate(() => panel.querySelectorAll("input:checked").length), 2);
+    await page.evaluate(() => {
+      panel.querySelector("input:checked").click();
+      exclude(["a"]);
+      submit.click();
+    });
+    assert.deepEqual(await page.evaluate(() => [banner.hidden, panel.matches(":popover-open")]), [true, false]);
+    await page.evaluate(() => exclude([]));
+    await page.click(".ir-recovery-toggle", "recovery");
+    assert.equal(await page.evaluate(() => panel.querySelectorAll("input:checked").length), 2, "selection recomputed");
+    // The store has changed but the panel has not received the next render yet.
+    await page.evaluate(() => {
+      document.addEventListener("irisrail:sidebar-filter:v1", e => e.stopImmediatePropagation(), { capture: true, once: true });
+      exclude(["a"]);
+      submit.click();
+    });
+    assert.equal(await page.evaluate(() => ui("recovery", ".ir-recovery-status").textContent), "当前环境暂不支持批量恢复");
+    assert.equal(recoveries.length, 0);
+    assert.equal(await page.evaluate(() => {
+      window[Symbol.for("irisrail.navigation.dispose")]();
+      return uiStore.count;
+    }), 0);
+  }, {
+    paired: true, preferences: { batchRecovery: true },
+    threads: base => ["f1", "f2"].map(id => failedThread(base, id, { latestRunCompletedAt }))
+  });
+});
+
 test("Option A sidebar banner & anchored popover support burst clustering, lazy details, Try 1 first, and batch dispatch", async t => {
   const nowIso = new Date().toISOString();
   const oneSecEarlier = new Date(Date.now() - 1000).toISOString();

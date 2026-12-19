@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v2.0.11](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.11) · Tested with stable T3 Code <!-- t3-stable -->`0.1.16`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v2.0.12](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.12) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## Side-by-side preview
 
@@ -42,9 +42,9 @@ On a paired Mac, open a single account overview from any local thread to compare
 
 | Area | Native T3 | Added by IrisRail |
 | --- | --- | --- |
-| **Sidebar & thread actions** | Thread groups, running timers, approval and unread badges, right-click and `⋯` menus. Choose how device names and icons appear under **Settings → Appearance → Sidebar thread rows → Customize**. | Expand subtasks and related chats under their parent. Collapsed rows count pending approvals, running tasks and unread failures. Adjust status tints and stripes independently, highlight project headers, choose up to three row shortcuts, and reorder threads by drag or keyboard. |
-| **Side chats & branches** | Native right-pane side chat from selected reply text, **Add to chat**, side-chat deletion, and native right-pane subtask view. | Groups side chats and branches under the parent thread in the sidebar, marks unread side-chat replies (bold + green dot), creates chat branches from the latest stable checkpoint with one click to return to the source thread, and shows each side chat or subtask’s own context, quota and cache readings in the right pane. |
-| **Composer & usage** | Model picker, approval mode and send controls. | Live quota, cache hit rate, five-second output speed and optional context ring beside the model picker; details popover with context percentage, `/compact` helper, three-minute throughput chart, related subtask totals and optional per-reply token breakdown; standalone **Session analysis** and **Usage statistics**. |
+| **Sidebar & thread actions** | Filter threads by environment, see groups and timers, toggle the active thread’s read status, and use **Copy link** or **Copy other** in the context menu. Choose how device names and icons appear under **Settings → Appearance → Sidebar thread rows → Customize**. | Expand subtasks and related chats under their parent. Collapsed rows count pending approvals, running tasks and unread failures. Adjust status tints and stripes independently, highlight project headers, choose up to three row shortcuts, and reorder threads by drag or keyboard. |
+| **Side chats & branches** | Use `/fork` to branch from the last completed reply. Start a side chat from selected text, add it to the main chat or delete it. Open subtasks in the right pane. | Groups side chats and branches under the parent thread in the sidebar, marks unread side-chat replies (bold + green dot), creates chat branches from the latest stable checkpoint with one click to return to the source thread, and shows each side chat or subtask’s own context, quota and cache readings in the right pane. |
+| **Composer & usage** | Choose a model and approval mode. View usage, cache and plan limits in thread details. | Live quota, cache hit rate, five-second output speed and optional context ring beside the model picker; details popover with context percentage, `/compact` helper, three-minute throughput chart, related subtask totals and optional per-reply token breakdown; standalone **Session analysis** and **Usage statistics**. |
 | **Subscription quotas** | View provider limits and connect your own quota service under **Settings → Agent providers → Add HTTP source**. | Compare accounts and model pools on a paired Mac, see individual Codex reset-card expiry dates and available credits, and forecast usage per window. Antigravity supports opt-in activation after reset for each pool. |
 | **Turn details** | Turn messages, tool calls, native collapsing for failed and earlier interrupted turns, and history pagination. | Opt-in toggle (off by default): automatically load earlier turns page by page in long threads. |
 | **Open in system browser** (macOS desktop) | **Open in system browser** for HTTP(S) links inside messages. | Adds the same action to `.html` / `.htm` files in messages and to web and HTML file tabs in the right pane; opens local HTML from its original path on a paired Mac (preserving relative styles, scripts and images), and keeps the current tab selected when right-clicking a background tab. |
@@ -87,9 +87,11 @@ Open **T3 Settings → Appearance → IrisRail** or click the gear icon in Usage
 | **Focus** | Keeps quota, thread status and related chats; hides cache, speed and row shortcuts, and turns off drag reordering and extra context-menu items. |
 | **Power saver** | Hides enhancements and pauses live sampling while keeping Settings accessible. |
 
-- **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). Row shortcuts default to Archive, Mark unread and Create chat branch (up to 3 icons; overflow moves into `⋯`), can be reordered, and can include **Export Markdown** (uses full thread history when available, noting scope if only visible messages are exported).
+- **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). The default shortcuts are Archive, Mark unread and Create chat branch. Up to three icons fit on a row. Extras move into `⋯`.
+- **Copy and export** can each be assigned to a row icon or the `⋯` menu. **Copy link** copies the thread link directly. **Copy other** opens T3’s menu for the thread ID, path and branch name when available. Existing **Copy** shortcuts become **Copy other**. **Export Markdown** uses the full history when available and indicates when it could only export visible messages.
+- **Batch recovery** is off by default. On a paired Mac, enable **Sidebar → Failure recovery → Sidebar failure banner and batch recovery**. When at least two top-level failed threads qualify, open the banner to inspect them, **Try 1 first**, or resume the selection. Hiding the local environment closes the panel and clears the selection. IrisRail rechecks each thread before sending and skips threads waiting for approval, input or an action such as signing in.
 - Drag the left stripe or press `Alt + ↑ / ↓` to reorder conversations within a group. On a paired desktop, drag a conversation from its folder into the pinned section to pin it. Drag it back to a specific spot in its project to unpin it. Drop on a collapsed project heading to restore its usual order, or hover to open the folder and choose a spot. Expanded subtasks and side chats move with their parent. If you release over a different folder, the conversation stays pinned and a notification names its folder.
-- Desktop archiving gives you 8 seconds to undo. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. **Background alerts** are off by default and notify on approvals, questions, failures and ordinary completions while keeping successful scheduled runs quiet.
+- Desktop archiving gives you 8 seconds to undo. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. **Background alerts** are off by default. Once enabled, they cover approvals, questions, tasks that need your action, failures and ordinary completions. Silent scheduled checks skip completion alerts and unread badges.
 - **Turn details** (**Composer → Turn details**, off by default and preserved across preset changes): **Automatically load earlier turns** fetches older turns page by page via T3 history pagination.
 - **HTML files and browser tabs** (**Composer → HTML files and browser tabs**, on by default): controls the extra macOS desktop **Open in system browser** entry on `.html` / `.htm` message files and right-pane web or HTML tabs. HTTP(S) links in messages always use T3’s native menu.
 
@@ -102,7 +104,7 @@ All three installs share the same sidebar, composer HUD, session analysis and us
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v2.0.11 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v2.0.12 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -111,13 +113,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v2.0.11.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.11/irisrail-edge-v2.0.11.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v2.0.12.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.12/irisrail-edge-v2.0.12.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.11/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.12/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

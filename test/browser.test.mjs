@@ -296,13 +296,18 @@ test("Edge keeps zero to three ordered icons and merges overflow and native pick
   await page.click('[data-pick="copy"]', "modal");
   assert.ok(await page.evaluate(() => ui("modal", '[data-pick="rename"]').matches(':disabled:not([hidden])[aria-pressed=false]') &&
     ui("modal", '[data-pick="copy"]').getAttribute("aria-pressed") === "true"));
-  await page.click('[data-pick="project-settings"]', "modal");
+  await page.click('[data-pick="copy-thread"]', "modal");
+  assert.ok(await page.evaluate(() => !ui("modal", '[data-pick="filter-by-project"], [data-pick="project-settings"]')));
   await closeSettings(page);
   const commands = () => [...ui("row", '[role="menu"]').querySelectorAll("[data-command]")].map(node => node.dataset.command);
   await clickRowAction(page, moreAction);
   const wide = await page.evaluate(commands);
   for (const id of ["pin", "rename", "archive"]) assert.ok(!wide.includes(id), id);
-  assert.ok(wide.includes("copy") && wide.includes("project-settings"));
+  assert.ok(wide.includes("copy") && wide.includes("copy-thread"));
+  assert.deepEqual(await page.evaluate(() => ["copy-thread", "copy"].map(id => {
+    const item = ui("row", '[data-command="' + id + '"]');
+    return [item.textContent, item.getAttribute("aria-haspopup")];
+  })), [["复制链接", null], ["复制其他", "menu"]]);
   await page.press("Escape");
   for (const [width, count] of [[260, 3], [208, 2], [185, 1], [160, 0], [120, 0]]) {
     await page.evaluate(width => { document.querySelector("#live").style.width = `${width}px`; }, width);
@@ -336,7 +341,7 @@ test("menu settings keep every action in its cell when a shortcut claims or rele
   for (const width of [500, 420, 305, 210]) {
     await page.evaluate(width => { ui("modal", ".ir-sub-settings").style.width = `${width}px`; }, width);
     const positions = await page.evaluate(cells);
-    assert.equal(new Set(positions.map(([id]) => id)).size, 19);
+    assert.equal(new Set(positions.map(([id]) => id)).size, 18);
     assert.ok(positions.every(cell => cell[3] > 0 && cell[4] > 0));
     const count = await page.evaluate(() => Number(ui("modal", ".ir-pick-bar output").value));
     await page.click(iconTab, "modal");
@@ -456,7 +461,7 @@ test("the shortcut menu gives native snooze and settle buttons priority and filt
   await installHostMenu(page, true);
   await page.evaluate(() => {
     const key = "irisrail.settings.v1";
-    localStorage.setItem(key, JSON.stringify({ rowIcons: ["snooze", "settle", "archive"], menuActions: ["snooze", "settle", "project-settings"] }));
+    localStorage.setItem(key, JSON.stringify({ rowIcons: ["snooze", "settle", "archive"], menuActions: ["snooze", "settle", "copy-thread"] }));
     window.dispatchEvent(new StorageEvent("storage", { key }));
     const slot = document.querySelector('#live [class~="group/sidebar-status-slot"]');
     slot.innerHTML = '<button aria-label="暂缓会话"><svg width="12" height="12" class="lucide-clock"></svg></button><button aria-label="收尾会话"><svg width="12" height="12" class="lucide-check"></svg>收尾</button>';
@@ -469,9 +474,9 @@ test("the shortcut menu gives native snooze and settle buttons priority and filt
   await page.click(nativeButtons + ":first-child"); await page.click(nativeButtons + ":last-child");
   assert.equal(await page.evaluate(() => nativeClicks), 2);
   await clickRowAction(page, moreAction);
-  assert.deepEqual(await page.evaluate(() => lastMenu.items.map(item => item.id)), ["project-settings", "irisrail-customize"]);
-  await page.evaluate(() => chooseItem("project-settings"));
-  await page.waitFor("项目设置交回 T3 处理", () => hostResult === "project-settings");
+  assert.deepEqual(await page.evaluate(() => lastMenu.items.map(item => item.id)), ["copy-thread", "irisrail-customize"]);
+  await page.evaluate(() => chooseItem("copy-thread"));
+  await page.waitFor("复制链接交回 T3 处理", () => hostResult === "copy-thread");
   await page.contextmenu("#live [data-sidebar-row]");
   assert.ok(await page.evaluate(() => hostItems.every(item => lastMenu.items.some(choice => choice.id === item.id)) &&
     lastMenu.items.some(item => item.id === "irisrail-branch")));
@@ -719,12 +724,12 @@ test("the MV3 bridge preserves native menu choices and excludes multi-select, ca
   await page.waitFor("返回 T3 原生子菜单操作", () => hostResult === "copy-thread-id");
   await sidebarSettings(page);
   await page.click('[role="radio"][aria-label="⋯ 菜单"]', "modal");
-  for (const id of ["copy", "delete", "settle", "regenerate-title", "project-settings"]) await page.click(`[data-pick="${id}"]`, "modal");
+  for (const id of ["copy", "delete", "settle", "regenerate-title", "copy-thread"]) await page.click(`[data-pick="${id}"]`, "modal");
   await closeSettings(page);
   await clickRowAction(page, moreAction);
   assert.deepEqual(await page.evaluate(() => lastMenu.items.find(item => item.id === "copy")?.children), [{ id: "copy-thread-id", label: "Copy thread ID" }]);
   assert.ok(await page.evaluate(() => lastMenu.items.find(item => item.id === "regenerate-title")?.disabled &&
-    lastMenu.items.some(item => item.id === "settle") && lastMenu.items.some(item => item.id === "project-settings") &&
+    lastMenu.items.some(item => item.id === "settle") && lastMenu.items.some(item => item.id === "copy-thread") &&
     !lastMenu.items.some(item => item.id === "delete") && lastMenu.items.at(-1).id === "irisrail-customize"));
   await page.evaluate(() => chooseItem("copy-thread-id"));
   await page.waitFor("原生快捷菜单返回嵌套命令", () => hostResult === "copy-thread-id" && ui("row", '[data-action=more]').ariaExpanded === "false");

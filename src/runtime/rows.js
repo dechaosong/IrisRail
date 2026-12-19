@@ -79,10 +79,10 @@ function domStatus(row, surface, time, status, feedback, authority) {
   if (previous && authority !== previous.authority) next.override = undefined;
   else if (badge && badge !== previous?.badge) next.override = badge;
   else if (!badge && previous?.badge) next.override = time && previous.badge === "completed-unread" ? "idle" : undefined;
-  if (["waiting-approval", "waiting-input", "failed", "thread-wait"].includes(status) ||
+  if (["waiting-approval", "waiting-input", "waiting-action", "failed", "thread-wait"].includes(status) ||
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
-  if (waiting && !["waiting-approval", "waiting-input", "failed", "blocked"].includes(status)) return "thread-wait";
+  if (waiting && !["waiting-approval", "waiting-input", "waiting-action", "failed", "blocked"].includes(status)) return "thread-wait";
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 
@@ -119,6 +119,7 @@ export function decorateRows(sidebar, threads, flags, promptDurations, feedback,
       observed.add(key);
       const authority = authorityFor(key, thread, event);
       status = domStatus(row, slot ?? button, time, status ?? "idle", feedback, authority) ?? status;
+      if (status === "completed-unread" && thread?.latestRunQuiet) status = "idle";
     }
     if ((!status || ["idle", "running", "completed-unread"].includes(status)) &&
         button?.querySelector("span.text-muted-foreground > svg.lucide-circle-dot-dashed")) status = "thread-wait";

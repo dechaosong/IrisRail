@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { access } from "node:fs/promises";
 import { buildCommand, isRunning } from "../adapters/native-actions.mjs";
-import { RECOVERY_MAX_BATCH, RECOVERY_MAX_PROMPT } from "../adapters/recovery.mjs";
+import { hasPendingRequest, RECOVERY_MAX_BATCH, RECOVERY_MAX_PROMPT } from "../adapters/recovery.mjs";
 import { readThreadUsage } from "../adapters/usage-analysis.mjs";
 import { replyUsage } from "../adapters/reply-usage.mjs";
 import { sessionOutput } from "../adapters/metrics.mjs";
@@ -462,7 +462,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       const terminal = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
       const signal = requestSignal ? AbortSignal.any([requestSignal, lifetime.signal]) : lifetime.signal;
       const results = [];
-      let dispatchedCount = 0;
+      let stagger = false;
       for (const { threadId, expectedRunId } of items) {
         if (signal.aborted || connectionGeneration !== epoch) break;
         const runKey = `${environmentId}:${threadId}:${expectedRunId}`;
@@ -473,6 +473,12 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
         }
         recoveringThreads.add(threadKey);
         try {
+          // Read the current provider tasks after the delay, just before dispatch.
+          if (stagger) {
+            await waitSignal(recoveryStaggerMs, signal);
+            if (signal.aborted || connectionGeneration !== epoch) break;
+            stagger = false;
+          }
           const itemSignal = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
           const snapshot = await authorized(reader.detail(threadId, itemSignal));
           if (signal.aborted || connectionGeneration !== epoch) break;
@@ -486,9 +492,9 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
             results.push({ threadId, expectedRunId, outcome: "skipped_running" });
             continue;
           }
-          const hasPending = Boolean(thread.pendingRuntimeRequest) ||
-            (projection.runtimeRequests ?? []).some(request => request?.status === "pending");
-          if (hasPending) {
+          const current = shellLive && liveShell.sequence >= snapshot.snapshotSequence &&
+            liveShell.threads.find(row => row.id === threadId);
+          if (current?.needsUserAction || hasPendingRequest(projection)) {
             results.push({ threadId, expectedRunId, outcome: "skipped_blocked" });
             continue;
           }
@@ -505,10 +511,6 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
             results.push({ threadId, expectedRunId, outcome: "skipped_blocked" });
             continue;
           }
-          if (dispatchedCount > 0 && recoveryStaggerMs > 0) {
-            await waitSignal(recoveryStaggerMs, signal);
-            if (signal.aborted || connectionGeneration !== epoch) break;
-          }
           await authorized(rpc.request("orchestration.dispatchCommand", {
             type: "message.dispatch",
             commandId: randomUUID(),
@@ -522,7 +524,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
             dispatchMode: { type: "start_immediately" }
           }, null, false, itemSignal));
           rememberRecovered(runKey);
-          dispatchedCount++;
+          stagger = recoveryStaggerMs > 0;
           details.delete(threadId);
           fallback = null;
           results.push({ threadId, expectedRunId, outcome: "dispatched" });

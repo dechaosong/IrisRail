@@ -64,6 +64,18 @@ export function recoveryPresets(lang = "zh") {
   };
 }
 
+function needsUserAction(thread) {
+  return thread.needsUserAction === true || thread.pendingBackgroundTasks?.some(task => task.needsUserAction === true);
+}
+
+export function hasPendingRequest({ thread, runtimeRequests, providerThreads }) {
+  // Detail snapshots keep background work on the provider thread, unlike shell rows.
+  return Boolean(thread.pendingRuntimeRequest) || needsUserAction(thread) ||
+    (runtimeRequests ?? []).some(request => request?.status === "pending") ||
+    (providerThreads ?? []).some(provider => (!thread.activeProviderThreadId || provider.id === thread.activeProviderThreadId) &&
+      (!provider.appThreadId || provider.appThreadId === thread.id) && needsUserAction(provider));
+}
+
 export function recoveryCandidates(threads, environmentId, { now = Date.now(), providers = [] } = {}) {
   const empty = { all: [], primary: [], earlier: [], wave: [], isBurst: false, waveAt: null, commonProvider: null };
   if (!environmentId || !threads) return empty;
@@ -85,7 +97,7 @@ export function recoveryCandidates(threads, environmentId, { now = Date.now(), p
     if (!ref || ref.environmentId !== environmentId || !thread?.id || hidden.has(key)) continue;
     if (thread.delegatedFrom?.environmentId && thread.delegatedFrom.environmentId !== environmentId) continue;
     if (thread.archivedAt || thread.deletedAt || thread.settledAt || timeMs(thread.snoozedUntil) > now) continue;
-    if (isRunning(thread) || thread.status !== "failed" || thread.pendingRuntimeRequest) continue;
+    if (isRunning(thread) || thread.status !== "failed" || thread.pendingRuntimeRequest || needsUserAction(thread)) continue;
     if (typeof thread.latestRunId !== "string" || !thread.latestRunId) continue;
     const completedAt = timeMs(thread.latestRunCompletedAt);
     const updatedAt = timeMs(thread.updatedAt);
@@ -185,7 +197,5 @@ export function inspectFailureDetail(snapshot, threadId, expectedRunId) {
     }
   }
   if (!error) error = cleanErrorText(run?.failure?.message ?? run?.error ?? null);
-  const hasPendingRequest = Boolean(thread.pendingRuntimeRequest) ||
-    (projection.runtimeRequests ?? []).some(request => request?.status === "pending");
-  return { runId, error, hasFileChange, hasCommandOrTool, hasPendingRequest };
+  return { runId, error, hasFileChange, hasCommandOrTool, hasPendingRequest: hasPendingRequest(projection) };
 }

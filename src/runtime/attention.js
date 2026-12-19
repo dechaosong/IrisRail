@@ -5,16 +5,21 @@ import { isDelegatedJob, relationSource } from "../adapters/subagents.mjs";
 
 const approvals = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission", "dynamic_tool_call", "auth_refresh"]);
 const childKinds = new Set(["subagent", "side_chat", "workflow_step"]);
-export const attentionOrder = ["waiting-approval", "waiting-input", "failed", "completed-unread"];
+export const attentionOrder = ["waiting-approval", "waiting-input", "failed", "waiting-action", "completed-unread"];
 
 function requestStatus(request) {
   if (request?.kind === "user_input") return "waiting-input";
   if (approvals.has(request?.kind)) return "waiting-approval";
 }
 
+function hasCompletedResult(thread) {
+  if (!thread || thread.latestRunQuiet === true || thread.needsUserAction === true || isRunning(thread)) return false;
+  return thread.status === "completed" ||
+    (thread.status === "idle" && !!thread.latestRunId && Number.isFinite(timeMs(thread.latestRunCompletedAt)));
+}
+
 export function isCompletedRun(thread) {
-  return (thread?.status === "completed" || (thread?.status === "idle" && !!thread.latestRunId)) &&
-    Number.isFinite(timeMs(thread?.latestRunCompletedAt)) && !isRunning(thread);
+  return hasCompletedResult(thread) && Number.isFinite(timeMs(thread.latestRunCompletedAt));
 }
 
 export function isUnread(thread) {
@@ -31,6 +36,7 @@ export function rowStatus(thread) {
   if (!thread) return "idle";
   const status = requestStatus(thread.pendingRuntimeRequest);
   if (status) return status;
+  if (thread.needsUserAction === true && thread.status !== "failed") return "waiting-action";
   if (thread.blockedOnThreadWait === true && isRunning(thread)) return "thread-wait";
   if (thread.status === "waiting" || thread.activityRunStatus === "waiting") return "blocked";
   if (isRunning(thread)) return "running";
@@ -41,18 +47,20 @@ export function rowStatus(thread) {
 }
 
 export function resultToken(thread) {
-  if (!thread || isRunning(thread) || (thread.status !== "failed" && thread.status !== "completed" && !isCompletedRun(thread))) return null;
+  const failed = thread?.status === "failed" && !isRunning(thread);
+  if (!failed && !hasCompletedResult(thread)) return null;
   const run = thread.latestRunId ?? thread.latestRunCompletedAt;
-  return run == null ? null : JSON.stringify([thread.status === "failed" ? "failed" : "completed", run]);
+  return run == null ? null : JSON.stringify([failed ? "failed" : "completed", run]);
 }
 
 export function taskGroup(thread, seen = false, status = rowStatus(thread)) {
-  if (status === "waiting-approval" || status === "waiting-input") return "me";
+  if (status === "waiting-approval" || status === "waiting-input" || status === "waiting-action") return "me";
   if (status === "failed") return seen || timeMs(thread.lastVisitedAt) >= timeMs(thread.latestRunCompletedAt) ? "history" : "failure";
   if (status === "thread-wait") return "other";
   if (status === "blocked") return "blocked";
   if (status === "running") return "running";
-  if (thread.status === "completed" || isCompletedRun(thread)) {
+  if (thread.latestRunQuiet === true && (thread.status === "completed" || thread.status === "idle")) return "history";
+  if (hasCompletedResult(thread)) {
     return seen || timeMs(thread.lastVisitedAt) >= timeMs(thread.latestRunCompletedAt) ? "history" : "results";
   }
   return "inactive";
@@ -82,13 +90,16 @@ export function attentionRows(threads, now = Date.now(), seenResult = () => fals
   }
   for (const [key, thread] of threads) {
     if (!visible(thread, now)) continue;
-    const childStatus = hidden.has(key) && isDelegatedJob(thread) ?
-      taskGroup(thread, seenResult(key, thread)) : null;
-    const status = hidden.has(key) ? requestStatus(thread.pendingRuntimeRequest) ??
-      (childStatus === "failure" ? "failed" : childStatus === "me" ? rowStatus(thread) : undefined) : rowStatus(thread);
+    const status = rowStatus(thread);
     if (!attentionOrder.includes(status)) continue;
     const request = requestStatus(thread.pendingRuntimeRequest) === status ? thread.pendingRuntimeRequest : undefined;
-    const at = timeMs(request?.createdAt) || timeMs(status === "completed-unread" ? thread.latestRunCompletedAt : thread.updatedAt) ||
+    if (hidden.has(key) && !request) {
+      if (status === "waiting-action") {
+        if (thread.relationshipToParent === "subagent" && thread.creationSource === "provider") continue;
+      } else if (!isDelegatedJob(thread) || !["failure", "me"].includes(taskGroup(thread, seenResult(key, thread), status))) continue;
+    }
+    const requestedAt = status === "waiting-action" ? thread.needsUserActionAt : request?.createdAt;
+    const at = timeMs(requestedAt) || timeMs(status === "completed-unread" ? thread.latestRunCompletedAt : thread.updatedAt) ||
       timeMs(thread.latestRunCompletedAt) || 0;
     const candidate = { key, thread, status, request, at };
     if (!hidden.has(key)) {

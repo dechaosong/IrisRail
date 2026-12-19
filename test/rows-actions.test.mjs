@@ -8,7 +8,8 @@ import { navigateThread, openProjectDraft, routeRef } from "../src/adapters/navi
 import { archiveThread, actionClient, buildCommand, isRunning } from "../src/adapters/native-actions.mjs";
 import { archiveLabel, paletteBinding, unreadLabel } from "../src/adapters/native-menu.mjs";
 import { settingsStore } from "../src/runtime/settings.js";
-import { attentionRows, canMarkUnread, rowStatus } from "../src/runtime/attention.js";
+import { attentionRows, canMarkUnread, isUnread, rowStatus } from "../src/runtime/attention.js";
+import { applyShellEvent, shellData } from "../src/adapters/snapshots.mjs";
 import { notificationTracker } from "../src/runtime/notifications.js";
 import { sample, next } from "./fixtures.mjs";
 
@@ -291,6 +292,54 @@ test("inbox orders main threads by attention, bubbles unblocked child requests a
   assert.equal(rowStatus({ ...approval, pendingRuntimeRequest: { kind: "auth_refresh", blocking: false } }), "waiting-approval");
 });
 
+test("quiet checks are never unread or eligible to mark unread, including live changes and old shells", () => {
+  const row = { id: "check", status: "completed", latestRunId: "quiet", latestRunCompletedAt: 200, latestRunQuiet: true };
+  const initial = shellData({ snapshotSequence: 1, threads: [{ ...row, lastVisitedAt: 100 }] });
+  const updated = applyShellEvent(initial, { kind: "thread.updated", location: "active", sequence: 2,
+    thread: { ...row, status: "idle", lastVisitedAt: 300 } });
+  for (const thread of [initial.threads[0], updated.threads[0]]) {
+    assert.equal(thread.latestRunQuiet, true);
+    assert.equal(isUnread(thread), false);
+    assert.equal(canMarkUnread(thread, "idle"), false);
+    assert.equal(rowStatus(thread), "idle");
+    assert.deepEqual(attentionRows(new Map([["local:check", thread]])), []);
+  }
+  const nextRun = applyShellEvent(updated, { kind: "thread.updated", location: "active", sequence: 3,
+    thread: { id: "check", status: "completed", latestRunId: "manual", latestRunCompletedAt: 400, lastVisitedAt: 300 } });
+  assert.equal(rowStatus(nextRun.threads[0]), "completed-unread");
+});
+
+test("a marked background wait survives projection and yields to explicit requests and failures", () => {
+  const row = { id: "login", status: "completed", latestRunId: "run", latestRunCompletedAt: 200, lastVisitedAt: 100,
+    pendingBackgroundTasks: [
+      { kind: "command", awaited: true, needsUserAction: true, needsUserActionAt: 250, description: "private" },
+      { kind: "command", awaited: true, needsUserAction: true, needsUserActionAt: 210 },
+      { kind: "command", needsUserActionAt: 300 }
+    ] };
+  const initial = shellData({ snapshotSequence: 1, threads: [row] });
+  const updated = applyShellEvent(initial, { kind: "thread.updated", location: "active", sequence: 2,
+    thread: { ...row, lastVisitedAt: 400 } });
+  for (const thread of [initial.threads[0], updated.threads[0]]) {
+    assert.equal(thread.needsUserAction, true);
+    assert.equal(thread.pendingBackgroundTasks, undefined);
+    assert.equal(thread.completionHeld, true);
+    assert.equal(rowStatus(thread), "waiting-action");
+    assert.equal(isUnread(thread), false);
+    assert.equal(canMarkUnread(thread, "idle"), false);
+    const [entry] = attentionRows(new Map([["local:login", thread]]));
+    assert.equal(entry.status, "waiting-action");
+    assert.equal(entry.at, 250);
+    assert.equal(entry.request, undefined);
+    assert.equal(rowStatus({ ...thread, pendingRuntimeRequest: { kind: "user_input" } }), "waiting-input");
+    assert.equal(rowStatus({ ...thread, pendingRuntimeRequest: { kind: "command" } }), "waiting-approval");
+    assert.equal(rowStatus({ ...thread, status: "failed" }), "failed");
+  }
+  const cleared = applyShellEvent(updated, { kind: "thread.updated", location: "active", sequence: 3,
+    thread: { ...row, lastVisitedAt: 400, pendingBackgroundTasks: [] } });
+  assert.equal(rowStatus(cleared.threads[0]), "idle");
+  assert.equal(canMarkUnread(cleared.threads[0]), true);
+});
+
 test("mark unread is permitted only for an idle completed and already visited run and honors DOM read override", () => {
   const thread = { status: "completed", latestRunCompletedAt: 2000, lastVisitedAt: 3000 };
   assert.equal(canMarkUnread(thread), true);
@@ -455,8 +504,16 @@ test("sidebar preferences migrate disabled features, cap personal icons and keep
   assert.deepEqual(state(store), [true, true, true]);
   assert.deepEqual(store.get().rowIcons, ["archive", "unread", "branch"]);
   assert.deepEqual(store.get().menuActions, ["rename", "pin", "tasks", "chats", "origin", "delete"]);
-  assert.deepEqual(store.get().menuLayout, ["archive", "unread", "branch", "rename", "pin", "tasks", "chats", "origin", "snooze", "copy", "settle", "delete",
-    "export", "regenerate-title", "context", "filter-by-project", "project-settings", "up", "down"]);
+  assert.deepEqual(store.get().menuLayout, ["archive", "unread", "branch", "rename", "pin", "tasks", "chats", "origin", "snooze", "copy-thread", "copy",
+    "settle", "delete", "export", "regenerate-title", "context", "up", "down"]);
+  storage.setItem("irisrail.settings.v1", JSON.stringify({ rowIcons: ["project-settings", "unread", "branch"],
+    menuActions: ["copy", "filter-by-project"], menuLayout: ["copy", "project-settings", "filter-by-project", "unread", "branch"] }));
+  const migrated = settingsStore(storage).get();
+  assert.deepEqual(migrated.rowIcons, ["unread", "branch"]);
+  assert.deepEqual(migrated.menuActions, ["copy"]);
+  assert.deepEqual(migrated.menuLayout.slice(0, 3), ["copy", "unread", "branch"]);
+  assert.ok(migrated.menuLayout.includes("copy-thread"));
+  assert.ok(!migrated.menuLayout.some(id => ["filter-by-project", "project-settings"].includes(id)));
   for (const key of ["context", "composerSubtasks", "notify"]) assert.equal(store.get()[key], false);
   assert.equal(store.get().rowStripe, true);
   for (const [saved, expected] of [
@@ -501,7 +558,7 @@ test("the shared action grid preserves both visible orders from legacy settings,
   let json = JSON.stringify({ rowIcons, menuActions, menuLayout });
   const storage = { getItem: () => json, setItem: (_, value) => { json = value; } };
   const store = settingsStore(storage), saved = store.get(), layout = saved.menuLayout;
-  assert.equal(new Set(layout).size, 19);
+  assert.equal(new Set(layout).size, 18);
   assert.deepEqual(layout.filter(id => rowIcons.includes(id)), rowIcons);
   assert.deepEqual(saved.rowIcons, rowIcons);
   assert.deepEqual(saved.menuActions.filter(id => !rowIcons.includes(id)), ["tasks", "chats", "rename", "delete"]);

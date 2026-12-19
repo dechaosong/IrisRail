@@ -63,6 +63,7 @@ export function taskLabel(thread, group) {
   if (group === "me") {
     if (thread.pendingRuntimeRequest?.kind === "auth_refresh") return "需刷新鉴权";
     if (thread.pendingRuntimeRequest?.kind === "user_input") return "待我答复";
+    if (!thread.pendingRuntimeRequest && thread.needsUserAction) return "需要我处理";
     return thread.pendingRuntimeRequest ? "待审批" : "待我审查";
   }
   if (group === "history") return thread.status === "failed" ? "失败" : "完成";
@@ -70,8 +71,9 @@ export function taskLabel(thread, group) {
     running: "运行中", inactive: "未运行" }[group];
 }
 
-function taskRank(thread, group) {
+function taskRank(thread, group, status) {
   if (group === "history" && thread.status === "failed") return "read-failure";
+  if (status === "waiting-action") return group;
   if (group === "me" && !["user_input", "auth_refresh"].includes(thread.pendingRuntimeRequest?.kind)) return "review";
   return group;
 }
@@ -87,7 +89,7 @@ function firstTime(...values) {
 function taskTimes(thread, group) {
   const submittedAt = firstTime(thread.latestRunRequestedAt, thread.createdAt);
   let eventTime;
-  if (group === "me") eventTime = thread.pendingRuntimeRequest ? thread.pendingRuntimeRequest.createdAt : thread.latestRunCompletedAt;
+  if (group === "me") eventTime = thread.pendingRuntimeRequest?.createdAt ?? thread.needsUserActionAt ?? thread.latestRunCompletedAt;
   else if (["results", "failure", "history"].includes(group)) eventTime = thread.latestRunCompletedAt;
   else if (["running", "blocked", "other"].includes(group)) eventTime = thread.activityRunStartedAt;
   return { at: firstTime(eventTime, thread.latestRunStartedAt, submittedAt), submittedAt };
@@ -185,9 +187,10 @@ export function createRelations(document, { rightOpen, sideChatAction, canAddSid
       const group = job ? taskGroup(thread, seenResult(key, thread), status) : null;
       const badge = withBadges && group ? executor(key, thread) : null;
       const label = group ? taskLabel(thread, group) : null;
-      const rank = taskRank(thread, group);
+      const rank = taskRank(thread, group, status);
       const tone = rank === "results" || rank === "history" ? "completed" : status;
-      const accent = job ? { review: "waiting-approval", running: "running", results: "completed", failure: "failed", other: "thread-wait" }[rank] :
+      const accent = job && status !== "waiting-action" ?
+        { review: "waiting-approval", running: "running", results: "completed", failure: "failed", other: "thread-wait" }[rank] :
         status === "idle" ? null : status;
       const envLabel = flags.multiEnvSupport ? environmentLabel?.(key, parentKey) : null;
       return { key, title: thread.title || thread.id, group, badge, rank, tone, ...(group && withBadges && taskTimes(thread, group)),

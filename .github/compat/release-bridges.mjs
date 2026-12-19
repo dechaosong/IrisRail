@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { compareVersions } from "./releases.mjs";
 
 // Inspect already requested host modules by their store contract, independently of the
 // bridge's chunk names and minified exports. Only import scripts containing the store field.
@@ -58,7 +59,7 @@ function watchFileGrants(page, path) {
   return grants;
 }
 
-async function checkExternalHtml(page, origin, ref, childId, file, grants) {
+async function checkExternalHtml(page, origin, ref, childId, file, grants, tag) {
   const panel = await findStore(page, "openFile");
   // Use an absolute path so htmlAssetUrl has to invoke the host's file-reference export too.
   await panel.evaluate((store, { ref, path, childId }) => {
@@ -72,6 +73,7 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants) {
   const capture = await page.evaluateHandle(() => {
     const capture = {};
     window.desktopBridge = {
+      getClientPlatform: () => "darwin",
       showContextMenu: async items => {
         const external = items.find(item => item.id === "irisrail-open-external" && !item.disabled);
         capture.offered = !!external && items.some(item => item.id === "copy-path");
@@ -85,8 +87,19 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants) {
   try {
     const before = grants.length;
     await tab.click({ button: "right" });
-    await page.waitForFunction(capture => capture.offered !== undefined, capture);
-    assert.equal(await capture.evaluate(value => value.offered), true, "native file menu offers external open");
+    if (compareVersions(tag, "v0.1.17") < 0) {
+      await page.waitForFunction(capture => capture.offered !== undefined, capture);
+      assert.equal(await capture.evaluate(value => value.offered), true, "native file menu offers external open");
+    } else {
+      const menu = page.getByRole("menu");
+      await menu.getByRole("menuitem", { name: /^(Copy path|复制路径)$/i }).waitFor();
+      const external = menu.getByRole("menuitem", { name: /^(Open in system browser|在系统浏览器中打开)$/i });
+      await external.waitFor();
+      assert.equal(await external.count(), 1);
+      assert.ok(await external.isEnabled());
+      await external.click();
+      assert.equal(await capture.evaluate(value => value.offered), undefined);
+    }
     await page.waitForFunction(capture => !!capture.url || capture.failed, capture);
     const signed = await capture.evaluate(value => value.url);
     assert.ok(signed, "htmlAssetUrl resolved the selected file through the released T3 modules");
@@ -106,7 +119,7 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants) {
   }
 }
 
-export async function checkReleaseBridges({ browser, origin, cookieForOrigin, environmentId, threads, htmlFile }) {
+export async function checkReleaseBridges({ browser, origin, cookieForOrigin, environmentId, threads, htmlFile, tag }) {
   const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
   try {
     await context.addCookies([cookieForOrigin]);
@@ -119,6 +132,9 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
     const parentPath = `/${environmentId}/${parent.id}`;
     await page.goto(origin + parentPath);
     await page.locator("[data-chat-composer-main-surface]").first().waitFor();
+    await page.evaluate(() => {
+      localStorage.setItem("irisrail.settings.v1", JSON.stringify({ rowIcons: ["copy-thread", "copy", "branch"] }));
+    });
     for (const file of ["edge-mv3/navigation-bridge.js", "irisrail.user.js"]) {
       await page.addScriptTag({ path: fileURLToPath(new URL(`../../dist/${file}`, import.meta.url)) });
     }
@@ -132,6 +148,26 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
     assert.equal((await menuReply()).action, "export");
     await page.keyboard.press("Escape");
     console.log("Release bridge: native row menu selected IrisRail export");
+
+    // Capture only the synthetic row's clipboard writes inside this disposable context.
+    const copied = await page.evaluateHandle(() => {
+      const values = [];
+      Object.defineProperty(navigator, "clipboard", { value: { async writeText(text) { values.push(text); } } });
+      return values;
+    });
+    await row.hover();
+    await row.locator('[data-action="copy-thread"]:visible').click();
+    await page.waitForFunction(values => values.length === 1, copied);
+    const link = await copied.evaluate(values => values[0]);
+    assert.ok(link.includes(environmentId) && link.includes(parent.id), "Copy link identifies the originating thread");
+    await row.locator('[data-action="copy"]:visible').click();
+    const copyId = page.getByRole("menuitem", { name: /^(Thread ID|会话 ID)$/i });
+    await copyId.waitFor();
+    assert.equal(await page.getByRole("menuitem", { name: /^(Thread link|Copy link|会话链接|复制链接)$/i }).count(), 0);
+    await copyId.click();
+    await page.waitForFunction(values => values.length === 2, copied);
+    assert.equal(await copied.evaluate(values => values[1]), parent.id);
+    console.log("Release bridge: Copy link and Copy other returned the native thread link and ID");
 
     const request = { requestId: 1, environmentId, parentThreadId: parent.id, childThreadId: child.id,
       fullWidth: false, panelOnly: true, confirmDelete: true };
@@ -148,7 +184,7 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
       { environmentId, parentThreadId: parent.id, childThreadId: child.id });
     console.log("Release bridge: active child pane, parent route and delete confirmation preference passed");
 
-    await checkExternalHtml(page, origin, { environmentId, threadId: parent.id }, child.id, htmlFile, grants);
+    await checkExternalHtml(page, origin, { environmentId, threadId: parent.id }, child.id, htmlFile, grants, tag);
 
     const fullWidth = { ...request, requestId: 2, fullWidth: true, panelOnly: false };
     const mainReply = await nextReply(page, "irisrail:open-right-thread-result:v1");
@@ -163,6 +199,18 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
     console.log("Release bridge: opening the child in main closed only its side tab and retained the file tab");
 
     const visits = await findStore(page, "markThreadUnread");
+    const visibility = await visits.evaluate((store, id) => {
+      const visible = () => !document.dispatchEvent(new CustomEvent("irisrail:sidebar-visible:v1", { detail: id, cancelable: true }));
+      const original = store.getState().sidebarExcludedEnvironmentIds;
+      if (!Array.isArray(original)) return [visible()];
+      const before = visible();
+      store.setState({ sidebarExcludedEnvironmentIds: [id] });
+      const during = visible();
+      store.setState({ sidebarExcludedEnvironmentIds: original });
+      return [before, during, visible()];
+    }, environmentId);
+    assert.deepEqual(visibility, compareVersions(tag, "v0.1.17") < 0 ? [true] : [true, false, true],
+      "recovery follows the live sidebar filter before persistence");
     const completedAt = "2026-01-02T00:00:00.000Z", key = `${environmentId}:${second.id}`;
     await page.evaluate(input => {
       document.documentElement.dataset.irisrailMarkUnread = JSON.stringify(input);

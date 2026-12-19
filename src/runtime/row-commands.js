@@ -1,8 +1,9 @@
 export const commandNames = {
   archive: "归档会话", unread: "标为未读", branch: "创建聊天分支", rename: "重命名会话", pin: "置顶会话",
-  tasks: "查看子任务", chats: "查看关联聊天", origin: "查看来源会话", snooze: "暂缓", copy: "复制", settle: "收尾会话",
+  tasks: "查看子任务", chats: "查看关联聊天", origin: "查看来源会话", snooze: "暂缓",
+  "copy-thread": "复制链接", copy: "复制其他", settle: "收尾会话",
   delete: "删除会话", export: "导出 Markdown", "regenerate-title": "重新生成标题", context: "查看上下文窗口",
-  "filter-by-project": "按项目筛选", "project-settings": "项目设置", up: "上移一位", down: "下移一位", customize: "自定义快捷操作…"
+  up: "上移一位", down: "下移一位", customize: "自定义快捷操作…"
 };
 export const menuChoices = Object.keys(commandNames).filter(id => id !== "customize");
 export const iconChoices = menuChoices.filter(id => id !== "delete");
