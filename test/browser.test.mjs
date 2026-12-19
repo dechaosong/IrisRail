@@ -1153,7 +1153,12 @@ test("Edge displays one quota state while the first desktop view loads, resolves
       await page.press("Escape");
       await page.click(hud, "hud");
       await page.waitFor("matching quota in usage details", label => ui("hud", ".ir-quota-body .ir-note")?.innerText === label, label);
+      // A successful overview can arrive before the detail that moves the settings button.
+      if (label === "当前来源未提供额度") {
+        await page.waitFor("会话详情已载入", () => ui("hud", ".ir-context-totals")?.checkVisibility());
+      }
       await page.click(gear, "hud");
+      await page.waitFor("套餐配额设置已打开", () => ui("modal", ".ir-quota-empty .ir-setting-label")?.checkVisibility());
     };
     await page.click(hud, "hud");
     await page.click(gear, "hud");
