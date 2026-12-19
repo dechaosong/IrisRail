@@ -9,7 +9,8 @@ const releases = [
   ["0.1.13", "toast-CuwWVZD5.js", "S"],
   ["0.1.14", "presentation-q1oCasyZ.js", "L"],
   ["0.1.15", "diffRendering-DymrpUg7.js", "BC"],
-  ["0.1.16", "diffRendering-C4CKImKg.js", "Cw"]
+  ["0.1.16", "diffRendering-C4CKImKg.js", "Cw"],
+  ["0.1.17", "ownerWindow-C16ireSR.js", "wD"]
 ];
 
 test("a t3code window skips DOM menu replay before a host environment has been published", async () => {
@@ -43,7 +44,7 @@ for (const [version, asset, getter] of releases) {
       res.writeHead(404).end();
     });
     await withEdge(t, origin + "/", async page => {
-      await page.evaluate(async (asset, getter) => {
+      await page.evaluate(async (asset, getter, splitCopy) => {
         const { bindHostRowMenu } = await import("/src/adapters/host-menu.mjs");
         const { nativeRowShortcut } = await import("/src/adapters/native-menu.mjs");
         const { rowTools } = await import("/src/runtime/rows.js");
@@ -63,8 +64,11 @@ for (const [version, asset, getter] of releases) {
           row.id = id; row.dataset.threadItem = `local:${id}`;
           row.innerHTML = `<div data-sidebar-row role="button" tabindex="0" data-testid="sidebar-row-slim"><span>${id}</span></div>`;
         }
+        const link = { id: "copy-thread", label: splitCopy ? "Copy link" : "Thread link" };
+        const copy = { id: "copy", label: splitCopy ? "Copy other" : "Copy", children: [{ id: "copy-thread-id", label: "Thread ID" }] };
+        if (!splitCopy) copy.children.push(link);
         window.items = [{ id: "rename", label: "Rename" }, { id: "archive", label: "Archive" },
-          { id: "pin", label: "Pin" }, { id: "copy", label: "Copy", children: [{ id: "copy-thread-id", label: "Thread ID" }] },
+          { id: "pin", label: "Pin" }, ...(splitCopy ? [link, copy] : [copy]),
           { id: "snooze", label: "Snooze", children: [{ id: "snooze:custom", label: "Custom…" }] },
           { id: "delete", label: "Delete", destructive: true }];
         window.results = []; window.contextRequests = 0;
@@ -80,7 +84,7 @@ for (const [version, asset, getter] of releases) {
           shortcuts, applicable: () => true, labels: {}, disabled: {}, tips: {}
         }));
         layout(["pin", "copy", "snooze"], ["rename", "delete"]);
-      }, asset, getter);
+      }, asset, getter, version === "0.1.17");
       await page.waitFor("released menu binding", () => bound());
       const click = (row, id) => page.evaluate((row, id) => actionButton(row, id).click(), row, id);
       const result = () => page.evaluate(() => results.at(-1));
@@ -111,6 +115,17 @@ for (const [version, asset, getter] of releases) {
       assert.deepEqual((await shown()).at(-1), await page.evaluate(() => items.map(i => i.id)));
       await page.evaluate(() => choose(null));
       assert.equal((await shown()).length, 6);
+      await page.evaluate(() => layout(["copy-thread"], ["copy"]));
+      await click("child", "copy-thread");
+      assert.deepEqual(await result(), ["child", "copy-thread"]);
+      assert.equal((await shown()).length, 6);
+      await page.evaluate(() => layout(["pin"], ["copy-thread", "copy"]));
+      await click("child", "more");
+      assert.deepEqual((await shown()).at(-1), ["copy-thread", "copy", "irisrail-customize"]);
+      assert.deepEqual(await page.evaluate(() => presentations.at(-1).items[1].children.map(child => child.id)), ["copy-thread-id"]);
+      await page.evaluate(() => choose("copy-thread"));
+      assert.deepEqual(await result(), ["child", "copy-thread"]);
+      await page.evaluate(() => layout(["pin", "copy", "snooze"], ["rename", "delete"]));
       if (assets && version === "0.1.15") {
         await page.evaluate(async () => {
           delete window.desktopBridge;

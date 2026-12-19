@@ -1665,7 +1665,7 @@ export function usageStats(document, panel, actions) {
           chev.classList.add("ir-st-chevron");
           nameRow.append(chev);
         } else if (canDrill) {
-          nameRow.append(icon(document, "filter-by-project"));
+          nameRow.append(icon(document, "filter"));
         }
         mainCell.append(nameRow);
         if (row.sub) mainCell.append(el("small", "ir-st-sub", row.sub));

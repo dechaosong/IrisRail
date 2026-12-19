@@ -263,9 +263,10 @@ export async function installHostMenu(page, desktop) {
     window.menuBound = () => menu.show !== original;
     window.hostItems = [
       { id: "rename", label: "Rename" }, { id: "mark-unread", label: "Mark unread" },
-      { id: "copy", label: "Copy", children: [{ id: "copy-thread-id", label: "Copy thread ID" }] },
+      { id: "copy-thread", label: "Copy link" },
+      { id: "copy", label: "Copy other", children: [{ id: "copy-thread-id", label: "Copy thread ID" }] },
       { id: "archive", label: "Archive" }, { id: "settle", label: "Settle" }, { id: "regenerate-title", label: "Regenerate title", disabled: true },
-      { id: "filter-by-project", label: "Filter by project" }, { id: "project-settings", label: "Project settings" }, { id: "delete", label: "Delete" }
+      { id: "delete", label: "Delete" }
     ];
     const show = (items, position, source) => {
       window.lastMenu = { items, position, source };
@@ -357,7 +358,16 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
     if (path === "/assets/utils-BRWZdN09.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
       "let state = { draftsByThreadKey: {} }; const listeners = new Set(); export const F = {getState:()=>state, subscribe:callback=>{listeners.add(callback);return()=>listeners.delete(callback)}, get count(){return listeners.size}, set(next){state=next; for(const listener of listeners) listener()}};");
     if (path === "/assets/uiStateStore-fixture.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
-      "const state = { threadLastVisitedAtById: {}, calls: [], markThreadUnread(key, stamp) { this.calls.push([key, stamp]); this.threadLastVisitedAtById[key] = new Date(Date.parse(stamp) - 1).toISOString(); } }; export const r = { getState: () => state };");
+      `let state = { threadLastVisitedAtById: {}, calls: [], markThreadUnread(key, stamp) {
+        this.calls.push([key, stamp]); this.threadLastVisitedAtById[key] = new Date(Date.parse(stamp) - 1).toISOString();
+      } };
+      const listeners = new Set();
+      export const r = {
+        getState: () => state,
+        setState(patch) { state = { ...state, ...patch }; for (const listener of listeners) listener(state); },
+        subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+        get count() { return listeners.size; }
+      };`);
     if (rightPanel && path === "/assets/rightPanelStore-fixture.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(
       `export const P = (${rightPanelFixture})();`);
     if (path === "/bridge.js") return response.writeHead(200, { "content-type": "text/javascript" }).end(bridge);

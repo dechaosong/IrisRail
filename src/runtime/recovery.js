@@ -542,18 +542,19 @@ export function createRecovery(page, { sidebar, openThread, readDetail, dispatch
     while (detailInFlight < 3 && detailQueue.length) {
       const { item, env, generation, key } = detailQueue.shift();
       if (!open || disposed || env !== currentEnv || generation !== currentGeneration) continue;
-      if (detailCache.get(key)?.status !== "loading") continue;
+      const pending = detailCache.get(key);
+      if (pending?.status !== "loading") continue;
       detailInFlight++;
-      const signal = detailAbort ? AbortSignal.any([detailAbort.signal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000);
+      const signal = AbortSignal.any([detailAbort.signal, AbortSignal.timeout(8000)]);
       Promise.resolve().then(() => readDetail(env, item.threadId, signal)).then(detail => {
-        if (disposed || env !== currentEnv || generation !== currentGeneration) return;
+        if (disposed || detailCache.get(key) !== pending) return;
         const failure = detail?.latestFailure && detail.latestFailure.runId === item.expectedRunId
           ? detail.latestFailure
           : detail?.latestFailure ?? null;
         detailCache.set(key, { status: "ready", failure });
         if (failure?.hasPendingRequest) selected.delete(item.token);
       }).catch(() => {
-        if (disposed || env !== currentEnv || generation !== currentGeneration) return;
+        if (disposed || detailCache.get(key) !== pending) return;
         if (!signal.aborted) detailCache.set(key, { status: "error", failure: null });
         else detailCache.delete(key);
       }).finally(() => {
@@ -612,7 +613,7 @@ export function createRecovery(page, { sidebar, openThread, readDetail, dispatch
   }
 
   async function runRecovery(probe) {
-    if (dispatching || !canDispatch || !currentEnv) return;
+    if (!open || dispatching || !canDispatch || !currentEnv) return;
     const text = textarea.value.trim();
     if (!text) return;
     const chosen = selectedCandidates();
@@ -622,14 +623,14 @@ export function createRecovery(page, { sidebar, openThread, readDetail, dispatch
     lastResult = null;
     dispatchAbort?.abort();
     dispatchAbort = new AbortController();
-    const env = currentEnv, generation = currentGeneration;
+    const env = currentEnv, { signal } = dispatchAbort;
     syncPresetControls();
     renderLists(true);
     syncHeaderAndControls();
     syncFooter();
     try {
-      const response = await dispatchBatch(env, targets.map(({ threadId, expectedRunId }) => ({ threadId, expectedRunId })), text, dispatchAbort.signal);
-      if (disposed || env !== currentEnv || generation !== currentGeneration) return;
+      const response = await dispatchBatch(env, targets.map(({ threadId, expectedRunId }) => ({ threadId, expectedRunId })), text, signal);
+      if (signal.aborted) return;
       const results = Array.isArray(response?.results) ? response.results : [];
       for (const item of results) {
         const token = `${env}:${item.threadId}:${item.expectedRunId}`;
@@ -639,16 +640,16 @@ export function createRecovery(page, { sidebar, openThread, readDetail, dispatch
       lastResult = { results, probe };
       afterDispatch?.();
     } catch (error) {
-      if (disposed || env !== currentEnv || generation !== currentGeneration) return;
+      if (signal.aborted) return;
       lastResult = {
         error: currentLang === "en"
           ? "Could not dispatch batch recovery. Check the local daemon connection and try again."
           : (error?.message || "批量恢复请求未完成，请检查本机连接后重试。")
       };
     } finally {
-      dispatching = false;
-      dispatchAbort = null;
-      if (!disposed) {
+      if (!signal.aborted) {
+        dispatching = false;
+        dispatchAbort = null;
         syncPresetControls();
         renderLists(true);
         syncHeaderAndControls();

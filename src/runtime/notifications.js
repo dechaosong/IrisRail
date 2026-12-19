@@ -8,7 +8,7 @@ const childRuntime = new Set(["preparing", "starting", "running", "waiting"]);
 function coveredByHost(entry, mode) {
   if (!nativeModes.has(mode)) return false;
   const { thread, child, request, status } = entry;
-  if (status === "failed" || status === "completed-unread") return true;
+  if (status === "failed" || status === "completed-unread" || status === "waiting-action") return true;
   if (!request || request.kind === "auth_refresh") return false;
   if (!child) return true;
   const active = child.activityRunStatus === undefined ? childRuntime.has(child.status) : child.activityRunStatus !== null;
@@ -22,8 +22,12 @@ function completionToken(thread) {
   return [thread.latestRunId ?? null, timeMs(thread.latestRunCompletedAt)];
 }
 
-function eventToken({ thread, status, request, childKey }) {
+function eventToken({ thread, status, request, childKey, child }) {
   if (request) return JSON.stringify([childKey, request.id ?? request.kind, request.id ? null : request.createdAt]);
+  if (status === "waiting-action") {
+    const source = child ?? thread;
+    return [childKey, source.needsUserActionAt ?? source.latestRunId ?? source.latestRunCompletedAt];
+  }
   if (status === "completed-unread") return completionToken(thread);
   return thread.latestRunId ?? thread.latestRunCompletedAt ?? status;
 }

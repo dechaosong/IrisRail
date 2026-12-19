@@ -39,6 +39,10 @@ function targetOf(node) {
 // Stable desktop builds assign different public chunk names and export aliases.
 // The released-host regression exercises each binding against the actual client.
 const assetBindings = {
+  "ownerWindow-C16ireSR.js": {
+    runtime: "ownerWindow-C16ireSR.js", execute: "qO", registry: "sD", environment: "Xr", connection: "Ji", absoluteGrant: true,
+    media: "PierreEntryIcon-CBgEP0BP.js", fileReference: "Xv"
+  },
   "toast-CuwWVZD5.js": {
     runtime: "utils-BRWZdN09.js", execute: "Ff", registry: "Lu", assets: "themePalette-DTJWzGRC.js", environment: "Y",
     session: "session-D7Do7xzi.js", media: "mediaReference-DyPqma_R.js", fileReference: "t"

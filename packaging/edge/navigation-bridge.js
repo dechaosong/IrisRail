@@ -29,7 +29,7 @@ function bindBridge() {
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal, externalBrowserMenus);
   bindAutoHistory(self, signal);
-  let store, uiStore, unsubscribe, scheduled, animation, readingHost;
+  let store, uiStore, unsubscribe, unsubscribeUi, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
     discover: rightPanel.discover, closeThreadSurface: rightPanel.closeThreadSurface, current: () => routeRef(location.href),
@@ -75,6 +75,7 @@ function bindBridge() {
     clearTimeout(scheduled);
     cancelAnimationFrame(animation);
     unsubscribe?.();
+    unsubscribeUi?.();
     rightRequests.cancel();
     stopRightPanel?.();
     for (const undo of restore.splice(0)) undo();
@@ -163,13 +164,34 @@ function bindBridge() {
     try { Promise.resolve(self.__TSR_ROUTER__.navigate({ to: "/draft/$draftId", params: { draftId: draft[0] } })).catch(failed); }
     catch { failed(); }
   }, { capture: true });
+  async function observeUiStore() {
+    if (uiStore || signal.aborted) return;
+    const candidate = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore|collapsible|PierreEntryIcon)-[\w-]+\.js$/,
+      state => typeof state?.markThreadUnread === "function");
+    if (!candidate || signal.aborted || uiStore) return;
+    uiStore = candidate;
+    const changed = () => document.dispatchEvent(new Event("irisrail:sidebar-filter:v1"));
+    let excluded = uiStore.getState().sidebarExcludedEnvironmentIds;
+    unsubscribeUi = uiStore.subscribe?.(state => {
+      if (excluded === state.sidebarExcludedEnvironmentIds) return;
+      excluded = state.sidebarExcludedEnvironmentIds;
+      changed();
+    });
+    changed();
+  }
+  // T3 persists filters after a delay. Check its live state synchronously, including at dispatch.
+  on(document, "irisrail:sidebar-visible:v1", event => {
+    if (!uiStore || !event.detail || typeof event.detail !== "string") return;
+    const excluded = uiStore.getState().sidebarExcludedEnvironmentIds;
+    if (!excluded?.includes(event.detail)) event.preventDefault();
+  });
+  void observeUiStore();
+  if (document.readyState !== "complete") on(self, "load", observeUiStore, { once: true });
   async function syncUnread(key, completedAt) {
     const stamp = typeof completedAt === "number" ? new Date(completedAt).toISOString() : String(completedAt ?? "");
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
-    if (!uiStore) {
-      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore|collapsible)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
-    }
+    if (!uiStore) await observeUiStore();
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);
     try {

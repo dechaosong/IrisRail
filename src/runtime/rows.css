@@ -23,6 +23,7 @@ li[data-irisrail-stripe][data-irisrail-sortable]:not([data-irisrail-state], [ine
   content: ""; position: absolute; pointer-events: none; z-index: 11; inset: 50% auto auto 2px;
   transform: translateY(-50%); height: var(--ir-stripe-height); width: 3px; border-radius: 3px; background: var(--ir-row-line, color-mix(in srgb, var(--ir-state, var(--muted-foreground)) min(100%, calc(85% * var(--ir-row-stripe-scale, 1))), transparent));
 }
+li[data-irisrail-stripe][data-irisrail-state="waiting-action"]:not([inert], [inert] *) > [data-sidebar-row]::before,
 li[data-irisrail-stripe][data-irisrail-state="waiting-input"]:not([inert], [inert] *) > [data-sidebar-row]::before {
   background: var(--ir-state); box-shadow: 0 0 6px color-mix(in srgb, var(--ir-state) 36%, transparent);
   opacity: min(1, var(--ir-row-stripe-scale, 1));

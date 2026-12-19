@@ -1,4 +1,5 @@
 :is([data-irisrail-state="waiting-approval"],[data-status="waiting-approval"]) { --ir-state: var(--color-amber-500, #f59e0b); }
+:is([data-irisrail-state="waiting-action"],[data-status="waiting-action"]),
 :is([data-irisrail-state="waiting-input"],[data-status="waiting-input"]) { --ir-state: var(--color-violet-500, #a855f7); }
 :is([data-irisrail-state="running"],[data-status="running"]) { --ir-state: var(--color-blue-500, #3b82f6); }
 :is([data-irisrail-state="thread-wait"],[data-status="thread-wait"]) { --ir-state: var(--color-cyan-500, #06b6d4); }

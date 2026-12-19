@@ -12,7 +12,7 @@ export const protocolHeader = { "x-t3-orchestration-protocol": "2" };
 const versions = { shell: [3], thread: [5, 7], "server-config": [1] };
 const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
   "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
-  "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
+  "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
   "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
 
 function modelData(thread) {
@@ -22,6 +22,12 @@ function modelData(thread) {
 
 function rowData(thread) {
   const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
+  // Keep the newest mark for ordering and notification identity, without task descriptions.
+  let action;
+  for (const task of thread.pendingBackgroundTasks ?? []) {
+    if (task.needsUserAction !== true) continue;
+    if (!action || !action.needsUserActionAt || task.needsUserActionAt > action.needsUserActionAt) action = task;
+  }
   const relationship = lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
     lineage?.relationshipToParent ?? thread.relationshipToParent;
   return {
@@ -35,6 +41,7 @@ function rowData(thread) {
     rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
     parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
     relationshipToParent: relationship,
+    ...(action && { needsUserAction: true, needsUserActionAt: action.needsUserActionAt }),
     ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
       forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
     }),

@@ -159,6 +159,10 @@ function targetOf(node) {
 // Stable desktop builds assign different public chunk names and export aliases.
 // The released-host regression exercises each binding against the actual client.
 const assetBindings = {
+  "ownerWindow-C16ireSR.js": {
+    runtime: "ownerWindow-C16ireSR.js", execute: "qO", registry: "sD", environment: "Xr", connection: "Ji", absoluteGrant: true,
+    media: "PierreEntryIcon-CBgEP0BP.js", fileReference: "Xv"
+  },
   "toast-CuwWVZD5.js": {
     runtime: "utils-BRWZdN09.js", execute: "Ff", registry: "Lu", assets: "themePalette-DTJWzGRC.js", environment: "Y",
     session: "session-D7Do7xzi.js", media: "mediaReference-DyPqma_R.js", fileReference: "t"
@@ -328,7 +332,7 @@ return { slots, splitKey, realRows, realRow, nativeSettings, visibleSettings };
 modules["src/adapters/right-panel.mjs"] = (() => {
 const { composerRoute } = modules["src/adapters/selection.mjs"];
 
-const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation|collapsible)-[\w-]+\.js$/;
+const assetPattern = /\/assets\/(?:rightPanelStore|issuePresentation|collapsible|PierreEntryIcon)-[\w-]+\.js$/;
 const moduleSelector = 'script[type="module"][src], link[rel="modulepreload"][href], link[rel="preload"][as="script"][href]';
 const rightThreadEvents = {
   observe: "irisrail:observe-right-thread:v1", open: "irisrail:open-right-thread:v1",
@@ -463,14 +467,27 @@ const { hostComponents } = modules["src/adapters/host-components.mjs"];
 const rowMenuEvents = {
   prepare: "irisrail:prepare-row-menu:v1", result: "irisrail:row-menu-result:v1"
 };
-const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], copy: ["copy"], snooze: ["snooze", "unsnooze"],
-  settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], "filter-by-project": ["filter-by-project"],
-  "project-settings": ["project-settings"], delete: ["delete"] };
+const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], "copy-thread": ["copy-thread"], copy: ["copy"],
+  snooze: ["snooze", "unsnooze"], settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], delete: ["delete"] };
 // Stable releases rename the shared host API chunk and its minified getter alias.
 // Keep each alias tied to its audited release asset instead of invoking arbitrary exports.
-const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg))\.js$/;
-const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw" };
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-C16ireSR)\.js$/;
+const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD" };
 const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
+
+function shortcutItem(items, id) {
+  if (!Object.hasOwn(hostShortcutIds, id)) return;
+  const item = items.find(entry => hostShortcutIds[id].includes(entry.id));
+  // Before 0.1.17 the thread link lived inside Copy. Keep the host in charge of copying it.
+  if (id === "copy-thread" && !item) {
+    const parent = items.find(entry => entry.id === "copy");
+    const link = parent?.children?.find(child => child.id === id);
+    if (link) return { ...link, disabled: !!(parent.disabled || link.disabled) };
+  }
+  if (id !== "copy" || !item?.children) return item;
+  const children = item.children.filter(child => child.id !== "copy-thread");
+  if (children.length) return { ...item, children };
+}
 
 function selectedLeaf(items, id) {
   for (const item of items) {
@@ -508,7 +525,7 @@ async function hostStore(page, pattern, accepts) {
 }
 
 function hostComposerStore(page) {
-  return hostStore(page, /\/assets\/(?:button|utils|diffRendering)-[\w-]+\.js$/,
+  return hostStore(page, /\/assets\/(?:button|utils|diffRendering|ownerWindow)-[\w-]+\.js$/,
     state => state?.draftsByThreadKey && state.draftThreadsByThreadKey);
 }
 
@@ -674,10 +691,10 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
           if (!single) { report({}); return null; }
           const menuItems = [];
           for (const [id, label, disabled] of request.choices) {
-            const native = items.find(item => (Object.hasOwn(shortcutIds, id) && shortcutIds[id].includes(item.id)) ||
-              (id === "archive" && item.id === "archive") || (id === "unread" && item.id === "mark-unread"));
+            const native = shortcutItem(items, id);
             if (Object.hasOwn(shortcutIds, id)) {
-              if (native) menuItems.push({ ...native, separatorBefore: false, disabled: !!(native.disabled || disabled) });
+              if (native) menuItems.push({ ...native, label: id === "copy" || id === "copy-thread" ? label : native.label,
+                separatorBefore: false, disabled: !!(native.disabled || disabled) });
             } else if (Object.hasOwn(icons, id)) {
               menuItems.push({ id: `irisrail-${id}`, label, icon: native?.icon ?? icons[id],
                 disabled: !!(disabled || native?.disabled || (id === "branch" && items.some(item => item.id === "delete" && item.disabled))),
@@ -694,9 +711,9 @@ function bindHostRowMenu(page, signal, externalBrowserMenus) {
           } catch (error) { report({}); throw error; }
         }
         if (Object.hasOwn(hostShortcutIds, request.shortcut)) {
-          const item = single && items.find(item => hostShortcutIds[request.shortcut].includes(item.id) && !item.disabled);
-          report({ available: !!item });
-          if (!item) return null;
+          const item = single && shortcutItem(items, request.shortcut);
+          report({ available: !!item && !item.disabled });
+          if (!item || item.disabled) return null;
           if (!item.children) return item.id;
           const result = await original.call(this, item.children, args[0], request.source ?? args[1]);
           return signal.aborted ? null : selectedLeaf(item.children, result)?.id ?? null;
@@ -1278,7 +1295,7 @@ function bindBridge() {
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal, externalBrowserMenus);
   bindAutoHistory(self, signal);
-  let store, uiStore, unsubscribe, scheduled, animation, readingHost;
+  let store, uiStore, unsubscribe, unsubscribeUi, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
     discover: rightPanel.discover, closeThreadSurface: rightPanel.closeThreadSurface, current: () => routeRef(location.href),
@@ -1324,6 +1341,7 @@ function bindBridge() {
     clearTimeout(scheduled);
     cancelAnimationFrame(animation);
     unsubscribe?.();
+    unsubscribeUi?.();
     rightRequests.cancel();
     stopRightPanel?.();
     for (const undo of restore.splice(0)) undo();
@@ -1412,13 +1430,34 @@ function bindBridge() {
     try { Promise.resolve(self.__TSR_ROUTER__.navigate({ to: "/draft/$draftId", params: { draftId: draft[0] } })).catch(failed); }
     catch { failed(); }
   }, { capture: true });
+  async function observeUiStore() {
+    if (uiStore || signal.aborted) return;
+    const candidate = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore|collapsible|PierreEntryIcon)-[\w-]+\.js$/,
+      state => typeof state?.markThreadUnread === "function");
+    if (!candidate || signal.aborted || uiStore) return;
+    uiStore = candidate;
+    const changed = () => document.dispatchEvent(new Event("irisrail:sidebar-filter:v1"));
+    let excluded = uiStore.getState().sidebarExcludedEnvironmentIds;
+    unsubscribeUi = uiStore.subscribe?.(state => {
+      if (excluded === state.sidebarExcludedEnvironmentIds) return;
+      excluded = state.sidebarExcludedEnvironmentIds;
+      changed();
+    });
+    changed();
+  }
+  // T3 persists filters after a delay. Check its live state synchronously, including at dispatch.
+  on(document, "irisrail:sidebar-visible:v1", event => {
+    if (!uiStore || !event.detail || typeof event.detail !== "string") return;
+    const excluded = uiStore.getState().sidebarExcludedEnvironmentIds;
+    if (!excluded?.includes(event.detail)) event.preventDefault();
+  });
+  void observeUiStore();
+  if (document.readyState !== "complete") on(self, "load", observeUiStore, { once: true });
   async function syncUnread(key, completedAt) {
     const stamp = typeof completedAt === "number" ? new Date(completedAt).toISOString() : String(completedAt ?? "");
     const completed = Date.parse(stamp);
     if (!key || !Number.isFinite(completed)) return;
-    if (!uiStore) {
-      uiStore = await hostStore(self, /\/assets\/(?:issuePresentation|uiStateStore|collapsible)-[\w-]+\.js$/, state => typeof state?.markThreadUnread === "function");
-    }
+    if (!uiStore) await observeUiStore();
     if (signal.aborted) return;
     uiStore?.getState?.().markThreadUnread?.(key, stamp);
     try {

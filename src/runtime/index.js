@@ -430,12 +430,15 @@ export function install(page = window, desktop) {
     return ids.map(id => [id, model.labels[id] ?? commandNames[id]]);
   }, act, value => t(document, value), subscriptions.signal);
 
+  function allowNativeUnread(thread) {
+    return thread?.latestRunQuiet !== true && thread?.needsUserAction !== true;
+  }
   function rowModel(row) {
     const key = row.dataset.threadItem, ref = splitKey(key), thread = threads.get(key);
     const state = row.dataset.irisrailState, running = isRunning(thread) || state === "running" || state === "thread-wait";
     const paired = !!connection(ref?.environmentId);
     const stopped = thread?.status === "interrupted" || thread?.status === "cancelled";
-    const unread = !running && !stopped && (paired ? canMarkUnread(thread, state) : !desktopWindow);
+    const unread = !running && !stopped && (paired ? canMarkUnread(thread, state) : allowNativeUnread(thread));
     const extras = ref ? ["branch"] : [], labels = {}, tips = {};
     const target = row.querySelector(slots.button);
     if (thread?.pinnedAt || (!thread && (target?.dataset.sidebarParent === "pinned" ||
@@ -443,7 +446,7 @@ export function install(page = window, desktop) {
     if (thread?.settledAt) labels.settle = "取消会话收尾";
     if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
     if (running) tips.unread = "会话运行中，完成后可标为未读";
-    else if (stopped || (paired && !unread)) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
+    else if (!unread) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
     if (flags.subagents) {
       const group = related.get(key);
       if (group?.jobs.length) extras.push("tasks");
@@ -458,12 +461,11 @@ export function install(page = window, desktop) {
       if (extensionChoices.includes(id)) return extras.includes(id);
       if (id === "up") return !!group && index > 0;
       if (id === "down") return !!group && index < group.rows.length - 1;
-      if (id === "filter-by-project" || id === "project-settings") return !!thread?.projectId;
       return true;
     }
     return { extras, labels, tips, applicable, allowUnread: paired && unread, shortcuts: flags.menuActions,
       draggable: !!group, sortable: !!group && group.rows.length > 1,
-      disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || running || stopped || (paired && !unread),
+      disabled: { archive: busyRow || running || (!thread && !canConnect), unread: busyRow || !unread,
         branch: busyRow, pin: busyRow, rename: busyRow, export: busyRow } };
   }
   async function readHistory(ref, lifetime, summary) {
@@ -864,7 +866,7 @@ export function install(page = window, desktop) {
             document.dispatchEvent(new page.Event("irisrail:mark-unread:v1"));
           }
         } else if (desktopWindow) notify(desktopUnavailable(ref.environmentId));
-        else await nativeAction(row, unreadLabel, "标为未读");
+        else if (allowNativeUnread(threads.get(key) ?? thread)) await nativeAction(row, unreadLabel, "标为未读");
       }
       if (action === "archive") {
         if (desktopWindow && !(await waitConnection(ref.environmentId))) { notify(desktopUnavailable(ref.environmentId)); return; }
@@ -1193,6 +1195,13 @@ export function install(page = window, desktop) {
     }
     replyView.sync(contexts, locale(document, flags.lang));
   }
+  function recoveryEnvironment() {
+    if (flags.batchRecovery !== true || flags.powerSave) return null;
+    const id = desktop?.status().environmentId;
+    if (!id || !connection(id)?.recoverBatch) return null;
+    const visible = new page.CustomEvent("irisrail:sidebar-visible:v1", { detail: id, cancelable: true });
+    return document.dispatchEvent(visible) ? null : id;
+  }
   const recovery = createRecovery(page, {
     sidebar,
     openThread: key => navigateThread(key, page),
@@ -1201,9 +1210,8 @@ export function install(page = window, desktop) {
       return link ? readLiveDetail(link, { environmentId, threadId }, signal) : Promise.resolve(null);
     },
     dispatchBatch: (environmentId, items, text, signal) => {
-      const link = connection(environmentId);
-      if (!link?.recoverBatch) return Promise.reject(new Error("当前环境暂不支持批量恢复"));
-      return link.recoverBatch(items, text, signal);
+      if (environmentId !== recoveryEnvironment()) throw new Error("当前环境暂不支持批量恢复");
+      return connection(environmentId).recoverBatch(items, text, signal);
     },
     afterDispatch: () => refresh(true)
   });
@@ -1251,15 +1259,14 @@ export function install(page = window, desktop) {
     relations.render(rows, { threads, groups: related, routeKey: key, flags,
       activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers, environmentLabel });
     tools.render(rows, flags, rowModel);
-    const recoveryEnv = desktop?.status().environmentId ?? null;
-    const recoveryLink = recoveryEnv && connection(recoveryEnv);
+    const recoveryEnv = recoveryEnvironment();
     recovery.render({
       threads,
       environmentId: recoveryEnv,
       generation: recoveryEnv ? connectionGeneration(recoveryEnv) : null,
       providers: recoveryEnv ? frames.get(recoveryEnv)?.config?.providers ?? [] : [],
       lang: locale(document, flags.lang),
-      canRecover: Boolean(flags.batchRecovery === true && recoveryLink?.recoverBatch && !flags.powerSave),
+      canRecover: !!recoveryEnv,
       now
     });
     syncClock();
@@ -1435,6 +1442,7 @@ export function install(page = window, desktop) {
   });
   on(document, "irisrail:selection:v1", () => { render(); page.queueMicrotask(refreshSelection); });
   on(document, "irisrail:host-environment:v1", () => { render(); refreshSelection(); });
+  on(document, "irisrail:sidebar-filter:v1", render);
   on(document, "irisrail:notification-error:v1", () => notify("系统提醒暂时无法投递或打开会话"));
   on(document, "irisrail:access-failed:v1", () => notify("未能打开 T3 的授权列表"));
   for (const type of ["hashchange", "popstate", "focus"]) on(page, type, () => { mount(); refresh(true); });

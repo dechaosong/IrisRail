@@ -116,6 +116,26 @@ test("requests outrank failures, seen terminal runs move to history and host-con
   assert.equal(rowStatus({ status: "running", blockedOnThreadWait: true }), "thread-wait");
 });
 
+test("hidden child action waits roll up without counting as approvals or unread results", () => {
+  const child = job("child", "main", { ...complete, needsUserAction: true });
+  const threads = new Map(rows("local", { id: "main", status: "running" }, child));
+  assert.equal(taskGroup(child), "me");
+  assert.equal(taskLabel(child, taskGroup(child)), "需要我处理");
+  assert.equal(resultToken(child), null);
+  assert.deepEqual(attentionRows(threads).map(({ key, childKey, status }) => [key, childKey, status]),
+    [["local:main", "local:child", "waiting-action"]]);
+  child.pendingRuntimeRequest = { kind: "user_input" };
+  assert.equal(taskLabel(child, taskGroup(child)), "待我答复");
+  child.pendingRuntimeRequest = { kind: "command" };
+  assert.equal(taskLabel(child, taskGroup(child)), "待审批");
+  delete child.pendingRuntimeRequest;
+  child.creationSource = "provider";
+  assert.deepEqual(attentionRows(threads), []);
+  const quiet = { ...complete, latestRunQuiet: true };
+  assert.equal(resultToken(quiet), null);
+  assert.equal(taskGroup(quiet), "history");
+});
+
 test("only unread delegated failures roll up to their owning row and never cross environments", () => {
   const failed = { ...complete, status: "failed" };
   const threads = new Map(rows("local", { id: "main", status: "running" }, job("child", "main", failed),

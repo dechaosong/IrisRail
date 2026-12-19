@@ -73,12 +73,11 @@ async function clickDomMenuItem(page, button, matches, stillCurrent) {
 const nativeShortcutText = {
   rename: /^(?:Rename(?: thread| conversation)?|重命名(?:会话)?)$/i,
   pin: /^(?:(?:Un)?pin(?: thread| conversation)?|(?:取消)?置顶(?:会话)?)$/i,
-  copy: /^(?:Copy|复制)\s*[›▶]?$/i,
+  "copy-thread": /^(?:Copy link|Thread link|复制链接|会话链接)$/i,
+  copy: /^(?:Copy(?: other)?|复制(?:其他)?)\s*[›▶]?$/i,
   snooze: /^(?:Snooze|Wake thread|暂缓|唤醒(?:会话)?)\s*[›▶]?$/i,
   settle: /^(?:(?:Un)?settle(?: thread)?|收尾(?:会话)?|取消收尾|重新打开(?:会话)?)$/i,
   "regenerate-title": /^(?:Regenerate title|重新生成标题)$/i,
-  "filter-by-project": /^(?:Filter by project|按项目筛选)$/i,
-  "project-settings": /^(?:Project settings|项目设置)$/i,
   delete: /^(?:Delete(?: thread| conversation)?|删除(?:会话)?)$/i
 };
 

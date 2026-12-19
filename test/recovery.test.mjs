@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import { inspectFailureDetail, RECOVERY_MAX_BATCH, RECOVERY_MAX_PROMPT, recoveryCandidates, recoveryPresets } from "../src/adapters/recovery.mjs";
-import { threadData } from "../src/adapters/snapshots.mjs";
+import { shellData, threadData } from "../src/adapters/snapshots.mjs";
 import { controlApi, revisions, windowCredentials, windowHeader } from "../src/desktop/control.mjs";
 import { createSession } from "../src/desktop/session.mjs";
 import { listenQuota } from "../src/quota/server.mjs";
@@ -61,6 +61,26 @@ test("recoveryCandidates filters hidden/non-recoverable rows, clusters burst wav
   assert.equal(result.primary[2].hasActiveChild, true);
   assert.equal(result.primary[2].defaultChecked, false);
   assert.equal(result.earlier[0].defaultChecked, false);
+});
+
+test("recovery excludes action waits on shell rows and checks the active provider in detail", () => {
+  const pendingBackgroundTasks = [{ taskId: "login", kind: "command", awaited: true, needsUserAction: true }];
+  const thread = failedRow("login", { pendingBackgroundTasks });
+  const [row] = shellData(shell(thread)).threads;
+  for (const item of [thread, row]) {
+    assert.deepEqual(recoveryCandidates(new Map([["a:login", item]]), "a").all, []);
+    assert.equal(inspectFailureDetail({ projection: { thread: item } }, "login").hasPendingRequest, true);
+  }
+  const projection = {
+    thread: failedRow("login", { activeProviderThreadId: "current" }),
+    providerThreads: [
+      { id: "previous", pendingBackgroundTasks },
+      { id: "current", pendingBackgroundTasks: [{ taskId: "build", kind: "command", awaited: true }] }
+    ]
+  };
+  assert.equal(threadData({ projection }, "login").latestFailure.hasPendingRequest, false);
+  projection.providerThreads[1].pendingBackgroundTasks = pendingBackgroundTasks;
+  assert.equal(threadData({ projection }, "login").latestFailure.hasPendingRequest, true);
 });
 
 test("recoveryCandidates distinguishes scattered failures and avoids auto-checking stale >24h failures", () => {
@@ -149,12 +169,16 @@ function createRecoveryEnv(t, detailMap, { dispatchErrorFor = new Set(), stagger
     }
     assert.fail(`unexpected path ${url.pathname}`);
   };
+  let publishShell;
   class Socket {
     constructor() { queueMicrotask(() => { this.readyState = 1; this.onopen(); }); }
     send(text) {
       const frame = JSON.parse(text);
       if (frame._tag === "Ack") return;
-      if (frame.tag === "orchestration.subscribeShell") return;
+      if (frame.tag === "orchestration.subscribeShell") {
+        publishShell = (...values) => this.onmessage({ data: JSON.stringify({ requestId: frame.id, _tag: "Chunk", values }) });
+        return;
+      }
       if (frame.tag === "subscribeServerConfig") {
         queueMicrotask(() => this.onmessage({ data: JSON.stringify({ requestId: frame.id, _tag: "Chunk", values: [{ type: "snapshot", config: { providers: [] } }] }) }));
         return;
@@ -177,8 +201,30 @@ function createRecoveryEnv(t, detailMap, { dispatchErrorFor = new Set(), stagger
     recoveryStaggerMs: staggerMs
   });
   t.after(session.close);
-  return { session, dispatches, dispatchTimes };
+  return { session, dispatches, dispatchTimes, publishShell: (...values) => publishShell(...values) };
 }
+
+test("recoverBatch blocks an action wait reported by either live detail or a newer shell update", async t => {
+  const pendingBackgroundTasks = [{ kind: "command", taskId: "login", needsUserAction: true }];
+  const detail = id => ({ snapshotSequence: 10, projection: { thread: { ...sample(id), ...failedRow(id) } } });
+  const waiting = detail("detail");
+  waiting.projection.providerThreads = [{ id: "provider-thread", pendingBackgroundTasks }];
+  const { session, dispatches, publishShell } = createRecoveryEnv(t, new Map([
+    ["detail", waiting], ["shell", detail("shell")]
+  ]));
+  await session.pair("a");
+  publishShell({ kind: "snapshot", snapshot: shell(failedRow("shell"), 10) }, { kind: "synchronized" },
+    { kind: "thread.updated", sequence: 11, location: "active", thread: failedRow("shell", { pendingBackgroundTasks }) });
+  const items = ["detail", "shell"].map(threadId => ({ threadId, expectedRunId: `run-${threadId}` }));
+  const { results } = await session.recoverBatch({ environmentId: "a", items, text: "继续吧" });
+  assert.deepEqual(results, items.map(item => ({ ...item, outcome: "skipped_blocked" })));
+  assert.deepEqual(dispatches, []);
+  waiting.projection.providerThreads[0].pendingBackgroundTasks = [];
+  publishShell({ kind: "thread.updated", sequence: 12, location: "active", thread: failedRow("shell") });
+  const retried = await session.recoverBatch({ environmentId: "a", items, text: "继续吧" });
+  assert.deepEqual(retried.results, items.map(item => ({ ...item, outcome: "dispatched" })));
+  assert.deepEqual(dispatches.map(item => item.threadId), ["detail", "shell"]);
+});
 
 test("session.recoverBatch verifies live state before dispatch, guards duplicates, staggers dispatches, and isolates item failures", async t => {
   const makeDetail = (id, runId, patch = {}) => ({

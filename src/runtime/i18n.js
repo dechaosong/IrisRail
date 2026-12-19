@@ -67,10 +67,10 @@ const english = {
   "点击选择操作。拖动已选项到任意格子排序，也可按 Alt＋← / →。": "Click to select actions. Drag a selected action to any cell to reorder, or use Alt + ← / →.",
   "仅可加入 ⋯ 菜单": "Available only in the ⋯ menu", "已选": "Selected",
   "删除会话": "Delete conversation",
-  "重新生成标题": "Regenerate title", "按项目筛选": "Filter by project", "项目设置": "Project settings",
+  "重新生成标题": "Regenerate title", "复制链接": "Copy link", "复制其他": "Copy other",
   "上移一位": "Move up", "下移一位": "Move down", "等待子任务": "Waiting for subtasks",
   "重命名会话": "Rename conversation", "置顶会话": "Pin conversation", "取消置顶": "Unpin conversation",
-  "暂缓": "Snooze", "唤醒会话": "Wake conversation", "复制": "Copy", "自定义快捷操作…": "Customize shortcuts…",
+  "暂缓": "Snooze", "唤醒会话": "Wake conversation", "自定义快捷操作…": "Customize shortcuts…",
   "查看上下文窗口": "View context window", "查看子任务": "View subtasks", "查看关联聊天": "View related chats", "查看来源会话": "View source conversation",
   "T3 继续显示运行中计时与未读徽章。": "T3 shows running timers and unread badges.",
   "子任务与关联聊天": "Subtasks and related chats", "子任务": "Subtasks", "关联聊天": "Related chats", "聊天分支": "Chat branch",
@@ -88,7 +88,7 @@ const english = {
   "返回清单": "Back to list", "去原对话处理": "Respond in conversation", "打开原对话": "Open conversation",
   "来源会话": "Source conversation", "分支起点": "Branch point", "定位到分支起点": "Go to branch point", "关闭": "Close",
   "T3 未能打开来源会话": "Could not open the source conversation", "已打开来源会话，该回合尚未载入时间线": "Source conversation opened. That turn is not loaded in the timeline.",
-  "后台待处理与完成提醒": "Background alerts", "窗口在后台时，提醒审批、提问、失败和普通会话完成。定时任务成功完成时保持静默。": "Get background alerts for approvals, questions, failures and ordinary completions. Successful scheduled runs stay quiet.",
+  "后台待处理与完成提醒": "Background alerts", "窗口在后台时，提醒审批、提问、需你处理的后台任务、失败和普通会话完成。定时任务成功完成时保持静默。": "Get background alerts for approvals, questions, tasks that need your action, failures and ordinary completions. Successful scheduled runs stay quiet.",
   "会话状态底色": "Tint rows by status", "用淡色背景区分运行、等待和完成的会话。": "Tint the background of running, waiting and completed conversations.",
   "显示左侧亮条": "Show left status bar", "沿会话行左侧显示状态色条。": "Show a colored status bar along the left edge of each conversation.",
   "桌面插件": "Desktop plugin", "停用 IrisRail": "Turn off IrisRail", "启用 IrisRail": "Enable IrisRail", "IrisRail 已停用": "IrisRail is off",
@@ -243,7 +243,7 @@ const english = {
   "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。": "Show environment badges on cross-environment subtasks and related chats, and fall back to remote provider limits when viewing remote threads.",
   "失败恢复": "Failure recovery",
   "侧栏失败聚合与批量恢复": "Sidebar failure banner and batch recovery",
-  "本机配对环境中同时有 2 个及以上失败会话时，在侧栏顶部显示聚合入口，并支持核查后错峰批量恢复。": "When 2 or more top-level threads fail in the paired local environment, show a sidebar banner to inspect and recover them in staggered batches.",
+  "侧栏显示已配对的本机环境且有至少 2 个可恢复的顶层失败会话时，在顶部显示入口，可检查详情后批量恢复。": "Show a banner to inspect and recover failed threads when the paired local environment is visible and at least two top-level threads qualify.",
   "本机": "Local"
 };
 
