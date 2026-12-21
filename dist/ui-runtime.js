@@ -4812,7 +4812,9 @@ return { sameOriginConnection };
 modules["src/adapters/local-html-client.mjs"] = (() => {
 const tabSelector = "[data-right-panel-tab-list] [data-active-tab]";
 const chipSelector = ".chat-markdown-file-link";
-const fileTargetSelector = `${tabSelector}, ${chipSelector}`;
+// T3 renders a custom Markdown label as a text link without the file chip class.
+const fileLinkSelector = `${chipSelector}, .chat-markdown a[href][data-markdown-copy]`;
+const fileTargetSelector = `${tabSelector}, ${fileLinkSelector}`;
 const localRequest = "irisrail:local-html:v1";
 const localResult = "irisrail:local-html-result:v1";
 
@@ -4823,7 +4825,7 @@ function webUrl(value) {
 }
 
 // The desktop credential stays in the isolated world. Accept one request for
-// the exact chip/tab that received a physical context click, while enabled.
+// the exact file link or tab that received a physical context click, while enabled.
 function bindLocalHtmlClient(page, desktop, enabled, signal) {
   if (!desktop) return;
   let clicked;
@@ -4846,7 +4848,7 @@ function bindLocalHtmlClient(page, desktop, enabled, signal) {
   }, { signal });
 }
 
-return { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
+return { tabSelector, chipSelector, fileLinkSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
 })();
 modules["src/adapters/turn-history.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
@@ -10098,7 +10100,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "2.0.12";
+const version = "2.0.13";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {

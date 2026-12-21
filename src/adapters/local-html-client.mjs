@@ -1,6 +1,8 @@
 export const tabSelector = "[data-right-panel-tab-list] [data-active-tab]";
 export const chipSelector = ".chat-markdown-file-link";
-export const fileTargetSelector = `${tabSelector}, ${chipSelector}`;
+// T3 renders a custom Markdown label as a text link without the file chip class.
+export const fileLinkSelector = `${chipSelector}, .chat-markdown a[href][data-markdown-copy]`;
+export const fileTargetSelector = `${tabSelector}, ${fileLinkSelector}`;
 export const localRequest = "irisrail:local-html:v1";
 export const localResult = "irisrail:local-html-result:v1";
 
@@ -11,7 +13,7 @@ export function webUrl(value) {
 }
 
 // The desktop credential stays in the isolated world. Accept one request for
-// the exact chip/tab that received a physical context click, while enabled.
+// the exact file link or tab that received a physical context click, while enabled.
 export function bindLocalHtmlClient(page, desktop, enabled, signal) {
   if (!desktop) return;
   let clicked;

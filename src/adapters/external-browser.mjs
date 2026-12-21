@@ -1,4 +1,4 @@
-import { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl } from "./local-html-client.mjs";
+import { tabSelector, fileLinkSelector, fileTargetSelector, localRequest, localResult, webUrl } from "./local-html-client.mjs";
 import { hostComponents } from "./host-components.mjs";
 
 const externalId = "irisrail-open-external";
@@ -26,9 +26,9 @@ function targetOf(node) {
     if (content?.threadRef.environmentId !== item.environmentId || !content?.threadRef.threadId) return null;
     return { kind: "fileTab", path: item.surface.relativePath, ref: content.threadRef, cwd: content.files?.workspaceRoot };
   }
-  const chip = node.closest?.(chipSelector);
-  if (chip) {
-    const props = componentProps(chip);
+  const link = node.closest?.(fileLinkSelector);
+  if (link) {
+    const props = componentProps(link);
     const file = props.find(p => typeof p.resolveDragPath === "function" && p.threadRef);
     if (!file || !htmlPath(file.iconPath)) return null;
     return { kind: "chip", ref: file.threadRef, resolvePath: file.resolveDragPath, cwd: props.find(p => typeof p.cwd === "string")?.cwd };

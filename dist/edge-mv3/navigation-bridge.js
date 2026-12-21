@@ -60,7 +60,9 @@ return { composerKey, composerRoute, composerState, reasoningEffort, modelSlug, 
 modules["src/adapters/local-html-client.mjs"] = (() => {
 const tabSelector = "[data-right-panel-tab-list] [data-active-tab]";
 const chipSelector = ".chat-markdown-file-link";
-const fileTargetSelector = `${tabSelector}, ${chipSelector}`;
+// T3 renders a custom Markdown label as a text link without the file chip class.
+const fileLinkSelector = `${chipSelector}, .chat-markdown a[href][data-markdown-copy]`;
+const fileTargetSelector = `${tabSelector}, ${fileLinkSelector}`;
 const localRequest = "irisrail:local-html:v1";
 const localResult = "irisrail:local-html-result:v1";
 
@@ -71,7 +73,7 @@ function webUrl(value) {
 }
 
 // The desktop credential stays in the isolated world. Accept one request for
-// the exact chip/tab that received a physical context click, while enabled.
+// the exact file link or tab that received a physical context click, while enabled.
 function bindLocalHtmlClient(page, desktop, enabled, signal) {
   if (!desktop) return;
   let clicked;
@@ -94,7 +96,7 @@ function bindLocalHtmlClient(page, desktop, enabled, signal) {
   }, { signal });
 }
 
-return { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
+return { tabSelector, chipSelector, fileLinkSelector, fileTargetSelector, localRequest, localResult, webUrl, bindLocalHtmlClient };
 })();
 modules["src/adapters/host-components.mjs"] = (() => {
 // A DOM node can point at either half of React's tree. Only use the committed
@@ -118,7 +120,7 @@ function hostComponents(node) {
 return { hostComponents };
 })();
 modules["src/adapters/external-browser.mjs"] = (() => {
-const { tabSelector, chipSelector, fileTargetSelector, localRequest, localResult, webUrl } = modules["src/adapters/local-html-client.mjs"];
+const { tabSelector, fileLinkSelector, fileTargetSelector, localRequest, localResult, webUrl } = modules["src/adapters/local-html-client.mjs"];
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
 
 const externalId = "irisrail-open-external";
@@ -146,9 +148,9 @@ function targetOf(node) {
     if (content?.threadRef.environmentId !== item.environmentId || !content?.threadRef.threadId) return null;
     return { kind: "fileTab", path: item.surface.relativePath, ref: content.threadRef, cwd: content.files?.workspaceRoot };
   }
-  const chip = node.closest?.(chipSelector);
-  if (chip) {
-    const props = componentProps(chip);
+  const link = node.closest?.(fileLinkSelector);
+  if (link) {
+    const props = componentProps(link);
     const file = props.find(p => typeof p.resolveDragPath === "function" && p.threadRef);
     if (!file || !htmlPath(file.iconPath)) return null;
     return { kind: "chip", ref: file.threadRef, resolvePath: file.resolveDragPath, cwd: props.find(p => typeof p.cwd === "string")?.cwd };
