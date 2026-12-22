@@ -403,6 +403,16 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         await control.refreshQuota?.(body);
         return response.end(JSON.stringify(quotas[body.instanceId]));
       }
+      if (path === "/fixture/widget-sync" || path === "/fixture/usage-options") {
+        const result = await control.usageSettings?.(path,body);
+        if (!result || result.error) response.statusCode = 409;
+        return response.end(JSON.stringify(result ?? { error:"changed" }));
+      }
+      if (path === "/fixture/account-alias") {
+        const result = await control.setAlias?.(body);
+        if (!result) response.statusCode = 409;
+        return response.end(JSON.stringify(result ?? { error:"usage_scope_changed" }));
+      }
       if (path === "/fixture/quota-wakeup") {
         const result = await control.configureWakeup?.(body);
         if (!result) response.statusCode = 409;

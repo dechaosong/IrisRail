@@ -3,6 +3,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { setImmediate as yieldTurn } from "node:timers/promises";
+import { fields, number, sub, text, varint } from "./antigravity-fields.mjs";
 import { antigravityProfile } from "./quota-probes.mjs";
 
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -12,62 +13,6 @@ const maxGeneratorBytes = 32 * 1024 * 1024;
 const fileTools = new Set(["view_file", "view_file_outline", "view_code_item", "read_file"]);
 const tokenGroups = new Map([[1, "system"], [2, "definitions"], [3, "memory"], [4, "definitions"],
   [5, "skills"], [6, "agents"]]);
-
-// Read the protobuf fields used by the native SQLite format. Length-delimited
-// fields are slices: prompt bodies, tool arguments and headers are never decoded.
-function varint(bytes, cursor) {
-  let n = 0;
-  for (let i = 0; i < 10 && cursor.pos < bytes.length; i++) {
-    const b = bytes[cursor.pos++];
-    n += (b & 127) * 2 ** (7 * i);
-    if (b < 128) return n;
-  }
-  throw Error("Invalid Antigravity record");
-}
-
-function fields(bytes) {
-  const out = new Map(), cursor = { pos:0 };
-  while (cursor.pos < bytes.length) {
-    const tag = varint(bytes, cursor), id = Math.floor(tag / 8), wire = tag % 8;
-    if (!id || id > 0x1fffffff) throw Error("Invalid Antigravity field");
-    let value;
-    if (wire === 0) value = varint(bytes, cursor);
-    else {
-      const size = wire === 2 ? varint(bytes, cursor) : wire === 5 ? 4 : wire === 1 ? 8 : -1;
-      if (size < 0 || size > bytes.length - cursor.pos) throw Error("Invalid Antigravity field length");
-      value = bytes.subarray(cursor.pos, cursor.pos + size);
-      cursor.pos += size;
-    }
-    if (!out.has(id)) out.set(id, []);
-    out.get(id).push(value);
-  }
-  return out;
-}
-
-function one(message, id) {
-  const values = message.get(id);
-  if (values?.length > 1) throw Error("Ambiguous Antigravity field");
-  return values?.[0];
-}
-
-function number(message, id, missing = 0) {
-  const value = one(message, id);
-  if (value === undefined) return missing;
-  if (!count(value)) throw Error("Invalid Antigravity count");
-  return value;
-}
-
-function sub(message, id) {
-  const bytes = one(message, id);
-  if (bytes === undefined) return new Map();
-  if (!(bytes instanceof Uint8Array)) throw Error("Invalid Antigravity message");
-  return fields(bytes);
-}
-
-function text(message, id) {
-  const bytes = one(message, id);
-  return bytes instanceof Uint8Array && bytes.length <= 512 ? bytes.toString("utf8") : undefined;
-}
 
 function receipt(uncached, cached, output) {
   if (![uncached, cached, output, uncached + cached].every(count)) throw Error("Invalid Antigravity usage");

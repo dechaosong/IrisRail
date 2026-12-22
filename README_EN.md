@@ -1,10 +1,25 @@
 <h1 align="center"><img src="docs/images/overview/irisrail.png" width="48" height="48" align="absmiddle" alt=""> IrisRail</h1>
 
-<p align="center">An unofficial add-on for T3 Code. Track subtasks and related chats in the sidebar, see live quota, cache and speed in the composer, and inspect turn-by-turn context and cross-session usage.</p>
+<p align="center">An unofficial add-on for T3 Code. Track subtasks in the sidebar, see live quota, cache and speed in the composer, and check account limits and model usage on Mac and iPhone.</p>
 
-<p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
+<p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v2.0.13](https://github.com/dechaosong/IrisRail/releases/tag/v2.0.13) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v3.0.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
+
+## New in 3.0 · Multiple accounts and iPhone widgets
+
+On a paired Mac, open **IrisRail Settings → Usage statistics**. **T3 sessions** remains the default. Use the gear to enable **This Mac**, **Accounts**, **Record quota history** or **Codex daily reports**. **New reports and phone sync are off by default and configured separately.**
+
+| Weekly limits for Codex and Gemini | Today's local tokens and seven-day trend |
+| --- | --- |
+| ![Remaining weekly quotas and reset times for two pools](docs/images/features/en/widget-quota.png) | ![Today's tokens by model and the seven-day trend](docs/images/features/en/widget-usage.png) |
+
+These **Phone widget (Beta)** previews show medium widgets with sample data. Choose from three sizes and sync up to four accounts. You can name two Codex accounts and show them side by side.
+
+1. Install [Scriptable](https://scriptable.app/) on iPhone. On one personal Mac, open **Usage statistics → Phone widget**, choose the accounts, data and Scriptable folder in iCloud Drive, then click **Enable and sync**. No code signing or T3 Connect required.
+2. Add two Scriptable widgets on iPhone and select **IrisRail** for both. With Codex and Antigravity (AGY) synced, leave the first **Parameter** blank for weekly limits. Enable local tokens in the sync settings and enter `usage` on the second widget for model usage. You can also choose accounts, pools and periods on Mac and copy the parameter.
+
+Optional automatic sync writes about every five minutes while the Mac is awake and T3 is running and paired. iOS schedules widget refreshes. Previewing never exports data. [Setup, parameters, CLI and how to stop sync](docs/ios-widgets/SCRIPTABLE_EN.md)
 
 ## Side-by-side preview
 
@@ -63,6 +78,17 @@ Click the reading beside the model picker and choose **View session analysis** t
 - **Session analysis**: select any point on the **Overview** context chart to see window usage and growth since the previous comparable turn. Open **Turns & tools** to inspect input, cache reads, output and recorded command output text (categories inferred from visible text are marked as estimates; tool output sizes are in bytes). Compare cache hits and recorded compactions in **Cache & compaction**, or click **Load full history** when a recent snapshot is missing earlier turns.
 - **Usage statistics** supports date, archive scope, project and model filters, defaulting to all active and archived sessions. Reopening the page shows saved totals first and reads new or changed sessions. **Coverage** lists counted complete and partial main-model receipts (including interrupted or failed turns that recorded token usage) alongside cache readings. The hit rate is weighted by input tokens. Select a day and a session to jump to its largest comparable context increase that day. Going back preserves your filters. Switch from **Recent snapshots** to **Full history** for older turns.
 
+### Which usage report should I use?
+
+| Question | View | Coverage |
+| --- | --- | --- |
+| Which project or session used the most? | **T3 sessions** | Sessions and subtasks in the current T3 environment. Filter by project, date or model. |
+| How many tokens did each model use on this Mac? | **This Mac** | Authorized local Codex and AGY records, potentially including other clients. Complete results are cached for five minutes. Optional Magpie and Kaboo checks keep overlapping records out of the total. |
+| How much quota is left across accounts? | **Accounts** | Five-hour and weekly balances and reset times by account and model pool. Activity on other devices can affect the same pool. Assign names and optionally chart the past 24 hours or seven days. |
+| How much did a Codex account use each day? | **Accounts → Daily tokens** | Enable **Codex daily reports** to view 7, 30 or 90 days by provider report date. Reports can lag and are cached for an hour after a successful read. |
+
+A single request can appear in T3 sessions, local logs and daily reports. **Do not add these totals.** Several Macs can each check the same account balance. Local model totals cover one Mac, and the phone reads the summary from the Mac that publishes it.
+
 ### Live throughput, per-reply usage and right-pane readings
 
 - **Output speed**: the **5-second rate** estimates streaming main-chat output and calibrates once receipts arrive, returning to zero when idle for five seconds or after a run ends. The **3-minute average** includes idle time. The **session average** counts only finished main-agent runs with complete receipts and shows coverage when data is partial.
@@ -97,14 +123,14 @@ Open **T3 Settings → Appearance → IrisRail** or click the gear icon in Usage
 
 ## Installation
 
-All three installs share the same sidebar, composer HUD, session analysis and usage statistics. Choose **macOS desktop** for cross-account quotas, local HTML opening from original paths, in-window updates and local maintenance. Browser installs (**Edge extension** and **Userscript**) read the usage data supplied by the open T3 site.
+All three installs share the sidebar, composer HUD, session analysis and T3 session statistics. Choose **macOS desktop** for local and account reports, iPhone widgets, opening local HTML at its original path, in-window updates and local maintenance. Browser installs read the usage data supplied by the open T3 site.
 
 ### macOS desktop
 
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v2.0.13 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.0.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -113,13 +139,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v2.0.13.zip](https://github.com/dechaosong/IrisRail/releases/download/v2.0.13/irisrail-edge-v2.0.13.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.0.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail-edge-v3.0.0.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v2.0.13/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 
@@ -132,6 +158,7 @@ Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http
 
 - **Updates**
   - **macOS desktop** (`0.9.0+`): click **Update available** in Usage details, or open **IrisRail Settings → Privacy & maintenance → IrisRail updates** and choose **Update now**. The daemon fetches the stable release tag, verifies its Git objects and package version, saves the switch only after the open window confirms the new version, and rolls back if activation fails. You can also check from the terminal with `node bin/irisrail.mjs check-update`.
+  - **iPhone widgets** ship with the desktop app as a script and sync service. Keep your existing v7 script. For an older version, choose **Back up and update** under **Usage statistics → Phone widget**. Existing parameters still work.
   - **Edge extension**: replace the contents of the unpacked extension folder, click **Reload** in `edge://extensions` and refresh T3.
   - **Userscript**: update through Tampermonkey or Violentmonkey.
 - **Status checks & recovery**
@@ -139,7 +166,7 @@ Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http
   - After a Mac restart or choosing **Later**, open **IrisRail** via Spotlight (`⌘ Space`) or `~/Applications/IrisRail.app`, or run `node bin/irisrail.mjs resume` in the install directory. Turning IrisRail off in Settings pauses startup prompts while preserving your preferences.
   - Upgrading older installs: `v1.0.0` can also resume via `~/Library/Application Support/IrisRail/Enable IrisRail.command`. For a first upgrade from `0.8.x`, update the files in the original install directory and reload the login item with `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`.
 - **Uninstall**
-  - **macOS desktop**: if you turned on **Block T3 telemetry**, disable it first in **Privacy & maintenance** so original settings are restored. Then run `node bin/irisrail.mjs disable` in the install directory and revoke IrisRail in T3’s authorized clients.
+  - **macOS desktop**: if you set up widgets, stop sync under **Usage statistics → Phone widget** and check the iCloud summary first. If you turned on **Block T3 telemetry**, disable it first in **Privacy & maintenance** so original settings are restored. Then run `node bin/irisrail.mjs disable` in the install directory and revoke IrisRail in T3’s authorized clients.
   - **Edge extension / Userscript**: remove it from your browser extension or userscript manager and refresh T3.
 
 ## Data, permissions and security
@@ -150,6 +177,7 @@ Model calls and sign-in are handled by T3 and your chosen provider. IrisRail col
 
 | Scope | What is accessed and where it is stored |
 | --- | --- |
+| **Optional reports & widgets** | Quota history and names are stored on the Mac. Enabling sync writes the script and a plain-text summary of selected readings to personal iCloud Drive. Only names marked **Show in widget** are included. Chats and sign-in credentials stay out. Use a Mac where this export is permitted. |
 | **Threads & pairing** | Browser installs reuse the open T3 site’s session. Desktop uses the official `t3 pair` flow over loopback and stores its pairing credential in macOS Keychain. UI preferences, ordering and read markers stay on the client. |
 | **Desktop window attachment** | The daemon verifies that the target is a T3 main window before injecting the runtime. |
 | **Quotas & updates** | macOS desktop can query provider services through the local Codex and Antigravity CLIs. Update checks read public GitHub Releases; downloaded updates are stored in `~/Library/Application Support/IrisRail/releases/`. |

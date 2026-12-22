@@ -313,6 +313,12 @@ svg { display: block; flex: none; }
 .ir-modal .ir-settings-top, .ir-modal .ir-tabs, .ir-modal .ir-settings-body > .ir-preset { flex: none; }
 .ir-modal .ir-settings-body { padding-bottom: 0; }
 .ir-modal .ir-settings-page { margin-inline: -14px; padding: 0 14px 14px; }
+/* Statistics load asynchronously. Keep the centered dialog and its tabs still. */
+.ir-modal[open]:has(.ir-settings:not([hidden]) .ir-usage-page:not([hidden])) { height: min(82dvh, 700px); }
+.ir-modal .ir-settings:has(.ir-usage-page:not([hidden])),
+.ir-modal .ir-settings-body:has(.ir-usage-page:not([hidden])),
+.ir-modal .ir-usage-page { flex: 1; }
+.ir-modal .ir-usage-page { scrollbar-gutter: stable; }
 .ir-modal .ir-settings-page, .ir-modal > [data-irisrail-host="usage-analysis"] {
   min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--foreground) 30%, transparent) transparent;

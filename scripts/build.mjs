@@ -58,8 +58,13 @@ ${manifest.host_permissions.map(pattern => `// @match        ${pattern}`).join("
 // @run-at       document-idle
 // ==/UserScript==
 ${runtime}`;
+// Scriptable imports one standalone file. Keep its layout in sync with the desktop preview.
+const widgetLayout = (await source("src/runtime/widget-layout.js")).replace(/^export /gm, "");
+const scriptable = (await source("src/scriptable/phone.js")).replace("// __WIDGET_LAYOUT__", () => widgetLayout);
+await mkdir(join(root,"packaging/scriptable"),{recursive:true});
 await mkdir(edge, { recursive: true });
 await Promise.all([
+  writeFile(join(root, "packaging/scriptable/IrisRail.js"), scriptable),
   writeFile(join(dist, "ui-runtime.js"), runtime),
   writeFile(join(edge, "ui-runtime.js"), runtime),
   writeFile(join(dist, "irisrail.user.js"), userscript),

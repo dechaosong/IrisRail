@@ -240,6 +240,101 @@ function daemonOptions(dir, sessionOptions) {
     prompt: unexpected, reopen: unexpected, observeTargets: unexpected, follow: unexpected, fetchSource: unexpected };
 }
 
+test("account detail reads use the paired revision, leave the summary alone and drop reports on disconnect",async t=>{
+  const env = environment(t,[{ instanceId:"primary", driver:"codex", enabled:true,
+    auth:{ status:"authenticated",type:"chatgpt",email:"login@example.invalid" },
+    usageLimits:{checkedAt:"2026-12-21T23:00:00Z",windows:[{kind:"weekly",usedPercent:21}]} }]);
+  const activityProbe = t.mock.fn(async ()=>({status:"ready",days:[{day:"2026-12-22",tokens:321}]}));
+  const session = createSession({ ...env.options,activityProbe,usageOptions:{accountUsage:true,daily:true} });
+  t.after(session.close);
+  await session.pair("a");
+  await next();
+  const ref = {environmentId:"a",detailOnly:true,accountUsage:true,revision:session.status().localUsageRevision};
+  env.update({ type:"settingsUpdated",payload:{settings:{providerInstances:{primary:{driver:"codex",usageAccess:"allowed"}}}} });
+  await assert.rejects(session.view(ref),/usage_scope_changed/);
+  ref.revision = session.status().localUsageRevision;
+  const preview = await session.view({...ref,usageOptions:{cachedOnly:true}});
+  assert.deepEqual(Object.keys(preview),["accountUsage"]);
+  assert.equal(preview.accountUsage.accounts[0].pools[0].windows[0].remaining,79);
+  assert.equal(activityProbe.mock.callCount(),0);
+  const report = await session.view(ref);
+  assert.equal(report.accountUsage.accounts[0].activity.days[0].tokens,321);
+  assert.deepEqual(await session.view(ref),report);
+  assert.equal(activityProbe.mock.callCount(),1);
+  env.disconnect();
+  await next();
+  await assert.rejects(session.view(ref));
+});
+
+test("only a paired, authorized window can save a name, and the widget reads it without exposing account metadata",async t=>{
+  const dir=await temporary(t);
+  const provider={instanceId:"codex",driver:"codex",auth:{status:"authenticated",type:"chatgpt",email:"private@example.invalid"},
+    usageLimits:{checkedAt:"2026-12-21T23:00:00Z",windows:[{kind:"weekly",usedPercent:15}]}};
+  const env=environment(t,[provider]);
+  let key;
+  const daemon=await startDaemon({...daemonOptions(dir,env.options),
+    discover:async()=>({port:1234,targets:[{id:"one"}]}),
+    follow:async({target,keys})=>{key=keys.issue(target.id);return {close:()=>keys.revoke(target.id)};} });
+  t.after(daemon.close);
+  const request=(path,body,credential=key)=>fetch("http://127.0.0.1:"+daemon.port+"/v1/"+path,{method:"POST",
+    headers:{"content-type":"application/json",origin:"t3code://app",[windowHeader]:credential},body:JSON.stringify(body)});
+  await localRequest(dir,"pair");
+  await next();
+  env.update({type:"settingsUpdated",payload:{settings:{providerInstances:{codex:{driver:"codex",usageAccess:"allowed"}}}}});
+  const optIn = await request("usage-options", {environmentId:"a",revision:daemon.status().localUsageRevision, feature:"accountUsage",enabled:true});
+  assert.equal(optIn.status,200);
+  const {revision,aliasRevision,accounts}=await localRequest(dir,"widgets");
+  const body={revision,aliasRevision,environmentId:"a",provider:"codex",ordinal:1,alias:"副号",showInWidget:true};
+  assert.equal((await request("account-alias",body,"invalid")).status,401);
+  assert.equal((await request("account-alias",{...body,alias:"a@private.invalid"})).status,400);
+  assert.equal((await request("account-alias",{...body,revision:"old"})).status,409);
+  const saved=await request("account-alias",body);
+  assert.equal(saved.status,200);
+  assert.equal((await saved.json()).alias,"副号");
+  assert.equal((await request("account-alias",body)).status,409);
+  assert.equal(daemon.status().accountAliasRevision,aliasRevision+1);
+  assert.equal(daemon.status().localUsageRevision,revision);
+  const detail=await request("view",{environmentId:"a",revision,detailOnly:true,accountUsage:true,usageOptions:{cachedOnly:true}});
+  const report=(await detail.json()).accountUsage;
+  assert.equal(report.accounts[0].alias,"副号");
+  assert.doesNotMatch(JSON.stringify(report),/private|@|"key"/);
+  const data=await localRequest(dir,"widgets-read "+JSON.stringify({widgetAliases:true,usageProviders:[],
+    selections:[{...accounts[0],id:"00000000-0000-4000-8000-000000000001"}]}));
+  assert.equal(data.accounts[0].widgetAlias,"副号");
+  assert.doesNotMatch(JSON.stringify(await localRequest(dir,"widgets")),/副号/);
+});
+
+test("widget IPC reads only from a live paired session with explicit provider access", async t => {
+  const dir = await temporary(t);
+  const provider = { instanceId: "codex", driver: "codex", enabled: true,
+    auth: { status: "authenticated", type: "chatgpt", email: "private@example.invalid" },
+    usageLimits: { checkedAt: "2026-12-21T23:00:00Z", windows: [{ id: "week", kind: "weekly", usedPercent: 17 }] } };
+  const env = environment(t, [provider]);
+  const daemon = await startDaemon(daemonOptions(dir, env.options));
+  t.after(() => daemon.close());
+  await assert.rejects(localRequest(dir, "widgets"), /配对/);
+  await localRequest(dir, "pair");
+  await next();
+  const before = await localRequest(dir, "widgets");
+  assert.equal(before.accounts[0].eligible, false);
+  env.update({ type: "settingsUpdated", payload: { settings: {
+    providerInstances: { codex: { driver: "codex", usageAccess: "allowed" } }
+  } } });
+  const granted = await localRequest(dir, "widgets");
+  assert.equal(granted.accounts[0].eligible, true);
+  assert.notEqual(granted.revision, before.revision);
+  const query = "widgets-read " + JSON.stringify({ selections: [{ ...granted.accounts[0],
+    id: "00000000-0000-4000-8000-000000000001" }], usageProviders: [] });
+  const reading = await localRequest(dir, query);
+  assert.equal(reading.accounts[0].pools[0].windows[0].remaining, 83);
+  assert.doesNotMatch(JSON.stringify([granted, reading]), /private@|example.invalid/);
+  env.update({ type: "settingsUpdated", payload: { settings: {} } });
+  assert.equal((await localRequest(dir, query)).accounts[0].status, "revoked");
+  env.disconnect();
+  await next();
+  await assert.rejects(localRequest(dir, query), /配对/);
+});
+
 test("paired view returns before a probe, revision wakes two windows, and refreshes share the scoped result", { timeout: 6000 }, async t => {
   const auth = { status: "authenticated", type: "chatgpt", email: "fixture@example.invalid", label: "ChatGPT Pro 500 Subscription" };
   const provider = { instanceId: "codex", driver: "codex", auth, usageLimits: { windows: [], unavailable: { reason: "unsupported" } } };
@@ -914,4 +1009,112 @@ test("/v1/view serves config, custom sources and quotas during stalled detail an
   env.advance(5000);
   assert.equal((await request("view", ref)).status, 503);
   assert.equal(daemon.status().connection, "reconnect");
+});
+
+test("optional reports are off at the daemon, persist only explicit choices and stop recording when switched off",async t=>{
+  const dir = await temporary(t);
+  const provider = { instanceId:"primary",driver:"codex",enabled:true,
+    auth:{status:"authenticated",type:"chatgpt",email:"private@example.invalid"},
+    usageLimits:{checkedAt:"2026-12-22T00:00:00Z",windows:[{kind:"weekly",usedPercent:40}]} };
+  const env = environment(t,[provider]);
+  env.advance(Date.parse(provider.usageLimits.checkedAt));
+  const probe = t.mock.fn(async ()=>({status:"ready",days:[{day:"2026-12-21",tokens:123}]}));
+  let credential;
+  const start = ()=>startDaemon({...daemonOptions(dir,{...env.options,activityProbe:probe}),
+    discover:async()=>({port:1234,targets:[{id:"one"}]}),
+    follow:async({target,keys})=>{ credential=keys.issue(target.id);return {close:()=>keys.revoke(target.id)}; } });
+  let daemon = await start();
+  t.after(()=>daemon.close());
+  const request = (path,body,key=credential)=>fetch("http://127.0.0.1:"+daemon.port+"/v1/"+path,{
+    method:"POST",headers:{"content-type":"application/json",origin:"t3code://app",[windowHeader]:key},
+    body:JSON.stringify({environmentId:"a",revision:daemon.status().localUsageRevision,...body})});
+  const toggle = (feature,enabled=true)=>request("usage-options",{feature,enabled});
+  const view = (feature="accountUsage")=>request("view",{[feature]:true,detailOnly:true});
+  const grant = ()=>env.update({type:"settingsUpdated",payload:{settings:{providerInstances:{primary:{driver:"codex",usageAccess:"allowed"}}}}});
+  await localRequest(dir,"pair");
+  await next();
+  grant();
+  assert.deepEqual(daemon.status().usageOptions,{localUsage:false,accountUsage:false,daily:false,history:false});
+  assert.equal((await view()).status,403);
+  assert.equal((await view("localUsage")).status,403);
+  assert.equal((await toggle("history")).status,409);
+  assert.equal((await request("usage-options",{feature:"localUsage",enabled:true},"invalid")).status,401);
+  assert.equal((await request("usage-options",{feature:"localUsage",enabled:true,revision:"old"})).status,409);
+  const db = join(dir,"quota-history.sqlite");
+  for (const name of ["quota-history.sqlite","scriptable.json","usage-options.json"]) await assert.rejects(stat(join(dir,name)),{code:"ENOENT"});
+  assert.equal((await toggle("accountUsage")).status,200);
+  const basic = (await (await view()).json()).accountUsage.accounts[0];
+  assert.equal(basic.activity,undefined);
+  assert.equal(basic.pools[0].windows[0].history,undefined);
+  assert.equal(probe.mock.callCount(),0);
+  await assert.rejects(stat(db),{code:"ENOENT"});
+  assert.equal((await toggle("history")).status,200);
+  assert.equal((await toggle("daily")).status,200);
+  const rich = (await (await view()).json()).accountUsage.accounts[0];
+  assert.equal(rich.activity.days[0].tokens,123);
+  assert.equal(rich.pools[0].windows[0].history.length,1);
+  assert.equal(probe.mock.callCount(),1);
+  assert.equal((await toggle("accountUsage",false)).status,200);
+  assert.equal((await view()).status,403);
+  const before = await stat(db);
+  env.advance(360000);
+  provider.usageLimits.checkedAt="2026-12-22T00:06:00Z";
+  env.update({type:"providerStatuses",payload:{providers:[provider]}});
+  assert.equal((await stat(db)).mtimeMs,before.mtimeMs);
+  assert.equal((await toggle("localUsage")).status,200);
+  assert.equal((await stat(join(dir,"usage-options.json"))).mode & 0o777,0o600);
+  await daemon.close();
+  daemon=await start();
+  await next();
+  assert.deepEqual(daemon.status().usageOptions,{localUsage:true,accountUsage:false,daily:false,history:false});
+  assert.equal(probe.mock.callCount(),1);
+});
+
+test("the window API picks a folder natively and shares the daemon's binding with the private CLI",async t=>{
+  const dir=await temporary(t),folder=await temporary(t);
+  const provider={instanceId:"codex",driver:"codex",enabled:true,
+    auth:{status:"authenticated",type:"chatgpt",email:"private@example.invalid"},
+    usageLimits:{checkedAt:"2026-12-22T00:00:00Z",windows:[{kind:"weekly",usedPercent:15}]}};
+  const env=environment(t,[provider]);
+  env.advance(Date.parse(provider.usageLimits.checkedAt));
+  const choose=t.mock.fn(async()=>folder);
+  let key;
+  const daemon=await startDaemon({...daemonOptions(dir,env.options),widgetOptions:{choose},
+    discover:async()=>({port:1234,targets:[{id:"one"}]}),
+    follow:async({target,keys})=>{key=keys.issue(target.id);return {close:()=>keys.revoke(target.id)};} });
+  t.after(daemon.close);
+  const invoke=async(body,credential=key)=>{
+    const response=await fetch("http://127.0.0.1:"+daemon.port+"/v1/widget-sync",{method:"POST",
+      headers:{"content-type":"application/json",origin:"t3code://app",[windowHeader]:credential},body:JSON.stringify(body)});
+    const data=await response.json();
+    assert.doesNotMatch(JSON.stringify(data),/private|@|folder|"key"|instanceId|\.sqlite/);
+    return {status:response.status,data};
+  };
+  assert.equal((await invoke({action:"choose"},"bad")).status,401);
+  assert.equal(choose.mock.callCount(),0);
+  await localRequest(dir,"pair");
+  await next();
+  env.update({type:"settingsUpdated",payload:{settings:{providerInstances:{codex:{driver:"codex",usageAccess:"allowed"}}}}});
+  const {data}=await invoke({action:"status"});
+  assert.equal(data.configured,false);
+  assert.equal(data.accounts.length,1);
+  assert.ok(data.scope);
+  const body={action:"setup",accounts:"codex:1",scope:data.scope,aliasRevision:data.aliasRevision,binding:null};
+  assert.equal((await invoke({...body,folder})).status,409);
+  const picked=await invoke({action:"choose"});
+  assert.equal(picked.data.script.state,"missing");
+  await assert.rejects(stat(join(folder,"IrisRail.js")),{code:"ENOENT"});
+  const saved=await invoke({...body,choice:picked.data.choice});
+  assert.equal(saved.status,200);
+  assert.equal(saved.data.auto,false);
+  assert.equal(saved.data.summary.accounts,1);
+  assert.equal(saved.data.script.state,"current");
+  assert.equal((await localRequest(dir,'widget-sync {"action":"sync"}')).accounts,1);
+  assert.equal(daemon.status().usageOptions.accountUsage,false);
+  assert.equal(daemon.status().usageOptions.history,false);
+  await assert.rejects(stat(join(dir,"quota-history.sqlite")),{code:"ENOENT"});
+  env.disconnect();
+  await next();
+  assert.equal((await invoke({action:"stop",binding:saved.data.binding})).data.configured,false);
+  await assert.rejects(stat(join(dir,"scriptable.json")),{code:"ENOENT"});
 });

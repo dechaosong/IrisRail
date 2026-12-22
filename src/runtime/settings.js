@@ -4,7 +4,7 @@ import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
 import { updateSettings } from "./update-settings.js";
 import { activationControl, appearanceColumn } from "./activation.js";
-import { usageStats } from "./usage-analysis-stats.js";
+import { usageScope } from "./local-usage.js";
 import { quotaSettings } from "./quota-settings.js";
 import { appearanceControl, appearanceDefaults, normalizeAppearance } from "./sidebar-appearance.js";
 import { version } from "../version.mjs";
@@ -443,8 +443,9 @@ function settingsCard(document, store, actions, prefix, foreground) {
   });
   const statsButton = tabBar.buttons[statsTab];
   statsButton.translate = false;
-  const syncUsage = usageStats(document, panels[statsTab], {
+  const syncUsage = usageScope(document, panels[statsTab], {
     ...actions.usage,
+    desktopWindow:actions.status().desktopWindow,
     inspect(options) {
       actions.usage.inspect({ ...options, settingsCard:card });
     }

@@ -10,6 +10,8 @@ import { readThreadUsage } from "../adapters/usage-analysis.mjs";
 import { replyUsage } from "../adapters/reply-usage.mjs";
 import { sessionOutput } from "../adapters/metrics.mjs";
 import { createProviderQuotas } from "./provider-quotas.mjs";
+import { usageClient } from "./local-usage/client.mjs";
+import { createWidgetSource } from "./widget-source.mjs";
 import { launchQuotaThread } from "./quota-wakeup.mjs";
 import { codexReceiptRecovery } from "./codex-receipt-recovery.mjs";
 import { requestInputSources } from "./request-input.mjs";
@@ -73,10 +75,11 @@ export function parseLocalPair(text) {
   return { origin, code };
 }
 
-export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket,
+export function createSession({ store = keychainStore(), runPair = officialPair, fetcher = fetch, Socket = WebSocket, widgetsOnly = false,
+  historyFile, activityProbe, usageOptions = {},
   now = Date.now, changed = () => {}, codexProbe, antigravityProbe, settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe, codexRecovery, recoveryStaggerMs = 400 } = {}) {
   let record, reader, rpc, config, quotas, pairing, timer, connectionGeneration, generation = 0, state = "disconnected";
-  let configLive, liveShell, shellLive, fallback, shellRevision = 0;
+  let configLive, liveShell, shellLive, fallback, widgets, shellRevision = 0;
   let restoring, restoringEnvironment, restorePending = true;
   let lifetime = new AbortController();
   const retries = new Set(), details = new Map(), recoveredRuns = new Set(), recoveringThreads = new Set();
@@ -104,6 +107,8 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     retries.clear();
     rpc?.close();
     quotas?.close();
+    widgets?.close();
+    widgets = null;
     record = reader = rpc = config = quotas = null;
     restoringEnvironment = null;
     connectionGeneration = null;
@@ -137,6 +142,8 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     reader = httpReader(value.origin, fetcher, { headers, credentials: "omit" });
     rpc = upstream;
     connectionGeneration = randomUUID();
+    widgets = createWidgetSource({ recordHistory: usageOptions.history === true, environment: value.environmentId, now, local:usageClient(), stateDir, toolsDir, historyFile, activityProbe,
+      request: (tag, payload, signal) => authorized(upstream.request(tag, payload, null, false, signal)) });
     const launchWakeupTask = (task, signal, verifyLogin) => launchQuotaThread((tag, payload) => {
       signal.throwIfAborted();
       ensure(value.environmentId);
@@ -145,7 +152,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
           !provider.models?.some(item => item.slug === task.model)) throw new Error("额度激活账号或模型已变更");
       return authorized(upstream.request(tag, payload, null, false, signal));
     }, task, signal, verifyLogin);
-    quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe,
+    if (!widgetsOnly) quotas = createProviderQuotas({ environmentId: value.environmentId, now, changed, codexProbe, antigravityProbe,
       settingsReader, stateDir, toolsDir, quotaCacheFile, wakeupFile, wakeupProbe, launchWakeupTask });
     let validation;
     function follow(tag, payload, receive, lost) {
@@ -184,17 +191,24 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     }
     expire();
     follow("subscribeServerConfig", { usageLimitSources: true }, event => {
+      const previousUsageRevision = widgets.revision();
+      widgets.update(event);
+      if (widgetsOnly) {
+        if (event.type === "snapshot") { configLive = true; state = "connected"; changed(); }
+        return;
+      }
       if (quotas.update(event)) void quotas.readRouting();
       const next = applyConfig(config, event), wasLive = configLive;
       if (event.type === "snapshot") { configLive = true; quotas.setWakeupLive(true); }
-      if (next !== config || wasLive !== configLive) {
+      if (next !== config || wasLive !== configLive || previousUsageRevision !== widgets.revision()) {
         config = next;
         state = "connected";
         changed();
       }
     }, () => {
-      if (configLive) { configLive = false; quotas.setWakeupLive(false); changed(); }
+      if (configLive) { configLive = false; widgets.invalidate(); quotas?.setWakeupLive(false); changed(); }
     });
+    if (widgetsOnly) return;
     let shellNotice = false, afterSequence;
     function shellChanged() {
       fallback = null;
@@ -332,8 +346,28 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       return saved;
     },
     origin: () => record?.origin,
+    configureUsage(options) {
+      usageOptions = options;
+      widgets?.configure(options.history);
+      changed();
+    },
+    async widgetRequest(operation) {
+      if (!configLive || !widgets) throw new Error("请先连接 T3 并完成 IrisRail 配对");
+      if (operation === "widgets") return widgets.catalog();
+      if (operation === "widgets-config") return widgets.catalog(true);
+      try { return await widgets.collect(JSON.parse(operation.slice("widgets-read ".length)), !widgetsOnly); }
+      catch { throw new Error("额度或授权发生变化，请重新读取"); }
+    },
     status: () => ({ connection: restoringEnvironment ? "connecting" : state, environmentId: record?.environmentId ?? restoringEnvironment ?? null,
-      ...(connectionGeneration && { connectionGeneration, shellRevision }) }),
+      ...(connectionGeneration && { connectionGeneration, shellRevision }),
+      ...(configLive && widgets && { usageOptions, localUsageRevision:widgets.revision(), accountAliasRevision:widgets.aliasRevision() }) }),
+    setAccountAlias(input) {
+      ensure(input.environmentId);
+      if (!usageOptions.accountUsage || !configLive || !widgets) throw Error("usage_scope_changed");
+      const result = widgets.setAlias(input);
+      changed();
+      return result;
+    },
     async pair(expected) {
       const { signal } = lifetime;
       if (restoring) await restoring;
@@ -348,6 +382,15 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
     async view(ref, custom = [], requestSignal) {
       ensure(ref.environmentId);
       const epoch = connectionGeneration;
+      if (ref.detailOnly === true && (ref.localUsage === true || ref.accountUsage === true)) {
+        if (!configLive || !widgets || ref.revision !== widgets.revision()) throw Error("usage_scope_changed");
+        const account = ref.accountUsage === true;
+        if (!(account ? usageOptions.accountUsage : usageOptions.localUsage)) throw Error("usage_disabled");
+        const read = account ? widgets.accountReport : widgets.localReport;
+        const report = await read(ref.usageOptions ?? {}, requestSignal ?? lifetime.signal, !!usageOptions.daily);
+        if (epoch !== connectionGeneration || !configLive || report.revision !== widgets?.revision()) throw Error("usage_scope_changed");
+        return ref.accountUsage === true ? { accountUsage:report } : { localUsage:report };
+      }
       if (ref.detailOnly === true && ref.usageAnalysis === true) {
         if (typeof ref.threadId !== "string" || !ref.threadId) throw new Error("invalid_thread");
         const options = ref.usageOptions && typeof ref.usageOptions === "object" && !Array.isArray(ref.usageOptions) ? ref.usageOptions : {};

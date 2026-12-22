@@ -8,6 +8,7 @@ import { createHostPrivacy, fileState, atomicJson } from "./host-privacy.mjs";
 import { t3StateDir } from "./quota-probes.mjs";
 import { createSession } from "./session.mjs";
 import { controlApi, revisions, windowCredentials } from "./control.mjs";
+import { widgetSync } from "./widget-sync.mjs";
 import { quotaSource } from "./source.mjs";
 import { listenQuota } from "../quota/server.mjs";
 
@@ -35,7 +36,7 @@ async function openIpc(dir, handle) {
     peer.setTimeout(30000, () => peer.destroy());
     const receive = part => {
       input += part;
-      if (input.length > 64) { peer.destroy(); return; }
+      if (input.length > (input.startsWith("widgets-read ") || input.startsWith("widget-sync ") ? 4096 : 64)) { peer.destroy(); return; }
       if (!input.includes("\n")) return;
       peer.off("data", receive);
       if (input.trim() === "resume") peer.setTimeout(0);
@@ -61,13 +62,19 @@ async function openIpc(dir, handle) {
 }
 
 export async function startDaemon({ dir = stateDir, port = 47331, discover = discovery, identity = dockIdentity, foreground = foregroundLaunch,
-  prompt = promptDock, reopen = relaunch, openApp = launch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates } = {}) {
+  prompt = promptDock, reopen = relaunch, openApp = launch, follow = followWindow, observeTargets = watchTargets, sessionOptions, privacyOptions, fetchSource, pollMs = 2500, managementKey, updates, widgetOptions } = {}) {
   const revision = revisions(), keys = windowCredentials(), windows = new Map(), lifetime = new AbortController();
+  const usageFile = join(dir,"usage-options.json");
+  let usageState;
+  const usageKeys = ["localUsage","accountUsage","history","daily"];
   const session = createSession({ quotaCacheFile: join(dir, "quota-cache.json"), wakeupFile: join(dir, "quota-wakeup.sqlite"),
+    historyFile: join(dir, "quota-history.sqlite"),
     ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
   let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
-  const status = () => ({ service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
+  const widgets = widgetSync({ dir, request: op => session.widgetRequest(op), changed:revision.change,
+    active:() => activation.enabled && !stopped, ...widgetOptions });
+  const status = () => ({ widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
     ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => activation.enabled ? sources.read() : { version: 1, accounts: [] },
     controller: (...args) => controller(...args) });
@@ -87,6 +94,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     revision.change();
     await Promise.allSettled([scanning, writing, dialog?.result]);
     await session.close();
+    await widgets.close();
     await clearWindows();
     http.closeAllConnections();
     await Promise.all([http, ipc].filter(Boolean).map(server => new Promise(resolve => server.close(resolve))));
@@ -96,6 +104,10 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     const info = await stat(dir);
     if (info.uid !== process.getuid()) throw new Error("IrisRail 目录所有者不匹配");
     if ((info.mode & 0o077) !== 0) await chmod(dir, 0o700);
+    usageState = await fileState(usageFile).catch(() => ({value:{},info:null}));
+    const usageOptions = Object.fromEntries(usageKeys.map(key => [key,usageState.value[key] === true]));
+    if (!usageOptions.accountUsage) usageOptions.daily = usageOptions.history = false;
+    session.configureUsage(usageOptions);
     const activationFile = join(dir, "activation.json");
     Object.assign(activation, (await fileState(activationFile)).value);
     const promptFile = join(dir, "startup-prompt.json");
@@ -116,6 +128,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         activation = next;
         if (enabled !== previous) {
           if (!enabled) dialog?.controller.abort();
+          widgets.schedule();
           revision.change();
           if (enabled) await session.resume();
           else await session.close();
@@ -129,7 +142,23 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       writing = change.catch(() => {});
       return change;
     }
-    controller = controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation });
+    function setUsage({ environmentId, revision:scope, feature, enabled }, valid) {
+      const change = writing.then(async () => {
+        const state = session.status();
+        if (!valid() || !activation.enabled || !scope || scope !== state.localUsageRevision ||
+            environmentId !== state.environmentId || !usageKeys.includes(feature) || typeof enabled !== "boolean" ||
+            (["history","daily"].includes(feature) && !state.usageOptions.accountUsage)) throw Error("usage_scope_changed");
+        const options = { ...state.usageOptions, [feature]:enabled };
+        if (!options.accountUsage) options.daily = options.history = false;
+        await atomicJson(usageFile, options, 0o600, usageState.info);
+        usageState = await fileState(usageFile);
+        session.configureUsage(options);
+        return session.status();
+      });
+      writing = change.catch(() => {});
+      return change;
+    }
+    controller = controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, setUsage, widgets });
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
       .map(name => readFile(new URL("../../dist/" + name, import.meta.url), "utf8")));
     const restored = activation.enabled && session.restore();
@@ -178,10 +207,16 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       await tick();
       return status();
     }
+    await widgets.restore();
     ipc = await openIpc(dir, async operation => {
       if (operation === "status") return status();
       if (operation === "resume") return resuming ??= resume().finally(() => { resuming = null; });
+      if (operation.startsWith("widget-sync ")) {
+        const input = JSON.parse(operation.slice("widget-sync ".length));
+        return widgets.act(input,{ cli:true });
+      }
       if (!activation.enabled) throw new Error("IrisRail 已停用");
+      if (operation === "widgets" || operation.startsWith("widgets-read ")) return session.widgetRequest(operation);
       if (operation === "check-update" && updates) return updates.act({ action: "check" });
       if (operation === "pair") { await session.pair(); return status(); }
       throw new Error("未知本机操作");

@@ -319,7 +319,35 @@ export function install(page = window, desktop) {
     }, title:thread?.title, project:project?.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
       valid:() => valid() && connectionGeneration(ref.environmentId) === generation });
   }
-  const usage = { read:readUsage, readArchived, inspect:inspector.open, lang:usageLanguage, index:usageIndex(page), scope() {
+  const usage = { read:readUsage, readArchived, inspect:inspector.open, lang:usageLanguage, index:usageIndex(page),
+    reportCache:{ entries:new Map() },
+    localRevision() {
+      const environmentId = accountEnvironment(), status = desktop?.status();
+      return status?.environmentId === environmentId && desktop?.connection(environmentId) ? status.localUsageRevision : null;
+    },
+    aliasRevision: () => desktop?.status().accountAliasRevision,
+    usageOptions: () => desktop?.status().usageOptions,
+    async configureUsage(feature, enabled, revision) {
+      const result = await desktop.request("usage-options", { feature, enabled, revision, environmentId:accountEnvironment() }, subscriptions.signal);
+      await desktop.wake();
+      return result;
+    },
+    widgetRevision: () => desktop?.status().widgetRevision,
+    widgetAction: (options,signal) => desktop.request("widget-sync", options,
+      signal ? AbortSignal.any([signal,subscriptions.signal]) : subscriptions.signal),
+    async saveAccountAlias(change) {
+      if (!change.revision || change.revision !== usage.localRevision()) throw Error("usage_scope_changed");
+      return desktop.request("account-alias", { ...change, environmentId:accountEnvironment() }, subscriptions.signal);
+    },
+    async readReport(kind, revision, usageOptions, lifetime) {
+      const environmentId = accountEnvironment(), link = desktop?.connection(environmentId);
+      if (!link || !revision || revision !== usage.localRevision()) throw Error("usage_scope_changed");
+      const signal = AbortSignal.any([subscriptions.signal, lifetime, AbortSignal.timeout(65000)]);
+      const result = await link.view({ environmentId, detailOnly:true, [kind]:true, revision, usageOptions }, signal);
+      if (revision !== usage.localRevision()) throw Error("usage_scope_changed");
+      return result[kind];
+    },
+    scope() {
     const environmentId = accountEnvironment(), frame = frames.get(environmentId);
     const generation = connectionGeneration(environmentId);
     const shell = frame?.connectionGeneration === generation ? frame?.shell : null;
