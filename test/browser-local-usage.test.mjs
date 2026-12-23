@@ -52,6 +52,21 @@ test("sessions stay first with late pairing, local reads require a click, and co
     await page.click(accounts,"settings");
     await page.waitFor("quotas only",()=>ui("settings",".ir-usage-account")?.innerText.includes("59%"));
     assert.equal(queries.length,0);
+    // A 480px window keeps the native sidebar, leaving less room than the 320px layout.
+    await page.resize(480);
+    const fitsQuota = ()=> {
+      const panel=ui("settings",".ir-quota-view");
+      const name=panel.querySelector(".ir-usage-identity");
+      const weekly=name.parentElement.children[2];
+      return panel.scrollWidth<=panel.clientWidth+1 && weekly.checkVisibility() &&
+        weekly.getBoundingClientRect().top>=name.getBoundingClientRect().bottom &&
+        weekly.getBoundingClientRect().right<=panel.getBoundingClientRect().right+1;
+    };
+    assert.ok(await page.evaluate(fitsQuota));
+    await page.click('.ir-account-meta [aria-label="额度走势"]',"settings");
+    assert.ok(await page.evaluate(fitsQuota));
+    await page.click('.ir-account-meta [aria-label="额度走势"]',"settings");
+    await page.resize(1000);
     assert.ok(await page.evaluate(s=>ui("settings",s).getAttribute("aria-expanded")==="false" && !ui("settings",".ir-local-total"),local));
     await page.click(local,"settings");
     await page.waitFor("usage by model", () => ui("settings",".ir-local-total")?.textContent==="532k");

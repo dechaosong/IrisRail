@@ -64,6 +64,11 @@ export const widgetStyle = `
   .ir-stats .ir-st-top .ir-usage-scope button { font-size:clamp(9px,3.65cqi,11px); padding:4px 0; }
   .ir-widget .ir-setting-copy, .ir-usage-options .ir-setting-copy { flex-basis:115px; }
 }
+@container ir-stats (max-width:230px) {
+  .ir-stats .ir-st-top .ir-usage-scope { width:100%; }
+  .ir-stats .ir-st-top .ir-usage-scope button { font-size:10px; }
+  .ir-stats .ir-usage-tools button span { display:inline; }
+}
 `;
 
 function row(document,label,hint,action) {

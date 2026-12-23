@@ -11177,6 +11177,11 @@ const widgetStyle = `
   .ir-stats .ir-st-top .ir-usage-scope button { font-size:clamp(9px,3.65cqi,11px); padding:4px 0; }
   .ir-widget .ir-setting-copy, .ir-usage-options .ir-setting-copy { flex-basis:115px; }
 }
+@container ir-stats (max-width:230px) {
+  .ir-stats .ir-st-top .ir-usage-scope { width:100%; }
+  .ir-stats .ir-st-top .ir-usage-scope button { font-size:10px; }
+  .ir-stats .ir-usage-tools button span { display:inline; }
+}
 `;
 
 function row(document,label,hint,action) {
@@ -13339,6 +13344,13 @@ const accountStyle = `
   .ir-usage-account-grid .ir-st-sub { font-size:10px; }
   .ir-usage-account-spark { height:26px; }
   .ir-usage-account .ir-st-daily.ir-st-daily-dense { gap:0; }
+}
+@container ir-stats (max-width:230px) {
+  .ir-usage-account[data-history] .ir-usage-account-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; padding-inline:0; }
+  .ir-usage-account-grid > :first-child { grid-column:1/-1; }
+  .ir-usage-account-grid.ir-st-head > :first-child { display:none; }
+  .ir-usage-identity .ir-rel-mark { display:inline-grid; font-size:14px; flex-basis:16px; }
+  .ir-usage-account-grid .ir-st-sub { font-size:clamp(9px,6.6cqi,10px); }
 }
 `;
 
