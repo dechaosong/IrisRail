@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v3.0.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v3.0.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 ## 3.0 新增多账号用量和 iPhone 小组件
 
@@ -130,7 +130,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.0.0 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.0.1 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -139,13 +139,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.0.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail-edge-v3.0.0.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.0.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail-edge-v3.0.1.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 
@@ -158,7 +158,7 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
 
 - **更新**
   - **macOS 桌面版**（`0.9.0+`）：在已接入窗口点 **用量明细 → 有新版本**，或进 **IrisRail 设置 → 隐私与维护 → IrisRail 更新** 点击 **立即更新**。守护进程会拉取正式版 tag 并校验 Git 对象与包版本，待当前窗口确认加载新版后才保存切换，失败自动回滚。也可在安装目录运行 `node bin/irisrail.mjs check-update` 手动检查。
-  - **iPhone 小组件** 随桌面版提供脚本和同步功能。已有 v7 脚本可直接沿用。旧版在 **用量统计 → 手机小组件** 点 **备份并更新**，可保留现有组件参数。
+  - **iPhone 小组件** 随桌面版提供脚本和同步功能。在 **用量统计 → 手机小组件** 看到 **备份并更新至 v8** 时，点它即可启用下载重试和本地缓存，保留现有组件参数。
   - **Edge 扩展**：用新版文件替换原扩展目录内容，在 `edge://extensions` 点「重新加载」后刷新 T3。
   - **用户脚本**：在 Tampermonkey 或 Violentmonkey 中直接更新脚本。
 - **检查状态与恢复**
@@ -179,7 +179,7 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
 | --- | --- |
 | **会话与配对** | 浏览器版复用当前 T3 站点登录态。桌面版使用官方 `t3 pair` 流程经本机回环地址通信，配对凭据存入 macOS 钥匙串；界面偏好、排序与已读标记保存在客户端。 |
 | **本机窗口接入** | 守护进程接入前会校验目标为 T3 主窗口，仅对 T3 桌面主窗口注入运行时。 |
-| **可选用量与小组件** | 额度走势和别名保存在 Mac。仅在启用同步后，IrisRail 才会将脚本和所选数据的明文摘要写入个人 iCloud 云盘。仅分享勾选了「在小组件显示」的别名。摘要不含对话内容和登录凭据。仅在允许导出的 Mac 上启用。 |
+| **可选用量与小组件** | 额度走势和别名保存在 Mac。仅在启用同步后，IrisRail 才会将脚本和所选数据的明文摘要写入个人 iCloud 云盘。仅分享勾选了「在小组件显示」的别名。摘要不含对话内容和登录凭据。脚本 v8 在手机本地缓存一份摘要，读取失败时最多回看 1 小时。仅在允许导出的 Mac 上启用。 |
 | **额度与更新** | macOS 桌面版可通过本机 Codex 和 Antigravity CLI 查询提供方额度；更新检查读取 GitHub 公开 Releases，执行更新后下载至 `~/Library/Application Support/IrisRail/releases/`。 |
 | **浏览器扩展权限** | Edge 扩展仅申请 `scripting`、`storage` 及上述默认站点权限；额外自托管域名使用 `optional_host_permissions`，仅在你手动添加后生效。 |
 | **隐私与维护** | 桌面版可查看外部授权，并在已接入窗口拦截 T3 遥测域名。 |

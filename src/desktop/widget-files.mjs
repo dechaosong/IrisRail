@@ -11,8 +11,9 @@ const exec = promisify(execFile);
 const source = new URL("../../packaging/scriptable/IrisRail.js",import.meta.url);
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 // Never infer ownership from a version comment. Recognize only unmodified
-// preview scripts when the installation receipt is missing.
-const previews = new Set([
+// earlier scripts when the installation receipt is missing.
+const priorScripts = new Set([
+  "df549a3de192799afee9ef9c5ab53e65962a567436142ee6f6f5539c13dd72ff",
   "5988f006f6b82dec523fe78d0fd12cbfc47ec3d6f5ddacd2743f6083cf0de4e8",
   "cd04f24ef3b7cce56926850f32cd252f1c7695a0deecc314a10ff440c5d32d74",
   "d031b652a7bee76dccf2c077d2a07ae66e4e50ab693549b40f5a8e11561a1c8e",
@@ -47,7 +48,7 @@ export async function scriptInfo(folder,installedHash) {
   const previous = info?.isFile() && info.size < 2_000_000 ? await readFile(file) : null;
   const prior = previous && hash(previous);
   const state = !info ? "missing" : current === prior ? "current" :
-    prior && (prior === installedHash || previews.has(prior)) ? "update" : "modified";
+    prior && (prior === installedHash || priorScripts.has(prior)) ? "update" : "modified";
   const summary = { state, available:versionOf(bytes), installed:previous && versionOf(previous) };
   return { summary, current, async install(upgrade) {
     if (state === "current") return;

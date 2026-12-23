@@ -6,7 +6,7 @@ All new reports and exports start off. To check the same subscription limit on t
 
 ## Install or upgrade
 
-Follow the [macOS desktop instructions](../../README_EN.md#macos-desktop) to install and pair IrisRail. If you already use IrisRail, upgrade to 3.0 or later under **IrisRail Settings → Privacy & maintenance → IrisRail updates**. The desktop version includes both the sync service and the phone script. If v7 is already syncing, keep your existing settings.
+Follow the [macOS desktop instructions](../../README_EN.md#macos-desktop) to install and pair IrisRail. If you already use IrisRail, upgrade to 3.0 or later under **IrisRail Settings → Privacy & maintenance → IrisRail updates**. The desktop version includes both the sync service and the phone script. When **Back up and update to v8** appears under **Phone widget**, use it to keep your selections and widget parameters while updating the script.
 
 ## Mac reports
 
@@ -23,7 +23,7 @@ The Mac views and widget exports are separate choices. To end a previously confi
 
 ## Set up on one personal Mac
 
-1. Install and open [Scriptable](https://scriptable.app/) on iPhone. Use the same Apple Account and iCloud Drive on both devices. Allow Scriptable to use iCloud. If its folder is missing, save a script on iPhone and wait for the folder to appear on the Mac.
+1. Install and open [Scriptable](https://scriptable.app/) on iPhone. Use the same Apple Account and iCloud Drive on both devices. Under [Settings → your name → iCloud](https://support.apple.com/guide/iphone/iphbbcf8827d/ios), enable **Drive → Sync this iPhone** and **Saved to iCloud → See All → Scriptable**. If its folder is missing, save a script on iPhone and wait for the folder to appear on the Mac.
 2. Use an IrisRail desktop build with widget support. Keep T3 running and paired on the Mac. Sign in to the desired providers and allow usage access in T3. Duplicate logins for the same account and workspace appear as one eligible account.
 3. Open **Usage statistics → Phone widget**. Switch preview sizes to try sample data. Select up to four accounts for quotas. Choose **Codex daily reports** only if you want their official token reports.
 4. Optionally select providers under **Tokens and models on this Mac**. This reads local logs and may include other logins. **Sync about every 5 minutes** is optional. With it off, only saving or **Sync now** publishes data.
@@ -37,7 +37,7 @@ Use only one Mac where exporting to personal iCloud is permitted. Avoid shared f
 
 Wait for both files to appear under **Files → iCloud Drive → Scriptable** on iPhone. Run IrisRail in Scriptable once. Add a Scriptable widget to the Home Screen, edit it and select **IrisRail**. Choose **Run Script** for **When Interacting**. Each widget has its own **Parameter**.
 
-**Try two medium widgets with script v7.** With Codex and AGY synced, leave the first Parameter blank for weekly Codex and Gemini limits and reset times side by side. Set the second to `usage` for today's tokens and a seven-day trend on the left and model totals and shares on the right. Enable local tokens in the widget sync settings first.
+**Try two medium widgets.** With Codex and AGY synced, leave the first Parameter blank for weekly Codex and Gemini limits and reset times side by side. Set the second to `usage` for today's tokens and a seven-day trend on the left and model totals and shares on the right. Enable local tokens in the widget sync settings first.
 
 In **Phone widget → Widget preview** on Mac, choose accounts, pools and periods, then copy the parameter to the iPhone widget. Items appear in selection order. Deselect and reselect to change it. The preview uses sample numbers without enabling sync. Parameters filter the exported summary without expanding access. For an older script, choose **Back up and update** on the exporting Mac and wait for iCloud. Existing parameters still work. Clear Parameter to restore the default.
 
@@ -61,10 +61,11 @@ Local totals and provider daily reports may overlap. Do not add them. A Mac can 
 
 ## Names, refresh and upgrades
 
-- If the widget is **waiting for Mac sync**, look for `IrisRail-usage.json` in **Files → iCloud Drive → Scriptable** on iPhone. Tap the file to download it if you see a cloud icon, then run IrisRail in Scriptable again. If it is missing or stale, click **Sync now** on the Mac and compare the file times on both devices.
+- For **Download pending** or **Waiting for Mac** on older scripts, find `IrisRail-usage.json` in **Files → iCloud Drive → Scriptable** on iPhone. Tap the cloud icon or hold the file and choose [Keep Downloaded](https://support.apple.com/guide/iphone/iphe9aff429a/ios). Run IrisRail in Scriptable again. For a missing file or unavailable iCloud, check the two switches above and the folder on the Mac. For an invalid summary, click **Sync now** on the Mac and compare file times.
+- **Cached** in v8 means iCloud was temporarily unreadable. The time shown is the original reading time. Scriptable keeps one local copy of the selected summary. The script waits up to three seconds for a download and can reuse a copy for up to an hour from the Mac write time. A new summary replaces the entire selection. If one login loses access, the script drops its alias and readings while keeping the other authorized data. A stop, full revocation or invalid summary clears the cache. Expired copies are discarded on the next run. A device that is offline cannot receive revocations immediately.
 - Click the name or pencil in **Accounts**. Each Codex login has its own name. Both AGY pools share a name. Press Enter to save, Esc to cancel or **Reset** to restore default numbering. Names up to 16 characters persist on each Mac separately. In **Show in widget**, opt in on the exporting Mac for that name to accompany a selected account. Changing a name does not change widget parameters. Avoid personal information, email addresses and paths.
 - The existing IrisRail service handles automatic writes while the Mac is awake, signed in and paired with a running T3. No extra login item, terminal or open statistics page is needed. **Last write** confirms the Mac wrote a file. Check file times on both devices and the Scriptable preview if iPhone is behind.
-- The script normally requests a refresh after 15 minutes, sometimes earlier at a reset or day boundary. [iOS controls the actual timing](https://scriptable.app/docs/reference/listwidget/). The widget marks stale quota or local data after 30 minutes. Daily reports may lag, are marked stale after an hour and hidden after 24 hours. The phone cannot wake your Mac.
+- The script normally requests a refresh after 15 minutes. On a read failure v8 requests a retry after five minutes. An earlier quota reset, midnight or cache or report expiry takes priority. [iOS controls the actual timing](https://scriptable.app/docs/reference/listwidget/). The widget marks stale quota or local data after 30 minutes. Daily reports may lag, are marked stale after an hour and hidden after 24 hours. The phone cannot wake your Mac.
 - Desktop updates include the sync service. Check the script version under **Phone widget**. **Back up and update** saves the recognized previous script as a `.bak` file. Rename locally edited scripts yourself before installing. Routine sync only updates the summary.
 - Migrating from the separate preview login item requires reviewing **Edit settings** and saving again after updating the script. Select automatic sync again if desired. Keep the old install folder until migration finishes.
 - Before switching Macs or folders or uninstalling, use **Stop sync → Confirm stop** on the original Mac. This clears the binding and replaces published readings with an empty state. The script and desktop reports remain. If the directory is inaccessible, check iCloud and remove the old summary manually. Pausing IrisRail only pauses its timer. Revoking provider access takes effect on the next successful sync.

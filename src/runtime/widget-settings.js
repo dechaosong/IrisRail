@@ -159,8 +159,10 @@ export function widgetPanel(document,root,actions,l) {
     detail.append(el("summary","",l("如何添加到 iPhone","Add to iPhone")),
       caption(l("打开 Scriptable，运行一次 IrisRail。长按主屏幕添加 Scriptable 小组件，在「编辑小组件」中选择 IrisRail。",
         "Run IrisRail once in Scriptable. Add a Scriptable widget on your Home Screen. Edit the widget and select IrisRail.")),
-      caption(l("When Interacting 选 Run Script。脚本 v7 同时收到 Codex 和 AGY 时，Parameter 留空看两者周额度，填 all 看全部额度池。每个组件可单独设置。",
-        "Choose Run Script for When Interacting. With both Codex and AGY on v7, leave Parameter blank for weekly limits or enter all for all pools. Each widget is independent.")));
+      caption(l("When Interacting 选 Run Script。同时收到 Codex 和 AGY 时，Parameter 留空看两者周额度，填 all 看全部额度池。每个组件可单独设置。",
+        "Choose Run Script for When Interacting. With both Codex and AGY, leave Parameter blank for weekly limits or enter all for all pools. Each widget is independent.")),
+      caption(l("若摘要未下载，请确认 iPhone 的 iCloud 云盘和 Scriptable 同步已开启。在「文件 → iCloud 云盘 → Scriptable」长按 IrisRail-usage.json，选择「保留下载」。",
+        "If the download stalls, enable iCloud Drive and Scriptable in iCloud settings. In Files → iCloud Drive → Scriptable, hold IrisRail-usage.json and choose Keep Downloaded.")));
     const params = el("div","ir-w-params"), feedback = caption("");
     feedback.setAttribute("role","status");
     function add(value,description) {

@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v3.0.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v3.0.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.1) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 ## New in 3.0 · Multiple accounts and iPhone widgets
 
@@ -130,7 +130,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.0.0 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.0.1 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -139,13 +139,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.0.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail-edge-v3.0.0.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.0.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail-edge-v3.0.1.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 
@@ -158,7 +158,7 @@ Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http
 
 - **Updates**
   - **macOS desktop** (`0.9.0+`): click **Update available** in Usage details, or open **IrisRail Settings → Privacy & maintenance → IrisRail updates** and choose **Update now**. The daemon fetches the stable release tag, verifies its Git objects and package version, saves the switch only after the open window confirms the new version, and rolls back if activation fails. You can also check from the terminal with `node bin/irisrail.mjs check-update`.
-  - **iPhone widgets** ship with the desktop app as a script and sync service. Keep your existing v7 script. For an older version, choose **Back up and update** under **Usage statistics → Phone widget**. Existing parameters still work.
+  - **iPhone widgets** ship with the desktop app as a script and sync service. When **Back up and update to v8** appears under **Usage statistics → Phone widget**, use it to enable download retries and local caching. Existing parameters still work.
   - **Edge extension**: replace the contents of the unpacked extension folder, click **Reload** in `edge://extensions` and refresh T3.
   - **Userscript**: update through Tampermonkey or Violentmonkey.
 - **Status checks & recovery**
@@ -177,7 +177,7 @@ Model calls and sign-in are handled by T3 and your chosen provider. IrisRail col
 
 | Scope | What is accessed and where it is stored |
 | --- | --- |
-| **Optional reports & widgets** | Quota history and names are stored on the Mac. Enabling sync writes the script and a plain-text summary of selected readings to personal iCloud Drive. Only names marked **Show in widget** are included. Chats and sign-in credentials stay out. Use a Mac where this export is permitted. |
+| **Optional reports & widgets** | Quota history and names are stored on the Mac. Enabling sync writes the script and a plain-text summary of selected readings to personal iCloud Drive. Only names marked **Show in widget** are included. Chats and sign-in credentials stay out. Script v8 keeps a local copy on the phone for fallback during read failures, valid for one hour after the Mac writes it. Use a Mac where this export is permitted. |
 | **Threads & pairing** | Browser installs reuse the open T3 site’s session. Desktop uses the official `t3 pair` flow over loopback and stores its pairing credential in macOS Keychain. UI preferences, ordering and read markers stay on the client. |
 | **Desktop window attachment** | The daemon verifies that the target is a T3 main window before injecting the runtime. |
 | **Quotas & updates** | macOS desktop can query provider services through the local Codex and Antigravity CLIs. Update checks read public GitHub Releases; downloaded updates are stored in `~/Library/Application Support/IrisRail/releases/`. |

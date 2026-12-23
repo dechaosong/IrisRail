@@ -6,7 +6,7 @@
 
 ## 安装或升级
 
-首次使用请按 [macOS 桌面版安装说明](../../README.md#macos-桌面版) 完成本机配对。已安装旧版的用户可在 **IrisRail 设置 → 隐私与维护 → IrisRail 更新** 升级到 3.0 或更高版本。同步功能和手机脚本随桌面版提供，无需另装上报程序。已有 v7 脚本且同步正常时，保留原设置即可。
+首次使用请按 [macOS 桌面版安装说明](../../README.md#macos-桌面版) 完成本机配对。已安装旧版的用户可在 **IrisRail 设置 → 隐私与维护 → IrisRail 更新** 升级到 3.0 或更高版本。同步功能和手机脚本随桌面版提供，无需另装上报程序。在「手机小组件」看到「备份并更新至 v8」时，点它即可升级脚本，保留账号、同步范围和组件参数。
 
 ## Mac 上的统计选项
 
@@ -23,7 +23,9 @@
 
 ## 1. 准备 iPhone
 
-安装并打开 [Scriptable](https://scriptable.app/)，在个人 Mac 与 iPhone 使用同一 Apple 账号，开启 iCloud Drive 并允许 Scriptable 使用。确认「文件 → iCloud Drive」出现 Scriptable 自己的文件夹。如果还没有，可在 Scriptable 新建并保存一个脚本，等待文件夹出现在 Mac 上。无需 Xcode、个人签名或 T3 Connect。
+安装并打开 [Scriptable](https://scriptable.app/)，在个人 Mac 与 iPhone 使用同一 Apple 账号并开启 iCloud 云盘。无需 Xcode、个人签名或 T3 Connect。
+
+在 iPhone 的[「设置 → 你的姓名 → iCloud」](https://support.apple.com/zh-cn/guide/iphone/iphbbcf8827d/ios)中，确认「云盘 → 同步此 iPhone」和「已存至 iCloud → 查看全部 → Scriptable」均已打开。若「文件 → iCloud 云盘」中还没有 Scriptable 文件夹，在 Scriptable 新建并保存一个脚本，等待文件夹出现在 Mac 上。
 
 ## 2. 在一台个人 Mac 上设置
 
@@ -42,7 +44,7 @@
 
 等「文件 → iCloud Drive → Scriptable」中出现脚本与摘要。打开 Scriptable，运行一次 IrisRail 看中号预览。在主屏幕长按空白处，编辑并添加 Scriptable。长按组件选「编辑小组件」，Script 选 **IrisRail**，When Interacting 选 **Run Script**。每个组件都有独立的 **Parameter**，可添加多个组件。
 
-**脚本 v7 推荐使用两个中号组件。** 同时同步 Codex 和 AGY 时，第一个组件将 Parameter 留空，左右两栏分别显示 Codex 和 Gemini 的周额度、刻度和重置时间。第二个组件填 `usage`，左侧显示今日 Token 和近 7 天趋势，右侧按模型列出用量和占比。需要先在同步设置中勾选本机 Token。
+**推荐使用两个中号组件。** 同时同步 Codex 和 AGY 时，第一个组件将 Parameter 留空，左右两栏分别显示 Codex 和 Gemini 的周额度、刻度和重置时间。第二个组件填 `usage`，左侧显示今日 Token 和近 7 天趋势，右侧按模型列出用量和占比。需要先在同步设置中勾选本机 Token。
 
 在 Mac 的「手机小组件 → 显示预览」自选账号、模型池和周期，点「复制参数」并粘贴到 iPhone 的 Parameter。按点选顺序排列，取消再选可调整顺序。预览使用示例数字，无需开启同步。参数只筛选已有摘要，不能增加导出内容。旧版用户可在负责同步的 Mac 上点「备份并更新」，等 iCloud 将脚本同步到手机。旧参数仍然有效，恢复默认显示时清空 Parameter。
 
@@ -74,14 +76,16 @@
 
 ## 刷新和故障排查
 
-**显示「等待 Mac 同步」时**，先到 iPhone「文件 → iCloud 云盘 → Scriptable」确认 `IrisRail-usage.json` 已下载。有云朵图标时点一下文件，下载后回 Scriptable 运行 IrisRail。如果文件缺失或仍未更新，在 Mac 点「立即同步」，再核对两端的文件时间。
+**显示「摘要尚未下载」或旧版的「等待 Mac 同步」时**，在 iPhone「文件 → iCloud 云盘 → Scriptable」找到 `IrisRail-usage.json`。有云朵图标时点一下下载，也可长按文件选[「保留下载」](https://support.apple.com/zh-cn/guide/iphone/iphe9aff429a/ios)。再打开 Scriptable 运行 IrisRail 一次。若找不到文件或提示 iCloud 不可用，核对上面的两个开关和 Mac 选择的文件夹。若格式异常，在 Mac 点「立即同步」，对照两端的文件时间。
+
+**v8 的「缓存」**表示这次没能读取 iCloud，右上角保留原读数时间。脚本在 Scriptable 本地保存一份已选摘要，下载最多等待 3 秒，只在 Mac 写入后 1 小时内使用缓存。再次成功读取时整份替换，不合并旧账号。若一个账号失效，就移除该账号的别名和读数，其他已授权数据仍可缓存。读到停止同步、全部撤权或格式异常的摘要会清除缓存。过期副本在下次运行时清理。离线期间无法立即收到撤权通知。
 
 「上次写入」只表示 Mac 已写入摘要。自动更新由现有 IrisRail 服务负责，Mac 须已登录、唤醒且 T3 正在运行并完成配对。无需打开用量页或终端。Mac 休眠或离线时，手机可显示已下载的旧读数，不能唤醒 Mac。
 
-- **额度**来自 T3 已登录提供方的用量窗口。读数满 5 分钟后会尝试按实例请求刷新。该脚本没有提供方登录能力。重置时间已到而尚无新读数时显示「—」。手机只读 [Scriptable 的 iCloud 文件](https://scriptable.app/docs/reference/filemanager/)。
+- **额度**来自 T3 已登录提供方的用量窗口。读数满 5 分钟后会尝试按实例请求刷新。该脚本没有提供方登录能力。重置时间已到而尚无新读数时显示「—」。手机通过 [Scriptable](https://scriptable.app/docs/reference/filemanager/) 读取 iCloud 摘要，缓存只写在本地。
 - **账号日报**成功读取后通常复用 1 小时，反复 `sync` 不会强制重查。只导出截至最后报告日的 7 个自然日内已有的记录。读取满 1 小时标「旧数据」，满 24 小时隐藏读数，跨午夜仍保留报告日期。
 - **本机 Token** 由 IrisRail 在本机读取 T3 已授权目录。Codex 活跃及归档日志按响应 ID 去重，AGY 合并生成、步骤和重试中重复的使用记录。总量含缓存及推理各一次。模型名优先逐请求证据，同一实例和时间段内只有一个对应名的 AGY 编号可用于推断。分歧单列，未识别的别名归为「其他」。不推测订阅账单。
-- **刷新**由 [Scriptable](https://scriptable.app/docs/reference/listwidget/) 向系统请求，通常为 15 分钟后，遇到更早的重置、本机午夜或日报过期则提前。摘要、额度或本机统计超过 30 分钟标「旧数据」，跨日后下次渲染隐藏昨日本机用量。系统刷新前可能仍保留上一帧。离线时已下载的摘要仍可读。
+- **刷新**由 [Scriptable](https://scriptable.app/docs/reference/listwidget/) 向系统请求，通常为 15 分钟后。v8 读取失败时改为 5 分钟后，遇到更早的额度重置、本机午夜、缓存或日报过期则提前。iOS 决定实际刷新时间。已下载的摘要、额度或本机统计超过 30 分钟标「旧数据」，跨日后下次渲染隐藏昨日本机用量。系统刷新前可能仍保留上一帧。
 
 ## 更新和停用
 

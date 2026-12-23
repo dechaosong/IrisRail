@@ -152,7 +152,7 @@ function accountReport(a,data,now,t) {
 }
 
 // Native stacks and the preview use the same sizes, colors, labels and selection.
-export function widgetLayout(snapshot, { parameter="", family="medium", english=false, width=338, now=Date.now()/1000 }={}) {
+export function widgetLayout(snapshot, { parameter="", family="medium", english=false, width=338, now=Date.now()/1000, syncIssue }={}) {
   const options = parseParameter(parameter);
   const { mode, style, agents, invalid, demo } = options;
   const data = demo ? widgetSample(now) : snapshot;
@@ -275,16 +275,17 @@ export function widgetLayout(snapshot, { parameter="", family="medium", english=
   }
   const cells = visible.map(reading);
   const singlePeriod = period || (cells.length && cells.every(c=>c.main?.id===cells[0].main?.id) && cells[0].main?.id);
-  const title = accountOnly ? t("账号用量","Account") : usageOnly ? t("今日用量","Today") :
+  const title = !data && options.defaultView ? "IrisRail" : accountOnly ? t("账号用量","Account") : usageOnly ? t("今日用量","Today") :
     singlePeriod==="week" ? t("每周剩余","Weekly left") : singlePeriod==="5h" ? t("5h 剩余","5h left") : t("剩余额度","Quota left");
   const head = row(root);
   text(head,demo ? t("演示","Demo") : title,small?11:12,"ink",1);
   const ranking = usageOnly && !small && !large && hasUsage ? row(head) : null;
   if (list.length>capacity && !usageOnly && !accountOnly && !small) text(head,"  +"+(list.length-capacity),10,"muted");
   space(head);
-  if (!invalid && data && !stale) { icon(head,"arrow.triangle.2.circlepath",10,"muted"); space(head,4); }
+  if (!invalid && data && !stale && !syncIssue) { icon(head,"arrow.triangle.2.circlepath",10,"muted"); space(head,4); }
+  const prefix = syncIssue ? t("缓存 ","Cached ") : stale ? t("旧数据 ","Stale ") : "";
   text(head,invalid ? t("参数有误","Check input") : !data ? t("未同步","No sync") :
-    (stale?t("旧数据 ","Stale "):"")+clock(updated,now),small?9:10,stale?"warning":"muted");
+    prefix+clock(updated,now),small?9:10,stale||syncIssue?"warning":"muted");
   function note(message) { space(root); text(root,message,11,"muted"); space(root); }
   function deadline(c,compact) {
     if (c.hint) return c.hint;
@@ -579,10 +580,17 @@ export function widgetLayout(snapshot, { parameter="", family="medium", english=
 
   if (invalid) note(t("请检查小组件参数","Check the widget parameter"));
   else if (!data) {
+    const [message,help] = {
+      cloud:[t("iCloud 不可用","iCloud unavailable"),t("检查云盘和 Scriptable 权限","Check iCloud Drive settings")],
+      missing:[t("未找到同步文件","File not found"),t("检查 Scriptable 文件夹","Check the Scriptable folder")],
+      download:[t("摘要尚未下载","Download pending"),t("在「文件」中选「保留下载」","Choose Keep Downloaded in Files")],
+      read:[t("摘要读取失败","Read failed"),t("请在 Scriptable 中重试","Run IrisRail in Scriptable")],
+      format:[t("摘要格式异常","Invalid summary"),t("请在 Mac 上重新同步","Sync again on Mac")]
+    }[syncIssue] || [t("等待 Mac 同步","Waiting for Mac"),t("请检查 iCloud 和 IrisRail","Check iCloud and IrisRail")];
     space(root);
-    text(root,t("等待 Mac 同步","Waiting for Mac"),14,"ink",1);
+    text(root,message,14,"ink",1);
     space(root,5);
-    text(root,t("请检查 iCloud 和 IrisRail","Check iCloud and IrisRail"),10,"muted");
+    text(root,help,10,"muted");
     space(root);
   } else if (accountOnly) accountPanel();
   else if (usageOnly) tokenPanel();

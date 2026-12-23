@@ -127,7 +127,7 @@ test("only a verified earlier script upgrades, with a backup, and migration need
   await writeFile(f.script,previous);
   assert.equal((await f.call("status")).script.state,"update");
   const upgraded=await f.call("upgrade");
-  assert.equal(upgraded.script.installed,7);
+  assert.equal(upgraded.script.installed,8);
   assert.equal(upgraded.issue,"legacy");
   assert.equal(f.retired,0);
   const backup=(await readdir(f.folder)).find(name=>name.endsWith(".bak"));
