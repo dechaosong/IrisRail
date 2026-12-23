@@ -79,8 +79,7 @@ export function usagePreferences(document,root,source,options,l,configure,saving
   const el = (tag, cls, value) => element(document, tag, cls, value);
   const all = source === "options";
   const head = el("div","ir-w-title");
-  head.append(el("h3","",all ? l("统计选项","Usage options") : source === "localUsage" ?
-    l("查看这台 Mac 的模型用量","See model usage on this Mac") : l("按账号查看额度","View quota by account")));
+  head.append(el("h3","",all ? l("统计选项","Usage options") : l("按账号查看额度","View quota by account")));
   root.append(head);
   const section = el("div","ir-setting-section");
   function toggle(key,label,hint,disabled = false) {
@@ -93,25 +92,19 @@ export function usagePreferences(document,root,source,options,l,configure,saving
     button.append(el("span"));
     section.append(row(document,label,hint,button));
   }
-  if (all || source === "localUsage") toggle("localUsage",l("本机用量","This Mac"),
-    l("打开时读取已授权的 Codex、AGY 本机记录，按模型统计 Token。结果缓存 5 分钟。",
-      "Read authorized Codex and AGY logs on demand. Model totals are cached for 5 minutes."));
-  if (all || source === "accountUsage") {
-    toggle("accountUsage",l("账号用量","Accounts"),
-      l("查看 5 小时和每周剩余额度、重置时间。点击账号名可设置别名。",
-        "View 5-hour and weekly limits and reset times. Click a name to edit it."));
-    if (all) {
-      toggle("history",l("记录额度走势","Record quota history"),
-        l("开启账号用量后可选。仅在本机保存最近 7 天的额度读数，无需额外查询。",
-          "Requires Accounts. Keep seven days of existing quota readings on this Mac without extra requests."),!options.accountUsage);
-      toggle("daily",l("Codex 官方日报","Codex daily reports"),
-        l("在账号页查询所选 Codex 的每日 Token，缓存 1 小时。与本机用量有重叠。",
-          "Fetch daily tokens for the selected Codex account. Cached for an hour. Overlaps local usage."),!options.accountUsage);
-    }
+  toggle("accountUsage",l("账号用量","Accounts"),
+    l("查看各账号的剩余额度和重置时间，点击名称可修改别名。","Show limits and reset times. Select a name to edit it."));
+  if (all) {
+    toggle("history",l("记录额度走势","Record quota history"),
+      l("在本机保留 7 天的额度读数，无需额外查询。","Keep seven days of readings locally without extra requests."),!options.accountUsage);
+    toggle("daily",l("Codex 官方日报","Codex daily reports"),
+      l("默认关闭。展开后查询所选账号，结果缓存 1 小时。","Off by default. Expand to read one account. Cached for an hour."),!options.accountUsage);
+    toggle("localUsage",l("本机 Token 与模型","Tokens and models on this Mac"),
+      l("在账号页展开后读取本机授权记录，按模型统计，缓存 5 分钟。","Expand in Accounts to read authorized local records by model. Cached for five minutes."));
   }
   root.append(section);
   root.append(el("p","ir-st-caption",all ?
-    l("这些设置只影响这台 Mac 的统计页。手机小组件的同步内容需单独选择。","These settings affect the Mac views only. Choose widget exports separately.") :
+    l("仅影响这台 Mac。手机小组件的同步内容单独设置。","These settings affect the Mac views only. Choose widget exports separately.") :
     l("默认关闭。可在右上角「统计选项」随时调整，开启后不会自动同步到手机。",
       "Off by default. Change this under Usage options at any time. Phone sync stays off.")));
   if (!ready || failed) {

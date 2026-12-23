@@ -4,11 +4,15 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-irisrail-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[IrisRail v3.0.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[IrisRail v3.1.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.1.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
-## 3.0 新增多账号用量和 iPhone 小组件
+## 3.1 账号用量与 iPhone 小组件
 
-在已配对的 Mac 上打开 **IrisRail 设置 → 用量统计**。默认仍显示 **T3 会话**。点右上角齿轮，按需开启 **本机用量**、**账号用量**、**记录额度走势** 或 **Codex 官方日报**。**新增统计和手机同步默认关闭，分别设置。**
+在已配对的 Mac 上打开 **IrisRail 设置 → 用量统计**。默认显示 **T3 会话**。选择 **账号用量** 并开启后，可查看各账号的 5 小时和每周剩余额度、重置时间，点击名称可改别名。
+
+只想看余额，开启「账号用量」即可。右上角齿轮可选「记录额度走势」「Codex 官方日报」和「本机 Token 与模型」。**日报默认关闭。** 启用后，日报和本机明细都在账号页展开时读取。手机小组件单独配置，升级保留已有选择。
+
+![账号页示例，已开启可选明细，使用模拟数据](docs/images/features/zh/account-usage.png)
 
 | Codex 和 Gemini 每周剩余额度 | 本机今日 Token 与近 7 天趋势 |
 | --- | --- |
@@ -83,9 +87,9 @@
 | 想了解什么 | 在哪里看 | 统计范围 |
 | --- | --- | --- |
 | 哪个项目或会话消耗最多 | **T3 会话** | 当前 T3 环境中的会话和子任务，可按项目、日期或模型筛选。 |
-| 这台 Mac 上各模型用了多少 Token | **本机用量** | 读取已授权的 Codex 和 AGY 本机记录，可包含其他客户端。完整结果缓存 5 分钟。可选用 Magpie、Kaboo 核对数据，避免重复计入。 |
+| 这台 Mac 上各模型用了多少 Token | **账号用量 → 本机 Token 与模型** | 读取已授权的 Codex 和 AGY 本机记录，可包含其他客户端。完整结果缓存 5 分钟。可选用 Magpie、Kaboo 核对数据，避免重复计入。 |
 | 多个账号还剩多少额度 | **账号用量** | 按账号和模型池查看 5 小时、每周余量和重置时间。同一额度池在其他设备上的消耗也会影响余额。可设别名，按需记录最近 24 小时或 7 天的走势。 |
-| 某个 Codex 账号每天用了多少 Token | **账号用量 → 每日 Token** | 开启「Codex 官方日报」后，按提供方的报告日期查看 7、30 或 90 天的用量。数据可能延迟，成功读取后缓存 1 小时。 |
+| 某个 Codex 账号每天用了多少 Token | **账号用量 → Codex 官方日报** | 开启「Codex 官方日报」后，按提供方的报告日期查看 7、30 或 90 天的用量。数据可能延迟，成功读取后缓存 1 小时。 |
 
 同一条请求可能同时出现在会话、本机和日报中，**请勿把三者相加**。多台 Mac 可以各自查询同一账号的余额。本机模型统计只覆盖当前 Mac，手机读取负责同步的那台 Mac 的摘要。
 
@@ -130,7 +134,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.0.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.1.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -139,13 +143,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.0.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail-edge-v3.0.1.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.1.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.1.0/irisrail-edge-v3.1.0.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.1.0/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

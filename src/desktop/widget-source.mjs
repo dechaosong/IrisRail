@@ -227,7 +227,9 @@ export function createWidgetSource({ environment, request, local, stateDir, tool
   }
   // The first paint uses the existing T3 snapshot. Read token history for
   // just the selected account, not every installed instance.
-  async function accountReport(options, signal, daily = true) {
+  async function accountReport(options, signal, dailyAllowed = true) {
+    // Collapsed desktop reports must not start an activity probe, even on a quota refresh.
+    const daily = dailyAllowed && options.includeDaily !== false;
     const lifetime = AbortSignal.any([access.signal, signal, AbortSignal.timeout(25000)]);
     const entries = catalog().accounts.filter(a => a.eligible);
     const items = permitted().filter(a => a.eligible);

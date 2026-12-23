@@ -10101,7 +10101,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.0.1";
+const version = "3.1.0";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -11180,8 +11180,7 @@ function usagePreferences(document,root,source,options,l,configure,saving,ready,
   const el = (tag, cls, value) => element(document, tag, cls, value);
   const all = source === "options";
   const head = el("div","ir-w-title");
-  head.append(el("h3","",all ? l("统计选项","Usage options") : source === "localUsage" ?
-    l("查看这台 Mac 的模型用量","See model usage on this Mac") : l("按账号查看额度","View quota by account")));
+  head.append(el("h3","",all ? l("统计选项","Usage options") : l("按账号查看额度","View quota by account")));
   root.append(head);
   const section = el("div","ir-setting-section");
   function toggle(key,label,hint,disabled = false) {
@@ -11194,25 +11193,19 @@ function usagePreferences(document,root,source,options,l,configure,saving,ready,
     button.append(el("span"));
     section.append(row(document,label,hint,button));
   }
-  if (all || source === "localUsage") toggle("localUsage",l("本机用量","This Mac"),
-    l("打开时读取已授权的 Codex、AGY 本机记录，按模型统计 Token。结果缓存 5 分钟。",
-      "Read authorized Codex and AGY logs on demand. Model totals are cached for 5 minutes."));
-  if (all || source === "accountUsage") {
-    toggle("accountUsage",l("账号用量","Accounts"),
-      l("查看 5 小时和每周剩余额度、重置时间。点击账号名可设置别名。",
-        "View 5-hour and weekly limits and reset times. Click a name to edit it."));
-    if (all) {
-      toggle("history",l("记录额度走势","Record quota history"),
-        l("开启账号用量后可选。仅在本机保存最近 7 天的额度读数，无需额外查询。",
-          "Requires Accounts. Keep seven days of existing quota readings on this Mac without extra requests."),!options.accountUsage);
-      toggle("daily",l("Codex 官方日报","Codex daily reports"),
-        l("在账号页查询所选 Codex 的每日 Token，缓存 1 小时。与本机用量有重叠。",
-          "Fetch daily tokens for the selected Codex account. Cached for an hour. Overlaps local usage."),!options.accountUsage);
-    }
+  toggle("accountUsage",l("账号用量","Accounts"),
+    l("查看各账号的剩余额度和重置时间，点击名称可修改别名。","Show limits and reset times. Select a name to edit it."));
+  if (all) {
+    toggle("history",l("记录额度走势","Record quota history"),
+      l("在本机保留 7 天的额度读数，无需额外查询。","Keep seven days of readings locally without extra requests."),!options.accountUsage);
+    toggle("daily",l("Codex 官方日报","Codex daily reports"),
+      l("默认关闭。展开后查询所选账号，结果缓存 1 小时。","Off by default. Expand to read one account. Cached for an hour."),!options.accountUsage);
+    toggle("localUsage",l("本机 Token 与模型","Tokens and models on this Mac"),
+      l("在账号页展开后读取本机授权记录，按模型统计，缓存 5 分钟。","Expand in Accounts to read authorized local records by model. Cached for five minutes."));
   }
   root.append(section);
   root.append(el("p","ir-st-caption",all ?
-    l("这些设置只影响这台 Mac 的统计页。手机小组件的同步内容需单独选择。","These settings affect the Mac views only. Choose widget exports separately.") :
+    l("仅影响这台 Mac。手机小组件的同步内容单独设置。","These settings affect the Mac views only. Choose widget exports separately.") :
     l("默认关闭。可在右上角「统计选项」随时调整，开启后不会自动同步到手机。",
       "Off by default. Change this under Usage options at any time. Phone sync stays off.")));
   if (!ready || failed) {
@@ -13264,16 +13257,26 @@ const accountStyle = `
 .ir-usage-account { --ac-week:var(--st-agy); --ac-five:var(--st-plain); }
 .ir-usage-account .ir-st-chart-head { margin-bottom:6px; }
 .ir-usage-account .ir-st-caption { margin:4px 0 6px; }
-.ir-usage-account-grid { display:grid; grid-template-columns:minmax(80px,1.2fr) repeat(2,minmax(74px,.8fr)) minmax(92px,1.2fr); gap:6px 12px; align-items:center; padding:5px 4px; border-bottom:1px solid var(--ir-line); }
-.ir-usage-account[data-history=false] .ir-usage-account-grid { grid-template-columns:minmax(70px,1.3fr) repeat(2,minmax(52px,1fr)); }
+.ir-usage-account-grid { display:grid; grid-template-columns:minmax(92px,1.4fr) repeat(2,minmax(72px,1fr)) minmax(93px,1.1fr); gap:6px 16px; align-items:center; padding:10px 3px; border-bottom:1px solid var(--ir-line); }
+.ir-usage-account[data-history=false] .ir-usage-account-grid { grid-template-columns:minmax(88px,1.45fr) repeat(2,minmax(64px,1fr)); }
 .ir-usage-account[data-history=false] .ir-usage-account-grid > :last-child { display:none; }
-.ir-usage-account-grid.ir-st-head { padding-block:2px 4px; text-align:end; }
+.ir-usage-account-grid.ir-st-head { padding-block:4px 7px; text-align:end; }
 .ir-usage-account-grid.ir-st-head span:first-child { text-align:start; }
 .ir-usage-account-grid .ir-st-legend-item { justify-content:flex-end; }
-.ir-usage-account-grid .ir-st-cell-main { gap:2px; }
+.ir-usage-account-grid .ir-st-cell-main { gap:4px; }
+.ir-usage-account-grid .ir-usage-identity { display:flex; align-items:center; gap:8px; min-width:0; }
+.ir-usage-identity .ir-rel-mark { font-size:17px; }
+.ir-usage-identity .ir-st-sub { line-height:1.25; }
+.ir-quota-view .ir-quota-heading { margin:14px 0 7px; }
+.ir-quota-heading .ir-st-action { min-height:24px; }
+.ir-quota-heading .ir-st-action[aria-pressed=true] { color:var(--foreground); background:color-mix(in srgb, var(--st-plain) 14%, var(--popover)); }
+.ir-quota-heading .ir-st-action[aria-pressed=true] svg { color:var(--st-plain); }
+.ir-usage-account-grid .ir-st-pills { justify-self:end; }
+.ir-usage-account-grid .ir-st-pills button { padding:3px 6px; font-size:10.5px; }
+.ir-usage-account-grid:has(.ir-st-name:hover) { background:color-mix(in srgb,var(--foreground) 3%,transparent); }
 .ir-usage-account-grid .ir-st-name { font-size:12px; }
 .ir-usage-account-grid button.ir-st-name { text-align:start; width:fit-content; border-radius:4px; gap:4px; font-weight:580; line-height:1.35; }
-.ir-usage-account-grid button.ir-st-name svg { opacity:.6; }
+.ir-usage-account-grid button.ir-st-name svg { opacity:.45; }
 .ir-usage-account-grid button.ir-st-name:is(:hover,:focus-visible) svg { opacity:1; color:var(--st-accent); }
 .ir-usage-account-grid button.ir-st-name span { min-width:0; overflow-wrap:anywhere; }
 .ir-usage-account .ir-st-pills button { overflow:hidden; text-overflow:ellipsis; }
@@ -13288,10 +13291,13 @@ const accountStyle = `
 .ir-alias-fields .ir-alias-save { background:var(--popover); box-shadow:inset 0 0 0 1px var(--ir-line); font-weight:600; }
 .ir-alias-edit .ir-st-caption { margin:5px 0 0; }
 .ir-alias-edit .ir-local-error { margin:4px 0 0; }
-.ir-usage-account-grid strong { font-weight:600; font-size:13px; line-height:1.2; }
+.ir-usage-account-grid strong { font-weight:620; font-size:14px; line-height:1.2; }
 .ir-usage-account-grid .ir-st-sub { font-size:10.5px; }
-.ir-usage-account-grid .ir-st-meter { width:100%; height:3px; }
-.ir-usage-account-grid .ir-st-meter i { background:var(--dot); }
+.ir-usage-account-grid .ir-st-meter { width:100%; height:4px; }
+.ir-usage-account-grid .ir-st-cell-num:has(.ir-st-meter) { grid-template-columns:minmax(0,1fr) 42px; align-items:center; column-gap:9px; }
+.ir-usage-account-grid .ir-st-cell-num .ir-st-meter { grid-row:1; }
+.ir-usage-account-grid .ir-st-cell-num .ir-st-sub { grid-column:1/-1; }
+.ir-usage-account-grid .ir-st-meter i { background:var(--dot); border-radius:inherit; }
 .ir-usage-account .ir-usage-account-stale { color:light-dark(#98511b,#f4b972); }
 .ir-usage-account-spark { display:block; width:100%; height:37px; }
 .ir-usage-account-wait { text-align:end; color:var(--ir-dim); font-size:11px; }
@@ -13304,10 +13310,19 @@ const accountStyle = `
 .ir-usage-account .ir-st-day[data-active] { background:var(--ir-soft); }
 .ir-usage-account .ir-st-daily:focus-visible { outline:1px solid var(--st-accent); border-radius:4px; }
 .ir-usage-account-detail { position:absolute; inset:0 0 auto; pointer-events:none; text-align:center; font-size:10.5px; color:var(--foreground); }
+@container ir-stats (max-width:535px) {
+  .ir-usage-account .ir-reset-label { display:none; }
+}
 @container ir-stats (max-width:440px) {
   .ir-usage-account-grid { grid-template-columns:minmax(68px,1fr) repeat(2,minmax(58px,.85fr)); gap:4px 8px; }
   .ir-usage-account-grid > :last-child { grid-column:1/-1; }
-  .ir-usage-account-grid.ir-st-head > :last-child, .ir-usage-account-wait { display:none; }
+  .ir-usage-account-grid.ir-st-head > :last-child { grid-row:1; }
+  .ir-usage-account-wait { display:none; }
+  .ir-usage-account-grid .ir-usage-identity { gap:4px; }
+  .ir-usage-identity .ir-rel-mark { display:none; }
+  .ir-usage-account-grid .ir-st-cell-num:has(.ir-st-meter) { display:flex; flex-direction:column; align-items:end; }
+  .ir-usage-account[data-history=false] .ir-usage-account-grid { grid-template-columns:minmax(68px,1.25fr) repeat(2,minmax(53px,1fr)); }
+  .ir-account-meta .ir-st-env { display:none; }
   .ir-usage-account-grid .ir-st-name { font-size:11.5px; }
   .ir-usage-account-grid .ir-st-sub { font-size:10px; }
   .ir-usage-account-spark { height:26px; }
@@ -13404,9 +13419,10 @@ function aliasEditor(document, account, l, save, close) {
   return form;
 }
 
-function accountPanel(document, report, state, l, num, chooseAccount, repaint, edit, options) {
+function accountPanel(document, report, state, options, { l, num, chooseAccount, repaint, edit, toggleDaily }) {
   const el = (tag, cls, value) => element(document,tag,cls,value);
   const root = el("div","ir-usage-account");
+  if (!report) root.setAttribute("aria-busy","true");
   const clock = sec => new Date(sec*1000).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
   const stamp = sec => {
     const d = new Date(sec*1000);
@@ -13433,13 +13449,9 @@ function accountPanel(document, report, state, l, num, chooseAccount, repaint, e
     item.append(el("i","ir-st-dot"),label);
     return item;
   }
-  const head = el("div","ir-st-chart-head");
   const hours = state.hours ?? 24;
-  root.dataset.history = String(!!options.history);
-  head.append(el("h3","",l("剩余额度","Remaining quota")));
-  if (options.history) head.append(group("hours",l("额度走势","Quota history"),
-    [[24,l("24 小时","24h")],[168,l("7 天","7d")]],hours,id=>{ state.hours=id; repaint(); }));
-  root.append(head);
+  const showHistory = options.history && state.history;
+  root.dataset.history = String(!!showHistory);
   if (report && !report.accounts.length) {
     root.append(el("div","ir-st-empty",l("请登录 Codex 或 AGY，并在 T3 中允许读取用量。",
       "Sign in to Codex or AGY and allow usage access in T3.")));
@@ -13448,7 +13460,8 @@ function accountPanel(document, report, state, l, num, chooseAccount, repaint, e
   const headers = el("div","ir-usage-account-grid ir-st-head");
   headers.append(el("span","",l("账号 / 模型池","Account / pool")),
     legend(l("5 小时","5h"),"var(--ac-five)"),legend(l("每周","Weekly"),"var(--ac-week)"),
-    el("span","",l("本机记录的走势","Local history")));
+    showHistory ? group("hours",l("额度走势","Quota history"),
+      [[24,l("24 小时","24h")],[168,l("7 天","7d")]],hours,id=>{ state.hours=id; repaint(); }) : el("span"));
   root.append(headers);
   function limit(w) {
     const cell = el("div","ir-st-cell-main ir-st-cell-num");
@@ -13460,7 +13473,12 @@ function accountPanel(document, report, state, l, num, chooseAccount, repaint, e
     bar.style.width = (pct ?? 0)+"%";
     meter.append(bar);
     const reset = expired ? l("待刷新","Pending") : w?.resetsAt ? stamp(w.resetsAt) : "—";
-    cell.append(el("strong","",pct == null ? "—" : pct+"%"),meter,el("span","ir-st-sub",reset));
+    cell.append(el("strong","",pct == null ? "—" : pct+"%"));
+    if (w) {
+      const hint = el("span","ir-st-sub",reset);
+      if (!expired && w.resetsAt) hint.prepend(el("span","ir-reset-label",l("重置 ","Resets ")));
+      cell.append(meter,hint);
+    }
     if (pct != null) cell.title = l("剩余 ","Remaining ")+pct+"%"+(w.resetsAt ? l(" · 重置 "," · Resets ")+reset : "");
     return cell;
   }
@@ -13487,10 +13505,15 @@ function accountPanel(document, report, state, l, num, chooseAccount, repaint, e
         button.append(el("span","",name),icon(document,"rename"));
         main.append(button);
       } else main.append(el("span","ir-st-name",name));
-      main.append(sub);
-      const graph = options.history && sparkline(document,pool.windows,current,hours,name + l(" · 过去 "," · Last ")+hours+"h");
+      if (stale || !checkedAt || current-checkedAt>=300) main.append(sub);
+      else main.title = info;
+      const graph = showHistory && sparkline(document,pool.windows,current,hours,name + l(" · 过去 "," · Last ")+hours+"h");
       if (graph) hasHistory = true;
-      row.append(main,limit(pool.windows.find(w=>w.id==="5h")),limit(pool.windows.find(w=>w.id==="week")),
+      const identity = el("div","ir-usage-identity"), mark = el("span","ir-rel-mark");
+      mark.dataset.brand = provider;
+      mark.setAttribute("aria-hidden","true");
+      identity.append(mark,main);
+      row.append(identity,limit(pool.windows.find(w=>w.id==="5h")),limit(pool.windows.find(w=>w.id==="week")),
         graph || el("span","ir-usage-account-wait",checkedAt ? l("积累中","Collecting") : "—"));
       root.append(row);
     }
@@ -13499,26 +13522,32 @@ function accountPanel(document, report, state, l, num, chooseAccount, repaint, e
     for (let i=0;i<3;i++) {
       const row = el("div","ir-usage-account-grid");
       for (let j=0;j<4;j++) row.append(el("span","ir-local-placeholder"));
-      row.style.minHeight="48px";
+      row.style.minHeight="56px";
       root.append(row);
     }
   }
-  root.append(el("div","ir-st-caption",!options.history ?
-    l("百分比下方是重置时间。在「统计选项」开启额度走势后可查看变化。","Reset times appear under each limit. Enable history in Usage options to track changes.") :
-    report?.historyFailed ?
-    l("本机额度历史不可用，仍可查看当前额度。","Quota history unavailable. Current limits are still shown.") :
-    hasHistory ? l("百分比下方是重置时间。曲线在重置或长时间离线时断开。","Reset times appear below each percentage. Lines break at resets and long gaps.") :
-      l("百分比下方是重置时间。积累两次本机读数后显示走势。","Reset times are below each percentage. History starts with two local readings.")));
-  if (!options.daily) return root;
+  if (showHistory && report && (!hasHistory || report.historyFailed)) {
+    root.append(el("div","ir-st-caption",report.historyFailed ?
+      l("暂时无法读取额度走势。","Quota history is unavailable.") :
+      l("积累两次读数后显示走势。","History starts after two readings.")));
+  }
+  if (!options.daily || !report) return root;
   const codex = accounts.filter(a=>a.provider==="codex");
-  if (report && !codex.length) return root;
+  if (!codex.length) return root;
   const selected = codex.find(a=>a.ordinal===state.ordinal) ?? codex[0];
-  if (selected) state.ordinal = selected.ordinal;
+  state.ordinal = selected.ordinal;
+  const label = l("Codex 官方日报","Codex daily reports");
+  const daily = control(document,"",label,toggleDaily);
+  daily.className = "ir-report-fold";
+  daily.dataset.choice = "daily";
+  daily.setAttribute("aria-expanded",String(!!state.daily));
+  daily.append(icon(document,"chart"),label,icon(document,"chevron"));
+  root.append(daily);
+  if (!state.daily) return root;
   const activity = selected?.activity;
   const section = el("div","ir-st-section");
   const top = el("div","ir-st-chart-head");
   const range = state.range ?? 7;
-  top.append(el("h3","",l("每日 Token","Daily tokens")));
   if (codex.length>1) top.append(group("codex",l("Codex 账号","Codex account"),
     codex.map(a=>[a.ordinal,accountName(a)]),selected.ordinal,chooseAccount));
   else top.append(el("span","ir-st-scope",selected ? accountName(selected) : "Codex"));
@@ -13619,7 +13648,7 @@ function accountPanel(document, report, state, l, num, chooseAccount, repaint, e
   }
   section.append(kpis,box);
   if (last) section.append(el("div","ir-st-caption",l(
-    "官方已报告 "+reported.length+"/"+range+" 天。数据可能延迟，缺失日不计入日均。与本机用量有重叠。",
+    "官方已报告 "+reported.length+"/"+range+" 天。数据可能延迟，缺失日不计入日均。请勿与本机统计相加。",
     reported.length+"/"+range+" days reported. Data may lag. Missing days are excluded from averages. Overlaps local usage.")));
   return root;
 }
@@ -13633,8 +13662,22 @@ const { element, control, icon } = modules["src/runtime/controls.js"];
 const { usageStats, fmtTokens, barMaxHeight, shortDay } = modules["src/runtime/usage-analysis-stats.js"];
 
 const style = accountStyle + widgetStyle + `
-.ir-stats .ir-usage-scope { display: inline-grid; grid-template-columns: repeat(3, minmax(0, 1fr)); flex: none; width: min(264px, 100%); }
-.ir-local { --st-agy: #27ad91; min-width: 0; }
+.ir-stats .ir-usage-scope { display: inline-grid; grid-template-columns: repeat(2, minmax(0, 1fr)); flex: none; width: min(192px, 100%); }
+.ir-local, .ir-quota-view { --st-agy: #27ad91; min-width:0; }
+.ir-stats .ir-report-fold:not([hidden]) { display:flex; align-items:center; gap:7px; width:100%; padding:11px 3px; font-size:12px; font-weight:560; text-align:start; }
+.ir-report-fold svg { width:15px; height:15px; color:var(--ir-dim); }
+.ir-report-fold svg:last-child { margin-inline-start:auto; }
+.ir-report-fold[aria-expanded=false] svg:last-child { transform:rotate(-90deg); }
+.ir-report-fold:is(:hover,:focus-visible) svg { color:var(--st-accent); }
+.ir-report-fold[aria-expanded=true] svg:first-child { color:var(--st-plain); }
+.ir-stats .ir-model-fold { border-top:1px solid var(--ir-line); }
+.ir-quota-view:has(.ir-usage-account-grid:last-child) + .ir-model-fold { border-top:0; }
+.ir-quota-view:has(.ir-usage-account[aria-busy=true]) + .ir-model-fold { display:none; }
+.ir-local-options { margin:0 0 10px; }
+.ir-local .ir-st-filters { justify-content:flex-start; }
+.ir-local .ir-local-meta { gap:5px; }
+.ir-local .ir-local-meta button[aria-expanded=true] { color:var(--st-plain); }
+.ir-local .ir-local-meta button[aria-expanded=true] svg { color:inherit; }
 .ir-local-options, .ir-local-options label { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .ir-local-options { gap: 5px 12px; color: var(--ir-dim); font-size: 11.5px; }
 .ir-local-options label { cursor: pointer; }
@@ -13657,14 +13700,14 @@ const style = accountStyle + widgetStyle + `
 .ir-local-checks .ir-st-caption { margin: 3px 0; }
 @container ir-stats (max-width: 405px) {
   .ir-stats .ir-usage-scope button { padding: 4px 2px; font-size: clamp(9px, 3.9cqi, 11px); }
-  .ir-st-top .ir-local-meta { width: 100%; justify-content: space-between; }
+  .ir-local .ir-local-meta { margin-left:0; }
   .ir-local .ir-st-row { grid-template-columns: minmax(0,1fr) 60px; gap: 6px; }
   .ir-local .ir-st-row .ir-local-part { display: none; }
   .ir-local .ir-st-name-text { font-size: 11.5px; }
   .ir-local .ir-st-day-val { font-size: clamp(8px,3.2cqi,9px); letter-spacing: -.035em; }
   .ir-local .ir-st-coverage summary { display: grid; grid-template-columns: auto 1fr; }
   .ir-local .ir-st-coverage summary span:last-child { grid-column: 1/-1; min-height: 1.4em; }
-  .ir-local .ir-st-chart-head:not(.ir-st-table-bar):not(.ir-usage-account *) { display: grid; }
+  .ir-local .ir-st-chart-head:not(.ir-st-table-bar) { display: grid; }
   .ir-local .ir-st-legend { min-height: 1.45em; }
 }
 `;
@@ -13693,41 +13736,47 @@ function cacheDeadline(report, at) {
   return deadline;
 }
 
+function nameButton(node, name, title = name) {
+  node.textContent = name;
+  node.title = title;
+  node.setAttribute("aria-label", title);
+}
+
 function usageScope(document, panel, actions) {
   const el = (tag, cls, value) => element(document, tag, cls, value);
   const page = el("div", "ir-analysis ir-stats"), top = el("div", "ir-st-top");
   const tabs = el("div", "ir-st-pills ir-usage-scope"), heading = el("h2");
-  const meta = el("div", "ir-st-meta"), localMeta = el("div", "ir-st-meta ir-local-meta");
+  const meta = el("div", "ir-st-meta");
   const sessions = el("div"), local = el("div", "ir-local");
   panel.classList.add("ir-usage-page");
   page.translate = false;
   const tools = el("div","ir-usage-tools"), settings = el("div","ir-usage-options"), phone = el("div","ir-widget");
-  top.append(actions.desktopWindow ? tabs : heading, meta, localMeta);
+  top.append(actions.desktopWindow ? tabs : heading, meta);
   if (actions.desktopWindow) top.append(tools);
-  page.append(top,settings,phone,sessions,local);
+  const accounts = el("div","ir-quota-view");
+  const models = button("ir-report-fold ir-model-fold",()=> {
+    models.setAttribute("aria-expanded",String(models.getAttribute("aria-expanded") !== "true"));
+    sync(true,lang);
+  });
+  const modelTitle = el("span");
+  models.append(icon(document,"panel"),modelTitle,icon(document,"chevron"));
+  page.append(top,settings,phone,sessions,accounts,models,local);
   panel.append(el("style", "", style), page);
   const syncSessions = usageStats(document, panel, actions, { page, meta, sessions });
 
   const cache = actions.reportCache;
-  let revision, lang, source = "sessions", period = "7", report, reportDate, selected, request, timer;
-  let accountState = {}, editor, aliasRequest, preferences = {}, saving = false, preferenceError = false;
+  let revision, lang, source = "sessions";
+  let preferences = {}, saving = false, preferenceError = false;
   const l = (cn, en) => lang === "en" ? en : cn;
-  const num = n => n.toLocaleString(lang);
-  const caption = text => el("div", "ir-st-caption", text);
   function button(cls, run) {
     const b = control(document, "", "", run);
     b.className = cls;
     return b;
   }
-  function nameButton(node, name, title = name) {
-    node.textContent = name;
-    node.title = title;
-    node.setAttribute("aria-label", title);
-  }
-  const sessionsTab = button("", () => choose("sessions")), localTab = button("", () => choose("localUsage"));
+  const sessionsTab = button("", () => choose("sessions"));
   const accountTab = button("", () => choose("accountUsage"));
   tabs.setAttribute("role", "group");
-  tabs.append(sessionsTab, localTab, accountTab);
+  tabs.append(sessionsTab, accountTab);
   const gear = button("ir-st-action",()=>choose(source === "options" ? "sessions" : "options"));
   const widget = button("ir-st-action",()=>choose(source === "widget" ? "sessions" : "widget"));
   const widgetText = el("span");
@@ -13735,6 +13784,9 @@ function usageScope(document, panel, actions) {
   widget.append(icon(document,"phone"),widgetText);
   tools.append(gear,widget);
   const syncWidget = widgetPanel(document, phone, actions, l);
+  const controls = { document, actions, el, button, l };
+  let syncAccounts, syncModels;
+  accounts.hidden = local.hidden = true;
   async function configure(feature, enabled) {
     if (saving || !revision) return;
     saving = true;
@@ -13748,47 +13800,12 @@ function usageScope(document, panel, actions) {
     }
   }
   function choose(next) {
-    if (source === next || (["localUsage","accountUsage"].includes(next) && !revision)) return;
+    if (source === next || (next === "accountUsage" && !revision)) return;
     preferenceError = false;
-    clear();
-    local.hidden = true;
     source = next;
     panel.scrollTop = 0;
     sync(true, lang);
   }
-
-  const stamp = el("span", "ir-st-env"), refresh = button("ir-st-action", () => load("manual"));
-  const refreshText = document.createTextNode("");
-  refresh.append(icon(document, "refresh"), refreshText);
-  localMeta.append(stamp, refresh);
-  const filters = el("div", "ir-st-filters"), periods = el("div", "ir-st-pills"), options = el("div", "ir-local-options");
-  periods.setAttribute("role", "group");
-  for (const id of ["1", "7", "full"]) {
-    const b = button("", () => {
-      if (period === id) return;
-      period = id;
-      load();
-    });
-    b.dataset.period = id;
-    periods.append(b);
-  }
-  function toggle() {
-    const input = el("input"), title = el("span"), wrap = el("label");
-    input.type = "checkbox";
-    input.onchange = () => load();
-    wrap.append(input, title);
-    options.append(wrap);
-    return { input, title, wrap };
-  }
-  const disabledSwitch = toggle(), checkSwitch = toggle();
-  const scopeBar = el("div", "ir-st-scope-bar"), status = el("span", "ir-st-scope");
-  const clearDay = button("ir-st-chip", () => { selected = null; paint(); });
-  status.setAttribute("role", "status");
-  scopeBar.append(status, clearDay);
-  const error = el("div", "ir-local-error"), content = el("div");
-  error.setAttribute("role", "alert");
-  filters.append(periods, options);
-  local.append(filters, scopeBar, error, content);
 
   function labels() {
     heading.textContent = l("用量统计", "Usage statistics");
@@ -13797,36 +13814,9 @@ function usageScope(document, panel, actions) {
     for (const b of [gear,widget]) b.setAttribute("aria-label",b.title);
     tabs.setAttribute("aria-label", l("统计来源", "Usage source"));
     nameButton(sessionsTab, l("T3 会话", "T3 sessions"));
-    nameButton(localTab, l("本机用量", "This Mac"));
+    modelTitle.textContent = l("本机 Token 与模型","Tokens and models on this Mac");
+    models.setAttribute("aria-label",modelTitle.textContent);
     nameButton(accountTab, l("账号用量", "Accounts"));
-    refreshText.data = refresh.title = l("刷新", "Refresh");
-    refresh.setAttribute("aria-label", refresh.title);
-    periods.setAttribute("aria-label", l("日期范围", "Date range"));
-    nameButton(periods.children[0], l("今天", "Today"));
-    nameButton(periods.children[1], l("近 7 天", "7d"), l("近 7 天", "Last 7 days"));
-    nameButton(periods.children[2], l("前 7 天", "Prev 7d"), l("过去 7 个完整自然日", "Previous 7 full days"));
-    disabledSwitch.title.textContent = l("含已停用实例", "Include disabled");
-    disabledSwitch.input.setAttribute("aria-label", l("含已停用实例的历史", "Include disabled instances"));
-    checkSwitch.title.textContent = l("核对 Magpie 和 Kaboo", "Check Magpie and Kaboo");
-    checkSwitch.wrap.title = l("仅读取本机记录进行核对，不重复计入总量。", "Compare local records without adding their totals.");
-  }
-
-  function cancel() {
-    clearTimeout(timer);
-    request?.abort();
-    request = null;
-  }
-  function clear() {
-    cancel();
-    editor?.remove();
-    editor = null;
-    report = selected = null;
-    stamp.textContent = status.textContent = error.textContent = "";
-    stamp.removeAttribute("title");
-    clearDay.hidden = error.hidden = true;
-    nameButton(clearDay, "");
-    content.removeAttribute("aria-busy");
-    content.replaceChildren();
   }
   function sync(visible, language) {
     const next = actions.localRevision?.();
@@ -13841,15 +13831,12 @@ function usageScope(document, panel, actions) {
       cache.revision = next;
     }
     if (scopeChanged) {
-      clear();
-      accountState = {};
-      disabledSwitch.input.checked = checkSwitch.input.checked = false;
       revision = next;
       if (source !== "widget" && source !== "options" && !saving) source = "sessions";
     }
     if (!visible && !document.hidden) source = "sessions";
     const isSession = source === "sessions";
-    const needsOptIn = !isSession && source !== "widget" && !preferences[source];
+    const needsOptIn = source === "accountUsage" && !preferences.accountUsage;
     const showOptions = visible && (source === "options" || needsOptIn);
     const optionsKey = [showOptions,source,lang,revision,saving,preferenceError].join("/");
     if (settings.dataset.view !== optionsKey || prefChanged) {
@@ -13863,7 +13850,7 @@ function usageScope(document, panel, actions) {
       const pressed = String(source === kind);
       if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed",pressed);
     }
-    for (const [tab, id] of [[sessionsTab,"sessions"],[localTab,"localUsage"],[accountTab,"accountUsage"]]) {
+    for (const [tab, id] of [[sessionsTab,"sessions"],[accountTab,"accountUsage"]]) {
       const disabled = id !== "sessions" && !revision;
       const title = disabled ? l("请先连接 IrisRail 桌面版", "Connect to IrisRail desktop first") : tab.textContent;
       if (tab.title !== title) tab.title = title;
@@ -13872,22 +13859,157 @@ function usageScope(document, panel, actions) {
       if (tab.getAttribute("aria-pressed") !== pressed) tab.setAttribute("aria-pressed", pressed);
     }
     sessions.hidden = meta.hidden = !isSession;
-    const wasVisible = !local.hidden;
-    local.hidden = localMeta.hidden = !visible || isSession || showOptions || source === "widget";
     syncSessions(visible && isSession, lang);
-    if (local.hidden) {
-      if (wasVisible) clear();
+    const inAccounts = visible && source === "accountUsage" && !!revision;
+    models.hidden = !inAccounts || !preferences.localUsage;
+    if (models.hidden || scopeChanged) models.setAttribute("aria-expanded","false");
+    const showQuota = inAccounts && preferences.accountUsage;
+    const showModels = !models.hidden && models.getAttribute("aria-expanded") === "true";
+    if (showQuota) syncAccounts ??= bindReport("accountUsage",accounts,controls);
+    if (showModels) syncModels ??= bindReport("localUsage",local,controls);
+    syncAccounts?.(showQuota, revision, lang, preferences);
+    syncModels?.(showModels, revision, lang, preferences);
+  }
+  return sync;
+}
+
+// Quotas and the optional model breakdown can be visible together. Each
+// owns its requests and timers, while settings and the modal share results.
+function bindReport(kind, view, { document, actions, el, button, l }) {
+  const cache = actions.reportCache;
+  const num = n => n.toLocaleString(lang);
+  const caption = text => el("div", "ir-st-caption", text);
+  let revision, lang, preferences;
+  const account = kind === "accountUsage";
+  let report, reportDate, request, timer, selected, period = "7";
+  let accountState = {}, editor, aliasRequest;
+  const bar = el("div","ir-st-filters");
+  const meta = el("div","ir-st-meta "+(account ? "ir-account-meta" : "ir-local-meta"));
+  const stamp = el("span", "ir-st-env"), refresh = button("ir-st-action", () => load("manual"));
+  refresh.append(icon(document, "refresh"));
+  const error = el("div", "ir-local-error"), content = el("div");
+  error.setAttribute("role", "alert");
+  let title, trend, trendText, advanced, periods, options, clearDay, disabledSwitch, checkSwitch;
+  const status = el("span", "ir-st-scope");
+  if (account) {
+    title = el("h3");
+    trend = button("ir-st-action",()=>{
+      accountState.history = !accountState.history;
+      paint();
+    });
+    trendText = el("span");
+    trend.append(icon(document,"trend"),trendText);
+    bar.className = "ir-st-chart-head ir-quota-heading";
+    bar.append(title);
+    meta.append(stamp,trend);
+  } else {
+    advanced = button("ir-st-action",()=>{
+      options.hidden = !options.hidden;
+      advanced.setAttribute("aria-expanded",String(!options.hidden));
+    });
+    advanced.append(icon(document,"filter"));
+    periods = el("div", "ir-st-pills");
+    options = el("div", "ir-local-options");
+    clearDay = button("ir-st-chip", () => { selected = null; paint(); });
+    const scopeBar = el("div", "ir-st-scope-bar");
+    periods.setAttribute("role", "group");
+    for (const id of ["1", "7", "full"]) {
+      const b = button("", () => {
+        if (period === id) return;
+        period = id;
+        load();
+      });
+      b.dataset.period = id;
+      periods.append(b);
+    }
+    function toggle() {
+      const input = el("input"), title = el("span"), wrap = el("label");
+      input.type = "checkbox";
+      input.onchange = () => load();
+      wrap.append(input, title);
+      options.append(wrap);
+      return { input, title, wrap };
+    }
+    disabledSwitch = toggle();
+    checkSwitch = toggle();
+    status.setAttribute("role", "status");
+    scopeBar.append(status, clearDay);
+    view.append(options,scopeBar);
+    bar.append(periods);
+    meta.append(advanced);
+  }
+  meta.append(refresh);
+  bar.append(meta);
+  view.prepend(bar);
+  view.append(error, content);
+
+  function labels() {
+    refresh.title = l("刷新","Refresh");
+    refresh.setAttribute("aria-label",refresh.title);
+    if (account) {
+      title.textContent = l("剩余额度","Remaining quota");
+      trendText.textContent = l("走势","History");
+      trend.title = l("额度走势","Quota history");
+      trend.setAttribute("aria-label",trend.title);
       return;
     }
-    filters.hidden = scopeBar.hidden = source === "accountUsage";
-    if (!wasVisible) load();
-    else if (source === "accountUsage" && !request && !aliasRequest && report?.aliasRevision < actions.aliasRevision() &&
-        accountState.lastAliasRead !== actions.aliasRevision()) load("aliases");
-    else if (translated && (request || report)) paint();
+    advanced.title = l("高级选项","Advanced options");
+    advanced.setAttribute("aria-label",advanced.title);
+    periods.setAttribute("aria-label", l("日期范围", "Date range"));
+    nameButton(periods.children[0], l("今天", "Today"));
+    nameButton(periods.children[1], l("近 7 天", "7d"), l("近 7 天", "Last 7 days"));
+    nameButton(periods.children[2], l("前 7 天", "Prev 7d"), l("过去 7 个完整自然日", "Previous 7 full days"));
+    disabledSwitch.title.textContent = l("含已停用实例", "Include disabled");
+    disabledSwitch.input.setAttribute("aria-label", l("含已停用实例的历史", "Include disabled instances"));
+    checkSwitch.title.textContent = l("核对 Magpie 和 Kaboo", "Check Magpie and Kaboo");
+    checkSwitch.wrap.title = l("仅读取本机记录进行核对，不重复计入总量。", "Compare local records without adding their totals.");
   }
 
-  // Share only projected reports between settings and the modal in this window.
-  // Hiding either surface still clears its DOM and cancels work and timers.
+  function cancel() {
+    clearTimeout(timer);
+    request?.controller.abort();
+    request = null;
+  }
+  function clear() {
+    cancel();
+    editor?.remove();
+    editor = null;
+    report = selected = null;
+    stamp.textContent = status.textContent = error.textContent = "";
+    stamp.removeAttribute("title");
+    status.removeAttribute("title");
+    error.hidden = true;
+    if (!account) {
+      clearDay.hidden = options.hidden = true;
+      advanced.setAttribute("aria-expanded","false");
+      nameButton(clearDay, "");
+    }
+    content.removeAttribute("aria-busy");
+    content.replaceChildren();
+  }
+  return function syncReport(visible, next, language, optionsState) {
+    const scopeChanged = revision !== next, translated = lang !== language;
+    revision = next;
+    lang = language;
+    preferences = optionsState;
+    if (scopeChanged || translated) labels();
+    const wasVisible = !view.hidden && !scopeChanged;
+    if (scopeChanged || (!visible && wasVisible)) {
+      clear();
+      accountState.daily = accountState.history = false;
+    }
+    if (scopeChanged) {
+      accountState = {};
+      if (!account) disabledSwitch.input.checked = checkSwitch.input.checked = false;
+    }
+    view.hidden = !visible;
+    if (!visible) return;
+    if (!wasVisible) load();
+    else if (account && !request && !aliasRequest && report?.aliasRevision < actions.aliasRevision() &&
+        accountState.lastAliasRead !== actions.aliasRevision()) load("aliases");
+    else if (translated && (request || report)) paint();
+  };
+
   function schedule(deadline) {
     const midnight = new Date();
     midnight.setHours(24,0,0,0);
@@ -13895,12 +14017,12 @@ function usageScope(document, panel, actions) {
   }
   async function load(mode = "open") {
     cancel();
-    const account = source === "accountUsage";
+    const daily = account && preferences.daily && accountState.daily;
     const date = new Date().toDateString();
-    const includeDisabled = disabledSwitch.input.checked, compare = checkSwitch.input.checked;
-    const params = account ? { ordinal:accountState.ordinal } :
-      { days:period === "1" ? 1 : 7, completed:period === "full", includeDisabled, compare };
-    const key = account ? source : JSON.stringify(params);
+    const params = account ? { ordinal:accountState.ordinal, includeDaily:!!daily } :
+      { days:period === "1" ? 1 : 7, completed:period === "full",
+        includeDisabled:disabledSwitch.input.checked, compare:checkSwitch.input.checked };
+    const key = account ? kind : JSON.stringify(params);
     if (cache.date !== date) {
       cache.entries.clear();
       cache.date = date;
@@ -13923,7 +14045,7 @@ function usageScope(document, panel, actions) {
       selected = null;
       const active = account && report?.accounts.find(a=>a.provider === "codex" &&
         (accountState.ordinal == null || a.ordinal === accountState.ordinal));
-      if (saved && Date.now() >= saved.at && Date.now() < saved.deadline && (!preferences.daily || !active || active.activity)) {
+      if (saved && Date.now() >= saved.at && Date.now() < saved.deadline && (!daily || !active || active.activity)) {
         if (account && report.aliasRevision < actions.aliasRevision()) return load("aliases");
         refresh.disabled = false;
         content.removeAttribute("aria-busy");
@@ -13932,27 +14054,28 @@ function usageScope(document, panel, actions) {
         return;
       }
     }
-    const controller = request = new AbortController();
+    const controller = new AbortController();
+    request = { controller, mode };
     refresh.disabled = true;
     content.setAttribute("aria-busy", "true");
     if (account || !report || mode === "open") paint();
-    if (report) status.textContent = l("正在更新，仍显示上次读数…", "Refreshing, showing previous values…");
+    if (report && !account) status.textContent = l("正在更新，仍显示上次读数…", "Refreshing, showing previous values…");
     try {
       const read = async options => {
-        const result = await actions.readReport(source, revision, options, controller.signal);
+        const result = await actions.readReport(kind, revision, options, controller.signal);
         controller.signal.throwIfAborted();
         if (result?.revision !== revision || actions.localRevision() !== revision) throw Error("usage_scope_changed");
         return result;
       };
       if (account && !report) {
-        report = await read({ cachedOnly:true });
+        report = await read({ ...params, cachedOnly:true });
         if (date !== new Date().toDateString()) return load();
         paint();
         const now = Date.now()/1000;
         const fresh = report.accounts.every(a=>a.checkedAt && now - a.checkedAt < 300 &&
           !a.pools.some(p=>p.windows.some(w=>w.resetsAt <= now && w.resetsAt > a.checkedAt)));
         const active = report.accounts.find(a=>a.provider === "codex" && (params.ordinal == null || params.ordinal === a.ordinal));
-        if (fresh && (!preferences.daily || !active || active.activity)) {
+        if (fresh && (!daily || !active || active.activity)) {
           remember();
           return;
         }
@@ -13978,13 +14101,116 @@ function usageScope(document, panel, actions) {
       if (!report) content.replaceChildren();
       else if (account) paint();
     } finally {
-      if (request === controller) {
+      if (request?.controller === controller) {
         request = null;
         refresh.disabled = false;
         content.removeAttribute("aria-busy");
         schedule(deadline ?? Date.now()+reportLifetime);
       }
     }
+  }
+
+  function editAccount(account,id) {
+    if (aliasRequest) return;
+    editor?.remove();
+    const scope = revision, version = report.aliasRevision;
+    const { provider,ordinal } = account;
+    const close = () => {
+      form.remove();
+      if (editor !== form) return;
+      editor = null;
+      content.querySelector('[data-choice="'+id+'"]')?.focus({preventScroll:true});
+    };
+    const form = aliasEditor(document,account,l,async (alias,showInWidget) => {
+      aliasRequest = true;
+      let value;
+      try {
+        value = await actions.saveAccountAlias({revision:scope,aliasRevision:version,provider,ordinal,alias,showInWidget});
+      } finally { aliasRequest = false; }
+      if (scope !== actions.localRevision() || value.revision !== scope) return close();
+      for (const data of new Set([cache.entries.get(kind)?.report,report])) {
+        if (data?.revision !== scope || data.aliasRevision !== version) continue;
+        const target = data.accounts.find(a=>a.provider===provider && a.ordinal===ordinal);
+        if (target) Object.assign(target,{alias:value.alias,showInWidget:value.showInWidget});
+        data.aliasRevision = value.aliasRevision;
+      }
+      if (!view.hidden) paint();
+      close();
+    },close);
+    editor = form;
+    content.before(form);
+    const input = form.querySelector("input");
+    input.focus();
+    input.select();
+  }
+  function paint(focusDay) {
+    if (account) {
+      trend.hidden = !preferences.history || !report?.accounts.length;
+      trend.setAttribute("aria-pressed",String(!!accountState.history));
+      stamp.textContent = report ? new Date(report.readAt*1000).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"}) : "";
+      stamp.title = stamp.textContent ? l("读取时间 ","Read at ")+stamp.textContent : "";
+      const chooseAccount = ordinal => {
+        accountState.ordinal = ordinal;
+        const selected = report.accounts.find(a=>a.provider==="codex" && a.ordinal===ordinal);
+        if (request && request.mode !== "select") return load("auto");
+        if (selected?.activity && !request) paint();
+        else load("select");
+      };
+      const toggleDaily = () => {
+        accountState.daily = !accountState.daily;
+        if (accountState.daily) return chooseAccount(accountState.ordinal);
+        if (request) return load(request.mode === "select" ? "open" : "auto");
+        paint();
+      };
+      const focus = content.getRootNode().activeElement;
+      const choice = content.contains(focus) && focus.dataset.choice;
+      const chart = content.contains(focus) && focus.matches(".ir-st-daily");
+      content.replaceChildren(accountPanel(document, report, accountState, preferences, {
+        l, num, chooseAccount, repaint:paint, edit:editAccount, toggleDaily
+      }));
+      if (choice || chart) content.querySelector(chart ? ".ir-st-daily" : '[data-choice="'+choice+'"]')?.focus({ preventScroll:true });
+      return;
+    }
+    const { days = [], issues = [], providers = [], excluded = [], disabled } = report ?? {};
+    const current = days.find(d => d.day === selected);
+    const rows = current?.rows ?? report?.rows;
+    const opened = content.querySelector("details")?.open ?? false;
+    for (const b of periods.children) b.setAttribute("aria-pressed",String(period === b.dataset.period));
+    disabledSwitch.input.disabled = disabled === 0 && !disabledSwitch.input.checked;
+    disabledSwitch.wrap.title = disabledSwitch.input.disabled ? l("没有可用的停用实例历史","No disabled instances available") : disabledSwitch.input.getAttribute("aria-label");
+    clearDay.hidden = !current;
+    if (current) nameButton(clearDay, shortDay(current.day)+" ×", l("清除日期筛选","Clear date filter"));
+    const nodes = [];
+    if (report) {
+      const clock = new Date(report.readAt * 1000).toLocaleTimeString("en-GB", { timeZone:report.timeZone, hour:"2-digit", minute:"2-digit" });
+      status.title = l("读取时间 ","Read at ") + clock + " · " + report.timeZone;
+      const range = current?.day ?? (days.length === 1 ? days[0].day : days[0].day + " – " + days.at(-1).day);
+      status.textContent = range + " · " + num(sum(rows, r=>r.records)) + l(" 条记录", " records");
+    } else {
+      status.removeAttribute("title");
+      status.textContent = l("正在读取本机用量…", "Reading local usage…");
+    }
+    if (report && !providers.length) {
+      content.replaceChildren(el("div","ir-st-empty",l("请先在 T3 的提供方设置中允许读取用量。", "Allow usage access in T3 provider settings.")));
+      return;
+    }
+    if (report?.partial) {
+      const describe = {
+        missing:l("未找到来源", "Source missing"), legacy:l("旧日志缺少请求回执", "Legacy history without receipts"),
+        missingId:l("缺少请求标识", "Missing IDs"), missingTime:l("缺少请求时间", "Missing timestamps"),
+        duplicate:l("重复记录的用量有差异", "Conflicting duplicate counts"),
+        gateway:l("网关记录不完整", "Incomplete gateway log"), gatewayMismatch:l("网关用量不一致", "Gateway counts differ"),
+        malformed:l("记录格式异常", "Malformed records"), schema:l("不支持的数据库", "Unsupported database"),
+        unreadable:l("文件不可读", "Unreadable files"), compression:l("压缩日志不可读", "Unreadable compressed history")
+      };
+      const reasons = [...excluded.map(label), ...issues.map(key => describe[key] ?? key)];
+      nodes.push(el("div", "ir-local-error", l("数据不完整", "Partial coverage") + " · " + reasons.join(", ")));
+      if (!rows.length) { content.replaceChildren(...nodes); return; }
+    }
+    nodes.push(cards(rows), coverage(rows, opened), chart(days,providers,current), models(rows));
+    if (checkSwitch.input.checked && report) nodes.push(checks(rows,current));
+    content.replaceChildren(...nodes);
+    if (focusDay) content.querySelector('[data-day="' + focusDay + '"]')?.focus({ preventScroll:true });
   }
 
   function dot(provider, text) {
@@ -14156,100 +14382,6 @@ function usageScope(document, panel, actions) {
     }
     return section;
   }
-  function editAccount(account,id) {
-    if (aliasRequest) return;
-    editor?.remove();
-    const scope = revision, version = report.aliasRevision;
-    const { provider,ordinal } = account;
-    const close = () => {
-      form.remove();
-      if (editor !== form) return;
-      editor = null;
-      content.querySelector('[data-choice="'+id+'"]')?.focus({preventScroll:true});
-    };
-    const form = aliasEditor(document,account,l,async (alias,showInWidget) => {
-      aliasRequest = true;
-      let value;
-      try {
-        value = await actions.saveAccountAlias({revision:scope,aliasRevision:version,provider,ordinal,alias,showInWidget});
-      } finally { aliasRequest = false; }
-      if (scope !== actions.localRevision() || value.revision !== scope) return close();
-      for (const data of new Set([cache.entries.get("accountUsage")?.report,report])) {
-        if (data?.revision !== scope || data.aliasRevision !== version) continue;
-        const target = data.accounts.find(a=>a.provider===provider && a.ordinal===ordinal);
-        if (target) Object.assign(target,{alias:value.alias,showInWidget:value.showInWidget});
-        data.aliasRevision = value.aliasRevision;
-      }
-      if (source === "accountUsage" && !local.hidden) paint();
-      close();
-    },close);
-    editor = form;
-    content.before(form);
-    const input = form.querySelector("input");
-    input.focus();
-    input.select();
-  }
-  function paint(focusDay) {
-    if (source === "accountUsage") {
-      clearDay.hidden = true;
-      stamp.textContent = report ? new Date(report.readAt*1000).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"}) : "";
-      stamp.title = stamp.textContent ? l("读取时间 ","Read at ")+stamp.textContent : "";
-      const chooseAccount = ordinal => {
-        accountState.ordinal = ordinal;
-        if (report.accounts.find(a=>a.provider==="codex" && a.ordinal===ordinal)?.activity && !request) paint();
-        else load("select");
-      };
-      const focus = content.getRootNode().activeElement;
-      const choice = content.contains(focus) && focus.dataset.choice;
-      const chart = content.contains(focus) && focus.matches(".ir-st-daily");
-      content.replaceChildren(accountPanel(document, report, accountState, l, num, chooseAccount, paint, editAccount, preferences));
-      if (choice || chart) content.querySelector(chart ? ".ir-st-daily" : '[data-choice="'+choice+'"]')?.focus({ preventScroll:true });
-      return;
-    }
-    const { days = [], issues = [], providers = [], excluded = [], disabled } = report ?? {};
-    const current = days.find(d => d.day === selected);
-    const rows = current?.rows ?? report?.rows;
-    const opened = content.querySelector("details")?.open ?? false;
-    for (const b of periods.children) b.setAttribute("aria-pressed",String(period === b.dataset.period));
-    disabledSwitch.input.disabled = disabled === 0 && !disabledSwitch.input.checked;
-    disabledSwitch.wrap.title = disabledSwitch.input.disabled ? l("没有可用的停用实例历史","No disabled instances available") : disabledSwitch.input.getAttribute("aria-label");
-    clearDay.hidden = !current;
-    if (current) nameButton(clearDay, shortDay(current.day)+" ×", l("清除日期筛选","Clear date filter"));
-    const nodes = [];
-    if (report) {
-      const clock = new Date(report.readAt * 1000).toLocaleTimeString("en-GB", { timeZone:report.timeZone, hour:"2-digit", minute:"2-digit" });
-      stamp.textContent = report.timeZone + " · " + clock;
-      stamp.title = l("读取时间 ","Read at ") + clock;
-      const range = current?.day ?? (days.length === 1 ? days[0].day : days[0].day + " – " + days.at(-1).day);
-      status.textContent = range + " · " + num(sum(rows, r=>r.records)) + l(" 条记录", " records");
-    } else {
-      stamp.textContent = "";
-      stamp.removeAttribute("title");
-      status.textContent = l("正在读取本机用量…", "Reading local usage…");
-    }
-    if (report && !providers.length) {
-      content.replaceChildren(el("div","ir-st-empty",l("请先在 T3 的提供方设置中允许读取用量。", "Allow usage access in T3 provider settings.")));
-      return;
-    }
-    if (report?.partial) {
-      const describe = {
-        missing:l("未找到来源", "Source missing"), legacy:l("旧日志缺少请求回执", "Legacy history without receipts"),
-        missingId:l("缺少请求标识", "Missing IDs"), missingTime:l("缺少请求时间", "Missing timestamps"),
-        duplicate:l("重复记录的用量有差异", "Conflicting duplicate counts"),
-        gateway:l("网关记录不完整", "Incomplete gateway log"), gatewayMismatch:l("网关用量不一致", "Gateway counts differ"),
-        malformed:l("记录格式异常", "Malformed records"), schema:l("不支持的数据库", "Unsupported database"),
-        unreadable:l("文件不可读", "Unreadable files"), compression:l("压缩日志不可读", "Unreadable compressed history")
-      };
-      const reasons = [...excluded.map(label), ...issues.map(key => describe[key] ?? key)];
-      nodes.push(el("div", "ir-local-error", l("数据不完整", "Partial coverage") + " · " + reasons.join(", ")));
-      if (!rows.length) { content.replaceChildren(...nodes); return; }
-    }
-    nodes.push(cards(rows), coverage(rows, opened), chart(days,providers,current), models(rows));
-    if (checkSwitch.input.checked && report) nodes.push(checks(rows,current));
-    content.replaceChildren(...nodes);
-    if (focusDay) content.querySelector('[data-day="' + focusDay + '"]')?.focus({ preventScroll:true });
-  }
-  return sync;
 }
 
 return { usageScope };

@@ -46,18 +46,19 @@ test("fresh installs show guidance without reading or exporting, and the opt-ins
     };
     await show(page);
     const click = s=>page.click(s,"settings");
-    await click('.ir-usage-scope [aria-label="本机用量"]');
-    await page.waitFor("local opt-in",()=>ui("settings",'[data-feature="localUsage"]')?.checkVisibility());
+    assert.deepEqual(await page.evaluate(()=>[...ui("settings",".ir-usage-scope").children].map(b=>b.textContent)),["T3 会话","账号用量"]);
     await click(gear);
-    await page.waitFor("preferences",()=>ui("settings",'[data-feature="history"]')?.checkVisibility());
-    assert.deepEqual(await page.evaluate(()=>[...ui("settings",".ir-usage-options").querySelectorAll("button")].map(b=>[b.ariaChecked,b.disabled])),
-      [["false",false],["false",false],["false",true],["false",true]]);
+    await page.waitFor("preferences",()=>ui("settings",'[data-feature="localUsage"]')?.checkVisibility());
+    assert.deepEqual(await page.evaluate(()=>[...ui("settings",".ir-usage-options").querySelectorAll("button")].map(b=>[b.dataset.feature,b.ariaChecked,b.disabled])),
+      [["accountUsage","false",false],["history","false",true],["daily","false",true],["localUsage","false",false]]);
     assert.equal(writes.length+queries.length,0);
     await click('.ir-usage-scope [aria-label="账号用量"]');
     await click('[data-feature="accountUsage"]');
     await page.waitFor("single opt in",()=>ui("settings",".ir-usage-account")?.textContent.includes("55%"));
     assert.equal(queries.length,1);
     assert.equal(queries[0].usageOptions.cachedOnly,true);
+    assert.equal(queries[0].usageOptions.includeDaily,false);
+    assert.ok(await page.evaluate(()=>!ui("settings",".ir-model-fold").checkVisibility() && !ui("settings",'[data-choice="daily"]')));
     assert.equal(await page.evaluate(()=>!!ui("settings",".ir-usage-account .ir-st-daily")),false);
     assert.equal(writes.length,1);
     assert.deepEqual(writes[0][1],{feature:"accountUsage",enabled:true,revision:"r1",environmentId:"a"});

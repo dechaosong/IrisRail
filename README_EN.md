@@ -4,11 +4,15 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v3.0.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.1) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
+[IrisRail v3.1.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.1.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
 
-## New in 3.0 · Multiple accounts and iPhone widgets
+## 3.1 · Account quotas and iPhone widgets
 
-On a paired Mac, open **IrisRail Settings → Usage statistics**. **T3 sessions** remains the default. Use the gear to enable **This Mac**, **Accounts**, **Record quota history** or **Codex daily reports**. **New reports and phone sync are off by default and configured separately.**
+On a paired Mac, open **IrisRail Settings → Usage statistics**. **T3 sessions** opens first. Enable **Accounts** to see five-hour and weekly balances and reset times. Click a name to edit it.
+
+For more detail, use the gear to enable **Record quota history**, **Codex daily reports** or **Tokens and models on this Mac**. **Daily reports are off by default.** Once enabled, daily and local reports load when you expand them in Accounts. Phone sync has its own settings. Upgrades keep your selections.
+
+![Accounts with optional reports enabled, using sample data](docs/images/features/en/account-usage.png)
 
 | Weekly limits for Codex and Gemini | Today's local tokens and seven-day trend |
 | --- | --- |
@@ -83,9 +87,9 @@ Click the reading beside the model picker and choose **View session analysis** t
 | Question | View | Coverage |
 | --- | --- | --- |
 | Which project or session used the most? | **T3 sessions** | Sessions and subtasks in the current T3 environment. Filter by project, date or model. |
-| How many tokens did each model use on this Mac? | **This Mac** | Authorized local Codex and AGY records, potentially including other clients. Complete results are cached for five minutes. Optional Magpie and Kaboo checks keep overlapping records out of the total. |
+| How many tokens did each model use on this Mac? | **Accounts → Tokens and models on this Mac** | Authorized local Codex and AGY records, potentially including other clients. Complete results are cached for five minutes. Optional Magpie and Kaboo checks keep overlapping records out of the total. |
 | How much quota is left across accounts? | **Accounts** | Five-hour and weekly balances and reset times by account and model pool. Activity on other devices can affect the same pool. Assign names and optionally chart the past 24 hours or seven days. |
-| How much did a Codex account use each day? | **Accounts → Daily tokens** | Enable **Codex daily reports** to view 7, 30 or 90 days by provider report date. Reports can lag and are cached for an hour after a successful read. |
+| How much did a Codex account use each day? | **Accounts → Codex daily reports** | Enable **Codex daily reports** to view 7, 30 or 90 days by provider report date. Reports can lag and are cached for an hour after a successful read. |
 
 A single request can appear in T3 sessions, local logs and daily reports. **Do not add these totals.** Several Macs can each check the same account balance. Local model totals cover one Mac, and the phone reads the summary from the Mac that publishes it.
 
@@ -130,7 +134,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.0.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.1.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -139,13 +143,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.0.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail-edge-v3.0.1.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.1.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.1.0/irisrail-edge-v3.1.0.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.1/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.1.0/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

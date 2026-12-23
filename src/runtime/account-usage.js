@@ -6,16 +6,26 @@ export const accountStyle = `
 .ir-usage-account { --ac-week:var(--st-agy); --ac-five:var(--st-plain); }
 .ir-usage-account .ir-st-chart-head { margin-bottom:6px; }
 .ir-usage-account .ir-st-caption { margin:4px 0 6px; }
-.ir-usage-account-grid { display:grid; grid-template-columns:minmax(80px,1.2fr) repeat(2,minmax(74px,.8fr)) minmax(92px,1.2fr); gap:6px 12px; align-items:center; padding:5px 4px; border-bottom:1px solid var(--ir-line); }
-.ir-usage-account[data-history=false] .ir-usage-account-grid { grid-template-columns:minmax(70px,1.3fr) repeat(2,minmax(52px,1fr)); }
+.ir-usage-account-grid { display:grid; grid-template-columns:minmax(92px,1.4fr) repeat(2,minmax(72px,1fr)) minmax(93px,1.1fr); gap:6px 16px; align-items:center; padding:10px 3px; border-bottom:1px solid var(--ir-line); }
+.ir-usage-account[data-history=false] .ir-usage-account-grid { grid-template-columns:minmax(88px,1.45fr) repeat(2,minmax(64px,1fr)); }
 .ir-usage-account[data-history=false] .ir-usage-account-grid > :last-child { display:none; }
-.ir-usage-account-grid.ir-st-head { padding-block:2px 4px; text-align:end; }
+.ir-usage-account-grid.ir-st-head { padding-block:4px 7px; text-align:end; }
 .ir-usage-account-grid.ir-st-head span:first-child { text-align:start; }
 .ir-usage-account-grid .ir-st-legend-item { justify-content:flex-end; }
-.ir-usage-account-grid .ir-st-cell-main { gap:2px; }
+.ir-usage-account-grid .ir-st-cell-main { gap:4px; }
+.ir-usage-account-grid .ir-usage-identity { display:flex; align-items:center; gap:8px; min-width:0; }
+.ir-usage-identity .ir-rel-mark { font-size:17px; }
+.ir-usage-identity .ir-st-sub { line-height:1.25; }
+.ir-quota-view .ir-quota-heading { margin:14px 0 7px; }
+.ir-quota-heading .ir-st-action { min-height:24px; }
+.ir-quota-heading .ir-st-action[aria-pressed=true] { color:var(--foreground); background:color-mix(in srgb, var(--st-plain) 14%, var(--popover)); }
+.ir-quota-heading .ir-st-action[aria-pressed=true] svg { color:var(--st-plain); }
+.ir-usage-account-grid .ir-st-pills { justify-self:end; }
+.ir-usage-account-grid .ir-st-pills button { padding:3px 6px; font-size:10.5px; }
+.ir-usage-account-grid:has(.ir-st-name:hover) { background:color-mix(in srgb,var(--foreground) 3%,transparent); }
 .ir-usage-account-grid .ir-st-name { font-size:12px; }
 .ir-usage-account-grid button.ir-st-name { text-align:start; width:fit-content; border-radius:4px; gap:4px; font-weight:580; line-height:1.35; }
-.ir-usage-account-grid button.ir-st-name svg { opacity:.6; }
+.ir-usage-account-grid button.ir-st-name svg { opacity:.45; }
 .ir-usage-account-grid button.ir-st-name:is(:hover,:focus-visible) svg { opacity:1; color:var(--st-accent); }
 .ir-usage-account-grid button.ir-st-name span { min-width:0; overflow-wrap:anywhere; }
 .ir-usage-account .ir-st-pills button { overflow:hidden; text-overflow:ellipsis; }
@@ -30,10 +40,13 @@ export const accountStyle = `
 .ir-alias-fields .ir-alias-save { background:var(--popover); box-shadow:inset 0 0 0 1px var(--ir-line); font-weight:600; }
 .ir-alias-edit .ir-st-caption { margin:5px 0 0; }
 .ir-alias-edit .ir-local-error { margin:4px 0 0; }
-.ir-usage-account-grid strong { font-weight:600; font-size:13px; line-height:1.2; }
+.ir-usage-account-grid strong { font-weight:620; font-size:14px; line-height:1.2; }
 .ir-usage-account-grid .ir-st-sub { font-size:10.5px; }
-.ir-usage-account-grid .ir-st-meter { width:100%; height:3px; }
-.ir-usage-account-grid .ir-st-meter i { background:var(--dot); }
+.ir-usage-account-grid .ir-st-meter { width:100%; height:4px; }
+.ir-usage-account-grid .ir-st-cell-num:has(.ir-st-meter) { grid-template-columns:minmax(0,1fr) 42px; align-items:center; column-gap:9px; }
+.ir-usage-account-grid .ir-st-cell-num .ir-st-meter { grid-row:1; }
+.ir-usage-account-grid .ir-st-cell-num .ir-st-sub { grid-column:1/-1; }
+.ir-usage-account-grid .ir-st-meter i { background:var(--dot); border-radius:inherit; }
 .ir-usage-account .ir-usage-account-stale { color:light-dark(#98511b,#f4b972); }
 .ir-usage-account-spark { display:block; width:100%; height:37px; }
 .ir-usage-account-wait { text-align:end; color:var(--ir-dim); font-size:11px; }
@@ -46,10 +59,19 @@ export const accountStyle = `
 .ir-usage-account .ir-st-day[data-active] { background:var(--ir-soft); }
 .ir-usage-account .ir-st-daily:focus-visible { outline:1px solid var(--st-accent); border-radius:4px; }
 .ir-usage-account-detail { position:absolute; inset:0 0 auto; pointer-events:none; text-align:center; font-size:10.5px; color:var(--foreground); }
+@container ir-stats (max-width:535px) {
+  .ir-usage-account .ir-reset-label { display:none; }
+}
 @container ir-stats (max-width:440px) {
   .ir-usage-account-grid { grid-template-columns:minmax(68px,1fr) repeat(2,minmax(58px,.85fr)); gap:4px 8px; }
   .ir-usage-account-grid > :last-child { grid-column:1/-1; }
-  .ir-usage-account-grid.ir-st-head > :last-child, .ir-usage-account-wait { display:none; }
+  .ir-usage-account-grid.ir-st-head > :last-child { grid-row:1; }
+  .ir-usage-account-wait { display:none; }
+  .ir-usage-account-grid .ir-usage-identity { gap:4px; }
+  .ir-usage-identity .ir-rel-mark { display:none; }
+  .ir-usage-account-grid .ir-st-cell-num:has(.ir-st-meter) { display:flex; flex-direction:column; align-items:end; }
+  .ir-usage-account[data-history=false] .ir-usage-account-grid { grid-template-columns:minmax(68px,1.25fr) repeat(2,minmax(53px,1fr)); }
+  .ir-account-meta .ir-st-env { display:none; }
   .ir-usage-account-grid .ir-st-name { font-size:11.5px; }
   .ir-usage-account-grid .ir-st-sub { font-size:10px; }
   .ir-usage-account-spark { height:26px; }
@@ -146,9 +168,10 @@ export function aliasEditor(document, account, l, save, close) {
   return form;
 }
 
-export function accountPanel(document, report, state, l, num, chooseAccount, repaint, edit, options) {
+export function accountPanel(document, report, state, options, { l, num, chooseAccount, repaint, edit, toggleDaily }) {
   const el = (tag, cls, value) => element(document,tag,cls,value);
   const root = el("div","ir-usage-account");
+  if (!report) root.setAttribute("aria-busy","true");
   const clock = sec => new Date(sec*1000).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});
   const stamp = sec => {
     const d = new Date(sec*1000);
@@ -175,13 +198,9 @@ export function accountPanel(document, report, state, l, num, chooseAccount, rep
     item.append(el("i","ir-st-dot"),label);
     return item;
   }
-  const head = el("div","ir-st-chart-head");
   const hours = state.hours ?? 24;
-  root.dataset.history = String(!!options.history);
-  head.append(el("h3","",l("剩余额度","Remaining quota")));
-  if (options.history) head.append(group("hours",l("额度走势","Quota history"),
-    [[24,l("24 小时","24h")],[168,l("7 天","7d")]],hours,id=>{ state.hours=id; repaint(); }));
-  root.append(head);
+  const showHistory = options.history && state.history;
+  root.dataset.history = String(!!showHistory);
   if (report && !report.accounts.length) {
     root.append(el("div","ir-st-empty",l("请登录 Codex 或 AGY，并在 T3 中允许读取用量。",
       "Sign in to Codex or AGY and allow usage access in T3.")));
@@ -190,7 +209,8 @@ export function accountPanel(document, report, state, l, num, chooseAccount, rep
   const headers = el("div","ir-usage-account-grid ir-st-head");
   headers.append(el("span","",l("账号 / 模型池","Account / pool")),
     legend(l("5 小时","5h"),"var(--ac-five)"),legend(l("每周","Weekly"),"var(--ac-week)"),
-    el("span","",l("本机记录的走势","Local history")));
+    showHistory ? group("hours",l("额度走势","Quota history"),
+      [[24,l("24 小时","24h")],[168,l("7 天","7d")]],hours,id=>{ state.hours=id; repaint(); }) : el("span"));
   root.append(headers);
   function limit(w) {
     const cell = el("div","ir-st-cell-main ir-st-cell-num");
@@ -202,7 +222,12 @@ export function accountPanel(document, report, state, l, num, chooseAccount, rep
     bar.style.width = (pct ?? 0)+"%";
     meter.append(bar);
     const reset = expired ? l("待刷新","Pending") : w?.resetsAt ? stamp(w.resetsAt) : "—";
-    cell.append(el("strong","",pct == null ? "—" : pct+"%"),meter,el("span","ir-st-sub",reset));
+    cell.append(el("strong","",pct == null ? "—" : pct+"%"));
+    if (w) {
+      const hint = el("span","ir-st-sub",reset);
+      if (!expired && w.resetsAt) hint.prepend(el("span","ir-reset-label",l("重置 ","Resets ")));
+      cell.append(meter,hint);
+    }
     if (pct != null) cell.title = l("剩余 ","Remaining ")+pct+"%"+(w.resetsAt ? l(" · 重置 "," · Resets ")+reset : "");
     return cell;
   }
@@ -229,10 +254,15 @@ export function accountPanel(document, report, state, l, num, chooseAccount, rep
         button.append(el("span","",name),icon(document,"rename"));
         main.append(button);
       } else main.append(el("span","ir-st-name",name));
-      main.append(sub);
-      const graph = options.history && sparkline(document,pool.windows,current,hours,name + l(" · 过去 "," · Last ")+hours+"h");
+      if (stale || !checkedAt || current-checkedAt>=300) main.append(sub);
+      else main.title = info;
+      const graph = showHistory && sparkline(document,pool.windows,current,hours,name + l(" · 过去 "," · Last ")+hours+"h");
       if (graph) hasHistory = true;
-      row.append(main,limit(pool.windows.find(w=>w.id==="5h")),limit(pool.windows.find(w=>w.id==="week")),
+      const identity = el("div","ir-usage-identity"), mark = el("span","ir-rel-mark");
+      mark.dataset.brand = provider;
+      mark.setAttribute("aria-hidden","true");
+      identity.append(mark,main);
+      row.append(identity,limit(pool.windows.find(w=>w.id==="5h")),limit(pool.windows.find(w=>w.id==="week")),
         graph || el("span","ir-usage-account-wait",checkedAt ? l("积累中","Collecting") : "—"));
       root.append(row);
     }
@@ -241,26 +271,32 @@ export function accountPanel(document, report, state, l, num, chooseAccount, rep
     for (let i=0;i<3;i++) {
       const row = el("div","ir-usage-account-grid");
       for (let j=0;j<4;j++) row.append(el("span","ir-local-placeholder"));
-      row.style.minHeight="48px";
+      row.style.minHeight="56px";
       root.append(row);
     }
   }
-  root.append(el("div","ir-st-caption",!options.history ?
-    l("百分比下方是重置时间。在「统计选项」开启额度走势后可查看变化。","Reset times appear under each limit. Enable history in Usage options to track changes.") :
-    report?.historyFailed ?
-    l("本机额度历史不可用，仍可查看当前额度。","Quota history unavailable. Current limits are still shown.") :
-    hasHistory ? l("百分比下方是重置时间。曲线在重置或长时间离线时断开。","Reset times appear below each percentage. Lines break at resets and long gaps.") :
-      l("百分比下方是重置时间。积累两次本机读数后显示走势。","Reset times are below each percentage. History starts with two local readings.")));
-  if (!options.daily) return root;
+  if (showHistory && report && (!hasHistory || report.historyFailed)) {
+    root.append(el("div","ir-st-caption",report.historyFailed ?
+      l("暂时无法读取额度走势。","Quota history is unavailable.") :
+      l("积累两次读数后显示走势。","History starts after two readings.")));
+  }
+  if (!options.daily || !report) return root;
   const codex = accounts.filter(a=>a.provider==="codex");
-  if (report && !codex.length) return root;
+  if (!codex.length) return root;
   const selected = codex.find(a=>a.ordinal===state.ordinal) ?? codex[0];
-  if (selected) state.ordinal = selected.ordinal;
+  state.ordinal = selected.ordinal;
+  const label = l("Codex 官方日报","Codex daily reports");
+  const daily = control(document,"",label,toggleDaily);
+  daily.className = "ir-report-fold";
+  daily.dataset.choice = "daily";
+  daily.setAttribute("aria-expanded",String(!!state.daily));
+  daily.append(icon(document,"chart"),label,icon(document,"chevron"));
+  root.append(daily);
+  if (!state.daily) return root;
   const activity = selected?.activity;
   const section = el("div","ir-st-section");
   const top = el("div","ir-st-chart-head");
   const range = state.range ?? 7;
-  top.append(el("h3","",l("每日 Token","Daily tokens")));
   if (codex.length>1) top.append(group("codex",l("Codex 账号","Codex account"),
     codex.map(a=>[a.ordinal,accountName(a)]),selected.ordinal,chooseAccount));
   else top.append(el("span","ir-st-scope",selected ? accountName(selected) : "Codex"));
@@ -361,7 +397,7 @@ export function accountPanel(document, report, state, l, num, chooseAccount, rep
   }
   section.append(kpis,box);
   if (last) section.append(el("div","ir-st-caption",l(
-    "官方已报告 "+reported.length+"/"+range+" 天。数据可能延迟，缺失日不计入日均。与本机用量有重叠。",
+    "官方已报告 "+reported.length+"/"+range+" 天。数据可能延迟，缺失日不计入日均。请勿与本机统计相加。",
     reported.length+"/"+range+" days reported. Data may lag. Missing days are excluded from averages. Overlaps local usage.")));
   return root;
 }

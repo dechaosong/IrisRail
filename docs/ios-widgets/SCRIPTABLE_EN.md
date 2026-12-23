@@ -1,23 +1,23 @@
 # IrisRail usage on iPhone
 
-[简体中文](SCRIPTABLE.md) · [IrisRail 3.0 for macOS](../../README_EN.md#macos-desktop) · iPhone widget beta
+[简体中文](SCRIPTABLE.md) · [IrisRail 3.1 for macOS](../../README_EN.md#macos-desktop) · iPhone widget beta
 
 All new reports and exports start off. To check the same subscription limit on two Macs, sign in to the same account and workspace on each Mac, grant usage access in T3, then enable **Accounts** on each. Each Mac reads the provider independently. You can leave widget sync off.
 
 ## Install or upgrade
 
-Follow the [macOS desktop instructions](../../README_EN.md#macos-desktop) to install and pair IrisRail. If you already use IrisRail, upgrade to 3.0 or later under **IrisRail Settings → Privacy & maintenance → IrisRail updates**. The desktop version includes both the sync service and the phone script. When **Back up and update to v8** appears under **Phone widget**, use it to keep your selections and widget parameters while updating the script.
+Follow the [macOS desktop instructions](../../README_EN.md#macos-desktop) to install and pair IrisRail. If you already use IrisRail, upgrade to 3.1 or later under **IrisRail Settings → Privacy & maintenance → IrisRail updates**. The desktop version includes both the sync service and the phone script. When **Back up and update to v8** appears under **Phone widget**, use it to keep your selections and widget parameters while updating the script.
 
 ## Mac reports
 
-Open **IrisRail Settings → Usage statistics** and click the gear. You can also open a tab to enable just that view. **T3 sessions** remains the default. Browser installs retain session statistics.
+Open **IrisRail Settings → Usage statistics**. **T3 sessions** opens first. For balances alone, enable **Accounts**. Use the gear for additional reports. Upgrades keep existing choices. Browser installs retain session statistics.
 
 ![The four optional reports, off by default](../images/features/en/usage-options.png)
 
-- **This Mac** reads authorized local logs on demand. Complete reports are cached per filter for five minutes. A stale report stays visible during refresh within the same day. Including disabled instances and comparing with Magpie and Kaboo are optional.
-- **Accounts** shows the five-hour and weekly quota windows available in T3, with reset times and editable names. Switching it off also disables both options below.
-- **Record quota history** samples existing T3 readings at most once per account per five minutes, without extra polling. Charts start after two readings and show the last 24 hours or seven days. Disabling recording preserves previous samples locally. Charts are never exported.
-- **Codex daily reports** fetches daily tokens for the selected login over 7, 30 or 90 days. Successes are cached for one hour, transient failures for five minutes. AGY shows quota only.
+- **Accounts** shows five-hour and weekly quota windows from T3, reset times and editable names. Turning it off also turns off quota history and Codex daily reports.
+- **Record quota history** samples existing T3 readings at most once per account every five minutes. After two readings, select **History** for the last 24 hours or seven days. Disabling recording preserves previous samples locally. Charts are never exported.
+- **Codex daily reports** is off by default. Enable it and expand the row in Accounts to read 7, 30 or 90 days for the selected login. Successes are cached for one hour, transient failures for five minutes. AGY shows quota only.
+- **Tokens and models on this Mac** reads authorized logs when you expand the row in Accounts. Results are cached per filter for five minutes and stay visible during refresh on the same day. Use **Advanced options** to include disabled instances or compare Magpie and Kaboo records.
 
 The Mac views and widget exports are separate choices. To end a previously configured export, stop sync in the widget panel.
 
