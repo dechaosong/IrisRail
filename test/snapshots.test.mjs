@@ -546,6 +546,45 @@ test("uncropped live shell survives thread switches, transient errors and reconn
   tracker.stop();
 });
 
+test("a ready desktop avoids duplicate cache and shell reads, then reloads after patch or reconnection", async () => {
+  const requests = [], frames = [], cacheReads = [];
+  let sequence = 3, failed = false;
+  const tracker = createSnapshotTracker({ cache: target => { cacheReads.push(target); return {}; },
+    publish: frame => frames.push(frame),
+    connectionFor: environmentId => ({ environmentId, view: async target => {
+      if (target.detailOnly) return { detail: threadData(bounded(), target.threadId) };
+      requests.push(target.shellVersion);
+      if (failed) throw Error("temporary outage");
+      const version = "revision-" + sequence;
+      return { ...(target.shellVersion === version ? {} : { shell: shellData(shell(sample(), sequence)) }),
+        shellVersion: version, config: { providers: [] }, quotas: { current: { checkedAt: requests.length } } };
+    } }) });
+  await tracker.select(ref, "first");
+  const first = frames.at(-1).shell;
+  await tracker.select(ref, "first");
+  assert.equal(frames.at(-1).shell, first);
+  assert.equal(cacheReads.length, 1);
+  assert.equal(frames.at(-1).quotas.current.checkedAt, 2);
+  tracker.patchThread(ref.threadId, { title: "pending" });
+  await tracker.refreshShell(ref.environmentId, "first");
+  assert.equal(frames.at(-1).shell.threads[0].title, sample().title);
+  sequence++;
+  await tracker.select(ref, "first");
+  assert.equal(frames.at(-1).shell.sequence, sequence);
+  await tracker.select(ref, "second");
+  assert.equal(cacheReads.length, 2);
+  assert.deepEqual(requests, [undefined, "revision-3", undefined, "revision-3", undefined]);
+  failed = true;
+  await tracker.select(ref, "second");
+  assert.equal(frames.at(-1).shellSource, "cached");
+  failed = false;
+  await tracker.select(ref, "second");
+  assert.equal(cacheReads.length, 3);
+  assert.equal(requests.at(-1), undefined);
+  assert.equal(frames.at(-1).shellSource, "live");
+  tracker.stop();
+});
+
 test("detail ticks coalesce and use only bounded detail on desktop and Web", async () => {
   for (const mode of ["desktop", "web"]) {
     const reads = { cache: 0, shell: 0, detail: 0 }, frames = [];

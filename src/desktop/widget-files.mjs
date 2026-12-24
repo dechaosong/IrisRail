@@ -24,8 +24,8 @@ export function widgetError(widgetCode, message) {
 }
 
 export async function chooseFolder(english,signal) {
-  const message = english ? "Choose Scriptable’s own folder in your personal iCloud Drive. IrisRail will save the script and selected usage summary here." :
-    "选择个人 iCloud Drive 中 Scriptable 自己的文件夹。IrisRail 会在此写入组件脚本和已选的用量摘要。";
+  const message = english ? "Choose Scriptable’s own folder in your personal iCloud Drive. Iris will save the script and selected usage summary here." :
+    "选择个人 iCloud Drive 中 Scriptable 自己的文件夹。Iris 会在此写入组件脚本和已选的用量摘要。";
   try {
     const { stdout } = await exec("/usr/bin/osascript", ["-e",
       'POSIX path of (choose folder with prompt "' + message + '")'], { signal,timeout:120000 });

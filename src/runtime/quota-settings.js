@@ -354,7 +354,7 @@ export function quotaSettings(document, panel, actions, preferences, statusText,
     const needsConnection = desktop && !data.generation && !data.differentEnvironment;
     const signIn = data.list.some(item => ["unauthenticated", "interactionRequired"].includes(item.status));
     emptyTitle.textContent = data.differentEnvironment ? "当前选择的是远端环境" : checkFailed ? "读取失败" : needsConnection ? "连接后即可读取账号额度" : statusText(data.state);
-    emptyHint.textContent = data.differentEnvironment ? (desktop ? "请在对应机器的 IrisRail 查看远端额度。切回本机环境即可查看本机账号。" :
+    emptyHint.textContent = data.differentEnvironment ? (desktop ? "请在对应机器的 Iris 查看远端额度。切回本机环境即可查看本机账号。" :
       "请在所选环境的 T3 站点查看账号额度。") : needsConnection ? "在本机连接中查看服务和配对状态。" :
       signIn ? "请在 T3 提供方设置中完成登录，然后重新检查。" : "";
     emptyHint.hidden = !emptyHint.textContent;

@@ -27,7 +27,7 @@ export function keychainStore() {
   async function get() {
     let stdout;
     try { ({ stdout } = await execute("/usr/bin/security", ["find-generic-password", "-s", service, "-a", account, "-w"])); }
-    catch (error) { if (error.code === 44) return null; throw new Error("无法读取 IrisRail 钥匙串项目"); }
+    catch (error) { if (error.code === 44) return null; throw new Error("无法读取 Iris 钥匙串项目"); }
     return JSON.parse(Buffer.from(stdout.trim(), "base64").toString());
   }
   return { get, async set(value) {
@@ -44,7 +44,7 @@ export function keychainStore() {
 }
 
 async function officialPair(signal) {
-  const args = ["pair", ...scopes.flatMap(scope => ["--scope", scope]), "--label", "IrisRail"];
+  const args = ["pair", ...scopes.flatMap(scope => ["--scope", scope]), "--label", "Iris"];
   const executable = (await Promise.all([join(homedir(), ".local/bin/t3"), "/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
     .map(async path => await access(path).then(() => path, () => null)))).find(Boolean) ?? "t3";
   try { return (await execute(executable, args, { timeout: 20000, maxBuffer: 256 * 1024, signal })).stdout; }
@@ -83,6 +83,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
   let restoring, restoringEnvironment, restorePending = true;
   let lifetime = new AbortController();
   const retries = new Set(), details = new Map(), recoveredRuns = new Set(), recoveringThreads = new Set();
+  const shellVersions = new WeakMap();
   const inputs = requestInputSources({ stateDir, settingsReader, now });
   const recovery = codexRecovery ?? codexReceiptRecovery({ stateDir, settingsReader });
   function waitSignal(ms, signal) {
@@ -287,7 +288,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
         subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
         requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-        subject_token: code, scope: scopes.join(" "), client_label: "IrisRail" })
+        subject_token: code, scope: scopes.join(" "), client_label: "Iris" })
     });
     if (!response.ok) throw new Error(`配对交换失败（HTTP ${response.status}）`);
     const grant = await response.json(), granted = new Set(grant.scope?.split(/\s+/));
@@ -327,7 +328,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
   function readDetail(id) {
     if (!id) return null;
     if (!details.has(id)) {
-      const pending = authorized(reader.detail(id, AbortSignal.timeout(8000))).then(value => threadData(value, id)).finally(() => {
+      const pending = authorized(reader.detail(id, AbortSignal.timeout(8000))).finally(() => {
         if (details.get(id) === pending) details.delete(id);
       });
       details.set(id, pending);
@@ -341,7 +342,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       return restore();
     }, close() {
       const saved = quotas?.flushCache();
-      lifetime.abort(new Error("IrisRail 已停用"));
+      lifetime.abort(new Error("Iris 已停用"));
       restorePending = false; reset("disconnected");
       return saved;
     },
@@ -352,7 +353,7 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       changed();
     },
     async widgetRequest(operation) {
-      if (!configLive || !widgets) throw new Error("请先连接 T3 并完成 IrisRail 配对");
+      if (!configLive || !widgets) throw new Error("请先连接 T3 并完成 Iris 配对");
       if (operation === "widgets") return widgets.catalog();
       if (operation === "widgets-config") return widgets.catalog(true);
       try { return await widgets.collect(JSON.parse(operation.slice("widgets-read ".length)), !widgetsOnly); }
@@ -426,9 +427,9 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
         return { archivedShell };
       }
       if (ref.detailOnly === true) {
-        const detail = await readDetail(ref.threadId);
+        const snapshot = await readDetail(ref.threadId);
         if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
-        return { detail };
+        return { detail: snapshot && threadData(snapshot, ref.threadId, ref.includeCollaboration === true) };
       }
       if (ref.shellOnly !== true) void quotas.readRouting();
       let initialShell, shellError = false;
@@ -438,23 +439,33 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
         shellError = true;
       }
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
-      const shell = shellLive ? liveShell : initialShell;
-      if (ref.shellOnly === true) return { shell };
-      const activeInstance = ref.instanceId ?? shell?.threads?.find(item => item.id === ref.threadId)?.providerInstanceId;
+      if (ref.shellOnly === true) return { shell: shellLive ? liveShell : initialShell };
       await quotas.cacheReady();
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
+      const shell = shellLive ? liveShell : initialShell;
+      const activeInstance = ref.instanceId ?? shell?.threads?.find(item => item.id === ref.threadId)?.providerInstanceId;
       const accounts = quotas.snapshot(activeInstance, !configLive);
       const eligible = id => accounts[id] && !["proxy", "unverified", "unauthenticated", "interactionRequired", "externalUsage"].includes(accounts[id].status);
       const sources = list => list.map(source => ({ ...source, quotaAccounts: source.quotaAccounts.filter(account => eligible(account.providerInstanceId)) }));
       const publicConfig = config && { ...config, providers: config.providers.map(({ usageLimits, ...provider }) => provider),
         usageLimitSources: sources(config.usageLimitSources) };
-      return { shell, ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
+      // Project supplements and local unread changes can replace a shell without
+      // advancing its sequence. Associate the version with the immutable object.
+      let shellVersion;
+      if (shellLive && shell && ref.includeDetail === false) {
+        if (!shellVersions.has(shell)) shellVersions.set(shell, randomUUID());
+        shellVersion = shellVersions.get(shell);
+      }
+      return { ...(shellVersion && { shellVersion }), ...(!shellVersion || ref.shellVersion !== shellVersion ? { shell } : {}),
+        ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
     },
     async history({ environmentId, threadId, summary }) {
       ensure(environmentId);
       if (typeof threadId !== "string" || !threadId) throw new Error("invalid_thread");
       const epoch = connectionGeneration;
-      const snapshot = await authorized(reader.history(threadId, AbortSignal.timeout(12000)));
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(12000)]);
+      const snapshot = await authorized(["reply-usage", "throughput", "collaboration"].includes(summary)
+        ? reader.summary({ environmentId, threadId }, summary, signal) : reader.history(threadId, signal));
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
       if (summary === "reply-usage") return replyUsage(snapshot, { environmentId, threadId });
       if (summary === "throughput") {

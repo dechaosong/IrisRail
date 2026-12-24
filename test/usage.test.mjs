@@ -47,6 +47,21 @@ test("managed selections reject unclassified, proxy and mismatched accounts even
   assert.equal(subscriptionView(frame, { instanceId: "p" }, true).week.source, "external");
 });
 
+test("collaboration is opt-in for fresh installs, old preferences and all presets", () => {
+  for (const initial of [null, '{"preset":"自定义","notify":true}', '{"preset":"完整增强"}']) {
+    let raw = initial;
+    const storage = { getItem: () => raw, setItem: (_, text) => { raw = text; } };
+    const store = settingsStore(storage);
+    assert.equal(store.get().collaboration, false);
+    for (const preset of ["完整增强", "专注极简", "静默省电"]) {
+      store.set({ collaboration: true });
+      assert.equal(settingsStore(storage).get().collaboration, true);
+      store.preset(preset);
+      assert.equal(store.get().collaboration, false);
+    }
+  }
+});
+
 test("legacy settings migrate by preset and preserve explicit TPS and native archive choices", () => {
   for (const [preset, expected] of [["完整增强", true], ["专注极简", false], ["静默省电", false]]) {
     let raw = JSON.stringify({ preset, fiveBudget: 20, weekBudget: 100, tpm: false, context: false, hideLocalMachine: true });

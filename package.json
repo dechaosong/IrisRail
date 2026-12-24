@@ -1,7 +1,7 @@
 {
   "name": "irisrail",
-  "version": "3.1.0",
-  "description": "T3 Code 会话侧栏、输入框仪表条、用量统计与可选的 iPhone 小组件",
+  "version": "3.2.0",
+  "description": "Iris 为 T3 Code 提供会话侧栏、可选协作、菜单栏额度、用量统计与 iPhone 小组件",
   "type": "module",
   "bin": { "irisrail": "./bin/irisrail.mjs" },
   "engines": { "node": ">=22.13" },

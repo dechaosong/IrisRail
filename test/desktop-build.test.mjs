@@ -224,6 +224,9 @@ test("three bundles contain the identical runtime and valid scoped packaging", a
   for (const script of [runtime, edge, user, bridge, options]) assert.doesNotThrow(() => new vm.Script(script));
   const extension = JSON.parse(manifest);
   assert.equal(extension.manifest_version, 3);
+  assert.equal(extension.name, "Iris");
+  assert.match(user, /^\/\/ @name\s+Iris$/m);
+  assert.match(user, /^\/\/ @namespace\s+io\.github\.dechaosong\.irisrail$/m);
   assert.equal(extension.version, pluginVersion);
   assert.equal((await import("../src/version.mjs")).version, extension.version);
   assert.ok(runtime.includes(`const version = "${pluginVersion}"`));

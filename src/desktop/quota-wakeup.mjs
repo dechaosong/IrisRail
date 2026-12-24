@@ -43,7 +43,7 @@ export async function launchQuotaThread(request, { instanceId, model, effortId, 
   signal.throwIfAborted();
   const threadId = reuse ? previousThreadId : randomUUID(), messageId = randomUUID();
   const modelSelection = { instanceId, model, ...(effortId && { options: [{ id: effortId, value: "low" }] }) };
-  const message = { messageId, text: `IrisRail quota window check (${labels.join(" + ")}). Reply with exactly OK. Do not use any tools.`, attachments: [] };
+  const message = { messageId, text: `Iris quota window check (${labels.join(" + ")}). Reply with exactly OK. Do not use any tools.`, attachments: [] };
   if (reuse) {
     const receipt = await request("orchestration.dispatchCommand", { type: "message.dispatch", commandId: randomUUID(), createdBy: "user", creationSource: "web",
       threadId, ...message, modelSelection, dispatchMode: { type: "start_immediately" } }, signal);

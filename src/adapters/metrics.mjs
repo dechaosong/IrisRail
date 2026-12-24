@@ -304,6 +304,7 @@ export function accountOverview(frame, managed, now = Date.now()) {
     return { ...base, pools, checkedAt, plan: account?.plan, creditsBalance: account?.creditsBalance,
       resetCredits: account?.resetCredits, resetCreditExpiries: account?.resetCreditExpiries,
       status: status ?? "ready", refreshable, quotaScope: account?.quotaScope,
+      ...(managed && agy && account?.menuScope && { menuScope: account.menuScope }),
       ...(managed && agy && account?.wakeup && { wakeup: account.wakeup }),
       stale: !!account?.stale || readings.some(item => item.stale), refreshFailed: quotaReadFailed(account, driver),
       refreshing: !!account?.refreshing || status === "loading",
