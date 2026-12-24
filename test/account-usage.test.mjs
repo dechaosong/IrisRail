@@ -35,6 +35,27 @@ function fixture(t, overrides = {}) {
   return { service,providers,settings,read,local,calls,scans,refreshes,update,now,advance:ms=>{time+=ms;} };
 }
 
+test("collapsed desktop reports skip CLI and log reads without disabling widget reports",async t=>{
+  const {service,read,calls,scans,refreshes}=fixture(t);
+  const limit=await read({includeDaily:false,force:true});
+  assert.equal(limit.accounts[0].pools[0].windows[0].remaining,90);
+  assert.ok(limit.accounts.every(a=>!a.activity));
+  assert.equal(refreshes.length,3);
+  assert.equal(calls.length,0);
+  assert.equal(scans.length,0);
+  const daily=await read({includeDaily:true,activityOnly:true,ordinal:2});
+  assert.equal(daily.accounts[1].activity.days[0].tokens,1);
+  assert.equal(calls.length,1);
+  assert.equal(refreshes.length,3);
+  assert.ok((await read({includeDaily:false})).accounts.every(a=>!a.activity));
+  const cfg=selectSources(service.catalog(),{accounts:"codex:2",accountUsage:true});
+  const snapshot=projectSnapshot(await service.collect(cfg),cfg);
+  assert.equal(snapshot.accounts[0].activity.days[0].tokens,1);
+  assert.equal(snapshot.accounts[0].pools[0].windows[0].remaining,89);
+  assert.equal(calls.length,1);
+  assert.equal(scans.length,0);
+});
+
 test("only the chosen login starts a CLI, quotas use the snapshot, cached reads and widgets share results", async t=>{
   const { service,read,calls,scans,refreshes,advance } = fixture(t);
   const preview = await read({ cachedOnly:true });

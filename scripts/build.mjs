@@ -48,7 +48,7 @@ const worker = `(() => {\n"use strict";\nconst modules = Object.create(null);\n$
 const manifest = JSON.parse(await source("packaging/edge/manifest.json"));
 manifest.version = version;
 const userscript = `// ==UserScript==
-// @name         IrisRail
+// @name         Iris
 // @namespace    io.github.dechaosong.irisrail
 // @version      ${version}
 // @description  T3 Code 会话导轨与输入框仪表条
@@ -74,4 +74,4 @@ await Promise.all([
   ...(await readdir(join(root, "packaging/edge"))).filter(name => !["manifest.json", "navigation-bridge.js", "update-worker.js"].includes(name))
     .map(name => copyFile(join(root, "packaging/edge", name), join(edge, name)))
 ]);
-console.log(`IrisRail ${version} · desktop / Edge MV3 / userscript`);
+console.log(`Iris ${version} · desktop / Edge MV3 / userscript`);

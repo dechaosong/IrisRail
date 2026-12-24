@@ -27,6 +27,6 @@ try {
   }
   if (data.partial) process.exitCode = 2;
 } catch (error) {
-  console.error(error.message === "not_paired" ? "请先完成 IrisRail 本机配对。" : "未能读取本机用量，请核对时间范围、连接及授权。");
+  console.error(error.message === "not_paired" ? "请先完成 Iris 本机配对。" : "未能读取本机用量，请核对时间范围、连接及授权。");
   process.exitCode = 1;
 } finally { await session.close(); }

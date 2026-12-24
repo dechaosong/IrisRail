@@ -22,6 +22,14 @@ export function accountKey(email) {
   return typeof email === "string" && email.trim() ? createHash("sha256").update(email.trim().toLowerCase()).digest("hex") : null;
 }
 
+// Keep the login and the instance separate. One login can back several T3 instances.
+export function quotaAccountKeys(environment, provider, instanceId, auth) {
+  const login = auth?.email?.trim().toLowerCase() || auth?.profileId;
+  const scope = [environment, provider, login, auth?.workspaceId];
+  const digest = parts => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return { identity: login && digest(scope), key: digest([...scope, instanceId]) };
+}
+
 function environmentValue(variables, name) {
   return Array.isArray(variables) ? variables.find(item => item.name === name)?.value : variables?.[name];
 }

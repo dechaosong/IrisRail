@@ -672,6 +672,36 @@ test("upgrading rejects old Antigravity disk readings until each instance succee
   assert.equal(afterSignOut.left.pools.gemini.windows[0].remainingPercent, 77);
 });
 
+test("only verified T3 logins get environment, workspace and instance specific AGY menu bindings", t => {
+  function open(environmentId) {
+    const service = createProviderQuotas({ environmentId, antigravityProbe: () => assert.fail("unexpected probe") });
+    t.after(service.close);
+    return (auth, instanceId = "one", enabled = true) => {
+      const provider = { instanceId, driver: "antigravity-acp", enabled,
+        auth: { status: "authenticated", type: "oauth-personal", ...auth } };
+      service.update({ type: "snapshot", config: { providers: [provider] } });
+      return service.snapshot()[instanceId];
+    };
+  }
+  const read = open("local");
+  const auth = { profileId: "synthetic-profile", workspaceId: "synthetic-workspace" };
+  const first = read(auth);
+  assert.match(first.menuScope, /^agy:[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify(first), /synthetic|profileId|workspaceId/);
+  assert.equal(open("local")(auth).menuScope, first.menuScope);
+  assert.notEqual(open("other")(auth).menuScope, first.menuScope);
+  assert.notEqual(read(auth, "second").menuScope, first.menuScope);
+  const replacement = read({ ...auth, profileId: "replacement" });
+  assert.notEqual(replacement.menuScope, first.menuScope);
+  assert.notEqual(replacement.quotaScope, first.quotaScope);
+  assert.notEqual(read({ ...auth, workspaceId: "other" }).menuScope, first.menuScope);
+  assert.notEqual(read({ email, workspaceId: "one" }).menuScope, read({ email, workspaceId: "two" }).menuScope);
+  assert.equal(read(auth, "one", false).menuScope, undefined);
+  for (const missing of [{}, { email, status: "unknown" }, { email, type: "apiKey" }, { email, status: "unauthenticated" }]) {
+    assert.equal(read(missing).menuScope, undefined);
+  }
+});
+
 test("T3 0.1.14 native Antigravity windows keep Claude and Gemini apart before any probe", t => {
   const quotas = createProviderQuotas({ environmentId: "test", antigravityProbe: () => assert.fail("unexpected probe") });
   t.after(() => quotas.close());

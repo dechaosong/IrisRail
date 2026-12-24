@@ -26,6 +26,9 @@ import { attentionRows, canMarkUnread, rowStatus } from "./attention.js";
 import { notificationTracker } from "./notifications.js";
 import { usageInspector } from "./usage-analysis.js";
 import { usageIndex } from "./usage-index.js";
+import { collaborationPicker } from "./collaboration.js";
+import { collaborationProgress } from "./collaboration-progress.js";
+import { menuBarPublisher, upgradeMenuSources } from "./menu-bar.js";
 import { createComposer } from "./composer.js";
 import { createSettings, settingsStore } from "./settings.js";
 import { locale, localizeShadow, stopTranslations, t } from "./i18n.js";
@@ -121,11 +124,11 @@ export function install(page = window, desktop) {
   const clock = sharedClock(() => {
     render();
     const ref = current(), key = previousRoute?.key, now = Date.now();
-    if ((flags.hud || relations.wantsReply(key)) && ref?.threadId && isRunning(threads.get(key)) && now - detailRefreshAt >= 1500) {
+    if ((flags.hud || relations.wantsReply(key) || flags.collaboration) && ref?.threadId && isRunning(threads.get(key)) && now - detailRefreshAt >= 1500) {
       detailRefreshAt = now;
       void watches.get(ref.environmentId)?.tracker.refreshDetail(ref, connectionGeneration(ref.environmentId));
     }
-    if (flags.hud && [...threads.values()].some(isRunning)) refresh(false);
+    if (flags.hud && hasRunningThread()) refresh(false);
   }, page);
   const notices = shadowHost(document, "notices");
   const notice = element(document, "div", "ir-notice");
@@ -193,6 +196,7 @@ export function install(page = window, desktop) {
           sameRef(route, selected) && !selected?.draftId);
         if (resolved && matches && typeof selected.environmentId === "string") {
           resolved.environmentId = selected.environmentId;
+          if (resolved.isDraft && typeof selected.projectId === "string") resolved.projectId = selected.projectId;
           if (resolved.isDraft && typeof selected.draftThreadKey === "string") resolved.draftThreadKey = selected.draftThreadKey;
           if (typeof selected.instanceId === "string") {
             resolved.instanceId = selected.instanceId; resolved.model = modelSlug(selected.model);
@@ -355,28 +359,45 @@ export function install(page = window, desktop) {
     return { generation, environmentId, localRecovery, sequence:shell?.sequence, partial:!shell || frame.shellSource !== "live" || frame.shellCropped || frame.shellOmitsIdleSubagents,
       threads:shell?.threads ?? [], projects:shell?.projects ?? [] };
   } };
+  // Streaming text can trigger a render on every frame. Keep the verified
+  // menu projection tied to the source frame and recheck its age once a second.
+  const menuAccounts = new WeakMap();
+  function accounts({ menu = false } = {}) {
+    const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
+    const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
+    const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
+    const localManaged = isLocalQuotaEnv(id);
+    const verified = localManaged ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed :
+      (candidate?.config?.providers?.length ? true : sameOrigin.verified(id));
+    const frame = verified ? candidate : null;
+    const second = Math.floor(Date.now() / 1000);
+    const cached = menu && frame && menuAccounts.get(frame);
+    if (cached && cached.second === second && cached.localManaged === localManaged &&
+        cached.config === frame.config && cached.quotas === frame.quotas && cached.data.generation === generation) return cached.data;
+    const custom = menu ? [] : currentSources(frame) ?? [];
+    const list = accountOverview(frame && { ...frame, custom }, localManaged).map(account => {
+      const key = JSON.stringify([id, account.instanceId]), failure = refreshFailures.get(key);
+      return { ...account, refreshing: account.refreshing || refreshing.has(key),
+        refreshFailed: account.refreshFailed || !!(failure && failure.quotaScope === account.quotaScope && failure.checkedAt === account.checkedAt) };
+    });
+    if (menu) {
+      const blocked = new Set(frame?.config?.providers?.filter(p => p.proxy || p.needsUsageAccess || p.authStatus).map(p => p.instanceId));
+      const data = { id, generation, list: list.filter(item => !blocked.has(item.instanceId)) };
+      if (frame) menuAccounts.set(frame, { second, localManaged, config: frame.config, quotas: frame.quotas, data });
+      return data;
+    }
+    const state = desktop && generation && !verified ? candidate?.viewStatus === "failed" ? "failed" : "loading" : quotaState(id, null) ?? "noSource";
+    return { id, generation, differentEnvironment, current: selectedModel(current())?.instanceId, state,
+      list, sourceRead: custom.length > 0, matched: [...new Set(custom.flatMap(item => item.quotaAccounts.map(account => account.providerInstanceId)))] };
+  }
+  const menuBar = desktop ? menuBarPublisher(page, desktop, usage, () => {
+    notify(t(document, "菜单栏更新失败，将在下次更新时重试。请检查本机服务和 Xcode 命令行工具。"));
+  }, { accounts, refreshQuota }) : null;
   const center = createSettings(document, settings, {
     previewAppearance: patch => paintSidebar(appearanceStyle, { ...flags, ...patch }),
     usage,
     status: () => ({ desktopWindow, ...desktop?.status() }),
-    accounts: () => {
-      const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
-      const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
-      const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
-      const localManaged = isLocalQuotaEnv(id);
-      const verified = localManaged ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed :
-        (candidate?.config?.providers?.length ? true : sameOrigin.verified(id));
-      const frame = verified ? candidate : null;
-      const custom = currentSources(frame) ?? [];
-      const list = accountOverview(frame && { ...frame, custom }, localManaged).map(account => {
-        const key = JSON.stringify([id, account.instanceId]), failure = refreshFailures.get(key);
-        return { ...account, refreshing: account.refreshing || refreshing.has(key),
-          refreshFailed: account.refreshFailed || !!(failure && failure.quotaScope === account.quotaScope && failure.checkedAt === account.checkedAt) };
-      });
-      const state = desktop && generation && !verified ? candidate?.viewStatus === "failed" ? "failed" : "loading" : quotaState(id, null) ?? "noSource";
-      return { id, generation, differentEnvironment, current: selectedModel(current())?.instanceId, state,
-        list, sourceRead: custom.length > 0, matched: [...new Set(custom.flatMap(item => item.quotaAccounts.map(account => account.providerInstanceId)))] };
-    },
+    accounts,
     async checkAccounts() {
       if (!desktop && !current()?.environmentId && !sameOrigin.environmentId()) {
         await sameOrigin.siteEnvironment(subscriptions.signal);
@@ -441,13 +462,33 @@ export function install(page = window, desktop) {
     }
   });
   const right = subagentNavigation(page, notify);
+  let picker, progress;
+  const rightEnabled = () => flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage;
+  function closeCollaboration() {
+    picker?.dispose(); progress?.dispose();
+    picker = progress = null;
+  }
+  function syncCollaboration(data) {
+    picker ??= collaborationPicker(page);
+    progress ??= collaborationProgress(page, { readHistory, openRun,
+      rightOpen: (environmentId, parentId, threadId) => rightEnabled() ?
+        right.open(environmentId, parentId, threadId, false) : openSource({ environmentId, threadId }) });
+    picker.sync(data);
+    return progress.sync(data);
+  }
   let pendingSideAction, replyView;
   const relations = createRelations(document, { rightOpen: right.open, sideChatAction, canAddSideChat, readHistory, readSideReply, openSource, openRun, generationFor: connectionGeneration,
     canLocateRun: (ref, runId) => !!checkpointNode(ref, runId), onRead: render });
+  function hasRunningThread() {
+    for (const [key, thread] of threads) {
+      if (isRunning(thread) && (flags.hud || key === sideView?.key || relations.wantsReply(key) ||
+          (flags.collaboration && key === previousRoute?.key))) return true;
+    }
+    return false;
+  }
   function syncClock() {
     const tail = flags.tps && meter && Date.now() < meter.lastOutputAt + (hud.isOpen() ? tpsHistoryMs + tpsWindowMs : tpsWindowMs + 1000);
-    clock(!disposed && !flags.powerSave && !document.hidden && ((flags.hud && tail) ||
-      [...threads].some(([key, thread]) => (flags.hud || key === sideView?.key || relations.wantsReply(key)) && isRunning(thread))));
+    clock(!disposed && !flags.powerSave && !document.hidden && ((flags.hud && tail) || hasRunningThread()));
   }
   const tools = rowTools(document, act, drag.start);
   const syncMenu = extendRowMenus(page, sidebar, (side, row) => realRows(side).includes(row), row => {
@@ -506,9 +547,9 @@ export function install(page = window, desktop) {
       return Array.isArray(result) ? result : replyUsage(result, ref);
     }
     if (summary === "throughput" && link.sessionOutput) return link.sessionOutput(ref.threadId, signal);
-    const snapshot = await link.history(ref.threadId, signal);
+    const snapshot = summary && link.summary ? await link.summary(ref, summary, signal) : await link.history(ref.threadId, signal);
     if (summary === "reply-usage") return replyUsage(snapshot, ref);
-    if (!summary) return snapshot;
+    if (!summary || summary === "collaboration") return snapshot;
     return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId) &&
       !snapshot.hasMoreHistory ? sessionOutput(snapshot.projection) : null;
   }
@@ -827,9 +868,9 @@ export function install(page = window, desktop) {
   }
   function desktopUnavailable(environmentId) {
     const status = desktop?.status();
-    if (status?.environmentId && status.environmentId !== environmentId) return "请先在 IrisRail 中配对此环境";
+    if (status?.environmentId && status.environmentId !== environmentId) return "请先在 Iris 中配对此环境";
     return status && (status.daemon !== "ready" || ["connecting", "connected"].includes(status.connection)) ?
-      "正在重连本机 T3，请稍候再试" : "请先在 IrisRail 设置中连接本机 T3";
+      "正在重连本机 T3，请稍候再试" : "请先在 Iris 设置中连接本机 T3";
   }
   async function forkChat(ref, options, stillWanted) {
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, subscriptions.signal);
@@ -1274,17 +1315,20 @@ export function install(page = window, desktop) {
       const revision = JSON.stringify([connectionGeneration(ref.environmentId), visible.detail.sessionHistoryKey]);
       session = fullSession.select(key, revision, value => value)?.value;
     } else fullSession.clear();
-    hud.render({ ...hudFrame, ref },
+    const subscription = hud.render({ ...hudFrame, ref },
       selected, tps, flags, isLocalQuotaEnv(hudEnv),
       refreshing.has(JSON.stringify([ref?.environmentId, selected?.instanceId])), thread, syncChildDetails(ref),
       chart ?? (hud.isOpen() && selected?.isDraft && flags.tps ? zeroMeter.chart(0) : null), session);
+    menuBar?.sync(flags, subscription, visible?.shellSource === "live" && isRunning(thread) &&
+      !thread.pendingRuntimeRequest && !thread.needsUserAction);
     syncSideUsage(ref);
     inspector.sync();
     syncReplyFooters(ref, visible?.detail);
     center.sync();
     syncMenu();
     const rows = realRows(side);
-    relations.render(rows, { threads, groups: related, routeKey: key, flags,
+    const activeRound = flags.collaboration && syncCollaboration({ key, ref, thread, threads, selected, frame: visible, lang: flags.lang });
+    relations.render(rows, { threads, groups: related, routeKey: key, flags: activeRound ? { ...flags, composerSubtasks: false } : flags,
       activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers, environmentLabel });
     tools.render(rows, flags, rowModel);
     const recoveryEnv = recoveryEnvironment();
@@ -1326,10 +1370,16 @@ export function install(page = window, desktop) {
     if (frame.connectionGeneration === previous?.connectionGeneration && !Object.hasOwn(frame, "quotas") &&
         Object.hasOwn(previous, "quotas")) frame = { ...frame, quotas: previous.quotas };
     frames.set(environmentId, frame);
-    if (frame.connectionGeneration && frame.viewStatus === "ready" && Object.hasOwn(frame, "quotas")) {
+    if (frame.connectionGeneration && frame.viewStatus === "ready" && Object.hasOwn(frame, "quotas") &&
+        (previous?.quotas !== frame.quotas || previous?.quotaConfirmed !== frame.quotaConfirmed || previous?.viewStatus !== "ready")) {
       recentQuotas.save(environmentId, frame.quotas);
+      if (menuBar && frame.quotaConfirmed && flags.menuSources.length) {
+        const menuSources = upgradeMenuSources(flags.menuSources, environmentId, frame.quotas);
+        if (menuSources !== flags.menuSources) settings.set({ menuSources });
+      }
     }
-    collectThreads();
+    // Detail and quota refreshes keep the same immutable sidebar rows.
+    if (previous?.shell?.threads !== frame.shell?.threads || previous?.shellOmitsIdleSubagents !== frame.shellOmitsIdleSubagents) collectThreads();
     if (frame.shellSource === "live") {
       for (const [key, job] of unpins.pending) if (job.confirmed && splitKey(key).environmentId === environmentId &&
         threads.get(key)?.pinnedAt !== job.pinnedAt) unpins.pending.delete(key);
@@ -1374,7 +1424,7 @@ export function install(page = window, desktop) {
     if (removed) { collectThreads(); render(); }
     for (const id of environments) {
       if (!watches.has(id)) watches.set(id, {
-        tracker: createSnapshotTracker({ cachedQuotas: desktop && recentQuotas.read, connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
+        tracker: createSnapshotTracker({ collaboration: () => flags.collaboration, cachedQuotas: desktop && recentQuotas.read, connectionFor: (env, signal) => connection(env) ?? sameOrigin(env, signal), publish: accept })
       });
       const watch = watches.get(id);
       const threadId = ref?.environmentId === id ? ref.threadId : null;
@@ -1452,13 +1502,15 @@ export function install(page = window, desktop) {
   on(document, "scroll", () => { hud.layout(); recovery.layout(); }, true);
   on(page, "resize", () => { mount(); render(); });
   settings.listen(next => {
+    const collaborationChanged = next.collaboration !== flags.collaboration;
+    if (collaborationChanged && !next.collaboration) closeCollaboration();
     flags = next;
     syncRootSettings();
     rememberAppearance();
-    right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
+    right.enable(rightEnabled(), render);
     center.sync();
     render();
-    if (!flags.powerSave) refresh(false);
+    if (!flags.powerSave) refresh(collaborationChanged);
   });
   on(page, "storage", event => {
     if (event.key === "t3code:client-settings:v1" || event.key === null) {
@@ -1488,11 +1540,13 @@ export function install(page = window, desktop) {
     for (const watch of watches.values()) watch.tracker.stop();
     replyView?.dispose();
     inspector.dispose();
+    menuBar?.close();
     pluginUpdates.close();
     if (event?.type !== "irisrail:mode-change") desktop?.close();
     sameOrigin.close?.();
     decorateRows(sidebar(), new Map(), {});
     right.enable(false);
+    closeCollaboration();
     drag.cancel(); ordering.dispose(); tools.dispose(); relations.dispose(); recovery.dispose(); fullSession.clear(); sideView?.hud.dispose(); hud.dispose(); center.dispose(); root.remove();
   }
   on(root, "irisrail:dispose", dispose);
@@ -1512,7 +1566,7 @@ export function install(page = window, desktop) {
     if (document.readyState !== "complete") on(page, "load", readDraftStore);
   }
   visibleSettings(document, observedPreferences);
-  right.enable(flags.subagents || flags.composerSubtasks || flags.sideUsage || flags.replyUsage, render);
+  right.enable(rightEnabled(), render);
   mount(); render(); refresh(true); pluginUpdates.start();
   rememberAppearance();
   if (resumeUpdates) center.resumeUpdate(resumeUpdates);

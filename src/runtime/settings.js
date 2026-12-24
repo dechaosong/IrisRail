@@ -2,6 +2,7 @@ import { element, control, icon, iconButton, shadowHost, featureLabels, loadValu
 import { iconChoices, menuChoices, extensionChoices, menuDefaults, commandNames, selectedCommands } from "./row-commands.js";
 import { reorderItems } from "../adapters/order.mjs";
 import { translateSurface } from "./i18n.js";
+import { defaultMenuInterval, menuBarSettings, menuIntervals, menuSources } from "./menu-bar.js";
 import { updateSettings } from "./update-settings.js";
 import { activationControl, appearanceColumn } from "./activation.js";
 import { usageScope } from "./local-usage.js";
@@ -13,7 +14,7 @@ const storageKey = "irisrail.settings.v1";
 const defaultIcons = ["archive", "unread", "branch"];
 const rowActionDefaults = { order: true, extendMenu: true };
 const basic = { ...Object.fromEntries(Object.keys(featureLabels).map(key => [key, true])), ...rowActionDefaults,
-  context: false, notify: false, composerSubtasks: false };
+  context: false, notify: false, composerSubtasks: false, collaboration: false };
 const withIdleFlags = flags => ({ ...flags, duration: flags.idleTime === "duration", hideNativeTimestamp: flags.idleTime === "hidden" });
 const presets = {
   "完整增强": { ...basic, idleTime: "duration" },
@@ -28,6 +29,11 @@ const presetHints = {
 };
 function normalizeChoices(settings) {
   normalizeAppearance(settings);
+  settings.menuFixed = settings.menuFixed === true;
+  if (!menuIntervals.includes(settings.menuInterval)) settings.menuInterval = defaultMenuInterval;
+  if (!["dynamic", "static", "hidden"].includes(settings.menuMark)) settings.menuMark = "static";
+  settings.menuSources = menuSources(settings.menuSources);
+  if (!["remaining", "used"].includes(settings.menuPercent)) settings.menuPercent = "inherit";
   settings.preset = Object.keys(presets).find(name =>
     Object.entries(presets[name]).every(([key, flag]) => settings[key] === flag)) ?? "自定义";
   settings.powerSave = settings.preset === "静默省电";
@@ -46,7 +52,9 @@ export function settingsStore(storage) {
     const stored = loadValue(storage, storageKey, null);
     const { turnProgress, turnFold, hideLocalMachine, ...saved } = stored ?? {};
     const preset = presets[saved.preset] ?? presets["完整增强"];
-    const result = { ...preset, quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
+    const result = { ...preset, menuBar: false, menuFive: true, menuWeek: true, menuTokens: false,
+      menuMark: "static", menuInterval: defaultMenuInterval,
+      menuFixed: false, menuSources: [], menuLabels: true, menuPercent: "inherit", quotaMode: "remaining", quotaWindow: "primary", externalBrowser: true, showQuotaResetTimes: true, replyUsage: false, lang: "auto",
       autoHistory: false, projectHeaderHighlight: false,
       scheduledArchiveGuard: false, multiEnvSupport: false, batchRecovery: false, ...appearanceDefaults,
       rowIcons: defaultIcons, menuActions: menuDefaults, menuLayout: null };
@@ -223,11 +231,12 @@ const hints = {
   subtaskTint: "沿子任务行显示渐变，可与亮条同时开启。",
   sideChatUnread: "侧聊有新回复时显示圆点，读到该回复后消失。",
   sideChatColors: "侧聊与分支有状态时，沿用子任务的底色和亮条设置。",
+  collaboration: "在主输入框选择分工，在答复旁查看本轮委派记录。",
   composerSubtasks: "有子任务时，最多预览两条待处理或运行中的任务，其余收起。",
   status: "用淡色背景区分运行、等待和完成的会话。",
   rowStripe: "沿会话行左侧显示状态色条。",
   projectHeaderHighlight: "为项目名添加底色。收起时颜色更淡。",
-  extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 IrisRail 操作。",
+  extendMenu: "保留 T3 全部菜单项，并在末尾加入适用于这条会话的 Iris 操作。",
   order: "拖动左侧短条或按 Alt＋↑ / ↓ 可调整组内顺序。在配对桌面版，可拖到置顶区，或拖回原项目取消置顶。展开的子任务和侧聊随会话一起移动。",
   scheduledArchiveGuard: "归档绑定了定时任务的会话前弹窗确认，提醒归档会阻断定时投递，建议改用暂缓。",
   multiEnvSupport: "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。",
@@ -248,7 +257,7 @@ export function quotaStatusText(status) { return stateText[status] ?? stateText.
 function settingsCard(document, store, actions, prefix, foreground) {
   const card = element(document, "section", "ir-settings"), body = element(document, "div", "ir-settings-body");
   const head = element(document, "div", "ir-settings-head");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"), element(document, "span", "ir-version", `v${version}`));
+  head.append(icon(document, "iris"), element(document, "strong", "", "Iris"), element(document, "span", "ir-version", `v${version}`));
   const languages = [["auto", "Auto"], ["zh", "中文"], ["en", "EN"]];
   const language = choiceGroup(document, "语言", languages, lang => store.set({ lang }));
   language.group.classList.add("ir-language");
@@ -285,17 +294,17 @@ function settingsCard(document, store, actions, prefix, foreground) {
     panel.id = `${prefix}-panel-${index}`; panel.setAttribute("role", "tabpanel"); panel.setAttribute("aria-labelledby", `${prefix}-tab-${index}`);
     return panel;
   });
-  const tabBar = choiceGroup(document, "IrisRail 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
+  const tabBar = choiceGroup(document, "Iris 设置分类", tabs.map((name, index) => [index, name]), select, "tablist");
   let cancelPick;
   tabBar.buttons.forEach((button, index) => {
     button.id = `${prefix}-tab-${index}`; button.setAttribute("aria-controls", panels[index].id);
   });
-  function select(index) {
+  function select(index, showUsageOptions = false) {
     if (index !== 1) cancelPick?.();
     if (index === statsTab) top.insertBefore(preset, language.group);
     else if (preset.parentElement === top) body.prepend(preset);
     tabBar.sync(index); panels.forEach((panel, position) => { panel.hidden = index !== position; });
-    sync();
+    sync(showUsageOptions);
   }
   const syncers = [];
   function settingRow(parent, label, hint, widget) {
@@ -324,7 +333,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     return group;
   }
   const mainInput = section(panels[0], "主输入框");
-  for (const key of ["hud", "context", "quota", "cache", "tps"]) feature(mainInput, key);
+  for (const key of ["hud", "context", "quota", "cache", "tps", "collaboration"]) feature(mainInput, key);
   feature(section(panels[0], "回答下方"), "replyUsage", "显示本轮 token 用量");
   const turnDetails = section(panels[0], "会话过程");
   feature(turnDetails, "autoHistory", "自动加载更早的轮次");
@@ -404,7 +413,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   }
   sub.append(bar, hint, choices);
   syncers.push(updatePicks);
-  feature(rowActions, "extendMenu", "追加 IrisRail 操作");
+  feature(rowActions, "extendMenu", "追加 Iris 操作");
   feature(rowActions, "scheduledArchiveGuard", "归档定时任务前提醒");
   const related = section(panels[1], "子任务与关联聊天");
   related.classList.add("ir-related-settings");
@@ -454,7 +463,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const connectionTitle = el("strong", "ir-service-state"), connectionHint = el("span", "ir-setting-hint");
   const connectionCopy = el("div", "ir-setting-copy"), connectionRow = el("div", "ir-setting-row");
   const install = el("div", "ir-enable-steps");
-  install.append(el("p", "ir-setting-hint", "在这台 Mac 的 IrisRail 项目目录运行以下命令。若 T3 提示重新打开，请先保存工作。"),
+  install.append(el("p", "ir-setting-hint", "在这台 Mac 的插件安装目录运行以下命令。若 T3 提示重新打开，请先保存工作。"),
     el("code", "", "node bin/irisrail.mjs enable"));
   install.hidden = true;
   const message = element(document, "output", "ir-feedback"); message.setAttribute("aria-live", "polite");
@@ -470,13 +479,22 @@ function settingsCard(document, store, actions, prefix, foreground) {
   const connectionBox = el("div", "ir-setting-section"); connectionBox.append(connectionRow, install, message);
   const diagnostics = el("section", "ir-pairing"), fields = el("dl");
   diagnostics.append(el("h3", "ir-section-title", "连接诊断"), fields);
-  const diagnosticValues = ["IrisRail 本机服务", "T3 桌面窗口", "IrisRail 的本机配对", "T3 网络直连范围"].map(label => {
+  const diagnosticValues = ["Iris 本机服务", "T3 桌面窗口", "Iris 的本机配对", "T3 网络直连范围"].map(label => {
     const field = el("div", "ir-audit-field"), value = el("dd", "ir-audit-value");
     field.append(el("dt", "", label), value); fields.append(field); return value;
   });
   const networkHint = el("dd", "ir-setting-hint"); fields.lastChild.append(networkHint);
   panels[connectionTab].classList.add("ir-connection");
-  panels[connectionTab].append(el("h3", "ir-section-title", "本机连接"), connectionBox, diagnostics);
+  panels[connectionTab].append(el("h3", "ir-section-title", "本机连接"), connectionBox);
+  let syncMenu;
+  if (actions.status().desktopWindow) {
+    const menu = section(panels[connectionTab], "macOS 菜单栏");
+    syncMenu = menuBarSettings(document, menu, store, actions, settingRow, choiceGroup, () => {
+      select(statsTab, true);
+      panels[statsTab].querySelector('[data-feature="localUsage"]')?.focus();
+    });
+  }
+  panels[connectionTab].append(diagnostics);
   const activation = activationControl(document, true, actions.setActivation);
   panels[connectionTab].append(activation);
   const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
@@ -548,7 +566,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
     grants.title = "按有效授权记录计数。同一设备可有多条记录，也可能离线。";
   }
   body.append(preset, tabBar.group, ...panels); card.append(top, body);
-  function sync() {
+  function sync(showUsageOptions = false) {
     const flags = store.get(), status = actions.status();
     const visible = !document.hidden && card.isConnected && foreground();
     if (currentPreset.dataset.value !== flags.preset) {
@@ -558,9 +576,10 @@ function settingsCard(document, store, actions, prefix, foreground) {
       custom.hidden = flags.preset !== custom.value;
     }
     for (const callback of syncers) callback(flags);
+    syncMenu?.(flags, visible && !panels[connectionTab].hidden);
     const usageLanguage = actions.usage.lang(), statsName = usageLanguage === "en" ? "Usage statistics" : "用量统计";
     if (statsButton.textContent !== statsName) { statsButton.textContent = statsButton.title = statsName; statsButton.setAttribute("aria-label", statsName); }
-    syncUsage(visible && !panels[statsTab].hidden, usageLanguage);
+    syncUsage(visible && !panels[statsTab].hidden, usageLanguage, showUsageOptions);
     quota(flags, visible && !panels[2].hidden);
     if (!visible || (panels[connectionTab].hidden && panels[privacyTab].hidden)) { inspected = null; return; }
     if (!panels[privacyTab].hidden) updates.sync();
@@ -571,9 +590,9 @@ function settingsCard(document, store, actions, prefix, foreground) {
     const title = web ? "正在使用浏览器版" : paired ? "已连接本机 T3" : connecting ? "正在连接本机 T3…" :
       online ? "本机 T3 环境待配对" : "本机服务未启动";
     connectionTitle.textContent = title; connectionTitle.dataset.state = paired || web ? "connected" : connecting ? "connecting" : "disconnected";
-    connectionHint.textContent = web ? "额度由当前 T3 站点提供。读取这台 Mac 的订阅需在桌面版启用 IrisRail。" :
+    connectionHint.textContent = web ? "额度由当前 T3 站点提供。读取这台 Mac 的订阅需在桌面版启用 Iris。" :
       paired ? "可读取本机账号额度，并向 T3 同步归档、标为未读等会话操作。" :
-      connecting ? "桌面版正在尝试连接本机环境。" : online ? "本机服务已就绪，配对后即可读取这个环境的账号额度。" : "启动 IrisRail 本机服务后即可连接桌面 T3。";
+      connecting ? "桌面版正在尝试连接本机环境。" : online ? "本机服务已就绪，配对后即可读取这个环境的账号额度。" : "启动 Iris 本机服务后即可连接桌面 T3。";
     pair.hidden = web || connecting || paired;
     const label = online ? "连接本机 T3" : "查看启用步骤";
     pair.textContent = label; pair.title = label; pair.setAttribute("aria-label", label);
@@ -612,7 +631,7 @@ export function createSettings(document, store, actions) {
   const dialog = element(document, "dialog", "ir-modal");
   const inline = settingsCard(document, store, actions, "ir-inline", () => !dialog.open);
   embed.shadow.append(inline.card);
-  dialog.setAttribute("aria-label", "IrisRail 设置");
+  dialog.setAttribute("aria-label", "Iris 设置");
   const modal = settingsCard(document, store, actions, "ir-modal", () => dialog.open);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close, modal.card); overlay.shadow.append(dialog); document.body.append(overlay.host);

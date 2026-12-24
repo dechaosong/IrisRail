@@ -919,6 +919,36 @@ test("a rejected websocket ticket or changed environment identity invalidates th
   }
 });
 
+test("desktop views omit unchanged live rows only for the exact shell and keep quota updates independent", async t => {
+  const env = environment(t), session = createSession(env.options);
+  t.after(session.close);
+  await session.pair("a"); await next();
+  const ref = { environmentId: "a", threadId: "thread:1", includeDetail: false };
+  const snapshot = shell();
+  env.shell({ kind: "snapshot", snapshot }, { kind: "synchronized" });
+  const original = await session.view(ref, []);
+  assert.ok(original.shellVersion && original.shell.threads.length);
+  const nextRef = { ...ref, shellVersion: original.shellVersion };
+  env.update({ type: "providerStatuses", payload: { providers: [{ instanceId: "demo-primary",
+    usageLimits: { checkedAt: new Date().toISOString(), windows: [{ kind: "weekly", usedPercent: 15 }] } }] } });
+  const unchanged = await session.view(nextRef, []);
+  assert.equal(Object.hasOwn(unchanged, "shell"), false);
+  assert.equal(unchanged.quotas["demo-primary"].pools.default.windows[0].remainingPercent, 85);
+  assert.ok((await session.view({ ...nextRef, shellOnly: true })).shell);
+  assert.ok((await session.view({ ...ref, shellVersion: "stale" }, [])).shell);
+  env.shell({ kind: "snapshot", resolvedRepositoryIdentityRoots: ["/example"],
+    snapshot: { ...snapshot, threads: [], projects: [{ id: "project", workspaceRoot: "/example" }] } });
+  const supplement = await session.view(nextRef, []);
+  assert.notEqual(supplement.shellVersion, original.shellVersion);
+  assert.equal(supplement.shell.sequence, original.shell.sequence);
+  assert.equal(supplement.shell.projects[0].workspaceRoot, "/example");
+  const both = await Promise.all([false, true].map(includeCollaboration =>
+    session.view({ ...ref, detailOnly: true, includeCollaboration })));
+  assert.equal(both[0].detail.collaboration, undefined);
+  assert.deepEqual(both[1].detail.collaboration, []);
+  assert.equal(env.requests.filter(path => path.endsWith("/bounded")).length, 1);
+});
+
 test("Shell stream publishes synchronized snapshots, project supplements and real-time row deltas, and isolates old sockets", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const env = environment(t), changed = t.mock.fn();
@@ -1117,4 +1147,26 @@ test("the window API picks a folder natively and shares the daemon's binding wit
   await next();
   assert.equal((await invoke({action:"stop",binding:saved.data.binding})).data.configured,false);
   await assert.rejects(stat(join(dir,"scriptable.json")),{code:"ENOENT"});
+});
+
+test("menu updates require an authorized desktop window, and the disabled path starts no helper", async t => {
+  const dir = await temporary(t);
+  let credential;
+  const daemon = await startDaemon({ ...daemonOptions(dir, environment(t).options),
+    discover: async () => ({ port: 1234, targets: [{ id: "menu" }] }),
+    follow: async ({ target, keys }) => {
+      credential = keys.issue(target.id);
+      return { close: () => keys.revoke(target.id) };
+    } });
+  t.after(daemon.close);
+  const post = (key, body) => fetch("http://127.0.0.1:" + daemon.port + "/v1/menu-bar", {
+    method: "POST", headers: { "content-type": "application/json", origin: "t3code://app", [windowHeader]: key },
+    body: JSON.stringify(body)
+  });
+  assert.equal((await post("invalid", { enabled: false })).status, 401);
+  if (process.platform === "darwin") {
+    assert.equal(daemon.status().menuBar, true);
+    assert.equal((await post(credential, { enabled: true, title: "private" })).status, 400);
+    assert.deepEqual(await (await post(credential, { enabled: false })).json(), { enabled: false });
+  } else assert.equal((await post(credential, { enabled: false })).status, 503);
 });

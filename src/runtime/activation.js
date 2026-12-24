@@ -9,8 +9,8 @@ export function appearanceColumn(page) {
 export function activationControl(document, enabled, change) {
   const box = element(document, "div", "ir-setting-section ir-activation");
   const row = element(document, "div", "ir-setting-row"), copy = element(document, "div", "ir-setting-copy");
-  const label = enabled ? "停用 IrisRail" : "启用 IrisRail";
-  copy.append(element(document, "span", "ir-setting-label", enabled ? "桌面插件" : "IrisRail 已停用"),
+  const label = enabled ? "停用 Iris" : "启用 Iris";
+  copy.append(element(document, "span", "ir-setting-label", enabled ? "桌面插件" : "Iris 已停用"),
     element(document, "span", "ir-setting-hint", enabled ? "停用后可在 T3 设置 → 外观中重新启用。" : "启用后恢复侧栏、用量和原有设置。"));
   const feedback = element(document, "output", "ir-feedback");
   feedback.setAttribute("aria-live", "polite");
@@ -23,7 +23,7 @@ export function activationControl(document, enabled, change) {
   });
   const recovery = element(document, "details", "ir-recovery");
   recovery.append(element(document, "summary", "", "普通启动后如何启用？"),
-    element(document, "p", "ir-setting-hint", "在聚焦搜索中打开 IrisRail。如果 T3 提示重新打开，请先保存工作，也可以选「稍后」。"));
+    element(document, "p", "ir-setting-hint", "在聚焦搜索中打开 Iris。如果 T3 提示重新打开，请先保存工作，也可以选「稍后」。"));
   row.append(copy, button); box.append(row, recovery, feedback);
   return box;
 }
@@ -46,7 +46,7 @@ export function mountPausedSettings(page, root, desktop, language, showModal) {
   dialog.setAttribute("aria-label", "本机连接");
   const card = element(document, "section", "ir-settings");
   const head = element(document, "header", "ir-settings-head");
-  head.append(icon(document, "prism"), element(document, "strong", "", "IrisRail"));
+  head.append(icon(document, "iris"), element(document, "strong", "", "Iris"));
   const body = element(document, "div", "ir-settings-body ir-settings-page");
   body.append(element(document, "h3", "ir-section-title", "本机连接"),
     activationControl(document, false, enabled => changeActivation(page, desktop, enabled, language)));

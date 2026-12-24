@@ -87,9 +87,9 @@ export function revisions() {
   };
 }
 
-export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml, setUsage, widgets }) {
+export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml, setUsage, widgets, menuBar }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/usage-options","POST"], ["/v1/widget-sync","POST"], ["/v1/account-alias", "POST"], ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/menu-bar","POST"], ["/v1/usage-options","POST"], ["/v1/widget-sync","POST"], ["/v1/account-alias", "POST"], ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -200,6 +200,15 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         if (response.destroyed || disconnected.signal.aborted) return;
         break;
       }
+      case "/v1/menu-bar":
+        if (!menuBar) return send(503, '{"error":"menu_unavailable"}');
+        try { result = await menuBar.update(body, admission); }
+        catch (error) {
+          if (error.message === "invalid_menu_bar") return send(400, '{"error":"invalid_menu_bar"}');
+          if (!valid()) return unauthorized();
+          return send(503, '{"error":"menu_unavailable"}');
+        }
+        break;
       case "/v1/usage-options":
         try { result = await setUsage(body,valid); }
         catch { return send(409, '{"error":"usage_scope_changed"}'); }

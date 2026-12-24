@@ -27,6 +27,8 @@ test("the installed Finder app opens the stable recovery command across upgrades
   assert.equal(await readlink(join(bundle, "Contents/MacOS/resume")), command);
   assert.match(await readFile(command, "utf8"), /irisrail\.mjs' resume\n$/);
   assert.match((await run("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", join(bundle, "Contents/Info.plist")])).stdout, /io\.github\.dechaosong\.irisrail\.launcher/);
+  const displayName = 'ObjC.import("Foundation"); function run(args) { return ObjC.unwrap($.NSFileManager.defaultManager.displayNameAtPath(args[0])); }';
+  assert.equal((await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", displayName, bundle])).stdout.trim(), "Iris");
   const icon = (await run("/usr/bin/plutil", ["-extract", "CFBundleIconFile", "raw", join(bundle, "Contents/Info.plist")])).stdout.trim();
   assert.equal((await readFile(join(bundle, "Contents/Resources", icon))).toString("ascii", 0, 4), "icns");
   const first = await stat(bundle);
@@ -69,14 +71,14 @@ test("the native dialog uses the saved language and appearance and reserves reop
   const { stdout } = await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", source + "\n" + inspect, settings]);
   const { rows, systemTheme, failure, failureTheme } = JSON.parse(stdout);
   const themes = { light: "NSAppearanceNameAqua", dark: "NSAppearanceNameDarkAqua", system: systemTheme };
-  assert.match(failure, /IrisRail couldn’t open/);
+  assert.match(failure, /Iris couldn’t open/);
   assert.equal(failureTheme, themes.dark);
   // The real presenter must decline before activation if foreground changed.
   assert.equal(await promptDock({ foregroundPid: "-1" }), null);
   assert.equal(rows.length, 9);
   for (const row of rows) {
     const zh = row.language === "zh" || (row.language === "auto" && row.autoZh);
-    assert.match(row.title, zh ? /启用 IrisRail/ : /enable IrisRail/);
+    assert.match(row.title, zh ? /启用 Iris/ : /enable Iris/);
     assert.deepEqual([row.later, row.reopen], zh ? ["稍后", "重新打开 T3"] : ["Later", "Reopen T3"]);
     assert.deepEqual([row.laterKey, row.reopenKey, row.defaultReopen], ["\u001b", "", false]);
     assert.equal(row.nativeFont, true);

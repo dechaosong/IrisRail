@@ -1,14 +1,20 @@
-<h1 align="center"><img src="docs/images/overview/irisrail.png" width="48" height="48" align="absmiddle" alt=""> IrisRail</h1>
+<h1 align="center"><img src="docs/images/overview/irisrail.png" width="48" height="48" align="absmiddle" alt=""> Iris <sub>for T3 Code</sub></h1>
 
 <p align="center">An unofficial add-on for T3 Code. Track subtasks in the sidebar, see live quota, cache and speed in the composer, and check account limits and model usage on Mac and iPhone.</p>
 
-<p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-irisrail">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
+<p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[IrisRail v3.0.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.0.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.2.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
 
-## New in 3.0 · Multiple accounts and iPhone widgets
+**New in v3.2 · [Collaboration and the menu bar](#collaboration-and-the-menu-bar)**. Both features are off by default. The add-on is now called **Iris**. The repository, CLI, data directory and Scriptable filenames are unchanged. Existing T3 pairings may still say IrisRail.
 
-On a paired Mac, open **IrisRail Settings → Usage statistics**. **T3 sessions** remains the default. Use the gear to enable **This Mac**, **Accounts**, **Record quota history** or **Codex daily reports**. **New reports and phone sync are off by default and configured separately.**
+## Account quotas and iPhone widgets
+
+On a paired Mac, open **Iris Settings → Usage statistics**. **T3 sessions** opens first. Enable **Accounts** to see five-hour and weekly balances and reset times. Click a name to edit it.
+
+For more detail, use the gear to enable **Record quota history**, **Codex daily reports** or **Tokens and models on this Mac**. **Daily reports are off by default.** Once enabled, daily and local reports load when you expand them in Accounts. Phone sync has its own settings. Upgrades keep your selections.
+
+![Accounts with optional reports enabled, using sample data](docs/images/features/en/account-usage.png)
 
 | Weekly limits for Codex and Gemini | Today's local tokens and seven-day trend |
 | --- | --- |
@@ -27,7 +33,7 @@ These screenshots use T3 Code 0.1.15 with sample conversations and fictional acc
 
 ### 1. Sidebar: subtasks, related chats and status markers
 
-| Native T3 | With IrisRail |
+| Native T3 | With Iris |
 | --- | --- |
 | [![Native sidebar showing a status badge on the parent thread](docs/images/compare/en/sidebar-native.png)](docs/images/compare/en/sidebar-native.png) | [![Enhanced sidebar expanding delegated subtasks and related chats under the parent thread with status stripes, tints and unread bolding](docs/images/compare/en/sidebar.png)](docs/images/compare/en/sidebar.png) |
 
@@ -39,23 +45,23 @@ Expand delegated subtasks and related chats directly beneath the parent thread. 
 
 <a href="docs/images/compare/en/composer-native.png"><img src="docs/images/compare/en/composer-native.png" width="720" alt="Native composer showing the draft, model picker, approval mode and send button"></a>
 
-**With IrisRail**
+**With Iris**
 
 <a href="docs/images/compare/en/composer.png"><img src="docs/images/compare/en/composer.png" width="720" alt="Enhanced composer showing remaining subscription quota, input cache hit rate and 5-second output speed next to the model picker"></a>
 
 Live quota, cache hit rate and five-second output speed sit next to the model picker. Click any reading to open context usage, the three-minute speed chart, combined subtask totals and session analysis.
 
-### 3. Quotas: native limits page vs. IrisRail account overview
+### 3. Quotas: native limits page vs. Iris account overview
 
-| Native T3 | IrisRail account overview |
+| Native T3 | Iris account overview |
 | --- | --- |
-| [![Native T3 quota limits page](docs/images/compare/en/quota-native.png)](docs/images/compare/en/quota-native.png) | [![IrisRail account overview comparing Codex and Antigravity accounts and model pools with reset times, reset cards and available credits](docs/images/compare/en/accounts.png)](docs/images/compare/en/accounts.png) |
+| [![Native T3 quota limits page](docs/images/compare/en/quota-native.png)](docs/images/compare/en/quota-native.png) | [![Iris account overview comparing Codex and Antigravity accounts and model pools with reset times, reset cards and available credits](docs/images/compare/en/accounts.png)](docs/images/compare/en/accounts.png) |
 
 On a paired Mac, open a single account overview from any local thread to compare Codex accounts (5-hour/weekly limits, reset-card expiry dates and available credits) alongside Antigravity model pools (Gemini and Claude / GPT), with provider filtering and per-account refresh.
 
-## Native T3 vs. IrisRail
+## Native T3 vs. Iris
 
-| Area | Native T3 | Added by IrisRail |
+| Area | Native T3 | Added by Iris |
 | --- | --- | --- |
 | **Sidebar & thread actions** | Filter threads by environment, see groups and timers, toggle the active thread’s read status, and use **Copy link** or **Copy other** in the context menu. Choose how device names and icons appear under **Settings → Appearance → Sidebar thread rows → Customize**. | Expand subtasks and related chats under their parent. Collapsed rows count pending approvals, running tasks and unread failures. Adjust status tints and stripes independently, highlight project headers, choose up to three row shortcuts, and reorder threads by drag or keyboard. |
 | **Side chats & branches** | Use `/fork` to branch from the last completed reply. Start a side chat from selected text, add it to the main chat or delete it. Open subtasks in the right pane. | Groups side chats and branches under the parent thread in the sidebar, marks unread side-chat replies (bold + green dot), creates chat branches from the latest stable checkpoint with one click to return to the source thread, and shows each side chat or subtask’s own context, quota and cache readings in the right pane. |
@@ -63,13 +69,35 @@ On a paired Mac, open a single account overview from any local thread to compare
 | **Subscription quotas** | View provider limits and connect your own quota service under **Settings → Agent providers → Add HTTP source**. | Compare accounts and model pools on a paired Mac, see individual Codex reset-card expiry dates and available credits, and forecast usage per window. Antigravity supports opt-in activation after reset for each pool. |
 | **Turn details** | Turn messages, tool calls, native collapsing for failed and earlier interrupted turns, and history pagination. | Opt-in toggle (off by default): automatically load earlier turns page by page in long threads. |
 | **Open in system browser** (macOS desktop) | **Open in system browser** for HTTP(S) links inside messages. | Adds the same action to `.html` / `.htm` files in messages and to web and HTML file tabs in the right pane; opens local HTML from its original path on a paired Mac (preserving relative styles, scripts and images), and keeps the current tab selected when right-clicking a background tab. |
-| **Desktop maintenance & privacy** (macOS desktop) | Manage authorized clients and telemetry. Control background checks for model tools in **Settings → Maintenance → Provider update checks**. | Update IrisRail in the current window with automatic rollback, inspect local connections and network listeners, and block telemetry domains. |
+| **Desktop maintenance & privacy** (macOS desktop) | Manage authorized clients and telemetry. Control background checks for model tools in **Settings → Maintenance → Provider update checks**. | Update Iris in the current window with automatic rollback, inspect local connections and network listeners, and block telemetry domains. |
 
 ## Key features
 
+### Collaboration and the menu bar
+
+Enable **Iris settings → Composer → Collaboration and receipts**. While disabled, Iris skips the collaboration UI and delegation summaries.
+
+Open **Collaborate** in the main composer. Let the current conversation assign work or pick roles and edit responsibilities. For a worker or independent verifier, browse T3 favorites, filter by account or search across models. Choose a reasoning level and service tier where supported. The main conversation keeps its model and permissions. Project plans save only roles, model choices, their options and verification preferences.
+
+An existing thread is a reference by default. Continuing it reuses its context and consumes quota. Append the instructions to your draft and review them before sending. The current conversation coordinates work and checks the result through T3. Delegation receipts appear beside replies.
+
+Enable **Iris settings → Local connection → macOS menu bar** to show provider icons and readings without names. It is off by default. Click the menu for quota bars, reset times and token details.
+
+- **Iris flower** defaults to Static and stays beside pinned subscriptions. Animated gently opens the petals while the current conversation works. It pauses when the conversation finishes or waits for input, in power-saving mode and when macOS Reduce Motion is on. Hidden keeps only the selected readings and provider icons. A static flower remains when there is nothing else to click.
+- **Refresh interval** offers 1, 2, 5 or 10 minutes. The default is 5 minutes. New readings from T3 appear immediately.
+
+- **Quota source** follows the current model by default. Pick **Choose sources** to pin multiple accounts or pools, including Codex, Antigravity Gemini and Antigravity Claude / GPT. The first three appear in selection order. Click the icon for all sources and reset times. Missing or expired readings show a dash. A cached reading is marked **Previous** next to its period.
+- **Subscription names** can be edited with the pencil under **Selected**. Enter up to 16 characters or save a blank name to restore the default. A single Codex subscription appears as Codex. Numbers distinguish matching defaults when several are selected. Names apply only to this Mac’s menu bar and its settings. Login names stay in settings. Unchecking a subscription clears its custom name and period preferences.
+- **Display** 5h, 7d and today’s tokens in any combination. Toggle 5h and 7d separately for each subscription in the dropdown, or turn both off to show just its icon. Hide the period labels to keep only percentages, with 5h first and 7d second.
+- **Pinned Antigravity subscriptions** keep their pools, names and periods when credentials renew for the same verified T3 login. Switching accounts requires a new selection. Existing pins upgrade automatically if their original binding is still valid. Uncheck and reselect an unavailable pin if the old login cannot be verified.
+- **Percentages** follow Quotas by default. Choose remaining or used for the menu bar independently.
+- **Today’s tokens** appear as a compact total such as Σ105.2M and require separate local usage access. The total covers authorized input and output since local midnight, counting cached input once.
+
+Enabling the icon uses Xcode Command Line Tools to build a local AppKit helper. Turning it off stops the helper. No additional login item is needed.
+
 ### Session analysis and usage statistics
 
-Click the reading beside the model picker and choose **View session analysis** to inspect the active conversation (or the side chat / subtask when opened from the right pane). Choose **All session usage** or open **IrisRail Settings → Usage statistics** to compare all sessions across the current environment (including active, archived and subtask sessions by default, with an archive scope filter).
+Click the reading beside the model picker and choose **View session analysis** to inspect the active conversation (or the side chat / subtask when opened from the right pane). Choose **All session usage** or open **Iris Settings → Usage statistics** to compare all sessions across the current environment (including active, archived and subtask sessions by default, with an archive scope filter).
 
 | Session analysis | Usage statistics |
 | --- | --- |
@@ -83,9 +111,9 @@ Click the reading beside the model picker and choose **View session analysis** t
 | Question | View | Coverage |
 | --- | --- | --- |
 | Which project or session used the most? | **T3 sessions** | Sessions and subtasks in the current T3 environment. Filter by project, date or model. |
-| How many tokens did each model use on this Mac? | **This Mac** | Authorized local Codex and AGY records, potentially including other clients. Complete results are cached for five minutes. Optional Magpie and Kaboo checks keep overlapping records out of the total. |
+| How many tokens did each model use on this Mac? | **Accounts → Tokens and models on this Mac** | Authorized local Codex and AGY records, potentially including other clients. Complete results are cached for five minutes. Optional Magpie and Kaboo checks keep overlapping records out of the total. |
 | How much quota is left across accounts? | **Accounts** | Five-hour and weekly balances and reset times by account and model pool. Activity on other devices can affect the same pool. Assign names and optionally chart the past 24 hours or seven days. |
-| How much did a Codex account use each day? | **Accounts → Daily tokens** | Enable **Codex daily reports** to view 7, 30 or 90 days by provider report date. Reports can lag and are cached for an hour after a successful read. |
+| How much did a Codex account use each day? | **Accounts → Codex daily reports** | Enable **Codex daily reports** to view 7, 30 or 90 days by provider report date. Reports can lag and are cached for an hour after a successful read. |
 
 A single request can appear in T3 sessions, local logs and daily reports. **Do not add these totals.** Several Macs can each check the same account balance. Local model totals cover one Mac, and the phone reads the summary from the Mac that publishes it.
 
@@ -93,19 +121,19 @@ A single request can appear in T3 sessions, local logs and daily reports. **Do n
 
 - **Output speed**: the **5-second rate** estimates streaming main-chat output and calibrates once receipts arrive, returning to zero when idle for five seconds or after a run ends. The **3-minute average** includes idle time. The **session average** counts only finished main-agent runs with complete receipts and shows coverage when data is partial.
 - View **context usage** in the details panel or enable the composer context ring. A new conversation shows `0%` while you draft and send your first message. The ring updates in place when the first usage reading arrives. At the 65% reference line or the model’s reported auto-compaction threshold, **Insert /compact** places the command into an empty draft for you to send.
-- **Per-reply usage**: off by default. Enable **Show token usage per reply** under **IrisRail Settings → Composer → Below replies** to show each finished reply’s main-model token total beside its timestamp, with a click-through breakdown of input, cache reads, output and duration.
+- **Per-reply usage**: off by default. Enable **Show token usage per reply** under **Iris Settings → Composer → Below replies** to show each finished reply’s main-model token total beside its timestamp, with a click-through breakdown of input, cache reads, output and duration.
 - **Right-pane readings**: a side chat or subtask displays its own context and cache readings in the right pane while quota follows the selected account. As the pane narrows, it prioritizes context, then quota, then cache.
 
 ### Cross-account quotas and post-reset activation (macOS desktop)
 
 - **Codex reset cards & available credits**: model-pool percentages, reset-card counts and available credits are shown separately; available credits appear only when reported by T3 or the provider (including an explicit `0`). With **Show reset times** enabled, a paired Mac queries Codex for each card’s local expiry date and time zone (“No expiry” when explicitly unlimited; browser installs use T3’s count and earliest expiry).
 - **Usage forecasts** start after 5% of the window has elapsed, or 15 minutes for a five-hour window and 8 hours 24 minutes for a week. API keys, proxies and custom endpoints appear as **Custom gateway**. If a card asks for permission, enable **Usage access** for that instance in **T3 Settings → Agent providers**.
-- **Custom HTTP quota sources** are configured in T3. IrisRail matches `providerInstanceId` to the account and fills missing windows. Existing IrisRail sources still support reads, retries and removal. To migrate, add the same endpoint in T3, confirm its readings on the native limits page, then remove the legacy source in IrisRail.
+- **Custom HTTP quota sources** are configured in T3. Iris matches `providerInstanceId` to the account and fills missing windows. Existing Iris sources still support reads, retries and removal. To migrate, add the same endpoint in T3, confirm its readings on the native limits page, then remove the legacy source in Iris.
 - Under an Antigravity account, expand **Activate quota windows after reset** to enable **7 days** and **5 hours** independently for the Gemini and Claude / GPT pools. All switches start off. Both windows use the same Scratch conversation for each account and pool. Simultaneous resets send one message. If you archive or delete that conversation, the next activation starts a new one. The quota card updates when the provider reports a new reset time.
 
 ### Sidebar customization, presets and turn details
 
-Open **T3 Settings → Appearance → IrisRail** or click the gear icon in Usage details. Interface language supports Auto, Chinese and English.
+Open **T3 Settings → Appearance → Iris** or click the gear icon in Usage details. Interface language supports Auto, Chinese and English.
 
 | Preset | Best for |
 | --- | --- |
@@ -115,7 +143,7 @@ Open **T3 Settings → Appearance → IrisRail** or click the gear icon in Usage
 
 - **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). The default shortcuts are Archive, Mark unread and Create chat branch. Up to three icons fit on a row. Extras move into `⋯`.
 - **Copy and export** can each be assigned to a row icon or the `⋯` menu. **Copy link** copies the thread link directly. **Copy other** opens T3’s menu for the thread ID, path and branch name when available. Existing **Copy** shortcuts become **Copy other**. **Export Markdown** uses the full history when available and indicates when it could only export visible messages.
-- **Batch recovery** is off by default. On a paired Mac, enable **Sidebar → Failure recovery → Sidebar failure banner and batch recovery**. When at least two top-level failed threads qualify, open the banner to inspect them, **Try 1 first**, or resume the selection. Hiding the local environment closes the panel and clears the selection. IrisRail rechecks each thread before sending and skips threads waiting for approval, input or an action such as signing in.
+- **Batch recovery** is off by default. On a paired Mac, enable **Sidebar → Failure recovery → Sidebar failure banner and batch recovery**. When at least two top-level failed threads qualify, open the banner to inspect them, **Try 1 first**, or resume the selection. Hiding the local environment closes the panel and clears the selection. Iris rechecks each thread before sending and skips threads waiting for approval, input or an action such as signing in.
 - Drag the left stripe or press `Alt + ↑ / ↓` to reorder conversations within a group. On a paired desktop, drag a conversation from its folder into the pinned section to pin it. Drag it back to a specific spot in its project to unpin it. Drop on a collapsed project heading to restore its usual order, or hover to open the folder and choose a spot. Expanded subtasks and side chats move with their parent. If you release over a different folder, the conversation stays pinned and a notification names its folder.
 - Desktop archiving gives you 8 seconds to undo. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. **Background alerts** are off by default. Once enabled, they cover approvals, questions, tasks that need your action, failures and ordinary completions. Silent scheduled checks skip completion alerts and unread badges.
 - **Turn details** (**Composer → Turn details**, off by default and preserved across preset changes): **Automatically load earlier turns** fetches older turns page by page via T3 history pagination.
@@ -130,26 +158,26 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.0.0 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.2.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
 
-Open any T3 thread and click the usage reading beside the model picker to confirm it is active. Afterward, launch T3 as usual. If a window needs to reopen to attach after restarting your Mac, IrisRail prompts at most once per T3 launch—choose **Later** to keep working, and press `⌘ Space` for **IrisRail** when ready.
+Open any T3 thread and click the usage reading beside the model picker to confirm it is active. Afterward, launch T3 as usual. If a window needs to reopen to attach after restarting your Mac, Iris prompts at most once per T3 launch—choose **Later** to keep working, and press `⌘ Space` for **Iris** when ready.
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.0.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail-edge-v3.0.0.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.2.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.0/irisrail-edge-v3.2.0.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.0.0/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.0/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 
-Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http://localhost/*` and `http://127.0.0.1/*` by default. To use IrisRail on a self-hosted T3 instance:
+Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http://localhost/*` and `http://127.0.0.1/*` by default. To use Iris on a self-hosted T3 instance:
 
 - **Edge extension**: add your site origin in the extension’s **Options** page and grant access.
 - **Userscript**: add a matching `@match` entry for your site in your userscript manager.
@@ -157,27 +185,27 @@ Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http
 ## Updates, recovery and uninstall
 
 - **Updates**
-  - **macOS desktop** (`0.9.0+`): click **Update available** in Usage details, or open **IrisRail Settings → Privacy & maintenance → IrisRail updates** and choose **Update now**. The daemon fetches the stable release tag, verifies its Git objects and package version, saves the switch only after the open window confirms the new version, and rolls back if activation fails. You can also check from the terminal with `node bin/irisrail.mjs check-update`.
-  - **iPhone widgets** ship with the desktop app as a script and sync service. Keep your existing v7 script. For an older version, choose **Back up and update** under **Usage statistics → Phone widget**. Existing parameters still work.
+  - **macOS desktop** (`0.9.0+`): click **Update available** in Usage details, or open **Iris Settings → Privacy & maintenance → Iris updates** and choose **Update now**. The daemon fetches the stable release tag, verifies its Git objects and package version, saves the switch only after the open window confirms the new version, and rolls back if activation fails. You can also check from the terminal with `node bin/irisrail.mjs check-update`.
+  - **iPhone widgets** ship with the desktop app as a script and sync service. When **Back up and update to v8** appears under **Usage statistics → Phone widget**, use it to enable download retries and local caching. Existing parameters still work.
   - **Edge extension**: replace the contents of the unpacked extension folder, click **Reload** in `edge://extensions` and refresh T3.
   - **Userscript**: update through Tampermonkey or Violentmonkey.
 - **Status checks & recovery**
-  - Check service, window, pairing and listener status in **IrisRail Settings → Local connection**, or run `node bin/irisrail.mjs status` in the install directory (healthy output reports `daemon: ready`, `desktop: connected` and `connection: connected`).
-  - After a Mac restart or choosing **Later**, open **IrisRail** via Spotlight (`⌘ Space`) or `~/Applications/IrisRail.app`, or run `node bin/irisrail.mjs resume` in the install directory. Turning IrisRail off in Settings pauses startup prompts while preserving your preferences.
+  - Check service, window, pairing and listener status in **Iris Settings → Local connection**, or run `node bin/irisrail.mjs status` in the install directory (healthy output reports `daemon: ready`, `desktop: connected` and `connection: connected`).
+  - After a Mac restart or choosing **Later**, open **Iris** via Spotlight (`⌘ Space`) or `~/Applications/IrisRail.app`, or run `node bin/irisrail.mjs resume` in the install directory. Turning Iris off in Settings pauses startup prompts while preserving your preferences.
   - Upgrading older installs: `v1.0.0` can also resume via `~/Library/Application Support/IrisRail/Enable IrisRail.command`. For a first upgrade from `0.8.x`, update the files in the original install directory and reload the login item with `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`.
 - **Uninstall**
-  - **macOS desktop**: if you set up widgets, stop sync under **Usage statistics → Phone widget** and check the iCloud summary first. If you turned on **Block T3 telemetry**, disable it first in **Privacy & maintenance** so original settings are restored. Then run `node bin/irisrail.mjs disable` in the install directory and revoke IrisRail in T3’s authorized clients.
+  - **macOS desktop**: if you set up widgets, stop sync under **Usage statistics → Phone widget** and check the iCloud summary first. If you turned on **Block T3 telemetry**, disable it first in **Privacy & maintenance** so original settings are restored. Then run `node bin/irisrail.mjs disable` in the install directory and revoke Iris (formerly IrisRail) in T3’s authorized clients.
   - **Edge extension / Userscript**: remove it from your browser extension or userscript manager and refresh T3.
 
 ## Data, permissions and security
 
-Model calls and sign-in are handled by T3 and your chosen provider. IrisRail collects no telemetry.
+Model calls and sign-in are handled by T3 and your chosen provider. Iris collects no telemetry.
 
 > **macOS desktop security note**: desktop attachment opens a local debugging port on your Mac. **Other processes running as the same macOS user may also access that port if they can read its port file.** If you prefer not to open a local debugging port, use the Edge extension or userscript instead.
 
 | Scope | What is accessed and where it is stored |
 | --- | --- |
-| **Optional reports & widgets** | Quota history and names are stored on the Mac. Enabling sync writes the script and a plain-text summary of selected readings to personal iCloud Drive. Only names marked **Show in widget** are included. Chats and sign-in credentials stay out. Use a Mac where this export is permitted. |
+| **Optional reports & widgets** | Quota history and names are stored on the Mac. Enabling sync writes the script and a plain-text summary of selected readings to personal iCloud Drive. Only names marked **Show in widget** are included. Chats and sign-in credentials stay out. Script v8 keeps a local copy on the phone for fallback during read failures, valid for one hour after the Mac writes it. Use a Mac where this export is permitted. |
 | **Threads & pairing** | Browser installs reuse the open T3 site’s session. Desktop uses the official `t3 pair` flow over loopback and stores its pairing credential in macOS Keychain. UI preferences, ordering and read markers stay on the client. |
 | **Desktop window attachment** | The daemon verifies that the target is a T3 main window before injecting the runtime. |
 | **Quotas & updates** | macOS desktop can query provider services through the local Codex and Antigravity CLIs. Update checks read public GitHub Releases; downloaded updates are stored in `~/Library/Application Support/IrisRail/releases/`. |
@@ -188,4 +216,4 @@ Model calls and sign-in are handled by T3 and your chosen provider. IrisRail col
 
 All three installs share a [UI runtime](src/runtime/) and [T3 adapters](src/adapters/), while the [macOS service](src/desktop/) and [CLI](bin/irisrail.mjs) handle window attachment, pairing and local quota queries. Run `npm run check` from the repository root to build all distributions and run tests (browser tests use Microsoft Edge).
 
-IrisRail tracks stable T3 releases and orchestration protocol `v2`. When the daily check finds a new release, it verifies the official macOS arm64 archive checksum and exercises thread history, native menus, the right pane, draft model selection, unread markers, usage, Markdown export and background HTML tab file serving in an isolated host with fictional data. Live subscriptions, Keychain, desktop attachment and the system save panel are verified manually. [Verified releases](docs/t3-compatibility.json) · [Compatibility runs](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [Report an issue](https://github.com/dechaosong/IrisRail/issues)
+Iris tracks stable T3 releases and orchestration protocol `v2`. When the daily check finds a new release, it verifies the official macOS arm64 archive checksum and exercises thread history, native menus, the right pane, draft model selection, unread markers, usage, Markdown export and background HTML tab file serving in an isolated host with fictional data. Live subscriptions, Keychain, desktop attachment and the system save panel are verified manually. [Verified releases](docs/t3-compatibility.json) · [Compatibility runs](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [Report an issue](https://github.com/dechaosong/IrisRail/issues)

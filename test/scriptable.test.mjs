@@ -214,7 +214,8 @@ test("identity changes cannot rebind an account, revoked history is dropped and 
 // replaced by a recording surface. This does not simulate iOS typography or timing.
 async function render(data, widgetParameter="", widgetFamily="medium", at=sec, language="zh-Hans", device={}) {
   const texts = [], sizes = [], progress = [];
-  let placed, completed = 0, downloaded = false;
+  let placed, completed = 0, downloaded = false, cancelled = 0, presented = false;
+  const timers = [];
   class Stack {
     addStack() { return new Stack(); }
     addText(t) { texts.push(t); return {}; }
@@ -225,6 +226,7 @@ async function render(data, widgetParameter="", widgetFamily="medium", at=sec, l
     centerAlignContent() {}
     topAlignContent() {}
     addImage(img) { assert.ok(img); return {}; }
+    async presentMedium() { presented = true; }
   }
   if (device.progress) Stack.prototype.addProgress = function(value,options) {
     assert.equal(options.style,"linear");
@@ -234,19 +236,54 @@ async function render(data, widgetParameter="", widgetFamily="medium", at=sec, l
   };
   class Size { constructor(w,h) { assert.ok(w>=0 && h>=0 && (w>0 || h>0)); sizes.push([w,h]); } }
   class Color { static dynamic(a,b) { return [a,b]; } }
-  const f = { documentsDirectory:()=>"/isolated", joinPath:join, fileExists:path=>data!=null && path===join("/isolated",summaryName),
-    isFileDownloaded:()=>false, downloadFileFromiCloud:async()=>{ downloaded=true; },
-    readString:()=>{ assert.ok(downloaded); return typeof data==="string" ? data : JSON.stringify(data); } };
+  const { storage={}, fault, localCopy=false, inApp=false } = device;
+  const requests = [], localPaths = [];
+  const cloud = { documentsDirectory:()=>"/isolated", joinPath:join,
+    fileExists:path=>data!=null && fault!=="hidden" && path===join("/isolated",summaryName),
+    isFileDownloaded:()=>localCopy || (downloaded && fault!=="hidden" && fault!=="pending"),
+    async downloadFileFromiCloud(path) {
+      requests.push(path);
+      if (fault==="offline") throw Error("offline");
+      if (fault==="timeout") return new Promise(()=>{});
+      downloaded=true;
+    },
+    readString() {
+      if (data==null || fault==="read" || fault==="pending" || (!downloaded && (!localCopy || fault==="replaced"))) throw Error("read");
+      return typeof data==="string" ? data : JSON.stringify(data);
+    } };
+  const local = { libraryDirectory:()=>"/local", joinPath:join,
+    fileExists(path) { localPaths.push(path); return storage.raw!=null; },
+    readString(path) { localPaths.push(path); return storage.raw; },
+    writeString(path,raw) {
+      localPaths.push(path);
+      if (storage.full) throw Error("full");
+      storage.raw=raw;
+      storage.writes=(storage.writes||0)+1;
+    },
+    remove(path) { localPaths.push(path); delete storage.raw; }
+  };
   const font = size=>size;
   const context = {
     Device:{language:()=>language, screenSize:()=>({width:device.width||390,height:844})},
     SFSymbol:{named:image=>({ image, applyFont(){} })},
-    config:{ widgetFamily, runsInWidget:true }, args:{ widgetParameter }, ListWidget:Stack, Size, Color,
+    config:{ widgetFamily, runsInWidget:!inApp }, args:{ widgetParameter }, ListWidget:Stack, Size, Color,
     Date:class extends Date { static now() { return at * 1000; } },
     Font:{ semiboldSystemFont:font, boldSystemFont:font, systemFont:font },
-    FileManager:{ iCloud:()=>f }, Script:{ setWidget:w=>{ placed=w; },complete:()=>completed++ }
+    Timer:{ schedule(ms,repeats,callback) {
+      timers.push([ms,repeats]);
+      if (fault==="timeout") queueMicrotask(callback);
+      return { invalidate() { cancelled++; } };
+    } },
+    FileManager:{ iCloud() { if (fault==="cloud") throw Error("disabled"); return cloud; }, local:()=>local },
+    Script:{ setWidget:w=>{ placed=w; },complete:()=>completed++ }
   };
   await runInNewContext("(async()=>{\n"+js+"\n})()",context);
+  assert.equal(presented,inApp);
+  assert.deepEqual(timers,requests.map(()=>[3000,false]));
+  assert.equal(timers.length,cancelled);
+  assert.ok(requests.length<=1);
+  if (requests.length) assert.deepEqual(requests,[join("/isolated",summaryName)]);
+  assert.ok(localPaths.every(path=>path===join("/local","IrisRail-usage.cache.json")));
   assert.equal(completed,1);
   assert.ok(placed.refreshAfterDate.getTime()>at*1000);
   assert.doesNotMatch(texts.join(" "),/undefined|NaN|Infinity/);
@@ -484,8 +521,9 @@ test("account page fails closed on legacy, revoked, mismatched or malformed repo
 
 test("no invented zero on missing, malformed, expired, revoked or incomplete snapshots", async () => {
   const data = await sample();
-  for (const item of [null,"{",{}, { ...data,accounts:[{}] },{ ...data,usage:{...data.usage,rows:null} }]) {
-    assert.match((await render(item)).text,/未同步.*等待 Mac 同步/);
+  assert.match((await render(null)).text,/IrisRail.*未同步.*未找到同步文件/);
+  for (const item of ["{",{}, { ...data,accounts:[{}] },{ ...data,usage:{...data.usage,rows:null} }]) {
+    assert.match((await render(item)).text,/未同步.*摘要格式异常/);
   }
   const stale = (await render(data,"codex:1","medium",sec+1900)).text;
   assert.match(stale,/旧数据.*—.*待更新/);
@@ -496,6 +534,130 @@ test("no invented zero on missing, malformed, expired, revoked or incomplete sna
   assert.match((await render({ ...data,usage:null,usageState:"revoked",accounts:[] })).text,/授权已撤回/);
   const empty = { ...data.usage,partial:true,tokens:0,rows:[],trend:data.usage.trend.map(r=>({...r,tokens:0})) };
   assert.doesNotMatch((await render({ ...data,usage:empty },"usage")).text,/0 Token/);
+});
+
+test("a hidden iCloud placeholder or a replaced local file gets one bounded download attempt",async()=>{
+  const data=await sample();
+  for (const fault of ["hidden","replaced"]) {
+    const view=await render(data,"usage","medium",sec,"zh",{fault,localCopy:fault==="replaced"});
+    assert.ok(view.downloaded);
+    assert.match(view.text,/今日用量.*4\.8k Token/);
+    assert.doesNotMatch(view.text,/未同步|缓存/);
+    assert.equal(view.next,sec+900);
+  }
+  assert.equal((await render(data,"usage","medium",sec,"zh",{localCopy:true})).downloaded,false);
+});
+
+test("cold start failures show actionable causes and retry in five minutes, including a hung download",async()=>{
+  const data=await sample();
+  for (const [fault,reason] of [["cloud","iCloud 不可用"],["offline","摘要尚未下载"],["timeout","摘要尚未下载"],
+    ["pending","摘要尚未下载"],["read","摘要读取失败"],["missing","未找到同步文件"],["format","摘要格式异常"]]) {
+    const view=await render(fault==="format"?"{":fault==="missing"?null:data,"usage","medium",sec,"zh",{fault});
+    assert.ok(view.text.includes(reason),view.text);
+    assert.doesNotMatch(view.text,/等待 Mac 同步|Token|缓存/);
+    assert.equal(view.next,sec+300);
+  }
+  const view=await render(data,"usage","small",sec,"en",{fault:"pending"});
+  assert.match(view.text,/Download pending.*Keep Downloaded/);
+});
+
+test("one local preview seeds quota, model and account widgets without extending the lifetime or copying extra fields",async()=>{
+  const storage={}, data=await sample();
+  data.accounts[0].activity=reports()[1];
+  data.accounts[0].alias="Personal";
+  data.accounts[0].privateName="not-for-cache";
+  data.usage.rows[0].path="not-for-cache";
+  await render(data,"","medium",sec,"zh",{storage,inApp:true});
+  assert.doesNotMatch(storage.raw,/not-for-cache/);
+  await render(data,"usage","medium",sec+10,"zh",{storage});
+  assert.equal(storage.writes,1);
+  for (const fault of ["cloud","timeout","offline","read","pending","missing"]) {
+    const view=await render(fault==="missing"?null:data,"usage","medium",sec+100,"zh",{storage,fault});
+    assert.match(view.text,/缓存 11:00.*4\.8k Token.*gpt-6.3-astra/);
+    assert.equal(view.next,sec+400);
+  }
+  const weekly=await render(null,"week codex:1","small",sec+150,"en",{storage});
+  assert.match(weekly.text,/Cached 11:00.*Personal.*47%/);
+  assert.match((await render(null,"account codex:1","large",sec+170,"zh",{storage})).text,/缓存.*Personal.*6k Token/);
+  const reset=await render(null,"5h codex:1","medium",sec+300,"zh",{storage});
+  assert.equal(reset.next,sec+320);
+  assert.doesNotMatch((await render(null,"5h codex:1","small",sec+350,"zh",{storage})).text,/84%/);
+  const last=await render(null,"usage","medium",sec+3500,"zh",{storage});
+  assert.equal(last.next,sec+3600);
+  assert.match(last.text,/缓存 11:00/);
+  const expired=await render(null,"usage","medium",sec+3600,"zh",{storage});
+  assert.match(expired.text,/未同步.*未找到同步文件/);
+  assert.equal(storage.raw,undefined);
+  assert.equal(storage.writes,1);
+});
+
+test("cloud recovery replaces the full selection, with no cached readings after stop, full revocation or invalid input",async()=>{
+  const storage={}, data=await sample();
+  await render(data,"","medium",sec,"zh",{storage});
+  const next={schema:data.schema,writtenAt:sec+30,accounts:[data.accounts[1]]};
+  const live=await render(next,"usage","medium",sec+31,"zh",{storage});
+  assert.match(live.text,/尚无用量摘要/);
+  assert.doesNotMatch(live.text,/缓存|4\.8k/);
+  assert.equal(live.next,sec+931);
+  assert.match((await render(null,"codex:1","medium",sec+32,"zh",{storage})).text,/未找到所选账号/);
+  assert.doesNotMatch(storage.raw,/gpt-6|alias|antigravity/);
+  const stopped={schema:data.schema,accounts:[],usageState:"revoked",writtenAt:sec+60};
+  const revoked={...next,accounts:[{...next.accounts[0],pools:[],status:"revoked"}]};
+  for (const update of [stopped,revoked,{...stopped,usage:data.usage},"{",{...next,schema:"unknown"}]) {
+    await render(data,"","medium",sec+45,"zh",{storage});
+    assert.ok(storage.raw);
+    await render(update,"usage","medium",sec+60,"zh",{storage});
+    assert.equal(storage.raw,undefined);
+    assert.doesNotMatch((await render(null,"usage","medium",sec+61,"zh",{storage})).text,/缓存|Token/);
+  }
+});
+
+test("losing one selected login clears its readings without disabling the other login or local usage",async()=>{
+  const storage={}, data=await sample();
+  data.accounts.length=2;
+  data.accounts[0].activity=reports()[1];
+  data.accounts[0].alias="Previous";
+  await render(data,"usage","medium",sec,"zh",{storage});
+  assert.match(storage.raw,/Previous/);
+  const lost={...data.accounts[0],pools:[],status:"revoked"};
+  const partial={...data,accounts:[lost,data.accounts[1]],writtenAt:sec+100};
+  await render(partial,"usage","medium",sec+100,"zh",{storage});
+  assert.ok(storage.raw);
+  assert.deepEqual(JSON.parse(storage.raw).accounts[0],{provider:"codex",ordinal:1,pools:[],status:"revoked"});
+  assert.doesNotMatch(storage.raw,/Previous|activity/);
+  const cached=param=>render(null,param,"medium",sec+200,"zh",{storage});
+  assert.match((await cached("usage")).text,/缓存.*4\.8k Token/);
+  assert.match((await cached("5h codex:2")).text,/缓存.*37%/);
+  assert.match((await cached("account")).text,/授权已撤回/);
+  assert.doesNotMatch((await cached("account codex:1")).text,/Previous|6k Token|Codex 2/);
+  const quotaOnly={...partial,usageState:"revoked",usage:undefined,writtenAt:sec+150};
+  await render(quotaOnly,"usage","medium",sec+150,"zh",{storage});
+  assert.match((await cached("5h codex:2")).text,/缓存.*37%/);
+  assert.match((await cached("usage")).text,/用量授权已撤回/);
+  assert.doesNotMatch(storage.raw,/gpt-6|tokens/);
+  await render({...quotaOnly,accounts:[data.accounts[1]]},"usage","medium",sec+170,"zh",{storage});
+  assert.equal(JSON.parse(storage.raw).accounts.length,1);
+  assert.doesNotMatch(storage.raw,/gpt-6|tokens/);
+  assert.doesNotMatch((await cached("usage")).text,/Token/);
+});
+
+test("cached local tokens expire at Mac midnight and broken storage never hides valid cloud data",async()=>{
+  const storage={}, data=await sample();
+  data.usage.expiresAt=sec+120;
+  await render(data,"usage","medium",sec,"zh",{storage});
+  assert.equal((await render(null,"usage","medium",sec+60,"zh",{storage})).next,sec+120);
+  const tomorrow=await render(null,"usage","medium",sec+120,"zh",{storage});
+  assert.match(tomorrow.text,/等待读取今日用量/);
+  assert.doesNotMatch(tomorrow.text,/4\.8k|gpt-6/);
+  storage.raw="{";
+  assert.match((await render(null,"usage","medium",sec,"zh",{storage})).text,/未同步/);
+  assert.equal(storage.raw,undefined);
+  storage.full=true;
+  assert.match((await render(data,"usage","medium",sec,"zh",{storage})).text,/4\.8k Token/);
+  assert.equal(storage.raw,undefined);
+  storage.full=false;
+  for (const param of ["demo usage","bad-parameter"]) await render(data,param,"medium",sec,"zh",{storage});
+  assert.equal(storage.raw,undefined);
 });
 
 test("setup, sync and stop use a private socket and a temporary HOME without a launch agent", async t => {
