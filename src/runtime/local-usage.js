@@ -160,7 +160,7 @@ export function usageScope(document, panel, actions) {
     models.setAttribute("aria-label",modelTitle.textContent);
     nameButton(accountTab, l("账号用量", "Accounts"));
   }
-  function sync(visible, language) {
+  function sync(visible, language, openOptions = false) {
     const next = actions.localRevision?.();
     const scopeChanged = revision !== next, translated = lang !== language;
     const options = actions.usageOptions?.() ?? {};
@@ -176,6 +176,7 @@ export function usageScope(document, panel, actions) {
       revision = next;
       if (source !== "widget" && source !== "options" && !saving) source = "sessions";
     }
+    if (visible && openOptions) { source = "options"; panel.scrollTop = 0; }
     if (!visible && !document.hidden) source = "sessions";
     const isSession = source === "sessions";
     const needsOptIn = source === "accountUsage" && !preferences.accountUsage;
@@ -194,7 +195,7 @@ export function usageScope(document, panel, actions) {
     }
     for (const [tab, id] of [[sessionsTab,"sessions"],[accountTab,"accountUsage"]]) {
       const disabled = id !== "sessions" && !revision;
-      const title = disabled ? l("请先连接 IrisRail 桌面版", "Connect to IrisRail desktop first") : tab.textContent;
+      const title = disabled ? l("请先连接 Iris 桌面版", "Connect to Iris desktop first") : tab.textContent;
       if (tab.title !== title) tab.title = title;
       if (tab.disabled !== disabled) tab.disabled = disabled;
       const pressed = String(source === id);

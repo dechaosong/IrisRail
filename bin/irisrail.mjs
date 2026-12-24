@@ -9,12 +9,12 @@ import { stateDir, launchAgent, renderPlist, processIdentity, launch } from "../
 import { discovery, inspectWindow } from "../src/desktop/cdp.mjs";
 import { listenQuota } from "../src/quota/server.mjs";
 
-const help = `IrisRail ${metadata.version}
+const help = `Iris ${metadata.version}
   irisrail enable                         启用 macOS 登录项并连接本机 T3
   irisrail resume                         重新启用已安装的桌面插件
   irisrail disable                        停止并移除登录项
   irisrail status                         查看守护与本机 T3 状态
-  irisrail check-update                   检查 GitHub 上的 IrisRail 正式版
+  irisrail check-update                   检查 GitHub 上的 Iris 正式版
   irisrail daemon [--port PORT]           前台运行守护，默认端口 47331
   irisrail daemon render-plist [--output FILE]  打印登录项配置或写入新文件
   irisrail launch                         用调试端口启动已退出的 T3
@@ -48,7 +48,7 @@ async function main() {
       break;
     }
     case "resume": flags(args, []); print(await localRequest(stateDir, "resume")); break;
-    case "disable": flags(args, []); await launchAgent("disable"); console.log("已停用 IrisRail 登录项"); break;
+    case "disable": flags(args, []); await launchAgent("disable"); console.log("已停用 Iris 登录项"); break;
     case "status": {
       flags(args, []);
       try { print(await localRequest(stateDir, "status")); }
@@ -80,7 +80,7 @@ async function main() {
     }
     case "launch":
       flags(args, []);
-      if (await processIdentity()) throw new Error("T3 已运行，请在 IrisRail 启用提示中选择重新打开");
+      if (await processIdentity()) throw new Error("T3 已运行，请在 Iris 启用提示中选择重新打开");
       await launch(); break;
     case "attach": {
       flags(args, []);
@@ -102,4 +102,4 @@ async function main() {
     default: throw new Error(help);
   }
 }
-main().catch(error => { console.error(error.code === "EADDRINUSE" ? "IrisRail 端口或本机控制地址已被占用" : error.message); process.exitCode = 1; });
+main().catch(error => { console.error(error.code === "EADDRINUSE" ? "Iris 端口或本机控制地址已被占用" : error.message); process.exitCode = 1; });

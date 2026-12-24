@@ -103,7 +103,7 @@ export async function writeResumeLauncher(dir, applications = dir === stateDir &
       await symlink(path, join(staging, name, "Contents/MacOS/resume"));
       await rename(join(staging, name), destination);
     } finally { await rm(staging, { recursive: true, force: true }); }
-  } catch (error) { console.error("IrisRail could not install its Spotlight launcher:", error.message); }
+  } catch (error) { console.error("Iris could not install its Spotlight launcher:", error.message); }
 }
 
 export async function relaunch(identity, { exec = execute, wait = delay, discover = discovery, env = process.env, platform = process.platform, blockTelemetry = false } = {}) {

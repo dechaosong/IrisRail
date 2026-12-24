@@ -1,16 +1,16 @@
-# IrisRail usage on iPhone
+# Iris usage on iPhone
 
-[简体中文](SCRIPTABLE.md) · [IrisRail 3.1 for macOS](../../README_EN.md#macos-desktop) · iPhone widget beta
+[简体中文](SCRIPTABLE.md) · [Iris 3.1 for macOS](../../README_EN.md#macos-desktop) · iPhone widget beta
 
 All new reports and exports start off. To check the same subscription limit on two Macs, sign in to the same account and workspace on each Mac, grant usage access in T3, then enable **Accounts** on each. Each Mac reads the provider independently. You can leave widget sync off.
 
 ## Install or upgrade
 
-Follow the [macOS desktop instructions](../../README_EN.md#macos-desktop) to install and pair IrisRail. If you already use IrisRail, upgrade to 3.1 or later under **IrisRail Settings → Privacy & maintenance → IrisRail updates**. The desktop version includes both the sync service and the phone script. When **Back up and update to v8** appears under **Phone widget**, use it to keep your selections and widget parameters while updating the script.
+Follow the [macOS desktop instructions](../../README_EN.md#macos-desktop) to install and pair Iris. If you already use Iris, upgrade to 3.1 or later under **Iris Settings → Privacy & maintenance → Iris updates**. The desktop version includes both the sync service and the phone script. When **Back up and update to v8** appears under **Phone widget**, use it to keep your selections and widget parameters while updating the script.
 
 ## Mac reports
 
-Open **IrisRail Settings → Usage statistics**. **T3 sessions** opens first. For balances alone, enable **Accounts**. Use the gear for additional reports. Upgrades keep existing choices. Browser installs retain session statistics.
+Open **Iris Settings → Usage statistics**. **T3 sessions** opens first. For balances alone, enable **Accounts**. Use the gear for additional reports. Upgrades keep existing choices. Browser installs retain session statistics.
 
 ![The four optional reports, off by default](../images/features/en/usage-options.png)
 
@@ -24,14 +24,14 @@ The Mac views and widget exports are separate choices. To end a previously confi
 ## Set up on one personal Mac
 
 1. Install and open [Scriptable](https://scriptable.app/) on iPhone. Use the same Apple Account and iCloud Drive on both devices. Under [Settings → your name → iCloud](https://support.apple.com/guide/iphone/iphbbcf8827d/ios), enable **Drive → Sync this iPhone** and **Saved to iCloud → See All → Scriptable**. If its folder is missing, save a script on iPhone and wait for the folder to appear on the Mac.
-2. Use an IrisRail desktop build with widget support. Keep T3 running and paired on the Mac. Sign in to the desired providers and allow usage access in T3. Duplicate logins for the same account and workspace appear as one eligible account.
+2. Use an Iris desktop build with widget support. Keep T3 running and paired on the Mac. Sign in to the desired providers and allow usage access in T3. Duplicate logins for the same account and workspace appear as one eligible account.
 3. Open **Usage statistics → Phone widget**. Switch preview sizes to try sample data. Select up to four accounts for quotas. Choose **Codex daily reports** only if you want their official token reports.
 4. Optionally select providers under **Tokens and models on this Mac**. This reads local logs and may include other logins. **Sync about every 5 minutes** is optional. With it off, only saving or **Sync now** publishes data.
 5. Click **Choose Scriptable folder** and select Scriptable’s own folder in your personal iCloud Drive. Review your selection and click **Enable and sync**. Allow access to the folder if macOS asks.
 
 ![Sample accounts and widget setup](../images/features/en/widget-setup.png)
 
-Use only one Mac where exporting to personal iCloud is permitted. Avoid shared folders, project directories and the iCloud root. Anyone with folder access can read the plain-text summary. IrisRail installs `IrisRail.js` and writes only the chosen readings and optional shared aliases to `IrisRail-usage.json`. Chats, credentials, emails from provider profiles, local instance names, login hashes, file paths and request IDs stay out. Neither signing nor T3 Connect is required.
+Use only one Mac where exporting to personal iCloud is permitted. Avoid shared folders, project directories and the iCloud root. Anyone with folder access can read the plain-text summary. Iris installs `IrisRail.js` and writes only the chosen readings and optional shared aliases to `IrisRail-usage.json`. Chats, credentials, emails from provider profiles, local instance names, login hashes, file paths and request IDs stay out. Neither signing nor T3 Connect is required.
 
 ## Add the widget
 
@@ -64,11 +64,11 @@ Local totals and provider daily reports may overlap. Do not add them. A Mac can 
 - For **Download pending** or **Waiting for Mac** on older scripts, find `IrisRail-usage.json` in **Files → iCloud Drive → Scriptable** on iPhone. Tap the cloud icon or hold the file and choose [Keep Downloaded](https://support.apple.com/guide/iphone/iphe9aff429a/ios). Run IrisRail in Scriptable again. For a missing file or unavailable iCloud, check the two switches above and the folder on the Mac. For an invalid summary, click **Sync now** on the Mac and compare file times.
 - **Cached** in v8 means iCloud was temporarily unreadable. The time shown is the original reading time. Scriptable keeps one local copy of the selected summary. The script waits up to three seconds for a download and can reuse a copy for up to an hour from the Mac write time. A new summary replaces the entire selection. If one login loses access, the script drops its alias and readings while keeping the other authorized data. A stop, full revocation or invalid summary clears the cache. Expired copies are discarded on the next run. A device that is offline cannot receive revocations immediately.
 - Click the name or pencil in **Accounts**. Each Codex login has its own name. Both AGY pools share a name. Press Enter to save, Esc to cancel or **Reset** to restore default numbering. Names up to 16 characters persist on each Mac separately. In **Show in widget**, opt in on the exporting Mac for that name to accompany a selected account. Changing a name does not change widget parameters. Avoid personal information, email addresses and paths.
-- The existing IrisRail service handles automatic writes while the Mac is awake, signed in and paired with a running T3. No extra login item, terminal or open statistics page is needed. **Last write** confirms the Mac wrote a file. Check file times on both devices and the Scriptable preview if iPhone is behind.
+- The existing Iris service handles automatic writes while the Mac is awake, signed in and paired with a running T3. No extra login item, terminal or open statistics page is needed. **Last write** confirms the Mac wrote a file. Check file times on both devices and the Scriptable preview if iPhone is behind.
 - The script normally requests a refresh after 15 minutes. On a read failure v8 requests a retry after five minutes. An earlier quota reset, midnight or cache or report expiry takes priority. [iOS controls the actual timing](https://scriptable.app/docs/reference/listwidget/). The widget marks stale quota or local data after 30 minutes. Daily reports may lag, are marked stale after an hour and hidden after 24 hours. The phone cannot wake your Mac.
 - Desktop updates include the sync service. Check the script version under **Phone widget**. **Back up and update** saves the recognized previous script as a `.bak` file. Rename locally edited scripts yourself before installing. Routine sync only updates the summary.
 - Migrating from the separate preview login item requires reviewing **Edit settings** and saving again after updating the script. Select automatic sync again if desired. Keep the old install folder until migration finishes.
-- Before switching Macs or folders or uninstalling, use **Stop sync → Confirm stop** on the original Mac. This clears the binding and replaces published readings with an empty state. The script and desktop reports remain. If the directory is inaccessible, check iCloud and remove the old summary manually. Pausing IrisRail only pauses its timer. Revoking provider access takes effect on the next successful sync.
+- Before switching Macs or folders or uninstalling, use **Stop sync → Confirm stop** on the original Mac. This clears the binding and replaces published readings with an empty state. The script and desktop reports remain. If the directory is inaccessible, check iCloud and remove the old summary manually. Pausing Iris only pauses its timer. Revoking provider access takes effect on the next successful sync.
 
 ## Optional CLI
 

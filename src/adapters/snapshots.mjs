@@ -1,3 +1,5 @@
+import { streamHistorySummary } from "./usage-history-stream.mjs";
+import { collaborationRounds } from "./collaboration.mjs";
 import { hostResetCards, retainQuotas, staleQuotas } from "./quota-cache.mjs";
 import { modelSlug, reasoningEffort } from "./selection.mjs";
 import { snapshotReceiptTotals } from "./usage-analysis.mjs";
@@ -10,7 +12,7 @@ export const databaseName = "t3code:connection-runtime";
 export const protocolHeader = { "x-t3-orchestration-protocol": "2" };
 // T3 0.1.15 writes full thread records as v7 in the same v5 IndexedDB.
 const versions = { shell: [3], thread: [5, 7], "server-config": [1] };
-const threadFields = ["id", "projectId", "title", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
+const threadFields = ["id", "projectId", "title", "runtimeMode", "worktreePath", "readOnly", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
   "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
   "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
   "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
@@ -127,7 +129,7 @@ function latestSideReply({ thread, messages = [], visibleTurnItems = [] }) {
   return latest;
 }
 
-export function threadData(snapshot, threadId) {
+export function threadData(snapshot, threadId, includeCollaboration = true) {
   if (!threadId || snapshot?.projection?.thread?.id !== threadId) return null;
   const projection = snapshot.projection, thread = projection.thread;
   const side = thread.lineage?.sideChat || thread.relationshipToParent === "side_chat";
@@ -143,11 +145,37 @@ export function threadData(snapshot, threadId) {
   return {
     sequence: snapshot.snapshotSequence, providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId,
     receiptTotals: snapshotReceiptTotals(snapshot, threadId), replyUsageRevision: replyUsageRevision(projection),
+    ...(includeCollaboration && { collaboration: collaborationRounds(projection) }),
     ...modelData(thread), ...projectionMetrics(projection), scheduledRuns: scheduledRuns(projection),
     ...(latestFailure && { latestFailure }),
     ...(side && { sideReply: latestSideReply(projection) }),
     ...(cropped ? { sessionHistoryKey: historyKey } : { sessionOutput: sessionOutput(projection) })
   };
+}
+
+// Keep only the model choices used in a collaboration draft. Access modes,
+// endpoints, provider credentials and free-form option descriptions stay out.
+function modelOptions(model) {
+  const descriptors = model?.capabilities?.optionDescriptors;
+  if (!Array.isArray(descriptors)) return [];
+  return descriptors.flatMap(option => {
+    if (option?.type !== "select" || !["reasoningEffort", "thought_level", "effort", "serviceTier"].includes(option.id) ||
+        !Array.isArray(option.options)) return [];
+    const values = option.options.map(v => v?.id).filter(value => typeof value === "string" && /^[\w-]{1,32}$/.test(value));
+    const preferred = option.options.find(v => v?.isDefault)?.id ?? option.currentValue;
+    return values.length ? [{ id: option.id, values, ...(values.includes(preferred) && { preferred }) }] : [];
+  });
+}
+
+export function modelPreferences(settings, instances) {
+  const favorites = Array.isArray(settings.favorites) ? settings.favorites.flatMap(item =>
+    typeof item?.provider === "string" && modelSlug(item.model) ? [JSON.stringify([item.provider, item.model])] : []) : [];
+  const slugs = values => Array.isArray(values) ? values.filter(modelSlug) : [];
+  const providers = Object.fromEntries(instances.flatMap(({ instanceId }) => {
+    const options = settings.providerModelPreferences?.[instanceId];
+    return options ? [[instanceId, { hidden: slugs(options.hiddenModels), order: slugs(options.modelOrder) }]] : [];
+  }));
+  return { favorites, providers };
 }
 
 export function configData(config) {
@@ -158,6 +186,8 @@ export function configData(config) {
   return {
     ...(environmentName && { environmentName }),
     paletteBinding: paletteBinding(config?.keybindings),
+    ...(config?.settings?.favorites || config?.settings?.providerModelPreferences ?
+      { modelPreferences: modelPreferences(config.settings, config.providers ?? []) } : {}),
     providers: (config?.providers ?? []).map(provider => {
       const displayName = labelOf(provider.displayName ?? provider.name);
       return {
@@ -170,7 +200,8 @@ export function configData(config) {
           const slug = modelSlug(model?.slug), name = labelOf(model?.name);
           const limits = Object.fromEntries(["contextWindowTokens", "maxContextTokens"].flatMap(key =>
             Number.isSafeInteger(model?.[key]) && model[key] > 0 ? [[key, model[key]]] : []));
-          return slug && name ? [{ slug, name, ...limits }] : [];
+          const options = modelOptions(model);
+          return slug && name ? [{ slug, name, ...limits, ...(options.length && { options }) }] : [];
         }) }),
         ...(["apiKey", "customEndpoint"].includes(provider.auth?.type) && { proxy: true }),
         usageLimits: { windows: windows(provider.usageLimits?.windows),
@@ -195,14 +226,14 @@ function requestValue(request) {
   });
 }
 
-export async function readCache(ref, factory = globalThis.indexedDB) {
+export async function readCache(ref, factory = globalThis.indexedDB, only) {
   if (!factory?.databases || !(await factory.databases()).some(db => db.name === databaseName && db.version === 5)) return {};
   const request = factory.open(databaseName);
   request.onupgradeneeded = () => request.transaction.abort();
   const database = await requestValue(request);
   try {
     if (database.version !== 5) return {};
-    const stores = Object.keys(versions).filter(store => database.objectStoreNames.contains(store) && (store !== "thread" || ref.threadId));
+    const stores = Object.keys(versions).filter(store => (!only || only === store) && database.objectStoreNames.contains(store) && (store !== "thread" || ref.threadId));
     if (!stores.length) return {};
     const transaction = database.transaction(stores, "readonly");
     const records = await Promise.all(stores.map(async store => {
@@ -214,7 +245,11 @@ export async function readCache(ref, factory = globalThis.indexedDB) {
       if (store === "shell") return [["shell", shellData(record.snapshot)], ["origin", record.origin]];
       if (store === "server-config") return [["config", configData(record.config)]];
       if (record.threadId !== ref.threadId) return [];
-      return [["detail", threadData(record.snapshot, ref.threadId)]];
+      if (only === "thread") {
+        const projection = record.snapshot?.projection;
+        return projection?.thread?.id === ref.threadId ? [["collaboration", collaborationRounds(projection)]] : [];
+      }
+      return [["detail", threadData(record.snapshot, ref.threadId, ref.includeCollaboration === true)]];
     }));
     return Object.fromEntries(records.flat());
   } finally {
@@ -252,14 +287,23 @@ export function httpReader(origin, fetcher, authorize = {}) {
     descriptor: signal => get("/.well-known/t3/environment", signal),
     shell: (query, signal) => get(`/api/orchestration/shell${query.size ? "?" + query : ""}`, signal),
     historyResponse,
+    summary: async (ref, kind, signal) => streamHistorySummary(await historyResponse(ref.threadId, signal), ref, kind, signal),
     history: async (id, signal) => (await historyResponse(id, signal)).json(),
     detail: (id, signal) => get(`/api/orchestration/threads/${encodeURIComponent(id)}/bounded?deferWork=1`, signal)
   };
 }
 
+// Only the exact live shell returned by this connection can be reused. An
+// optimistic patch, a cached snapshot or a new connection needs a full read.
+function overviewRequest(state) {
+  return { ...state.ref, includeDetail: false,
+    ...(state.shellSource === "live" && state.shellVersion && { shellVersion: state.shellVersion }) };
+}
+
 function applyOverview(state, frame) {
   if (frame.shell) {
     state.shell = frame.shell;
+    state.shellVersion = frame.shellVersion;
     state.shellSource = "live";
     state.shellCropped = false;
     state.shellOmitsIdleSubagents = false;
@@ -273,12 +317,21 @@ function applyOverview(state, frame) {
   state.viewStatus = "ready";
 }
 
-export async function readLiveDetail(connection, ref, signal) {
-  if (connection.view) return (await connection.view({ environmentId: ref.environmentId, threadId: ref.threadId, detailOnly: true }, signal)).detail;
-  return threadData(await connection.detail(ref.threadId, signal), ref.threadId);
+export async function readLiveDetail(connection, ref, signal, collaboration = false) {
+  if (connection.view) {
+    const detail = (await connection.view({ environmentId: ref.environmentId, threadId: ref.threadId,
+      detailOnly: true, ...(collaboration && { includeCollaboration: true }) }, signal)).detail;
+    // A UI-only preview may be paired with a daemon predating per-run task summaries.
+    if (collaboration && detail && !detail.collaboration && globalThis.indexedDB) {
+      const cached = await readCache(ref, globalThis.indexedDB, "thread").catch(() => null);
+      if (cached?.collaboration) return { ...detail, collaboration: cached.collaboration };
+    }
+    return detail;
+  }
+  return threadData(await connection.detail(ref.threadId, signal), ref.threadId, collaboration);
 }
 
-export function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor, publish }) {
+export function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor, publish, collaboration }) {
   let active, controller, stopStream, shellRequest, detailRequest, shellVersion = 0;
   function stopSelection() {
     controller?.abort();
@@ -335,7 +388,11 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
     }
     let cached = {};
     const preload = (async () => {
-      try { cached = await cache(ref); } catch { fail(); }
+      // Desktop refreshes retain the live view while the service responds.
+      // Rereading the same IndexedDB records would discard all three results.
+      if (same && state.viewStatus === "ready" && state.config && state.shellSource === "live" &&
+          (!ref.threadId || state.detailSource === "live")) return;
+      try { cached = await cache({ ...ref, includeCollaboration: !!collaboration?.() }); } catch { fail(); }
       if (signal.aborted) return;
       const cachedOmitsIdleSubagents = cached.origin?.omitIdleSubagents === true;
       const cachedCropped = cachedOmitsIdleSubagents || cached.origin?.omitOlderSettled === true;
@@ -360,7 +417,7 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
       if (!connection || connection.environmentId !== ref.environmentId) { await preload; return; }
       if (connection.view) {
         const issuedAt = shellVersion;
-        const overview = Promise.resolve().then(() => connection.view({ ...ref, includeDetail: false }, signal)).then(frame => {
+        const overview = Promise.resolve().then(() => connection.view(overviewRequest(state), signal)).then(frame => {
           if (signal.aborted || issuedAt !== shellVersion) return;
           applyOverview(state, frame);
           emit();
@@ -445,7 +502,7 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
   }
   function requestDetail(connection, state, signal, fail) {
     if (detailRequest) return detailRequest;
-    const task = readLiveDetail(connection, state.ref, signal).then(detail => {
+    const task = readLiveDetail(connection, state.ref, signal, collaboration?.()).then(detail => {
       if (signal.aborted) return;
       if (!detail) { fail?.("detail", "会话快照与当前路由不匹配"); return; }
       if (state.detail && detail.sequence < state.detail.sequence) return;
@@ -482,8 +539,7 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
         try {
           const connection = await connectionFor(environmentId, signal);
           if (signal.aborted || !connection?.view) return;
-          const { ref } = active;
-          const frame = await connection.view({ ...ref, includeDetail: false }, signal);
+          const frame = await connection.view(overviewRequest(active), signal);
           if (signal.aborted || active.ref.environmentId !== environmentId || active.connectionGeneration !== connectionGeneration) return;
           shellVersion++;
           applyOverview(active, frame);
@@ -496,6 +552,7 @@ export function createSnapshotTracker({ cache = readCache, cachedQuotas, connect
   }
   function patchThread(threadId, patch) {
     if (!active?.shell) return;
+    active.shellVersion = undefined;
     active.shell = { ...active.shell, threads: active.shell.threads.map(item => item.id === threadId ? { ...item, ...patch } : item) };
     publish({ ...active });
   }

@@ -105,7 +105,7 @@ export function usagePreferences(document,root,source,options,l,configure,saving
     toggle("daily",l("Codex 官方日报","Codex daily reports"),
       l("默认关闭。展开后查询所选账号，结果缓存 1 小时。","Off by default. Expand to read one account. Cached for an hour."),!options.accountUsage);
     toggle("localUsage",l("本机 Token 与模型","Tokens and models on this Mac"),
-      l("在账号页展开后读取本机授权记录，按模型统计，缓存 5 分钟。","Expand in Accounts to read authorized local records by model. Cached for five minutes."));
+      l("在账号页展开或在菜单栏选择今日 Token 时，按授权读取本机记录，缓存 5 分钟。","Reads authorized local records when expanded in Accounts or when today’s tokens are selected in the menu bar. Cached for five minutes."));
   }
   root.append(section);
   root.append(el("p","ir-st-caption",all ?
@@ -139,13 +139,13 @@ export function widgetPanel(document,root,actions,l) {
       choosing:l("请先完成另一个窗口中的文件夹选择。","Finish selecting a folder in the other window."),
       folder:l("无法访问文件夹。请检查 iCloud Drive 和 Mac 文件权限。","Check iCloud Drive and folder access on the Mac."),
       conflict:l("已有其他来源的摘要，请先在原 Mac 上停止同步。","A summary already exists. Stop sync on the original Mac first."),
-      legacy:l("旧版使用单独的登录项。确认设置后将交给 IrisRail 更新。","Review your settings to move the old login item into IrisRail."),
+      legacy:l("旧版使用单独的登录项。确认设置后将交给 Iris 更新。","Review your settings to move the old login item into Iris."),
       disconnected:l("请运行 T3，在「本机连接」完成配对，然后重试。","Start T3, pair under Local connection and try again."),
       changed:l("账号或配置已变化，请重新选择。","An account or setting changed. Select again."),
       cleanup:l("已停止同步。无法清除旧摘要，请手动检查 iCloud 中的 IrisRail-usage.json。","Stopped. Check IrisRail-usage.json in iCloud and remove any old data."),
       modified:l("已有修改过的脚本。请先将原 IrisRail.js 改名备份，再安装新版。","Rename the edited IrisRail.js before installing a new copy."),
       update:l("请先更新小组件脚本，升级时会备份原文件。","Update the widget script first. The previous copy will be backed up."),
-      invalid_config:l("无法读取本机配置，请检查 IrisRail 文件权限。","Check IrisRail permissions on this Mac."),
+      invalid_config:l("无法读取本机配置，请检查 Iris 文件权限。","Check Iris permissions on this Mac."),
       widget_unavailable:l("同步未完成，请检查本机连接、账号授权和 iCloud 文件权限。","Check pairing, account access and iCloud permissions.")
     };
     return errors[code] ?? errors.widget_unavailable;

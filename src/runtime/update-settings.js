@@ -60,7 +60,7 @@ export function updateSettings(document, panel, prefix, client, language) {
     if (["done", "failed"].includes(install) && !pending) delete section.dataset.applying;
     const busy = ["downloading", "loading", "verifying"].includes(install) || pending === "apply";
     const error = failed || state?.error;
-    heading.textContent = text("IrisRail 更新", "IrisRail updates");
+    heading.textContent = text("Iris 更新", "Iris updates");
     checkText.textContent = checking ? text("正在检查…", "Checking…") : text("检查更新", "Check for updates");
     lastCheck.textContent = state?.checkedAt ? text("上次检查 ", "Last checked ") + new Date(state.checkedAt).toLocaleString(lang, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "";
     const unavailable = desktop && !state;
@@ -76,7 +76,7 @@ export function updateSettings(document, panel, prefix, client, language) {
     else if (install === "failed") {
       label = text("更新未完成", "Update failed");
       description = state.install.error === "download" ? text("下载或校验失败，可重新尝试。", "The download or verification failed. You can retry.") :
-        state.install.error === "recovery" ? text("请重新启动 IrisRail 本机服务。", "Restart the IrisRail desktop service.") :
+        state.install.error === "recovery" ? text("请重新启动 Iris 本机服务。", "Restart the Iris desktop service.") :
         text("新版未能在发起更新的窗口完成加载，已恢复上一版本。", "The requesting window could not load the update. The previous version was restored.");
     } else if (busy) label = install === "verifying" ? text("正在确认窗口版本", "Checking the window version") : install === "loading" ? text("正在加载新版", "Loading the update") : text("正在下载并校验", "Downloading and verifying");
     else if (offer) label = skipped ? text(`已跳过 v${target}`, `Skipped v${target}`) : text(`可更新至 v${target}`, `v${target} is available`);
@@ -102,12 +102,12 @@ export function updateSettings(document, panel, prefix, client, language) {
     releaseLink.textContent = text("在 GitHub 查看正式版", "View release on GitHub");
     const edge = client.channel === "edge";
     steps[0].textContent = edge ? text("将已加载的 dist/edge-mv3 目录更新到此正式版。", "Update the loaded dist/edge-mv3 folder to this release.") : text("从此正式版获取 dist/irisrail.user.js。", "Get dist/irisrail.user.js from this release.");
-    steps[1].textContent = edge ? text("在 edge://extensions 找到 IrisRail 并点击「重新加载」。", "Find IrisRail in edge://extensions and select Reload.") : text("在用户脚本管理器中安装新版脚本。", "Install the new script in your userscript manager.");
+    steps[1].textContent = edge ? text("在 edge://extensions 找到 Iris 并点击「重新加载」。", "Find Iris in edge://extensions and select Reload.") : text("在用户脚本管理器中安装新版脚本。", "Install the new script in your userscript manager.");
     steps[2].textContent = text("刷新 T3 页面，在设置中核对当前窗口版本。", "Refresh the T3 page and check the window version in settings.");
     dailyLabel.textContent = text("每天检查插件更新", "Check for plugin updates daily");
     daily.setAttribute("aria-checked", String(state?.daily ?? true));
     hint.textContent = state?.daily === false ? text("后台检查已关闭，仍可手动检查更新。", "Background checks are off. You can still check manually.") :
-      text("向 GitHub 检查 IrisRail 正式版，有新版时在用量明细提示。", "Check GitHub for stable IrisRail releases and show updates in Usage details.");
+      text("向 GitHub 检查 Iris 正式版，有新版时在用量明细提示。", "Check GitHub for stable Iris releases and show updates in Usage details.");
   }
   return { sync, focus(target) { if (target) section.dataset.applying = target; heading.focus({ preventScroll: true }); heading.scrollIntoView({ block: "nearest" }); } };
 }

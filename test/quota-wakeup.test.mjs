@@ -331,6 +331,32 @@ test("a refreshed credential does not start ACP until a window is due, then must
   }
 });
 
+test("a renewed AGY credential preserves the menu pin but invalidates the old wakeup action", async t => {
+  const f = await fixture(t);
+  const setLogin = auth => f.service.update({ type: "providerStatusDeltas", payload: { providers: [
+    { instanceId: "one", driver: "antigravity", auth: { status: "authenticated", type: "oauth-personal", ...auth } }
+  ] } });
+  setLogin({ email: "One@fixture.invalid" });
+  const before = await f.service.refresh("one");
+  assert.match(before.menuScope, /^agy:[a-f0-9]{64}$/);
+  assert.notEqual(before.menuScope, before.quotaScope);
+  await writeFile(f.credential("one"), "renewed-fixture");
+  setLogin({ email: "one@fixture.invalid" });
+  const after = await f.service.refresh("one");
+  assert.notEqual(after.quotaScope, before.quotaScope);
+  assert.equal(after.menuScope, before.menuScope);
+  await assert.rejects(f.service.configureWakeup({ instanceId: "one", quotaScope: before.quotaScope,
+    pool: "gemini", window: "week", enabled: true }));
+  setLogin({ email: "two@fixture.invalid" });
+  const other = f.service.snapshot().one;
+  assert.notEqual(other.menuScope, before.menuScope);
+  assert.equal(other.pools, undefined);
+  assert.equal(other.status, "idle");
+  setLogin({ email: "one@fixture.invalid", status: "unauthenticated" });
+  assert.equal(f.service.snapshot().one.menuScope, undefined);
+  assert.deepEqual(f.sends, []);
+});
+
 test("removing the login during an ordinary refresh invalidates the displayed scope", async t => {
   const f = await fixture(t);
   const old = await f.service.refresh("one");

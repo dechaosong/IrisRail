@@ -13,9 +13,9 @@ function nativeAlert(language, appearance) {
 
 function enableDialog(language, appearance) {
   const { alert, zh } = nativeAlert(language, appearance);
-  alert.messageText = zh ? "重新打开 T3 以启用 IrisRail？" : "Reopen T3 to enable IrisRail?";
-  alert.informativeText = zh ? "请先保存工作。选「稍后」可继续使用当前窗口，之后可在聚焦搜索中打开 IrisRail。" :
-    "Save your work before reopening. Choose Later to keep using this window. You can open IrisRail from Spotlight at any time.";
+  alert.messageText = zh ? "重新打开 T3 以启用 Iris？" : "Reopen T3 to enable Iris?";
+  alert.informativeText = zh ? "请先保存工作。选「稍后」可继续使用当前窗口，之后可在聚焦搜索中打开 Iris。" :
+    "Save your work before reopening. Choose Later to keep using this window. You can open Iris from Spotlight at any time.";
   const later = alert.addButtonWithTitle(zh ? "稍后" : "Later");
   const reopen = alert.addButtonWithTitle(zh ? "重新打开 T3" : "Reopen T3");
   reopen.keyEquivalent = "";
@@ -30,7 +30,7 @@ function unavailableDialog(settingsFile) {
     try { settings = JSON.parse(ObjC.unwrap(saved)) || {}; } catch {}
   }
   const { alert, zh } = nativeAlert(settings.language || "auto", settings.appearance || "system");
-  alert.messageText = zh ? "暂时无法打开 IrisRail" : "IrisRail couldn’t open";
+  alert.messageText = zh ? "暂时无法打开 Iris" : "Iris couldn’t open";
   alert.informativeText = zh ? "请在原安装目录运行 node bin/irisrail.mjs enable，然后再试一次。" :
     "Run node bin/irisrail.mjs enable in the original installation folder, then try again.";
   alert.addButtonWithTitle(zh ? "好" : "OK");

@@ -27,7 +27,7 @@ export function buildCommand(type, threadId, orderKey, commandId = crypto.random
 export function actionClient(connectionFor) {
   return async (ref, type, key, commandId) => {
     const connection = connectionFor(ref.environmentId);
-    if (!connection?.dispatch || connection.environmentId !== ref.environmentId) throw new Error("请先在 IrisRail 中配对此环境");
+    if (!connection?.dispatch || connection.environmentId !== ref.environmentId) throw new Error("请先在 Iris 中配对此环境");
     return connection.dispatch(buildCommand(type, ref.threadId, key, commandId));
   };
 }
