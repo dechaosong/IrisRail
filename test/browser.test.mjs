@@ -668,7 +668,7 @@ test("Edge hides the row toolbar independently of ordering and native context-me
   assert.ok(await page.evaluate(() => lastMenu.items.some(item => item.id === "irisrail-export")));
   await page.evaluate(() => chooseItem(null));
   await sidebarSettings(page);
-  await page.click(switchFor("追加 IrisRail 操作"), "modal");
+  await page.click(switchFor("追加 Iris 操作"), "modal");
   await page.click(switchFor("拖动调整顺序"), "modal");
   await page.click(mode + '[aria-label="图标＋⋯"]', "modal");
   await closeSettings(page);
@@ -745,7 +745,7 @@ test("the MV3 bridge preserves native menu choices and excludes multi-select, ca
   await page.evaluate(() => { chooseItem(null); window.hostItems = singleItems; });
   await page.click(hud, "hud"); await page.click(gear, "hud");
   await page.click('[role="tab"][aria-label="会话栏"]', "modal");
-  await page.click(switchFor("追加 IrisRail 操作"), "modal");
+  await page.click(switchFor("追加 Iris 操作"), "modal");
   await page.press("Escape"); await page.press("Escape");
   await page.contextmenu(row);
   assert.deepEqual(await page.evaluate(() => lastMenu.items), await page.evaluate(() => hostItems));
@@ -926,7 +926,7 @@ test("disconnected desktop archive points to pairing without opening a menu or d
       ui("row", `[role="toolbar"] [data-action="${action}"]`).focus();
     }, action);
     await page.press(" ");
-    await page.waitFor("提示先连接本机 T3", () => ui("notices", ".ir-notice").textContent.includes("请先在 IrisRail 设置中连接本机 T3"));
+    await page.waitFor("提示先连接本机 T3", () => ui("notices", ".ir-notice").textContent.includes("请先在 Iris 设置中连接本机 T3"));
     await page.evaluate(() => ui("notices", '[aria-label="关闭提示"]').click());
   }
   assert.deepEqual(await page.evaluate(() => menuEvents), []); assert.deepEqual(fixture.commands, []);
@@ -2023,7 +2023,7 @@ test("dropping a sole pin only updates its own folder and holds the preview when
     next.querySelector("[data-irisrail-host=row]")?.remove();
     next.id = source.id;
     next.dataset.threadItem = next.firstElementChild.dataset.sidebarRow = source.dataset.threadItem;
-    // T3 mounts in native order while IrisRail's shell still reports the old pin.
+    // T3 mounts in native order while Iris's shell still reports the old pin.
     source.remove();
     first.before(next);
     await new Promise(queueMicrotask);
@@ -2655,7 +2655,7 @@ test("Edge main-world reminders use a silent baseline, receive hidden shell revi
   fixture.data.threads.push({ ...base, id: "closed", pendingRuntimeRequest: { id: "auth", kind: "auth_refresh" } });
   fixture.data.snapshotSequence++;
   await refreshHidden();
-  await page.waitFor("鉴权刷新触发 IrisRail 通知", () => fixtureNotices.length === 2);
+  await page.waitFor("鉴权刷新触发 Iris 通知", () => fixtureNotices.length === 2);
   assert.deepEqual(await page.evaluate(() => fixtureNotices.map(({ title, options }) => [title, options.silent])),
     [["会话已完成", false], ["需刷新鉴权", false]]);
   await page.evaluate(() => fixtureNotices[1].dispatchEvent(new Event("click")));
@@ -3464,7 +3464,7 @@ test("Edge actively reconnects mark-unread after departing and exits after a con
     ui("row", '.ir-row-actions [data-action="archive"]').click();
   });
   await page.waitFor("探测确认未配对后立即解除忙碌", () => !ui("notices", ".ir-notice").hidden &&
-    ui("notices", ".ir-notice").textContent.includes("请先在 IrisRail 设置中连接"));
+    ui("notices", ".ir-notice").textContent.includes("请先在 Iris 设置中连接"));
   assert.ok(Date.now() - unpairedAt < 1000);
   assert.equal(fixture.commands.length, 1);
 }, { paired: true }));
@@ -3749,7 +3749,7 @@ test("Edge leaves pointer and keyboard text selections to the host even without 
   assert.deepEqual(fixture.commands, []);
 }, { paired: true, rightPanel: true }));
 
-test("one native selection action opens one side chat and IrisRail shows it among related chats", { timeout }, t => withChat(t, async (page, fixture) => {
+test("one native selection action opens one side chat and Iris shows it among related chats", { timeout }, t => withChat(t, async (page, fixture) => {
   const selected = "一个有出处的段落";
   await dragQuote(page, "#timeline-sentinel p", selected);
   assert.equal(await page.evaluate(() => getSelection().toString()), selected);
@@ -4169,7 +4169,7 @@ test("Edge hot-switches language and HUD quota period and exports clean Markdown
   await page.click('[aria-label="Privacy & maintenance"]', "modal");
   assert.match(await page.evaluate(() => ui("modal", '[role=tabpanel]:not([hidden])').innerText), /Local maintenance is available on desktop/);
   await page.click('[aria-label="Sidebar"]', "modal");
-  for (const label of ["Append IrisRail actions", "Drag to reorder"]) {
+  for (const label of ["Append Iris actions", "Drag to reorder"]) {
     assert.ok(await page.evaluate(label => ui("modal", `[role="switch"][aria-label="${label}"]`), label));
   }
   assert.deepEqual(await page.evaluate(() => ["archive", "unread"].map(id => ui("modal", `[data-pick="${id}"]`).getAttribute("aria-label"))),

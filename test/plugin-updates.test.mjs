@@ -97,3 +97,18 @@ test("downloads accept only the discovered numeric tag and remove incomplete sta
   assert.deepEqual(calls[1].slice(-2), ["https://github.com/dechaosong/IrisRail.git", `refs/tags/${tag}`]);
   assert.deepEqual(await readdir(dir), []);
 });
+
+test("desktop staging checks out the service and its runtime assets only", async t => {
+  const dir = await temporary(t);
+  const stage = await stageRelease(dir, release, async (bin, args, { cwd }) => {
+    if (args.includes("init")) await mkdir(join(cwd, ".git"));
+    if (!args.includes("checkout")) return;
+    const paths = args.slice(args.indexOf("--") + 1);
+    for (const file of ["src", "bin", "package.json", "dist/ui-runtime.js", "dist/edge-mv3/navigation-bridge.js", "packaging/macos", "packaging/scriptable"]) {
+      assert.ok(paths.includes(file));
+    }
+    assert.equal(paths.some(path => /^(docs|test|dist|dist\/edge-mv3|dist\/irisrail.user.js)$/.test(path)), false);
+    await writeFile(join(cwd,"package.json"),JSON.stringify({name:"irisrail", version:target}));
+  });
+  assert.deepEqual(await readdir(stage), ["package.json"]);
+});

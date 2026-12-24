@@ -19,7 +19,7 @@ export function setPageTelemetryBlocked(blocked, page = globalThis) {
   };
   const fetch = page.fetch, beacon = page.navigator.sendBeacon;
   const guardedFetch = function(input, ...args) {
-    if (blockedUrl(input)) return Promise.reject(new TypeError("IrisRail blocked T3 telemetry"));
+    if (blockedUrl(input)) return Promise.reject(new TypeError("Iris blocked T3 telemetry"));
     return fetch.call(this, input, ...args);
   };
   const guardedBeacon = function(url, ...args) {

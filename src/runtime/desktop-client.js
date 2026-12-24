@@ -4,7 +4,7 @@ export function desktopClient(page, changed) {
   let state = waiting;
   const abort = new AbortController();
   async function request(path, body, signal) {
-    if (!key) throw new Error("请先启用 IrisRail 本机守护");
+    if (!key) throw new Error("请先启用 Iris 本机守护");
     const usedKey = key, address = endpoint, generation = state.connectionGeneration;
     const method = body === undefined ? "GET" : "POST";
     const lifetime = signal ? AbortSignal.any([abort.signal, signal]) : abort.signal;
@@ -20,7 +20,7 @@ export function desktopClient(page, changed) {
           longPoll?.abort(); wakePoll?.();
           changed();
         }
-        const code = ["host-privacy", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
+        const code = ["widget-sync", "usage-options", "host-privacy", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }
@@ -37,7 +37,7 @@ export function desktopClient(page, changed) {
   function publish(next, currentRequest = false, recovered = false) {
     const sameSession = state.connectionGeneration && next.connectionGeneration === state.connectionGeneration;
     const stale = state.daemon === "ready" && next.revision < state.revision && (!currentRequest || sameSession);
-    const update = !stale && ["daemon", "desktop", "revision", "connection", "environmentId", "connectionGeneration", "shellRevision"]
+    const update = !stale && ["daemon", "desktop", "revision", "connection", "environmentId", "connectionGeneration", "shellRevision", "localUsageRevision"]
       .some(field => state[field] !== next[field]);
     if (!stale) state = next;
     if (update || recovered) changed();
@@ -97,6 +97,7 @@ export function desktopClient(page, changed) {
       if (!key || renewal || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
+        summary: (ref, summary, signal) => request("thread-history", { environmentId, threadId: ref.threadId, summary }, signal),
         replyUsage: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "reply-usage" }, signal),
         sessionOutput: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "throughput" }, signal),
         recoverBatch: (items, text, signal) => request("recover-batch", { environmentId, items, text }, signal),

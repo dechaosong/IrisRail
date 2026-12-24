@@ -403,6 +403,16 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
         await control.refreshQuota?.(body);
         return response.end(JSON.stringify(quotas[body.instanceId]));
       }
+      if (path === "/fixture/widget-sync" || path === "/fixture/usage-options") {
+        const result = await control.usageSettings?.(path,body);
+        if (!result || result.error) response.statusCode = 409;
+        return response.end(JSON.stringify(result ?? { error:"changed" }));
+      }
+      if (path === "/fixture/account-alias") {
+        const result = await control.setAlias?.(body);
+        if (!result) response.statusCode = 409;
+        return response.end(JSON.stringify(result ?? { error:"usage_scope_changed" }));
+      }
       if (path === "/fixture/quota-wakeup") {
         const result = await control.configureWakeup?.(body);
         if (!result) response.statusCode = 409;
@@ -436,7 +446,9 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       if (status && typeof status === "object") return response.end(JSON.stringify(status));
       if (status) return response.writeHead(status).end("{}");
       if (body.archivedOnly) return response.end(JSON.stringify({ archivedShell: shellData(control.archived ?? { snapshotSequence: data.snapshotSequence, threads: [], projects: [] }) }));
-      if (body.detailOnly) return response.end(JSON.stringify({ detail: threadData(details.get(body.threadId) ?? detail, body.threadId) }));
+      if (body.detailOnly) return response.end(JSON.stringify({
+        detail: threadData(details.get(body.threadId) ?? detail, body.threadId, body.includeCollaboration === true)
+      }));
       if (body.shellOnly) return response.end(JSON.stringify({ shell: shellData(data) }));
       if (body.instanceId === "cold") coldRead = true;
       const accounts = coldRead || !quotas.cold ? quotas : { ...quotas, cold: { instanceId: "cold", label: "Cold", status: "idle" } };

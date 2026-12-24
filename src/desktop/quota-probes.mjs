@@ -22,6 +22,14 @@ export function accountKey(email) {
   return typeof email === "string" && email.trim() ? createHash("sha256").update(email.trim().toLowerCase()).digest("hex") : null;
 }
 
+// Keep the login and the instance separate. One login can back several T3 instances.
+export function quotaAccountKeys(environment, provider, instanceId, auth) {
+  const login = auth?.email?.trim().toLowerCase() || auth?.profileId;
+  const scope = [environment, provider, login, auth?.workspaceId];
+  const digest = parts => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return { identity: login && digest(scope), key: digest([...scope, instanceId]) };
+}
+
 function environmentValue(variables, name) {
   return Array.isArray(variables) ? variables.find(item => item.name === name)?.value : variables?.[name];
 }
@@ -70,7 +78,7 @@ function probeEnvironment() {
 const browserBlocked = "IRISRAIL_BROWSER_BLOCKED";
 const authPrompt = /authentication required|not logged in|verify your google account|please sign in/i;
 
-function probeProcess(binary, args, { env, signal, timeout, interactive, receive }) {
+function probeProcess(binary, args, { env, signal, timeout, interactive, inspectStdout = true, receive }) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const detached = process.platform !== "win32";
@@ -110,7 +118,7 @@ function probeProcess(binary, args, { env, signal, timeout, interactive, receive
     }
     child.stdout.setEncoding("utf8").on("data", part => {
       if (done) return;
-      stdout = inspect(stdout, part);
+      if (inspectStdout) stdout = inspect(stdout, part);
       if (done) return;
       bytes += Buffer.byteLength(part);
       if (bytes > 1024 * 1024) { finish(null); return; }
@@ -188,6 +196,73 @@ export async function codexProbe({ binary, home, toolsDir = t3ToolsDir, signal }
       if (packet.id === 3) limits = packet.result;
       if (account && limits) finish({ account, limits });
     } });
+}
+
+function codexActivityDays(buckets) {
+  if (!Array.isArray(buckets)) return { status: "unavailable" };
+  const daily = new Map();
+  let latest = -Infinity;
+  for (const bucket of buckets) {
+    const day = bucket?.startDate, tokens = bucket?.tokens;
+    if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isSafeInteger(tokens) || tokens < 0) continue;
+    const time = Date.parse(day);
+    if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== day) continue;
+    if (daily.has(time) && daily.get(time).tokens !== tokens) return { status: "unavailable" };
+    daily.set(time, { day, tokens });
+    latest = Math.max(latest, time);
+  }
+  if (!daily.size) return { status: "unavailable" };
+  // Keep the server's calendar dates, including gaps, independent of the local time zone.
+  const days = [...daily.keys()].filter(time => time >= latest - 89 * 86400000)
+    .sort((a, b) => a - b).map(time => daily.get(time));
+  return { status: "ready", days };
+}
+
+export async function codexActivityProbe({ binary, home, toolsDir = t3ToolsDir, signal, expectedAccount, workspaceId }) {
+  if (!expectedAccount || (workspaceId != null && typeof workspaceId !== "string")) return { status: "mismatch" };
+  const env = probeEnvironment();
+  if (home) env.CODEX_HOME = home;
+  let pending = 1;
+  try {
+    const result = await probeProcess(await codexBinary(binary, toolsDir), ["app-server"], {
+      env, signal, timeout: 12000, interactive: true,
+      // A thread title in the usage response can itself contain a sign-in prompt.
+      inspectStdout: false,
+      receive(packet, write, finish) {
+        if (packet.method === "account/updated" && pending > 2) return finish({ status: "mismatch" });
+        if (packet.method || packet.id !== pending) return;
+        if (packet.error) {
+          const unsupported = packet.error.code === -32601 ||
+            (pending === 4 && /unknown (variant|method)|method not found|unsupported method/i.test(packet.error.message));
+          return finish({ status: unsupported ? "unsupported" : "unavailable" });
+        }
+        const data = packet.result;
+        if (!data || typeof data !== "object") return finish({ status: "unavailable" });
+        if (pending === 1) {
+          write({ method: "initialized" });
+          pending = 2;
+          return write({ id: pending, method: "account/read", params: { refreshToken: false } });
+        }
+        if (workspaceId && data.accountId != null && data.accountId !== workspaceId) return finish({ status: "mismatch" });
+        if (pending === 2) {
+          const account = data.account;
+          if (account?.type !== "chatgpt" || accountKey(account.email) !== expectedAccount) return finish({ status: "mismatch" });
+          if (workspaceId && account.accountId != null && account.accountId !== workspaceId) return finish({ status: "mismatch" });
+          if (workspaceId && !account.accountId && !data.accountId) {
+            pending = 3;
+            return write({ id: pending, method: "account/rateLimits/read", params: {} });
+          }
+        } else if (pending === 3) {
+          if (data.accountId !== workspaceId) return finish({ status: "mismatch" });
+        } else {
+          return finish(codexActivityDays(data.dailyUsageBuckets));
+        }
+        pending = 4;
+        write({ id: pending, method: "account/usage/read" });
+      }
+    });
+    return result.status ? result : { status: "unavailable" };
+  } catch { return { status: "unavailable" }; }
 }
 
 let antigravityTail = Promise.resolve();

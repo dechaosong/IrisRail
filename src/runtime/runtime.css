@@ -161,8 +161,7 @@ svg { display: block; flex: none; }
   background: var(--popover); }
 .ir-settings-head { width: 100%; min-height: 54px; display: flex; align-items: center; gap: 9px; text-align: start; padding: 12px 16px; }
 .ir-settings-head > strong { font-size: 17px; font-weight: 700; letter-spacing: -.035em; }
-.ir-settings-head > svg:first-child { height: 26px; width: 26px; stroke: var(--primary); }
-.ir-prism-edge { stroke: color-mix(in srgb, var(--ring) 62%, var(--background)); }
+.ir-settings-head > svg:first-child { height: 26px; width: 26px; }
 .ir-settings-body { display: grid; gap: 13px; padding: 0 14px 14px; }
 .ir-pills, .ir-tabs { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 100px; background: var(--ir-soft); }
 .ir-pills button, .ir-tabs button { padding: 4px 9px; border-radius: 100px; font-size: 12px; color: var(--ir-dim); }
@@ -313,6 +312,12 @@ svg { display: block; flex: none; }
 .ir-modal .ir-settings-top, .ir-modal .ir-tabs, .ir-modal .ir-settings-body > .ir-preset { flex: none; }
 .ir-modal .ir-settings-body { padding-bottom: 0; }
 .ir-modal .ir-settings-page { margin-inline: -14px; padding: 0 14px 14px; }
+/* Statistics load asynchronously. Keep the centered dialog and its tabs still. */
+.ir-modal[open]:has(.ir-settings:not([hidden]) .ir-usage-page:not([hidden])) { height: min(82dvh, 700px); }
+.ir-modal .ir-settings:has(.ir-usage-page:not([hidden])),
+.ir-modal .ir-settings-body:has(.ir-usage-page:not([hidden])),
+.ir-modal .ir-usage-page { flex: 1; }
+.ir-modal .ir-usage-page { scrollbar-gutter: stable; }
 .ir-modal .ir-settings-page, .ir-modal > [data-irisrail-host="usage-analysis"] {
   min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--foreground) 30%, transparent) transparent;
@@ -628,3 +633,96 @@ svg { display: block; flex: none; }
   background: var(--primary); color: var(--primary-foreground, var(--background));
 }
 .ir-recovery-primary:not(:disabled):hover { background: color-mix(in srgb, var(--primary) 85%, var(--foreground)); }
+
+/* Keep native checkbox semantics in both of the plugin's shadow surfaces. */
+.ir-check {
+  appearance: none; flex: none; display: grid; place-items: center; width: 15px; height: 15px; margin: 0;
+  border: 1px solid color-mix(in srgb, var(--foreground) 32%, var(--input, var(--border)));
+  border-radius: 4px; background: var(--background); cursor: pointer; transition: background var(--ir-ease);
+}
+.ir-check:checked { border-color: var(--primary); background: var(--primary); }
+.ir-check:checked::before {
+  content: ""; width: 5px; height: 9px; border: solid var(--primary-foreground, #fff);
+  border-width: 0 1.8px 1.8px 0; transform: translateY(-1px) rotate(45deg);
+}
+.ir-check:disabled { opacity: .5; cursor: default; }
+@media (forced-colors: active) {
+  .ir-check { appearance: auto; }
+  .ir-check::before { display: none; }
+}
+.ir-menu-display { padding: 0 16px 12px; container: ir-menu / inline-size; }
+.ir-flower-label { display: inline-flex; align-items: center; gap: 6px; }
+.ir-flower-label svg { width: 18px; height: 18px; }
+.ir-menu-row, .ir-menu-fields, .ir-menu-fields label, .ir-menu-caption {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+}
+.ir-menu-row { padding: 9px 0; border-top: 1px solid var(--ir-line); justify-content: space-between; }
+.ir-menu-row:has(+ .ir-menu-caption[hidden]) { padding-bottom: 0; }
+.ir-menu-fields { gap: 6px 18px; }
+.ir-menu-fields label { min-height: 26px; cursor: pointer; font-size: 12.5px; }
+.ir-menu-display .ir-pills, .ir-team-choices {
+  background: var(--muted, var(--ir-soft)); border-radius: var(--control-radius, 8px); padding: 3px; gap: 2px;
+}
+.ir-menu-display .ir-pills button, .ir-team-choices button {
+  padding: 4px 9px; border-radius: max(4px, calc(var(--control-radius, 8px) - 2px)); font-size: 12px; font-weight: 500;
+}
+.ir-menu-display .ir-pills button[aria-checked=true], .ir-team-choices button[aria-selected=true] {
+  background: var(--popover); color: var(--foreground); box-shadow: 0 1px 3px var(--ir-shadow);
+}
+.ir-menu-display .ir-pills button[aria-checked=false]:hover, .ir-team-choices button[aria-selected=false]:hover {
+  color: var(--accent-foreground, var(--foreground)); background: var(--accent, var(--ir-soft));
+}
+.ir-check:indeterminate { border-color: var(--primary); background: var(--primary); }
+.ir-check:indeterminate::before { content: ""; width: 8px; height: 2px; background: var(--primary-foreground, #fff); }
+.ir-menu-trigger { display: inline-flex; align-items: center; gap: 5px; }
+.ir-menu-trigger:has(+ :popover-open) svg, .ir-menu-display:has(:popover-open) .ir-menu-trigger svg { transform: rotate(180deg); }
+.ir-menu-picker {
+  position: fixed; inset: auto; width: min(412px, calc(100vw - 12px)); margin: 0; padding: 6px; border-radius: 12px;
+  border: 1px solid var(--border); color: var(--foreground); background: var(--popover); box-shadow: var(--ir-surface-shadow);
+  overflow-y: auto; overscroll-behavior: contain; container: ir-subscriptions / inline-size;
+}
+.ir-menu-picker-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 7px 7px; color: var(--ir-dim); font-size: 12px; }
+.ir-menu-picker-head .ir-button { padding: 4px 6px; color: var(--primary); }
+.ir-menu-picker > .ir-setting-hint { margin: 4px 6px; padding-top: 9px; border-top: 1px solid var(--ir-line); line-height: 1.55; }
+.ir-menu-account, .ir-menu-account label, .ir-menu-values, .ir-menu-values button { display: flex; align-items: center; gap: 7px; }
+.ir-menu-account { padding: 6px; font-size: 13px; border-radius: var(--control-radius, 8px); }
+.ir-menu-account:hover { background: var(--accent, var(--ir-soft)); }
+.ir-menu-account label { min-width: 0; flex: 1; min-height: 34px; cursor: pointer; }
+.ir-menu-account label:has(:disabled) { cursor: default; opacity: .6; }
+.ir-menu-account .ir-rel-mark { font-size: 16px; }
+.ir-menu-name { flex: 1; min-width: 0; }
+.ir-menu-name > * { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ir-menu-name small { color: var(--ir-dim); font-size: 11px; }
+.ir-menu-rename:hover { color: var(--primary); }
+.ir-menu-account:has(.ir-menu-editor) > :not(.ir-menu-editor) { display: none; }
+.ir-menu-editor {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; width: 100%;
+}
+.ir-menu-editor input {
+  min-width: 0; background: var(--popover); border-radius: 6px; border: 1px solid var(--ir-line);
+  padding: 5px 7px; height: 28px; font-size: 13px;
+}
+.ir-menu-editor small { grid-column: 1 / -1; color: var(--ir-dim); font-size: 11px; }
+.ir-menu-editor input[aria-invalid=true] { outline-color: var(--destructive, #c23d3d); }
+.ir-menu-editor input[aria-invalid=true] ~ small { color: var(--destructive, #c23d3d); }
+.ir-menu-editor .ir-button { padding: 5px 8px; font-size: 12px; }
+.ir-menu-editor .ir-button:last-of-type { background: var(--primary); color: var(--primary-foreground, #fff); }
+.ir-menu-values { gap: 4px; }
+.ir-menu-values .ir-button {
+  min-height: 28px; min-width: 70px; padding: 4px 6px; font-size: 12px; font-variant-numeric: tabular-nums;
+  color: var(--ir-dim); justify-content: space-between; border: 1px solid var(--ir-line);
+}
+.ir-menu-values .ir-button:disabled { border-color: transparent; opacity: .8; }
+.ir-menu-values .ir-button[aria-pressed=true] { color: var(--primary); background: color-mix(in srgb,var(--primary) 8%,transparent); border-color: color-mix(in srgb,var(--primary) 25%,transparent); }
+.ir-menu-values .ir-button span:first-child { font-size: 11px; }
+@container ir-subscriptions (width < 345px) {
+  .ir-menu-account { flex-wrap: wrap; row-gap: 2px; }
+  .ir-menu-values { margin-left: 22px; flex-basis: 100%; }
+}
+.ir-menu-caption .ir-button { color: var(--primary); font-size: 12px; padding: 3px 5px; }
+@container ir-menu (width < 370px) {
+  .ir-menu-row { align-items: start; flex-direction: column; }
+  .ir-menu-display .ir-pills { max-width: 100%; flex-wrap: wrap; }
+  .ir-menu-display .ir-pills button { padding-inline: 6px; }
+  .ir-menu-fields { column-gap: 12px; }
+}

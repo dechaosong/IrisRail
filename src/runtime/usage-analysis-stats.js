@@ -5,7 +5,7 @@ import { compact } from "../adapters/usage.mjs";
 import { combineReceiptTotals } from "../adapters/usage-analysis.mjs";
 import { usageUI } from "./usage-analysis.js";
 
-const barMaxHeight = 80;
+export const barMaxHeight = 80;
 const progressPaintMs = 240;
 const fastYieldBatch = 8;
 
@@ -156,14 +156,14 @@ function dayKey(at) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function shortDay(key, showYear = false) {
+export function shortDay(key, showYear = false) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
   if (!m) return key;
   const base = `${Number(m[2])}/${Number(m[3])}`;
   return showYear ? `${m[1].slice(2)}/${base}` : base;
 }
 
-function fmtTokens(n) {
+export function fmtTokens(n) {
   if (n == null || !Number.isFinite(n)) return "—";
   if (n >= 1e9) return `${Number((n / 1e9).toFixed(1))}B`;
   return compact(n);
@@ -207,14 +207,12 @@ function setLabel(node, label) {
   if (node.getAttribute("aria-label") !== label) node.setAttribute("aria-label", label);
 }
 
-export function usageStats(document, panel, actions) {
+export function usageStats(document, panel, actions, { page, meta, sessions }) {
   const win = document.defaultView ?? globalThis;
   const nowMs = () => win.performance?.now?.() ?? Date.now();
   const cssEscape = value => win.CSS?.escape ? win.CSS.escape(value) : String(value).replace(/["\\]/g, "\\$&");
 
-  const page = element(document, "div", "ir-analysis ir-stats");
-  page.translate = false;
-  panel.append(element(document, "style", "", statsStyle), page);
+  panel.prepend(element(document, "style", "", statsStyle));
 
   // Failed reads are retryable. The previous successful contribution stays in the index.
   const attempts = new Map();
@@ -317,7 +315,8 @@ export function usageStats(document, panel, actions) {
     selectOpen = null;
     pendingBodyRender = pendingControlsRender = pendingSelectSync = false;
     shell = null;
-    page.replaceChildren();
+    meta.replaceChildren();
+    sessions.replaceChildren();
   }
 
   function archiveMatches(thread) {
@@ -686,9 +685,6 @@ export function usageStats(document, panel, actions) {
     }, { signal: sig });
 
     // --- 1. Persistent Header ---
-    const top = element(document, "div", "ir-st-top");
-    const heading = element(document, "h2");
-    const meta = element(document, "div", "ir-st-meta");
     const env = element(document, "span", "ir-st-env");
     const reloadBtn = element(document, "button", "ir-st-action");
     reloadBtn.type = "button";
@@ -701,7 +697,6 @@ export function usageStats(document, panel, actions) {
       void openIndex(actions.scope(), "history-mode");
     }, "ir-st-day-select");
     meta.append(env, modePicker.wrap, reloadBtn);
-    top.append(heading, meta);
 
     // --- 2. Persistent Filter Bar ---
     const filterBar = element(document, "div", "ir-st-filters");
@@ -808,10 +803,10 @@ export function usageStats(document, panel, actions) {
     mainSection.append(chartSlot, tableBar, tableSlot);
 
     dataBody.append(kpis, covDetails, mainSection);
-    page.replaceChildren(top, filterBar, scopeBar, progressTrack, dataBody);
+    sessions.replaceChildren(filterBar, scopeBar, progressTrack, dataBody);
 
     shell = {
-      heading, env, modePicker, reloadBtn, reloadText,
+      env, modePicker, reloadBtn, reloadText,
       periodPills, periodButtons, archivePicker, projectPicker, modelPicker,
       statusLine, queueBtn, dayPicker, clearDayBtn, progressTrack, progressFill,
       dataBody, kpiCards, covDetails, covTitle, covBrief, covBody,
@@ -934,7 +929,6 @@ export function usageStats(document, panel, actions) {
     }
 
     // --- 1. Update Persistent Header ---
-    setText(s.heading, l("用量统计", "Usage statistics"));
     setText(s.env, `${l("当前环境", "Current environment")} · ${tzLabel()}`);
     if (scope.environmentId) s.env.title = scope.environmentId;
     else s.env.removeAttribute("title");

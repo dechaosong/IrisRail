@@ -32,6 +32,10 @@ export function shadowHost(document, kind) {
 }
 
 const paths = {
+  star: "m12 2 3 6.6 7 .8-5.3 5 1.4 7L12 18l-6.1 3.4 1.4-7-5.3-5 7-.8Z",
+  grid: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  search: "M18 10.5a7.5 7.5 0 1 0-15 0 7.5 7.5 0 1 0 15 0 M16 16l5 5",
+  team: "M12 9a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM6 21v-2a6 6 0 0 1 12 0v2M17 4a3 3 0 0 1 0 6m2 4a5 5 0 0 1 3 5M7 4a3 3 0 0 0 0 6m-2 4a5 5 0 0 0-3 5",
   panel: "M3 4h18v16H3z M15 4v16",
   trend: "M3 4v16h18 M6 15l4-5 4 2 5-7",
   chart: "M3 20h18 M6 16v-5 M12 16V5 M18 16V8",
@@ -52,12 +56,12 @@ const paths = {
   "regenerate-title": "M4 10a8 8 0 1 1 1 8 M4 4v6h6", filter: "M3 5h18l-7 8v5l-4 2v-7z",
   up: "m5 14 7-7 7 7", down: "m5 10 7 7 7-7", context: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20 M12 2v10l7 6",
   close: "m6 6 12 12 M18 6 6 18", chevron: "m6 9 6 6 6-6",
+  phone: "M8 2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2V4q0-2 2-2 M11 18h2",
   gear: "m9 3 .6-1h4.8l.6 2 2 .9 2-.5 2.3 4-1.4 1.5v2.4l1.4 1.5-2.3 4-2-.5-2 .9-.6 2H9.6l-.6-2-2-.9-2 .5-2.3-4 1.4-1.5v-2.4L2.7 9.4l2.3-4 2 .5 2-.9z M15.2 11.7a3.2 3.2 0 1 0-6.4 0 3.2 3.2 0 0 0 6.4 0z",
   grip: "M9 5h.01 M15 5h.01 M9 12h.01 M15 12h.01 M9 19h.01 M15 19h.01",
   more: "M4 12h1 M11.5 12h1 M19 12h1", bolt: "m13 2-9 12h7l-1 8 10-13h-7z",
   refresh: "M20 7v5h-5 M19.4 10a7.5 7.5 0 1 0-.8 6",
-  unread: "M22 10.5V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10.5 M2 7l10 6 3.5-2.1",
-  prism: "m3 17 8-14 4 7-4 7z M5 21h10l6-10h-6"
+  unread: "M22 10.5V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10.5 M2 7l10 6 3.5-2.1"
 };
 export function svgNode(document, tag, attrs) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -67,9 +71,22 @@ export function svgNode(document, tag, attrs) {
 export function icon(document, name) {
   const svg = svgNode(document, "svg", { viewBox: "0 0 24 24", width: 14, height: 14, fill: "none", stroke: "currentColor",
     "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": true });
+  if (name === "iris") {
+    svg.setAttribute("viewBox", "0 0 18 18");
+    const petal = (d, fill, mirror = false) => {
+      svg.append(svgNode(document, "path", { d, fill, stroke: "none" }));
+      if (mirror) svg.append(svgNode(document, "path", { d, fill, stroke: "none", transform: "translate(18 0) scale(-1 1)" }));
+    };
+    // Match the resting menu bar flower. The stripe is gold on color surfaces.
+    petal("M9 8.45C8.5 6.15 5.25 4 6.65 1.45C7.1 .6 8.1 .85 8.95 .25C9.6 .95 10.75 .2 11.4 1.8C12.55 4.5 9.5 5.95 9 8.45Z", "#9968f1");
+    petal("M7.8 8.1C4.8 6.55 2.4 8.7 1.8 4.2C4.3 3.7 4.3 1.35 6.1 5.25C6.7 6.35 7.45 6.8 7.8 8.1Z", "#8565ed", true);
+    petal("M7.6 9.3C4.9 7.55 .2 8.05 .15 11.85C1.4 11.75 1 13.5 2.55 13.45C4.9 13.4 4.15 10.45 7.6 9.3Z", "#6260eb", true);
+    petal("M8.6 9.95C7.6 10.9 4.25 12.45 5.35 15.65C5.8 17.05 7.5 16.85 8.8 17.75C10.35 16.6 12.25 17.25 12.7 15.35C13.65 12.05 10.7 11.35 9.4 9.95Z", "#5356dc");
+    petal("M9 9.3C11.5 14.95 6.5 14.95 9 9.3Z", "#ffbd33");
+    return svg;
+  }
   svg.append(svgNode(document, "path", { d: paths[name] }));
   if (name === "unread") svg.append(svgNode(document, "circle", { cx: 19, cy: 6, r: 3, fill: "currentColor", stroke: "none" }));
-  if (name === "prism") svg.append(svgNode(document, "path", { d: "m11 17 4-7 6 1-6 10H5", class: "ir-prism-edge" }));
   return svg;
 }
 const tooltips = new WeakMap(), tooltipLabels = new WeakMap();
@@ -207,7 +224,7 @@ export const featureLabels = {
   hud: "显示底部仪表栏", quota: "显示套餐配额", context: "显示上下文占用", tps: "显示输出速度 (TPS)", cache: "显示缓存命中率",
   status: "会话状态底色", rowStripe: "显示左侧亮条",
   subagents: "在侧栏显示子任务与关联聊天", subtaskStripe: "左侧状态亮条", subtaskTint: "状态渐变底色",
-  composerSubtasks: "在输入框上方显示子任务", sideChatUnread: "提示侧聊未读回复", sideUsage: "在侧聊与子任务中显示用量明细",
+  collaboration: "协作入口与记录", composerSubtasks: "在输入框上方显示子任务", sideChatUnread: "提示侧聊未读回复", sideUsage: "在侧聊与子任务中显示用量明细",
   actions: "更多会话操作 (⋯)", notify: "后台待处理与完成提醒"
 };
 export const statusLabels = {

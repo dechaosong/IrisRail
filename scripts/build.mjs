@@ -48,7 +48,7 @@ const worker = `(() => {\n"use strict";\nconst modules = Object.create(null);\n$
 const manifest = JSON.parse(await source("packaging/edge/manifest.json"));
 manifest.version = version;
 const userscript = `// ==UserScript==
-// @name         IrisRail
+// @name         Iris
 // @namespace    io.github.dechaosong.irisrail
 // @version      ${version}
 // @description  T3 Code 会话导轨与输入框仪表条
@@ -58,8 +58,13 @@ ${manifest.host_permissions.map(pattern => `// @match        ${pattern}`).join("
 // @run-at       document-idle
 // ==/UserScript==
 ${runtime}`;
+// Scriptable imports one standalone file. Keep its layout in sync with the desktop preview.
+const widgetLayout = (await source("src/runtime/widget-layout.js")).replace(/^export /gm, "");
+const scriptable = (await source("src/scriptable/phone.js")).replace("// __WIDGET_LAYOUT__", () => widgetLayout);
+await mkdir(join(root,"packaging/scriptable"),{recursive:true});
 await mkdir(edge, { recursive: true });
 await Promise.all([
+  writeFile(join(root, "packaging/scriptable/IrisRail.js"), scriptable),
   writeFile(join(dist, "ui-runtime.js"), runtime),
   writeFile(join(edge, "ui-runtime.js"), runtime),
   writeFile(join(dist, "irisrail.user.js"), userscript),
@@ -69,4 +74,4 @@ await Promise.all([
   ...(await readdir(join(root, "packaging/edge"))).filter(name => !["manifest.json", "navigation-bridge.js", "update-worker.js"].includes(name))
     .map(name => copyFile(join(root, "packaging/edge", name), join(edge, name)))
 ]);
-console.log(`IrisRail ${version} · desktop / Edge MV3 / userscript`);
+console.log(`Iris ${version} · desktop / Edge MV3 / userscript`);

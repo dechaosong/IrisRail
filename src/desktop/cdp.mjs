@@ -88,7 +88,7 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
       return document.querySelector('body > #irisrail-root[data-version="${version}"]') ? "hud-ready" : "window-found";
     })()`;
     const result = await client.call("Runtime.evaluate", { expression, returnByValue: true });
-    if (result.exceptionDetails) throw new Error("IrisRail 运行时初始化失败");
+    if (result.exceptionDetails) throw new Error("Iris 运行时初始化失败");
     return result.result.value;
   } finally { client.close(); }
 }

@@ -87,9 +87,9 @@ export function revisions() {
   };
 }
 
-export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml }) {
+export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml, setUsage, widgets, menuBar }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/menu-bar","POST"], ["/v1/usage-options","POST"], ["/v1/widget-sync","POST"], ["/v1/account-alias", "POST"], ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -146,7 +146,7 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         result = { environmentId: await session.pair(body.environmentId) };
         break;
       case "/v1/view": {
-        if ((body.detailOnly === true && body.usageAnalysis === true) || body.archivedOnly === true) {
+        if ((body.detailOnly === true && (body.usageAnalysis === true || body.localUsage === true || body.accountUsage === true)) || body.archivedOnly === true) {
           const disconnected = new AbortController();
           const cancel = () => disconnected.abort();
           response.once("close", cancel);
@@ -154,6 +154,7 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
           catch (error) {
             if (response.destroyed || disconnected.signal.aborted) return;
             if (!valid()) return unauthorized();
+            if (error.message === "usage_disabled") return send(403, '{"error":"usage_disabled"}');
             throw error;
           } finally { response.off("close", cancel); }
           if (response.destroyed || disconnected.signal.aborted) return;
@@ -199,6 +200,35 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         if (response.destroyed || disconnected.signal.aborted) return;
         break;
       }
+      case "/v1/menu-bar":
+        if (!menuBar) return send(503, '{"error":"menu_unavailable"}');
+        try { result = await menuBar.update(body, admission); }
+        catch (error) {
+          if (error.message === "invalid_menu_bar") return send(400, '{"error":"invalid_menu_bar"}');
+          if (!valid()) return unauthorized();
+          return send(503, '{"error":"menu_unavailable"}');
+        }
+        break;
+      case "/v1/usage-options":
+        try { result = await setUsage(body,valid); }
+        catch { return send(409, '{"error":"usage_scope_changed"}'); }
+        break;
+      case "/v1/widget-sync":
+        if (!widgets) return send(503, '{"error":"widget_unavailable"}');
+        try {
+          result = await widgets.act(body, { ...admission, valid:() => valid() && !response.destroyed });
+        } catch (error) {
+          return send(409,JSON.stringify({error:error.widgetCode ?? "widget_unavailable"}));
+        }
+        break;
+      case "/v1/account-alias":
+        try { result = session.setAccountAlias(body); }
+        catch (error) {
+          if (error.message === "invalid_account_alias") return send(400, '{"error":"invalid_account_alias"}');
+          if (error.message === "usage_scope_changed") return send(409, '{"error":"usage_scope_changed"}');
+          return send(503, '{"error":"account_alias_unavailable"}');
+        }
+        break;
       case "/v1/refresh-quota":
         result = await session.refreshQuota(body);
         break;

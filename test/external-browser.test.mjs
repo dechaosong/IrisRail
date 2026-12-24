@@ -9,13 +9,13 @@ const ref = { environmentId: "demo", threadId: "side-chat" };
 const menuItems = ids => ids.split(" ").map(id => ({ id, label: id }));
 const tabs = menuItems("duplicate toggle-mute close close-others close-to-right close-all");
 const files = menuItems("copy-path close close-others close-to-right close-all");
-const chipItems = menuItems("open open-in-browser reveal copy-relative copy-full");
+const chipItems = menuItems("open open-in-browser reveal download copy-relative copy-full");
 function target(selector, props) {
   const root = { stateNode: {} };
   root.stateNode.current = root;
   let fiber = root;
   for (const memoizedProps of props) fiber = fiber.child = { return: fiber, memoizedProps };
-  return { __reactFiber$fixture: fiber, closest: match => match === selector ? { __reactFiber$fixture: fiber } : null };
+  return { __reactFiber$fixture: fiber, closest: match => match.split(", ").includes(selector) ? { __reactFiber$fixture: fiber } : null };
 }
 const tab = (surface, previewUrl) => target("[data-right-panel-tab-list] [data-active-tab]", [
   { surfaces: [surface], children: { props: { threadRef: ref, files: { workspaceRoot: "/project" } } } },
@@ -150,6 +150,30 @@ test("setting defaults on for existing preferences and persists independently ac
   store.set({ externalBrowser: false }); store.preset("完整增强");
   assert.equal(settingsStore(storage).get().externalBrowser, false);
 });
+
+test("right-clicking nested text in a labeled HTML link offers external open after integrated open", { timeout: 30000 }, t => withChat(t, async page => {
+  await page.evaluate(async items => {
+    const menu = (await import("/assets/toast-fixture.js")).S().contextMenu;
+    const md = document.body.appendChild(document.createElement("div"));
+    md.className = "chat-markdown";
+    md.style = "position:fixed;top:16px;left:400px;z-index:99999;background:white";
+    md.innerHTML = '<a class="select-text" href="/project/guide.html" data-markdown-copy="[Read guide](/project/guide.html)"><strong>Read guide</strong></a>';
+    const link = md.querySelector("a");
+    const root = { stateNode: {} };
+    root.stateNode.current = root;
+    const file = { threadRef: { environmentId: "a", threadId: "thread:1" },
+      iconPath: link.pathname, resolveDragPath: async () => link.pathname };
+    link.__reactFiber$fixture = root.child = { return: root, memoizedProps: file };
+    window.desktopBridge = { openExternal: async () => true, showContextMenu: async choices => {
+      window.fileChoices = choices.map(item => item.id);
+      return null;
+    } };
+    link.oncontextmenu = event => { event.preventDefault(); void menu.show(items); };
+  }, chipItems);
+  await page.contextmenu(".chat-markdown a strong");
+  assert.deepEqual(await page.evaluate(() => window.fileChoices),
+    ["open", "open-in-browser", "irisrail-open-external", "reveal", "download", "copy-relative", "copy-full"]);
+}, { paired: true, hostMode: "desktop" }));
 
 test("message links retain T3's own menu, handler and cancellation with the plugin enabled or disabled", { timeout: 30000 }, t => withChat(t, async page => {
   await page.evaluate(async () => {
