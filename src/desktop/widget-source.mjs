@@ -1,29 +1,27 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isAntigravity, hostResetCards } from "../adapters/quota-cache.mjs";
 import { windowKind } from "../adapters/usage.mjs";
 import { historyRoots } from "./local-usage/roots.mjs";
 import { aggregateUsage } from "./widget-usage.mjs";
-import { accountKey, instanceRoute } from "./quota-probes.mjs";
+import { accountKey, instanceRoute, quotaAccountKeys } from "./quota-probes.mjs";
 import { accountActivity, quotaHistory, sharedUsageRead } from "./account-usage.mjs";
 
 const drivers = ["codex", "antigravity"];
 const providerOf = driver => isAntigravity(driver) ? "antigravity" : driver;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const digest = parts => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const seconds = value => Number.isFinite(Date.parse(value)) ? Date.parse(value) / 1000 : undefined;
 
 // Only the local helper sees these selection keys. CloudKit gets unrelated random IDs.
 function project(item, environment) {
   const { instanceId, auth, usageLimits } = item;
   const provider = providerOf(item.driver);
-  const identity = auth?.email?.trim().toLowerCase() || auth?.profileId;
+  const { identity, key } = quotaAccountKeys(environment, provider, instanceId, auth);
   const supported = provider === "codex" ? auth?.type === "chatgpt" :
     !auth?.type || ["oauth-personal", "oauth-business"].includes(auth.type);
   const unavailable = auth?.status === "unauthenticated" ? "signedOut" : auth?.status !== "authenticated" ?
     "unverified" : !supported ? "unsupported" :
     !identity ? "unverified" : undefined;
-  const scope = [environment, provider, identity, auth?.workspaceId];
-  return { instanceId, provider, identity: identity && digest(scope), key: digest([...scope, instanceId]),
+  return { instanceId, provider, identity, key,
     expectedAccount:accountKey(auth?.email), workspaceId:auth?.workspaceId,
     home:item.runtimePaths?.homePath, shadowHome:item.runtimePaths?.shadowHomePath,
     unavailable, enabled: item.enabled !== false, needsAccess: usageLimits?.needsUsageAccess === true,
@@ -227,7 +225,9 @@ export function createWidgetSource({ environment, request, local, stateDir, tool
   }
   // The first paint uses the existing T3 snapshot. Read token history for
   // just the selected account, not every installed instance.
-  async function accountReport(options, signal, daily = true) {
+  async function accountReport(options, signal, dailyAllowed = true) {
+    // Collapsed desktop reports must not start an activity probe, even on a quota refresh.
+    const daily = dailyAllowed && options.includeDaily !== false;
     const lifetime = AbortSignal.any([access.signal, signal, AbortSignal.timeout(25000)]);
     const entries = catalog().accounts.filter(a => a.eligible);
     const items = permitted().filter(a => a.eligible);

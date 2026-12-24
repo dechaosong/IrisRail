@@ -42,7 +42,10 @@ export async function stageRelease(directory, release, git = exec) {
   try {
     await run(["init", "--quiet", "--template="]);
     await run(["fetch", "--quiet", "--depth=1", "--no-tags", repository, `refs/tags/${tag}`]);
-    await run(["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+    // Only this staging directory runs the desktop daemon. Other delivery channels,
+    // screenshots and test fixtures stay in the source checkout.
+    await run(["checkout", "--quiet", "FETCH_HEAD", "--", "package.json", "LICENSE", "bin", "src",
+      "dist/ui-runtime.js", "dist/edge-mv3/navigation-bridge.js", "packaging/macos", "packaging/scriptable"]);
     const manifest = await readJson(join(stage, "package.json"));
     if (manifest?.name !== "irisrail" || manifest.version !== version) throw new Error("invalid_package");
     await rm(join(stage, ".git"), { recursive: true });
@@ -93,7 +96,7 @@ export async function startManagedDaemon({ dir = stateDir, prepare = stageReleas
       const previous = active;
       active = next; stage = null;
       if (previous) await rm(join(directory, previous.folder), { recursive: true, force: true })
-        .catch(error => console.error("IrisRail previous release cleanup:", error.code));
+        .catch(error => console.error("Iris previous release cleanup:", error.code));
       return { phase: "done", version: next.version };
     } catch {
       if (switched && !stopped) { await daemon.close(); daemon = await startVersion(active); }
@@ -112,14 +115,14 @@ export async function startManagedDaemon({ dir = stateDir, prepare = stageReleas
         install = { phase: "downloading", version: release.version }; changed();
         operation = apply(release, windowId).then(result => { if (result) install = result; }, error => {
           install = { phase: "failed", version: release.version, error: "recovery" };
-          console.error("IrisRail could not restore the desktop service:", error.code ?? error.name);
+          console.error("Iris could not restore the desktop service:", error.code ?? error.name);
         }).finally(() => { operation = null; changed(); });
       }
       return status();
     }
   };
   daemon = await startVersion(active);
-  const due = () => daemon.status().enabled !== false && tracker.act({ action: "due" }).catch(error => console.error("IrisRail update check:", error.message));
+  const due = () => daemon.status().enabled !== false && tracker.act({ action: "due" }).catch(error => console.error("Iris update check:", error.message));
   void due();
   const dailyTimer = setInterval(due, 60 * 60 * 1000); dailyTimer.unref();
   return { status: () => daemon.status(), async close() { stopped = true; clearInterval(dailyTimer); try { await operation; } finally { await daemon.close(); } } };

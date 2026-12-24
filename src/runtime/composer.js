@@ -66,7 +66,7 @@ export function createComposer(document, actions, side = false) {
   }
   const gear = iconButton(document, "gear", "打开设置", () => openSettings(side ? "sideUsage" : undefined));
   const reload = iconButton(document, "refresh", side ? "刷新用量" : "刷新配额", () => actions.refreshQuota(model.selection?.instanceId));
-  const update = control(document, "", "查看 IrisRail 更新", () => openSettings("updates"));
+  const update = control(document, "", "查看 Iris 更新", () => openSettings("updates"));
   update.className = "ir-update-chip";
   update.append(icon(document, "export"), element(document, "span", "", "有新版本"), icon(document, "chevron"));
   const sessionColumn = element(document, "div", "ir-usage-column"), quotaColumn = element(document, "div", "ir-usage-column");
@@ -686,6 +686,7 @@ export function createComposer(document, actions, side = false) {
     }
     if (panel.matches(":popover-open")) detail();
     layout();
+    return subscription;
   }
   return { mount, render, layout, show, isOpen: () => panel.matches(":popover-open"), dispose() { open(false); signal.abort(); resize.disconnect(); host.remove(); } };
 }

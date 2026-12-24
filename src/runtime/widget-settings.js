@@ -64,6 +64,11 @@ export const widgetStyle = `
   .ir-stats .ir-st-top .ir-usage-scope button { font-size:clamp(9px,3.65cqi,11px); padding:4px 0; }
   .ir-widget .ir-setting-copy, .ir-usage-options .ir-setting-copy { flex-basis:115px; }
 }
+@container ir-stats (max-width:230px) {
+  .ir-stats .ir-st-top .ir-usage-scope { width:100%; }
+  .ir-stats .ir-st-top .ir-usage-scope button { font-size:10px; }
+  .ir-stats .ir-usage-tools button span { display:inline; }
+}
 `;
 
 function row(document,label,hint,action) {
@@ -79,8 +84,7 @@ export function usagePreferences(document,root,source,options,l,configure,saving
   const el = (tag, cls, value) => element(document, tag, cls, value);
   const all = source === "options";
   const head = el("div","ir-w-title");
-  head.append(el("h3","",all ? l("统计选项","Usage options") : source === "localUsage" ?
-    l("查看这台 Mac 的模型用量","See model usage on this Mac") : l("按账号查看额度","View quota by account")));
+  head.append(el("h3","",all ? l("统计选项","Usage options") : l("按账号查看额度","View quota by account")));
   root.append(head);
   const section = el("div","ir-setting-section");
   function toggle(key,label,hint,disabled = false) {
@@ -93,25 +97,19 @@ export function usagePreferences(document,root,source,options,l,configure,saving
     button.append(el("span"));
     section.append(row(document,label,hint,button));
   }
-  if (all || source === "localUsage") toggle("localUsage",l("本机用量","This Mac"),
-    l("打开时读取已授权的 Codex、AGY 本机记录，按模型统计 Token。结果缓存 5 分钟。",
-      "Read authorized Codex and AGY logs on demand. Model totals are cached for 5 minutes."));
-  if (all || source === "accountUsage") {
-    toggle("accountUsage",l("账号用量","Accounts"),
-      l("查看 5 小时和每周剩余额度、重置时间。点击账号名可设置别名。",
-        "View 5-hour and weekly limits and reset times. Click a name to edit it."));
-    if (all) {
-      toggle("history",l("记录额度走势","Record quota history"),
-        l("开启账号用量后可选。仅在本机保存最近 7 天的额度读数，无需额外查询。",
-          "Requires Accounts. Keep seven days of existing quota readings on this Mac without extra requests."),!options.accountUsage);
-      toggle("daily",l("Codex 官方日报","Codex daily reports"),
-        l("在账号页查询所选 Codex 的每日 Token，缓存 1 小时。与本机用量有重叠。",
-          "Fetch daily tokens for the selected Codex account. Cached for an hour. Overlaps local usage."),!options.accountUsage);
-    }
+  toggle("accountUsage",l("账号用量","Accounts"),
+    l("查看各账号的剩余额度和重置时间，点击名称可修改别名。","Show limits and reset times. Select a name to edit it."));
+  if (all) {
+    toggle("history",l("记录额度走势","Record quota history"),
+      l("在本机保留 7 天的额度读数，无需额外查询。","Keep seven days of readings locally without extra requests."),!options.accountUsage);
+    toggle("daily",l("Codex 官方日报","Codex daily reports"),
+      l("默认关闭。展开后查询所选账号，结果缓存 1 小时。","Off by default. Expand to read one account. Cached for an hour."),!options.accountUsage);
+    toggle("localUsage",l("本机 Token 与模型","Tokens and models on this Mac"),
+      l("在账号页展开或在菜单栏选择今日 Token 时，按授权读取本机记录，缓存 5 分钟。","Reads authorized local records when expanded in Accounts or when today’s tokens are selected in the menu bar. Cached for five minutes."));
   }
   root.append(section);
   root.append(el("p","ir-st-caption",all ?
-    l("这些设置只影响这台 Mac 的统计页。手机小组件的同步内容需单独选择。","These settings affect the Mac views only. Choose widget exports separately.") :
+    l("仅影响这台 Mac。手机小组件的同步内容单独设置。","These settings affect the Mac views only. Choose widget exports separately.") :
     l("默认关闭。可在右上角「统计选项」随时调整，开启后不会自动同步到手机。",
       "Off by default. Change this under Usage options at any time. Phone sync stays off.")));
   if (!ready || failed) {
@@ -141,13 +139,13 @@ export function widgetPanel(document,root,actions,l) {
       choosing:l("请先完成另一个窗口中的文件夹选择。","Finish selecting a folder in the other window."),
       folder:l("无法访问文件夹。请检查 iCloud Drive 和 Mac 文件权限。","Check iCloud Drive and folder access on the Mac."),
       conflict:l("已有其他来源的摘要，请先在原 Mac 上停止同步。","A summary already exists. Stop sync on the original Mac first."),
-      legacy:l("旧版使用单独的登录项。确认设置后将交给 IrisRail 更新。","Review your settings to move the old login item into IrisRail."),
+      legacy:l("旧版使用单独的登录项。确认设置后将交给 Iris 更新。","Review your settings to move the old login item into Iris."),
       disconnected:l("请运行 T3，在「本机连接」完成配对，然后重试。","Start T3, pair under Local connection and try again."),
       changed:l("账号或配置已变化，请重新选择。","An account or setting changed. Select again."),
       cleanup:l("已停止同步。无法清除旧摘要，请手动检查 iCloud 中的 IrisRail-usage.json。","Stopped. Check IrisRail-usage.json in iCloud and remove any old data."),
       modified:l("已有修改过的脚本。请先将原 IrisRail.js 改名备份，再安装新版。","Rename the edited IrisRail.js before installing a new copy."),
       update:l("请先更新小组件脚本，升级时会备份原文件。","Update the widget script first. The previous copy will be backed up."),
-      invalid_config:l("无法读取本机配置，请检查 IrisRail 文件权限。","Check IrisRail permissions on this Mac."),
+      invalid_config:l("无法读取本机配置，请检查 Iris 文件权限。","Check Iris permissions on this Mac."),
       widget_unavailable:l("同步未完成，请检查本机连接、账号授权和 iCloud 文件权限。","Check pairing, account access and iCloud permissions.")
     };
     return errors[code] ?? errors.widget_unavailable;

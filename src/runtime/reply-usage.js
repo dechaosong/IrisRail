@@ -3,7 +3,7 @@ import { element } from "./controls.js";
 
 // AssistantMessageMeta in T3 0.1.13 renders this paragraph in either the message
 // row or a separate assistant-meta row after trailing tools. Stay out of markdown.
-const timeSelector = '[data-timeline-root] :is([data-timeline-row-kind="message"][data-message-role="assistant"], [data-timeline-row-kind="assistant-meta"])[data-message-id] > div > div.flex.items-center.tabular-nums > p.text-muted-foreground.tabular-nums:last-child';
+export const timeSelector = '[data-timeline-root] :is([data-timeline-row-kind="message"][data-message-role="assistant"], [data-timeline-row-kind="assistant-meta"])[data-message-id] > div > div.flex.items-center.tabular-nums > p.text-muted-foreground.tabular-nums:last-child';
 const styles = `
 .ir-reply-usage { font: inherit; font-variant-numeric: tabular-nums; line-height: inherit; color: var(--muted-foreground, GrayText); background: none; border: 0; padding: 0 2px; border-radius: 3px; cursor: pointer; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .ir-reply-usage:is(:hover,:focus-visible,[aria-expanded=true]) { color: var(--foreground, CanvasText); background: var(--muted, ButtonFace); }

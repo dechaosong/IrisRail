@@ -1,4 +1,4 @@
-import { configData, protocolHeader } from "./snapshots.mjs";
+import { configData, modelPreferences, protocolHeader } from "./snapshots.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
 function requestFailure(exit) {
@@ -18,6 +18,19 @@ export function applyConfig(current, event) {
     return next;
   }
   if (!current) return current;
+  if (event.type === "settingsPatched" || event.type === "settingsUpdated") {
+    const full = event.type === "settingsUpdated";
+    const settings = (full ? event.payload.settings : event.payload.set) ?? {};
+    const changed = key => full || Object.hasOwn(settings, key) || event.payload.reset?.includes(key);
+    const favorites = changed("favorites"), providers = changed("providerModelPreferences");
+    if (!favorites && !providers) return current;
+    const next = modelPreferences(settings, current.providers);
+    const previous = current.modelPreferences;
+    return { ...current, modelPreferences: {
+      favorites: favorites ? next.favorites : previous?.favorites ?? [],
+      providers: providers ? next.providers : previous?.providers ?? {}
+    } };
+  }
   if (event.type === "usageLimitSourcesUpdated") {
     return { ...current, usageLimitSources: configData({ usageLimitSources: event.payload.sources }).usageLimitSources };
   }

@@ -95,7 +95,7 @@ function bindBridge() {
     const route = composerRoute(location.href), data = document.documentElement.dataset, draft = state();
     function describe(ref) {
       const selection = composerSelection(ref, draft);
-      return JSON.stringify(ref ? { ...ref, ...Object.fromEntries(["environmentId", "instanceId", "model", "effort", "draftThreadKey"]
+      return JSON.stringify(ref ? { ...ref, ...Object.fromEntries(["environmentId", "projectId", "instanceId", "model", "effort", "draftThreadKey"]
         .filter(field => typeof selection?.[field] === "string").map(field => [field, selection[field]])) } : {});
     }
     let child;

@@ -9,7 +9,7 @@ const maxScalarRawChars = 65536;
 const maxSkipDepth = 4096;
 const maxModelsPerTurn = 64;
 
-const schemas = {
+const usageSchemas = {
   root: {
     snapshotSequence: "scalar",
     environmentId: "scalar",
@@ -101,6 +101,19 @@ const schemas = {
   }
 };
 
+// These consumers join the same receipts differently. Preserve their ownership and
+// timeline checks without materializing message, command, diff or reasoning bodies.
+const receiptSchemas = {
+  ...usageSchemas,
+  run: { ...usageSchemas.run, status: "scalar", completedAt: "scalar" },
+  turnItem: { ...usageSchemas.turnItem, phase: "scalar", delivery: "scalar", streaming: "scalar", messageId: "scalar" }
+};
+const collaborationSchemas = {
+  root: usageSchemas.root, thread: { id: "scalar" },
+  projection: { thread: usageSchemas.projection.thread, subagents: { kind: "array", item: { kind: "object", schema: "job" } } },
+  job: { id: "scalar", runId: "scalar", threadId: "scalar", result: "scalar", resultOmitted: "scalar" }
+};
+
 const isSpace = c => c === 32 || c === 9 || c === 10 || c === 13;
 const isDelim = c => isSpace(c) || c === 44 || c === 125 || c === 93;
 const isPrimStart = c => c === 45 || (c >= 48 && c <= 57) || c === 116 || c === 102 || c === 110;
@@ -112,7 +125,8 @@ export function clampHistoryLimit(value, fallback) {
   return Number.isSafeInteger(value) && value > 0 ? Math.min(value, fallback) : fallback;
 }
 
-function createUsageSnapshotParser(ref, maxRecords) {
+function createUsageSnapshotParser(ref, maxRecords, summary) {
+  const schemas = summary === "collaboration" ? collaborationSchemas : summary ? receiptSchemas : usageSchemas;
   const root = {}, stack = [], skipOpen = [];
   let done = false, strMode = null, strEscaped = false, strBuf = "", strOverflow = false;
   let primMode = null, primBuf = "", retainedRecords = 0, limitReason = null;
@@ -137,6 +151,12 @@ function createUsageSnapshotParser(ref, maxRecords) {
   }
 
   function keepElement(name, item) {
+    if (summary) {
+      if (name === "turnItems") return !!item.providerTurnId && !!item.runId;
+      if (name === "visibleTurnItems") return summary === "reply-usage" && item.visibility === "local" && item.item?.type === "assistant_message";
+      if (name === "subagents") return item.threadId === ref.threadId && !!item.id && !!item.runId;
+      return name !== "providerThreads";
+    }
     if (name === "turnItems") return item.type === "compaction" && item.status === "completed";
     if (name === "visibleTurnItems") {
       return item.visibility === "local" && item.item?.type === "compaction" &&
@@ -184,7 +204,8 @@ function createUsageSnapshotParser(ref, maxRecords) {
           }
           continue;
         }
-        const limit = strMode === "key" ? maxKeyRawChars : maxScalarRawChars;
+        const limit = strMode === "key" ? maxKeyRawChars :
+          stack.at(-1)?.schema === "job" && stack.at(-1).key === "result" ? Infinity : maxScalarRawChars;
         const start = i;
         let closed = false;
         while (i < len) {
@@ -373,13 +394,23 @@ function createUsageSnapshotParser(ref, maxRecords) {
   };
 }
 
-export async function streamUsageHistorySnapshot(response, ref, options = {}, signal) {
-  signal?.throwIfAborted();
+export function streamUsageHistorySnapshot(response, ref, options = {}, signal) {
   const maxBytes = clampHistoryLimit(options.maxBytes, defaultHistoryByteLimit);
   const maxRecords = clampHistoryLimit(options.maxRecords, defaultHistoryRecordLimit);
+  return streamProjection(response, ref, signal, maxBytes, maxRecords);
+}
+
+export function streamHistorySummary(response, ref, summary, signal) {
+  // Replaces an unbounded response.json() read. A partial receipt cannot certify totals.
+  if (!["reply-usage", "throughput", "collaboration"].includes(summary)) throw Error("invalid_history_summary");
+  return streamProjection(response, ref, signal, Infinity, Infinity, summary);
+}
+
+async function streamProjection(response, ref, signal, maxBytes, maxRecords, summary) {
+  signal?.throwIfAborted();
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
-  const parser = createUsageSnapshotParser(ref, maxRecords);
+  const parser = createUsageSnapshotParser(ref, maxRecords, summary);
   let bytesRead = 0, limitReason = null, streamEnded = false;
   const onAbort = () => { void reader.cancel(signal.reason).catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });

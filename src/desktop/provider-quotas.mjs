@@ -3,7 +3,7 @@ import { lstatSync } from "node:fs";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { accountKey, antigravityProfile, antigravityProbe, codexBinary, codexProbe, readRoutes, t3StateDir, withAntigravityWakeup } from "./quota-probes.mjs";
+import { accountKey, antigravityProfile, antigravityProbe, codexBinary, codexProbe, quotaAccountKeys, readRoutes, t3StateDir, withAntigravityWakeup } from "./quota-probes.mjs";
 import { createQuotaWakeup } from "./quota-wakeup.mjs";
 import { windowKind } from "../adapters/usage.mjs";
 import { hostResetCards, isAntigravity, quotaFreshUntil } from "../adapters/quota-cache.mjs";
@@ -127,7 +127,7 @@ function providerInfo(raw) {
     .map(({ id, label, kind, windowDurationMins, usedPercent, resetsAt, modelIds }) =>
       ({ id, label: safeLabel(label), kind, windowDurationMins, usedPercent, remainingPercent: 100 - usedPercent, resetsAt: resetAt(resetsAt), modelIds }));
   return { instanceId: raw.instanceId, driver, label: safeLabel(raw.displayName ?? raw.name) || (raw.instanceId === "codex" ? "Codex" : raw.instanceId),
-    account: accountKey(raw.auth?.email), workspace: driver === "codex" && raw.auth?.workspaceId,
+    account: accountKey(raw.auth?.email), workspace: (driver === "codex" || isAntigravity(driver)) && raw.auth?.workspaceId,
     plan: safeLabel(raw.auth?.label), auth: raw.auth?.status, type: raw.auth?.type,
     enabled: raw.enabled !== false, home: raw.runtimePaths?.homePath, shadowHome: raw.runtimePaths?.shadowHomePath,
     windows, poolModelIds: isAntigravity(driver) ? nativePoolModelIds(windows) : undefined,
@@ -137,7 +137,7 @@ function providerInfo(raw) {
 
 const blocked = status => status === "unauthenticated" || status === "interactionRequired";
 const authentication = provider => [provider.driver, provider.auth, provider.type, provider.account, provider.enabled, provider.home, provider.shadowHome,
-  ...(provider.workspace ? [provider.workspace] : [])];
+  ...(provider.workspace ? [provider.workspace] : []), ...(provider.profile ? [provider.profile] : [])];
 
 function wakeupContext(provider, environmentId, stateDir) {
   const file = join(antigravityProfile(provider.instanceId, stateDir), "antigravity-oauth-token");
@@ -165,7 +165,7 @@ const maxDiskAge = 7 * 86400000;
 const diskWrites = new Map();
 
 function quotaDisk(file, now) {
-  const report = error => console.warn("IrisRail：额度缓存不可用", error.code ?? error.name);
+  const report = error => console.warn("Iris：额度缓存不可用", error.code ?? error.name);
   const recent = entry => Date.parse(entry?.checkedAt) > now() - maxDiskAge && Date.parse(entry.checkedAt) <= now();
   async function read() {
     try { return Object.fromEntries(Object.entries(JSON.parse(await readFile(file, "utf8"))).filter(([, value]) => recent(value))); }
@@ -259,12 +259,20 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     }
     for (const item of raw) {
       const next = providerInfo(item), id = next.instanceId;
+      const eligible = isAntigravity(next.driver) && next.enabled && next.auth === "authenticated" &&
+        (!next.type || ["oauth-personal", "oauth-business"].includes(next.type));
+      if (eligible) {
+        // Pin the verified T3 login across credential renewals. Keep the local
+        // history key private and use a separate opaque ID for display.
+        const { identity, key } = quotaAccountKeys(environmentId, "antigravity", id, item.auth);
+        if (identity) next.menuScope = "agy:" + createHash("sha256").update("menu:" + key).digest("hex");
+        // A profile-only sign-in must also invalidate cached reads when it changes.
+        if (!next.account) next.profile = identity;
+      }
       const previous = providers.get(id);
       if (JSON.stringify(previous) === JSON.stringify(next)) continue;
       const authChanged = !previous || JSON.stringify(authentication(previous)) !== JSON.stringify(authentication(next));
       if (authChanged) discard(id);
-      const eligible = isAntigravity(next.driver) && next.enabled && next.auth === "authenticated" &&
-        (!next.type || ["oauth-personal", "oauth-business"].includes(next.type));
       const modelsChanged = JSON.stringify(previous?.poolModelIds) !== JSON.stringify(next.poolModelIds);
       wake?.sync(id, eligible, authChanged || modelsChanged, next.account);
       if (previous?.driver !== next.driver) routes.delete(id);
@@ -301,7 +309,8 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     const scoped = agy || driver === "codex";
     const wakeScope = agy ? wake?.scope(instanceId) : undefined;
     const diskKey = wakeScope || (disk || scoped) && createHash("sha256").update(JSON.stringify([environmentId, instanceId, authentication(provider), route])).digest("hex");
-    const base = { instanceId, driver, label, ...(scoped && { quotaScope: diskKey }) };
+    const base = { instanceId, driver, label, ...(scoped && { quotaScope: diskKey }),
+      ...(provider.menuScope && { menuScope: provider.menuScope }) };
     const bridgeCodex = driver === "codex" && provider.enabled && Boolean(route?.loopbackBridge && route?.bridgeNoAuth) &&
       (!provider.auth || provider.auth === "unknown") && !provider.type;
     const codex = driver === "codex" && provider.enabled && ((provider.auth === "authenticated" && provider.type === "chatgpt") || bridgeCodex);
@@ -315,7 +324,7 @@ export function createProviderQuotas({ environmentId, stateDir = t3StateDir, too
     if (restricted) { discard(instanceId); return { value: { ...base, status: restricted } }; }
     const native = !route?.loopbackBridge && (provider.windows.length || provider.credits.resetCredits != null || provider.credits.creditsBalance != null) ? { ...base, status: "ready", plan: planLabel(provider.plan),
       checkedAt: provider.checkedAt, pools: { default: { windows: provider.windows } }, ...provider.credits } : null;
-    // Providers without an IrisRail probe get their entire reading from the latest T3 snapshot.
+    // Providers without an Iris probe get their entire reading from the latest T3 snapshot.
     if (!scoped) return { value: native ?? { ...base, status: "unavailable" } };
     const nativeCardsComplete = native?.resetCredits != null && native.resetCreditExpiries.length === native.resetCredits;
     const nativeUntil = codex && provider.windows.length && native?.creditsBalance != null && nativeCardsComplete ? quotaFreshUntil(native) : 0;

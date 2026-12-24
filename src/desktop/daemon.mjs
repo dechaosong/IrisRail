@@ -8,6 +8,7 @@ import { createHostPrivacy, fileState, atomicJson } from "./host-privacy.mjs";
 import { t3StateDir } from "./quota-probes.mjs";
 import { createSession } from "./session.mjs";
 import { controlApi, revisions, windowCredentials } from "./control.mjs";
+import { menuBarService } from "./menu-bar.mjs";
 import { widgetSync } from "./widget-sync.mjs";
 import { quotaSource } from "./source.mjs";
 import { listenQuota } from "../quota/server.mjs";
@@ -16,7 +17,7 @@ const ipcFile = dir => join(dir, "control.sock");
 export function localRequest(dir, operation) {
   return new Promise((resolve, reject) => {
     const peer = net.connect(ipcFile(dir));
-    if (operation !== "resume") peer.setTimeout(30000, () => peer.destroy(new Error("IrisRail 守护响应超时")));
+    if (operation !== "resume") peer.setTimeout(30000, () => peer.destroy(new Error("Iris 守护响应超时")));
     peer.once("error", reject);
     peer.on("connect", () => peer.write(operation + "\n"));
     let text = "";
@@ -55,7 +56,7 @@ async function openIpc(dir, handle) {
       if (probe.code !== "ECONNREFUSED") throw error;
       await unlink(ipcFile(dir)); await listen(); await chmod(ipcFile(dir), 0o600); return ipc;
     }
-    throw new Error("IrisRail 守护已在运行");
+    throw new Error("Iris 守护已在运行");
   }
   await chmod(ipcFile(dir), 0o600);
   return ipc;
@@ -72,9 +73,10 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
   let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
+  const menuBar = process.platform === "darwin" && menuBarService({ active: () => activation.enabled && !stopped });
   const widgets = widgetSync({ dir, request: op => session.widgetRequest(op), changed:revision.change,
     active:() => activation.enabled && !stopped, ...widgetOptions });
-  const status = () => ({ widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
+  const status = () => ({ ...(menuBar && { menuBar: true }), widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
     ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => activation.enabled ? sources.read() : { version: 1, accounts: [] },
     controller: (...args) => controller(...args) });
@@ -93,6 +95,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     stopped = true; lifetime.abort(); clearInterval(interval); unsubscribeUpdates?.();
     revision.change();
     await Promise.allSettled([scanning, writing, dialog?.result]);
+    if (menuBar) await menuBar.close();
     await session.close();
     await widgets.close();
     await clearWindows();
@@ -102,7 +105,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const info = await stat(dir);
-    if (info.uid !== process.getuid()) throw new Error("IrisRail 目录所有者不匹配");
+    if (info.uid !== process.getuid()) throw new Error("Iris 目录所有者不匹配");
     if ((info.mode & 0o077) !== 0) await chmod(dir, 0o700);
     usageState = await fileState(usageFile).catch(() => ({value:{},info:null}));
     const usageOptions = Object.fromEntries(usageKeys.map(key => [key,usageState.value[key] === true]));
@@ -128,6 +131,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         activation = next;
         if (enabled !== previous) {
           if (!enabled) dialog?.controller.abort();
+          if (!enabled && menuBar) menuBar.stop();
           widgets.schedule();
           revision.change();
           if (enabled) await session.resume();
@@ -158,7 +162,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       writing = change.catch(() => {});
       return change;
     }
-    controller = controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, setUsage, widgets });
+    controller = controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, setUsage, widgets, menuBar });
     const [runtime, navigationBridge] = await Promise.all(["ui-runtime.js", "edge-mv3/navigation-bridge.js"]
       .map(name => readFile(new URL("../../dist/" + name, import.meta.url), "utf8")));
     const restored = activation.enabled && session.restore();
@@ -215,7 +219,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const input = JSON.parse(operation.slice("widget-sync ".length));
         return widgets.act(input,{ cli:true });
       }
-      if (!activation.enabled) throw new Error("IrisRail 已停用");
+      if (!activation.enabled) throw new Error("Iris 已停用");
       if (operation === "widgets" || operation.startsWith("widgets-read ")) return session.widgetRequest(operation);
       if (operation === "check-update" && updates) return updates.act({ action: "check" });
       if (operation === "pair") { await session.pair(); return status(); }
@@ -235,9 +239,9 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         if (target && target !== prompted && !resuming && !stopped) {
           try {
             if (await foreground(target) && activation.enabled && !resuming && !stopped) {
-              void confirmReopen(target, true).catch(error => console.error("IrisRail startup prompt:", error.message));
+              void confirmReopen(target, true).catch(error => console.error("Iris startup prompt:", error.message));
             }
-          } catch (error) { console.error("IrisRail foreground check:", error.message); }
+          } catch (error) { console.error("Iris foreground check:", error.message); }
         }
         return;
       }
