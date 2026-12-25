@@ -32,11 +32,11 @@ export function menuText(data, now = Date.now()) {
   function reading(window, short, long) {
     if (window !== null && (!Number.isFinite(window?.remaining) || window.remaining < 0 || window.remaining > 100 ||
       !count(window.reset) || window.reset > 8640000000000000 || typeof window.stale !== "boolean")) invalid();
-    const valid = window && (!window.reset || window.reset > now);
-    const status = valid && window.stale ? english ? "Previous" : "上次读数" : "";
-    const percent = valid ? (used ? 100 - window.remaining : window.remaining) : null;
-    const value = valid ? Math.round(percent) + "%" : "—";
-    const reset = valid && window.reset ? new Date(window.reset).toLocaleString(english ? "en-US" : "zh-CN",
+    const expired = window?.reset && window.reset <= now;
+    const status = window && (window.stale || expired) ? english ? "Previous" : "上次读数" : "";
+    const percent = window ? (used ? 100 - window.remaining : window.remaining) : null;
+    const value = window ? Math.round(percent) + "%" : "—";
+    const reset = window?.reset && !expired ? new Date(window.reset).toLocaleString(english ? "en-US" : "zh-CN",
       { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
     const hint = reset ? reset + (english ? " reset" : " 重置") : "";
     lines.push(long + " " + mode + "   " + value + (status ? "   " + status : "") + (hint ? "    " + hint : ""));

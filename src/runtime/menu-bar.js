@@ -434,18 +434,29 @@ export function menuBarPublisher(page, desktop, usage, failed, providers) {
       if (selected) void providers.refreshQuota(ref.instance, ifStale, current.id);
     });
   }
+  let previous = new Map();
   function selectedSources(periodic) {
-    if (!flags.menuSources.length) return [];
-    const data = providers.accounts({ menu: true }), available = choices(data), selected = [];
+    if (!flags.menuSources.length) { previous.clear(); return []; }
+    const data = providers.accounts({ menu: true, pinned: true }), available = choices(data), selected = [];
+    const next = new Map();
     for (const ref of flags.menuSources) {
-      const row = available.get(sourceKey(ref));
+      const key = sourceKey(ref), row = available.get(key);
       const entry = { brand: ref.brand, pool: ref.pool, number: row?.number ?? 0 };
       if (ref.alias) entry.alias = ref.alias;
-      if (periodOn(ref, "five", flags)) entry.five = quota(row, "five");
-      if (periodOn(ref, "week", flags)) entry.week = quota(row, "week");
+      const account = row?.account;
+      const transient = account && (account.refreshing || account.refreshFailed ||
+        ["idle", "loading", "failed", "unavailable"].includes(account.status));
+      for (const kind of ["five", "week"]) {
+        if (!periodOn(ref, kind, flags)) continue;
+        entry[kind] = quota(row, kind);
+        const old = previous.get(key)?.[kind];
+        if (!entry[kind] && transient && old && !row.pool[kind]) entry[kind] = { ...old, stale: true };
+      }
+      if (row && ref.scope) next.set(key, entry);
       selected.push(entry);
       if (row && hasPeriod(ref, flags)) sample(data, row, periodic);
     }
+    previous = next;
     return selected;
   }
   function publish(periodic = false) {
@@ -503,6 +514,7 @@ export function menuBarPublisher(page, desktop, usage, failed, providers) {
       working = active;
       flags = options;
       subscription = enabled ? data : null;
+      if (!enabled || !flags.menuFixed) previous.clear();
       if (!enabled || !flags.menuTokens) forget();
       const next = enabled ? (flags.menuInterval ?? defaultMenuInterval) * 60000 : 0;
       if (interval !== next) {

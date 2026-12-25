@@ -22,8 +22,12 @@ test("the menu exposes only selected aggregate numbers, including stale, missing
   assert.equal(menuText({ ...basic, used: true, five }).title, "5h 36%");
   assert.equal(menuText({ ...basic, english: true, tokens: "off", week: null }).title, "7d —  Σ—");
   const expired = menuText({ ...basic, week: { ...week, reset: 10 } }, 11);
-  assert.equal(expired.title, "7d —");
-  assert.equal(expired.sections[0].rows[0].status, "");
+  assert.equal(expired.title, "7d 83%");
+  assert.equal(expired.sections[0].rows[0].status, "上次读数");
+  assert.equal(expired.sections[0].rows[0].hint, "");
+  const reset = menuText({ ...basic, five: { ...five, reset: 10 } }, 10);
+  assert.equal(reset.title, "5h 64%");
+  assert.equal(reset.sections[0].rows[0].status, "上次读数");
   assert.throws(() => menuText({ ...basic, tokens: "private" }), /invalid_menu_bar/);
   assert.throws(() => menuText({ ...basic, five: { ...five, remaining: 102 } }), /invalid_menu_bar/);
   const report = { providers: ["codex"], days: [{ day:"2026-01-01", input: 100, cached: 75, output: 33, reasoning: 12 }] };
@@ -180,6 +184,17 @@ test("fixed quota reads verify the environment and account, refresh only selecte
   sync();
   assert.deepEqual(sent.at(-1).sources.map(s => s.alias), ["Work", undefined]);
   assert.doesNotMatch(JSON.stringify(sent), /private|second|scope|instance/i);
+  const original = account.pools;
+  account.pools = [{ id: "gemini" }, { id: "claude-gpt", five: { remaining: 0 } }];
+  account.refreshing = true; sync();
+  assert.deepEqual(sent.at(-1).sources.map(s => [s.five.remaining, s.five.stale, s.week?.remaining]),
+    [[77, true, undefined], [0, false, 40]]);
+  account.refreshing = false; account.refreshFailed = true; sync();
+  assert.equal(sent.at(-1).sources[0].five.remaining, 77);
+  account.refreshFailed = false; sync();
+  assert.equal(sent.at(-1).sources[0].five, null);
+  account.pools = original; sync();
+  assert.equal(sent.at(-1).sources[0].five.stale, false);
   scope.id = "another"; sync();
   assert.ok(sent.at(-1).sources.every(s => s.five === null && s.week === null));
   scope.id = "private-env"; sync();

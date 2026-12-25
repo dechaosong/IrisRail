@@ -64,7 +64,8 @@ export function quotaCache(storage) {
     read(environmentId) { return staleQuotas(environments[environmentId], true); },
     save(environmentId, quotas) {
       const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => verifiedReading(account)).map(([id, account]) => [
-        id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver }),
+        id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver,
+            ...(account.menuScope && { menuScope: account.menuScope }) }),
           plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits, resetCreditExpiries: account.resetCreditExpiries,
           pools: Object.fromEntries(Object.entries(account.pools ?? {}).map(([key, pool]) => [key, {
             label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
