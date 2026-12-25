@@ -207,6 +207,12 @@ test("a verified AGY menu pin survives credential renewal in the picker and neve
   await page.click("[data-setting=menuBar]", "modal");
   await openPicker(page);
   await page.waitFor("old reading", () => menuReports.at(-1)?.sources?.[0]?.week?.remaining === 43);
+  await page.evaluate(() => { fixtureConnecting = true; menuReports.length = 0; });
+  await refresh();
+  await page.waitFor("reconnecting keeps the pinned weekly reading", () =>
+    menuReports.at(-1)?.sources?.[0]?.week?.remaining === 43 && menuReports.at(-1).sources[0].week.stale);
+  assert.ok(await page.evaluate(() => menuReports.every(report => report.sources[0].week?.remaining === 43)));
+  await page.evaluate(() => { fixtureConnecting = false; fixtureGeneration = "renewed"; });
   agy.quotaScope = "renewed";
   Object.assign(agy.pools.gemini.windows[0], { remainingPercent: 28, usedPercent: 72 });
   await refresh();

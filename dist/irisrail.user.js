@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Iris
 // @namespace    io.github.dechaosong.irisrail
-// @version      3.2.0
+// @version      3.2.1
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -1109,7 +1109,8 @@ function quotaCache(storage) {
     read(environmentId) { return staleQuotas(environments[environmentId], true); },
     save(environmentId, quotas) {
       const accounts = Object.fromEntries(Object.entries(quotas).filter(([, account]) => verifiedReading(account)).map(([id, account]) => [
-        id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver }),
+        id, { ...(account.quotaScope && { quotaScope: account.quotaScope, driver: account.driver,
+            ...(account.menuScope && { menuScope: account.menuScope }) }),
           plan: safe(account.plan), checkedAt: account.checkedAt, creditsBalance: account.creditsBalance, resetCredits: account.resetCredits, resetCreditExpiries: account.resetCreditExpiries,
           pools: Object.fromEntries(Object.entries(account.pools ?? {}).map(([key, pool]) => [key, {
             label: safe(pool.label), windows: pool.windows.map(({ id, kind, label, usedPercent, remainingPercent, checkedAt, resetsAt,
@@ -11082,18 +11083,29 @@ function menuBarPublisher(page, desktop, usage, failed, providers) {
       if (selected) void providers.refreshQuota(ref.instance, ifStale, current.id);
     });
   }
+  let previous = new Map();
   function selectedSources(periodic) {
-    if (!flags.menuSources.length) return [];
-    const data = providers.accounts({ menu: true }), available = choices(data), selected = [];
+    if (!flags.menuSources.length) { previous.clear(); return []; }
+    const data = providers.accounts({ menu: true, pinned: true }), available = choices(data), selected = [];
+    const next = new Map();
     for (const ref of flags.menuSources) {
-      const row = available.get(sourceKey(ref));
+      const key = sourceKey(ref), row = available.get(key);
       const entry = { brand: ref.brand, pool: ref.pool, number: row?.number ?? 0 };
       if (ref.alias) entry.alias = ref.alias;
-      if (periodOn(ref, "five", flags)) entry.five = quota(row, "five");
-      if (periodOn(ref, "week", flags)) entry.week = quota(row, "week");
+      const account = row?.account;
+      const transient = account && (account.refreshing || account.refreshFailed ||
+        ["idle", "loading", "failed", "unavailable"].includes(account.status));
+      for (const kind of ["five", "week"]) {
+        if (!periodOn(ref, kind, flags)) continue;
+        entry[kind] = quota(row, kind);
+        const old = previous.get(key)?.[kind];
+        if (!entry[kind] && transient && old && !row.pool[kind]) entry[kind] = { ...old, stale: true };
+      }
+      if (row && ref.scope) next.set(key, entry);
       selected.push(entry);
       if (row && hasPeriod(ref, flags)) sample(data, row, periodic);
     }
+    previous = next;
     return selected;
   }
   function publish(periodic = false) {
@@ -11151,6 +11163,7 @@ function menuBarPublisher(page, desktop, usage, failed, providers) {
       working = active;
       flags = options;
       subscription = enabled ? data : null;
+      if (!enabled || !flags.menuFixed) previous.clear();
       if (!enabled || !flags.menuTokens) forget();
       const next = enabled ? (flags.menuInterval ?? defaultMenuInterval) * 60000 : 0;
       if (interval !== next) {
@@ -11259,7 +11272,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.2.0";
+const version = "3.2.1";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -19569,13 +19582,22 @@ function install(page = window, desktop) {
   // Streaming text can trigger a render on every frame. Keep the verified
   // menu projection tied to the source frame and recheck its age once a second.
   const menuAccounts = new WeakMap();
-  function accounts({ menu = false } = {}) {
+  function accounts({ menu = false, pinned = false } = {}) {
     const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
     const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
     const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
     const localManaged = isLocalQuotaEnv(id);
     const verified = localManaged ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed :
       (candidate?.config?.providers?.length ? true : sameOrigin.verified(id));
+    // Only pinned display values can use the last local snapshot while reconnecting.
+    // Keep the picker and probes on the confirmed frame.
+    if (pinned && !verified && localManaged && id && !differentEnvironment) {
+      const quotas = recentQuotas.read(id);
+      const list = accountOverview({ quotas }, true)
+        .filter(item => item.quotaScope && !candidate?.config?.providers?.some(p =>
+          p.instanceId === item.instanceId && (p.enabled === false || p.proxy || p.needsUsageAccess || p.authStatus)));
+      return { id, list };
+    }
     const frame = verified ? candidate : null;
     const second = Math.floor(Date.now() / 1000);
     const cached = menu && frame && menuAccounts.get(frame);

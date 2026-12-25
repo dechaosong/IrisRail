@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-iris-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[正式版 v3.2.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v3.2.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 **v3.2 新增 [协作和菜单栏](#协作和菜单栏)**，两项默认关闭。插件更名为 **Iris**，仓库名、命令、数据目录和 Scriptable 文件名保持不变。已有的 T3 配对仍可能显示 IrisRail。
 
@@ -86,7 +86,7 @@
 - **鸢尾花图标**默认静态常驻。选「动态」后，当前会话工作时花瓣会轻轻开合，等待确认或输入、会话结束、静默省电或系统开启「减弱动态效果」时静止。选「隐藏」只保留订阅和用量。没有其他内容时保留一朵静态花，方便打开菜单。
 - **更新间隔**可选 1、2、5、10 分钟，默认 5 分钟。T3 主动提供的新读数会立即显示。
 
-- **额度来源**默认跟随当前模型。选择「指定来源」可同时勾选多个账号和模型池，例如 Codex 账号、Antigravity 的 Gemini 和 Claude / GPT。菜单栏按勾选顺序显示前三项，点击图标查看全部订阅及重置时间。缺失或过期的额度显示「—」，沿用缓存时在对应周期旁标注「上次读数」。
+- **额度来源**默认跟随当前模型。选择「指定来源」可同时勾选多个账号和模型池，例如 Codex 账号、Antigravity 的 Gemini 和 Claude / GPT。菜单栏按勾选顺序显示前三项，点击图标查看全部订阅及重置时间。刷新、重连或等待重置后的新额度时，指定来源保留同一账号和模型池的上次读数，点击图标可见「上次读数」标记。没有匹配的读数时显示「—」。
 - **订阅名称**可在「已选订阅」里点铅笔修改，最多 16 个字符，留空保存可恢复默认。单个 Codex 默认显示为 Codex，同时选中多个同名订阅时才加编号。自定义名称仅用于本机菜单栏及其设置，登录名不会自动带入明细。取消勾选会清除该项的名称和周期偏好。
 - **显示内容**可统一选择 5 小时、7 天和今日 Token。下拉框中每项订阅可单独切换 5h 和 7d，两个都关掉就只保留该订阅图标。关闭「显示周期标记」会保留百分比，两个数字依次对应 5 小时和 7 天。
 - **订阅绑定**在 T3 确认 Antigravity 账号后，可在登录凭证续期时保留原来的模型池、名称和周期。切换账号后需重新选择。旧版绑定仍有效时会自动升级，已失效且无法确认账号的订阅需要取消勾选后重选。
@@ -158,7 +158,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.2.0 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.2.1 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -167,13 +167,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.2.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.0/irisrail-edge-v3.2.0.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.2.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.1/irisrail-edge-v3.2.1.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.0/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.1/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

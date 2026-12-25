@@ -362,13 +362,22 @@ export function install(page = window, desktop) {
   // Streaming text can trigger a render on every frame. Keep the verified
   // menu projection tied to the source frame and recheck its age once a second.
   const menuAccounts = new WeakMap();
-  function accounts({ menu = false } = {}) {
+  function accounts({ menu = false, pinned = false } = {}) {
     const id = accountEnvironment(), generation = connectionGeneration(id), candidate = frames.get(id);
     const supportedId = desktop ? desktop.status().environmentId || localEnvironment() : sameOrigin.environmentId();
     const differentEnvironment = !!(id && supportedId && id !== supportedId && !generation);
     const localManaged = isLocalQuotaEnv(id);
     const verified = localManaged ? generation && candidate?.connectionGeneration === generation && candidate.quotaConfirmed :
       (candidate?.config?.providers?.length ? true : sameOrigin.verified(id));
+    // Only pinned display values can use the last local snapshot while reconnecting.
+    // Keep the picker and probes on the confirmed frame.
+    if (pinned && !verified && localManaged && id && !differentEnvironment) {
+      const quotas = recentQuotas.read(id);
+      const list = accountOverview({ quotas }, true)
+        .filter(item => item.quotaScope && !candidate?.config?.providers?.some(p =>
+          p.instanceId === item.instanceId && (p.enabled === false || p.proxy || p.needsUsageAccess || p.authStatus)));
+      return { id, list };
+    }
     const frame = verified ? candidate : null;
     const second = Math.floor(Date.now() / 1000);
     const cached = menu && frame && menuAccounts.get(frame);
