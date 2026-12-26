@@ -503,7 +503,7 @@ test("sidebar preferences migrate disabled features, cap personal icons and keep
   };
   assert.deepEqual(state(store), [true, true, true]);
   assert.deepEqual(store.get().rowIcons, ["archive", "unread", "branch"]);
-  assert.deepEqual(store.get().menuActions, ["rename", "pin", "tasks", "chats", "origin", "delete"]);
+  assert.deepEqual(store.get().menuActions, ["tasks", "chats", "origin"]);
   assert.deepEqual(store.get().menuLayout, ["archive", "unread", "branch", "rename", "pin", "tasks", "chats", "origin", "snooze", "copy-thread", "copy",
     "settle", "delete", "export", "regenerate-title", "context", "up", "down"]);
   storage.setItem("irisrail.settings.v1", JSON.stringify({ rowIcons: ["project-settings", "unread", "branch"],

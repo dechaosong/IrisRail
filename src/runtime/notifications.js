@@ -1,12 +1,11 @@
 import { attentionRows } from "./attention.js";
 import { statusLabel } from "./controls.js";
 import { timeMs } from "../adapters/metrics.mjs";
+import { hostHandlesAlert } from "../adapters/notifications.mjs";
 
-const nativeModes = new Set(["notifications", "notifications-and-sound"]);
 const childRuntime = new Set(["preparing", "starting", "running", "waiting"]);
 
-function coveredByHost(entry, mode) {
-  if (!nativeModes.has(mode)) return false;
+function coveredByHost(entry) {
   const { thread, child, request, status } = entry;
   if (status === "failed" || status === "completed-unread" || status === "waiting-action") return true;
   if (!request || request.kind === "auth_refresh") return false;
@@ -52,13 +51,13 @@ export function notificationTracker(deliver) {
     } catch { /* Keep ordinary completion alerts available when the bounded detail cannot be read. */ }
     const policy = state.options;
     if (environments.get(environmentId) === state && state.completions.get(value.key) === event &&
-        policy.enabled && policy.background && !nativeModes.has(policy.nativeMode) &&
+        policy.enabled && policy.background && !hostHandlesAlert(policy.nativeMode, policy.onlyWhenNeeded) &&
         (policy.canDeliver?.() ?? true)) deliver(value);
   }
   return {
     forget: id => environments.delete(id),
     accept(frame, options) {
-      const { enabled, background, nativeMode, now } = options;
+      const { enabled, background, now } = options;
       const id = frame.ref.environmentId, generation = frame.connectionGeneration;
       let state = environments.get(id);
       if (frame.shellSource !== "live" || !frame.shell) {
@@ -86,11 +85,14 @@ export function notificationTracker(deliver) {
         if (completion && !thread.latestRunStopRequested) state.completions.set(key, event);
         const seen = state.seen.get(key) ?? new Set();
         state.seen.set(key, seen);
-        if (!seen.has(event) && !baseline && enabled && background && !coveredByHost(entry, nativeMode) &&
+        const covered = coveredByHost(entry);
+        if (!seen.has(event) && !baseline && enabled && background &&
+            !(covered && hostHandlesAlert(options.nativeMode, completion && options.onlyWhenNeeded)) &&
             (!completion || !thread.latestRunStopRequested)) {
           const title = completion ? "会话已完成" : status === "failed" ? "会话失败" : statusLabel(status, request);
           const body = thread.title?.replace(/[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[邮箱]") || "打开会话";
           const value = { key, title, body };
+          if (covered) value.hostAlert = completion ? "completion" : "attention";
           if (completion) pending.push(complete(frame, state, thread, value, event));
           else deliver(value);
         }

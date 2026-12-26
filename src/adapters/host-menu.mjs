@@ -7,8 +7,8 @@ export const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], "copy-th
   snooze: ["snooze", "unsnooze"], settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], delete: ["delete"] };
 // Stable releases rename the shared host API chunk and its minified getter alias.
 // Keep each alias tied to its audited release asset instead of invoking arbitrary exports.
-const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-C16ireSR)\.js$/;
-const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD" };
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-(?:C16ireSR|yERPV0Qm))\.js$/;
+const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD", "ownerWindow-yERPV0Qm.js": "Pj" };
 const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
 
 function shortcutItem(items, id) {

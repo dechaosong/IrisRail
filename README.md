@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-iris-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[正式版 v3.2.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v3.2.2](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.2) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 **v3.2 新增 [协作和菜单栏](#协作和菜单栏)**，两项默认关闭。插件更名为 **Iris**，仓库名、命令、数据目录和 Scriptable 文件名保持不变。已有的 T3 配对仍可能显示 IrisRail。
 
@@ -141,11 +141,12 @@
 | **专注极简** | 保留额度、会话状态与关联聊天；收起缓存、测速与行尾操作，关闭拖动排序和附加右键项。 |
 | **静默省电** | 收起增强界面并暂停实时采样，随时可从设置切回。 |
 
-- **外观与行尾操作**：主会话与子任务的状态底色和左侧亮条可分别在 25%–175% 间微调（默认 100%），侧聊与分支也可按需启用子任务状态色；**突出显示项目标题** 默认关闭，开启后可选预设色或自选颜色。行尾默认提供归档、标为未读、创建聊天分支，最多显示 3 个图标，空间不足时自动收进 `⋯`。
+- **外观与行尾操作**：主会话与子任务的状态底色和左侧亮条可分别在 25%–175% 间微调（默认 100%），侧聊与分支也可按需启用子任务状态色；**突出显示项目标题** 默认关闭，开启后可选预设色或自选颜色。行尾默认提供归档、标为未读、创建聊天分支，最多显示 3 个图标，空间不足时自动收进 `⋯`。新用户的 `⋯` 菜单默认按需显示子任务、关联聊天和来源会话。重命名、置顶和删除可自行添加，已有配置保持不变。右键菜单仅在有分支起点时追加来源操作。
 - **复制与导出** 可在行尾或 `⋯` 菜单单独配置。**复制链接** 直接复制会话链接，**复制其他** 打开 T3 提供的会话 ID、路径和分支名等选项。原有的「复制」快捷操作沿用为「复制其他」。**导出 Markdown** 优先导出完整历史，只有可见消息时会在文件内注明。
 - **批量恢复** 默认关闭。在已配对的 Mac 上，打开 **会话栏 → 失败恢复 → 侧栏失败聚合与批量恢复** 后，至少有 2 个可恢复的顶层失败会话时，侧栏顶部会出现入口。可以先检查详情、点 **先试 1 个**，再恢复其余选中会话。隐藏本机环境时会关闭浮层并清空勾选。派发前逐条复查，跳过等待审批、输入或需要你完成登录等操作的会话。
 - 拖动会话左侧短条或按 `Alt + ↑ / ↓` 可调整组内顺序。在配对的桌面版，把会话从文件夹拖到置顶区即可置顶，拖回原项目可选定插入位置。若项目已折叠，直接放在标题上按原顺序放回，悬停片刻则会展开。展开的子任务和侧聊跟随父会话移动。在其他文件夹松手时，会话会留在置顶区，弹窗会提示应拖回哪个文件夹。
-- 桌面归档提供 8 秒撤销；可在 **会话栏** 按需开启 **归档定时任务前提醒**（默认关闭）与 **多环境侧栏标签与远端额度**（默认关闭，跨环境子任务与关联聊天显示环境标签，并在切换到远端环境时回退显示官方限额）。后台提醒默认关闭，开启后可提醒审批、提问、需要你处理的后台任务、失败和普通会话完成。静默成功的定时检查跳过完成提醒和未读标记。
+- 桌面归档提供 8 秒撤销；可在 **会话栏** 按需开启 **归档定时任务前提醒**（默认关闭）与 **多环境侧栏标签与远端额度**（默认关闭，跨环境子任务与关联聊天显示环境标签，并在切换到远端环境时回退显示官方限额）。静默成功的定时检查跳过完成提醒和未读标记。
+- **后台提醒** 默认关闭。开启后，若 T3 已发送系统通知，Iris 只补充鉴权刷新、部分子任务提问等提醒。若 T3 未开启系统通知，Iris 可提醒审批、提问、待处理任务、失败和普通会话完成。Iris 遵循 T3 的「仅在需要时通知」设置，定时任务成功完成时保持静默。
 - **会话过程**（**输入框 → 会话过程**，默认关闭且切换预设时保留）：**自动加载更早的轮次** 通过 T3 历史分页逐步补齐早期对话。
 - **HTML 文件与浏览器标签**（**输入框 → HTML 文件与浏览器标签**，默认开启）：控制 macOS 桌面版对消息内 HTML 文件与右栏网页 / HTML 标签的外部浏览器补充入口；正文 HTTP(S) 链接始终走 T3 原生菜单。
 
@@ -158,7 +159,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.2.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.2.2 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -167,13 +168,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.2.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.1/irisrail-edge-v3.2.1.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.2.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail-edge-v3.2.2.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.1/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 

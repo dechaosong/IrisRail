@@ -38,6 +38,7 @@ function nativeSettings(storage, observed = {}) {
     return {
       confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
       notificationMode: settings.notificationMode ?? "off",
+      notificationsOnlyWhenNeeded: settings.notificationsOnlyWhenNeeded === true,
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };
@@ -274,8 +275,8 @@ const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], "copy-thread": 
   snooze: ["snooze", "unsnooze"], settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], delete: ["delete"] };
 // Stable releases rename the shared host API chunk and its minified getter alias.
 // Keep each alias tied to its audited release asset instead of invoking arbitrary exports.
-const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-C16ireSR)\.js$/;
-const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD" };
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-(?:C16ireSR|yERPV0Qm))\.js$/;
+const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD", "ownerWindow-yERPV0Qm.js": "Pj" };
 const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
 
 function shortcutItem(items, id) {
@@ -5399,12 +5400,19 @@ function showNotification(page, { key, title, body }, onError, reveal) {
   });
 }
 
-function deliverNotification(page, value, onError) {
-  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
-  if (page.document.dispatchEvent(event)) showNotification(page, value, onError);
+function hostHandlesAlert(mode, quietCompletion = false) {
+  return mode === "notifications" || mode === "notifications-and-sound" || (mode === "sound" && quietCompletion);
 }
 
-function bindNotifications(page, signal, reveal) {
+function deliverNotification(page, value, onError) {
+  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
+  if (!page.document.dispatchEvent(event)) return;
+  // The isolated desktop runtime cannot read T3 preferences without its bridge.
+  if (page.location.protocol === "t3code:" && value.hostAlert) return;
+  showNotification(page, value, onError);
+}
+
+function bindNotifications(page, signal, reveal, readSettings) {
   const doc = page.document;
   doc.addEventListener(permissionEvent, event => {
     event.preventDefault();
@@ -5413,18 +5421,27 @@ function bindNotifications(page, signal, reveal) {
     };
     void notificationPermission(page).then(reply, () => reply("unavailable"));
   }, { signal });
-  doc.addEventListener(deliveryEvent, event => {
+  doc.addEventListener(deliveryEvent, async event => {
     event.preventDefault();
     const unavailable = () => doc.dispatchEvent(new page.Event("irisrail:notification-error:v1"));
     try {
       const value = JSON.parse(event.detail);
       if (typeof value?.title !== "string" || typeof value.body !== "string") return;
+      // Electron stores settings outside localStorage. Read them only for new
+      // background events that T3 can deliver. Keep the settings in this world.
+      if (value.hostAlert && readSettings) {
+        let settings;
+        try { settings = await readSettings(); }
+        catch { return; }
+        const quiet = value.hostAlert === "completion" && settings?.notificationsOnlyWhenNeeded === true;
+        if (signal.aborted || (!doc.hidden && doc.hasFocus()) || hostHandlesAlert(settings?.notificationMode, quiet)) return;
+      }
       showNotification(page, value, unavailable, reveal);
     } catch { unavailable(); }
   }, { signal });
 }
 
-return { notificationPermission, requestNotificationPermission, showNotification, deliverNotification, bindNotifications };
+return { notificationPermission, requestNotificationPermission, showNotification, hostHandlesAlert, deliverNotification, bindNotifications };
 })();
 modules["src/runtime/i18n.js"] = (() => {
 const english = {
@@ -5611,7 +5628,7 @@ const english = {
   "返回清单": "Back to list", "去原对话处理": "Respond in conversation", "打开原对话": "Open conversation",
   "来源会话": "Source conversation", "分支起点": "Branch point", "定位到分支起点": "Go to branch point", "关闭": "Close",
   "T3 未能打开来源会话": "Could not open the source conversation", "已打开来源会话，该回合尚未载入时间线": "Source conversation opened. That turn is not loaded in the timeline.",
-  "后台待处理与完成提醒": "Background alerts", "窗口在后台时，提醒审批、提问、需你处理的后台任务、失败和普通会话完成。定时任务成功完成时保持静默。": "Get background alerts for approvals, questions, tasks that need your action, failures and ordinary completions. Successful scheduled runs stay quiet.",
+  "后台待处理与完成提醒": "Background alerts", "T3 已开启系统通知时，只补充鉴权刷新等遗漏提醒。否则可提醒审批、提问、失败和普通会话完成。遵循 T3 的「仅在需要时通知」，定时任务成功时保持静默。": "When T3 sends system notifications, Iris only adds missing alerts such as sign-in refreshes. Otherwise Iris can alert you to approvals, questions, failures and completions. It respects T3’s “Only when needed” setting and skips successful scheduled runs.",
   "会话状态底色": "Tint rows by status", "用淡色背景区分运行、等待和完成的会话。": "Tint the background of running, waiting and completed conversations.",
   "显示左侧亮条": "Show left status bar", "沿会话行左侧显示状态色条。": "Show a colored status bar along the left edge of each conversation.",
   "桌面插件": "Desktop plugin", "停用 Iris": "Turn off Iris", "启用 Iris": "Enable Iris", "Iris 已停用": "Iris is off",
@@ -6600,7 +6617,7 @@ const commandNames = {
 const menuChoices = Object.keys(commandNames).filter(id => id !== "customize");
 const iconChoices = menuChoices.filter(id => id !== "delete");
 const extensionChoices = ["branch", "tasks", "chats", "origin", "context", "export"];
-const menuDefaults = ["rename", "pin", "tasks", "chats", "origin", "delete"];
+const menuDefaults = ["tasks", "chats", "origin"];
 
 function selectedCommands(value, choices, limit = choices.length) {
   return [...new Set(value)].filter(id => choices.includes(id)).slice(0, limit);
@@ -8277,12 +8294,11 @@ modules["src/runtime/notifications.js"] = (() => {
 const { attentionRows } = modules["src/runtime/attention.js"];
 const { statusLabel } = modules["src/runtime/controls.js"];
 const { timeMs } = modules["src/adapters/metrics.mjs"];
+const { hostHandlesAlert } = modules["src/adapters/notifications.mjs"];
 
-const nativeModes = new Set(["notifications", "notifications-and-sound"]);
 const childRuntime = new Set(["preparing", "starting", "running", "waiting"]);
 
-function coveredByHost(entry, mode) {
-  if (!nativeModes.has(mode)) return false;
+function coveredByHost(entry) {
   const { thread, child, request, status } = entry;
   if (status === "failed" || status === "completed-unread" || status === "waiting-action") return true;
   if (!request || request.kind === "auth_refresh") return false;
@@ -8328,13 +8344,13 @@ function notificationTracker(deliver) {
     } catch { /* Keep ordinary completion alerts available when the bounded detail cannot be read. */ }
     const policy = state.options;
     if (environments.get(environmentId) === state && state.completions.get(value.key) === event &&
-        policy.enabled && policy.background && !nativeModes.has(policy.nativeMode) &&
+        policy.enabled && policy.background && !hostHandlesAlert(policy.nativeMode, policy.onlyWhenNeeded) &&
         (policy.canDeliver?.() ?? true)) deliver(value);
   }
   return {
     forget: id => environments.delete(id),
     accept(frame, options) {
-      const { enabled, background, nativeMode, now } = options;
+      const { enabled, background, now } = options;
       const id = frame.ref.environmentId, generation = frame.connectionGeneration;
       let state = environments.get(id);
       if (frame.shellSource !== "live" || !frame.shell) {
@@ -8362,11 +8378,14 @@ function notificationTracker(deliver) {
         if (completion && !thread.latestRunStopRequested) state.completions.set(key, event);
         const seen = state.seen.get(key) ?? new Set();
         state.seen.set(key, seen);
-        if (!seen.has(event) && !baseline && enabled && background && !coveredByHost(entry, nativeMode) &&
+        const covered = coveredByHost(entry);
+        if (!seen.has(event) && !baseline && enabled && background &&
+            !(covered && hostHandlesAlert(options.nativeMode, completion && options.onlyWhenNeeded)) &&
             (!completion || !thread.latestRunStopRequested)) {
           const title = completion ? "会话已完成" : status === "failed" ? "会话失败" : statusLabel(status, request);
           const body = thread.title?.replace(/[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[邮箱]") || "打开会话";
           const value = { key, title, body };
+          if (covered) value.hostAlert = completion ? "completion" : "attention";
           if (completion) pending.push(complete(frame, state, thread, value, event));
           else deliver(value);
         }
@@ -11260,7 +11279,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.2.1";
+const version = "3.2.2";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -16184,7 +16203,7 @@ const hints = {
   scheduledArchiveGuard: "归档绑定了定时任务的会话前弹窗确认，提醒归档会阻断定时投递，建议改用暂缓。",
   multiEnvSupport: "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。",
   batchRecovery: "侧栏显示已配对的本机环境且有至少 2 个可恢复的顶层失败会话时，在顶部显示入口，可检查详情后批量恢复。",
-  notify: "窗口在后台时，提醒审批、提问、需你处理的后台任务、失败和普通会话完成。定时任务成功完成时保持静默。"
+  notify: "T3 已开启系统通知时，只补充鉴权刷新等遗漏提醒。否则可提醒审批、提问、失败和普通会话完成。遵循 T3 的「仅在需要时通知」，定时任务成功时保持静默。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "已停用",
@@ -19219,7 +19238,7 @@ const { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeR
 const { bindLocalHtmlClient } = modules["src/adapters/local-html-client.mjs"];
 const { bindAutoHistory, turnViewEvent } = modules["src/adapters/turn-history.mjs"];
 const { bindHostRowMenu, confirmHostDialog, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } = modules["src/adapters/host-menu.mjs"];
-const { deliverNotification, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
+const { deliverNotification, hostHandlesAlert, requestNotificationPermission } = modules["src/adapters/notifications.mjs"];
 const { accountOverview, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
 const { createTpsMeter, tpsHistoryMs, tpsWindowMs } = modules["src/adapters/throughput.mjs"];
 const { replyUsage } = modules["src/adapters/reply-usage.mjs"];
@@ -19733,17 +19752,20 @@ function install(page = window, desktop) {
     if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
     if (running) tips.unread = "会话运行中，完成后可标为未读";
     else if (!unread) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
+    const source = flags.subagents && relationSource(key, threads);
     if (flags.subagents) {
       const group = related.get(key);
       if (group?.jobs.length) extras.push("tasks");
       if (group?.chats.length) extras.push("chats");
-      if (relationSource(key, threads)) extras.push("origin");
+      // T3 links back to the parent. Extend its menu only for a specific fork point.
+      if (source?.runId) extras.push("origin");
     }
     if (flags.context && flags.hud && sameRef(ref, current()) && visibleFrame(ref)?.detail?.context) extras.push("context");
     extras.push("export");
     const busyRow = busy.has(key), canConnect = desktopWindow && !paired;
     const group = sortableGroup(row), index = group?.rows.indexOf(row);
     function applicable(id) {
+      if (id === "origin") return !!source;
       if (extensionChoices.includes(id)) return extras.includes(id);
       if (id === "up") return !!group && index > 0;
       if (id === "down") return !!group && index < group.rows.length - 1;
@@ -20602,9 +20624,15 @@ function install(page = window, desktop) {
         threads.get(key)?.pinnedAt !== job.pinnedAt) unpins.pending.delete(key);
     }
     const background = () => document.hidden || !document.hasFocus();
-    notifications.accept(frame, { enabled: flags.notify, background: background(), nativeMode: preferences().notificationMode,
-      canDeliver: () => !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
-        !["notifications", "notifications-and-sound"].includes(preferences().notificationMode),
+    const webAlerts = () => page.location.protocol === "t3code:" ? null : preferences();
+    const alerts = webAlerts();
+    notifications.accept(frame, { enabled: flags.notify, background: background(),
+      nativeMode: alerts?.notificationMode, onlyWhenNeeded: alerts?.notificationsOnlyWhenNeeded,
+      canDeliver: () => {
+        const current = webAlerts();
+        return !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
+          !hostHandlesAlert(current?.notificationMode, current?.notificationsOnlyWhenNeeded);
+      },
       readDetail: async ref => {
         const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(8000)]);
         const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);

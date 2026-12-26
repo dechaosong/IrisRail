@@ -8,7 +8,7 @@ export const commandNames = {
 export const menuChoices = Object.keys(commandNames).filter(id => id !== "customize");
 export const iconChoices = menuChoices.filter(id => id !== "delete");
 export const extensionChoices = ["branch", "tasks", "chats", "origin", "context", "export"];
-export const menuDefaults = ["rename", "pin", "tasks", "chats", "origin", "delete"];
+export const menuDefaults = ["tasks", "chats", "origin"];
 
 export function selectedCommands(value, choices, limit = choices.length) {
   return [...new Set(value)].filter(id => choices.includes(id)).slice(0, limit);

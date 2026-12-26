@@ -601,7 +601,7 @@ test("a read pinned card keeps clickable shortcuts through repeated native hover
   assert.ok(await page.evaluate(() => lastMenu.items.some(item => item.id === "unpin" && item.label === "取消置顶")));
   await page.evaluate(() => chooseItem("unpin"));
   await page.waitFor("置顶行更多菜单执行原生取消置顶", () => hostResult === "unpin");
-}, { paired: true, threads: base => [{ ...base, id: "pinned-tools", pinnedAt: 2, lastVisitedAt: "2026-11-02T00:00:00Z",
+}, { paired: true, preferences: { menuActions: ["pin"] }, threads: base => [{ ...base, id: "pinned-tools", pinnedAt: 2, lastVisitedAt: "2026-11-02T00:00:00Z",
   latestRunStartedAt: "2026-11-01T00:00:00Z", latestRunCompletedAt: "2026-11-01T02:00:00Z" }] }));
 
 test("folder and slim rows keep all three shortcuts beside native timers and move the branch into overflow once", { timeout }, t => withChat(t, async page => {
@@ -750,7 +750,7 @@ test("the MV3 bridge preserves native menu choices and excludes multi-select, ca
   await page.contextmenu(row);
   assert.deepEqual(await page.evaluate(() => lastMenu.items), await page.evaluate(() => hostItems));
   assert.equal(await page.evaluate(() => fixtureRoutes.calls.length), 0);
-}, { mv3: true }));
+}, { mv3: true, preferences: { menuActions: ["delete"] } }));
 
 test("paired open card archives once, offers undo before draft navigation and restores the original route", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(() => {
@@ -3013,6 +3013,22 @@ test("subtasks order by the event for their state, with read history stable acro
     read("read-fail-old", 36, { status: "failed", lastVisitedAt: 1100 }), read("read-fail-new", 78, { status: "failed" })
   ];
 } }));
+
+test("the native context menu only adds a source action for a known fork point", { timeout }, t => withChat(t, async page => {
+  await page.evaluate(addSidebarRows, [["fork", "slim", ""], ["child", "slim", ""]]);
+  await installHostMenu(page, true);
+  for (const [id, visible] of [["fork", true], ["child", false]]) {
+    await page.contextmenu(`#${id} [data-sidebar-row]`);
+    assert.equal(await page.evaluate(() => lastMenu.items.some(item => item.id === "irisrail-origin")), visible);
+    await page.evaluate(() => chooseItem(null));
+  }
+  await clickRowAction(page, moreAction, "child");
+  assert.ok(await page.evaluate(() => lastMenu.items.some(item => item.id === "irisrail-origin")));
+  await page.evaluate(() => chooseItem(null));
+}, { paired: true, preferences: { menuActions: ["origin"] }, threads: base => [
+  { ...base, id: "child", parentThreadId: base.id, relationshipToParent: "subagent" },
+  { ...base, id: "fork", parentThreadId: base.id, relationshipToParent: "fork", forkedFrom: { type: "run", threadId: base.id, runId: "source-run" } }
+] }));
 
 test("Edge distinguishes branch origins from side chats and jumps to the confirmed source message", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(relationQueries);

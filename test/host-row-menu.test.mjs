@@ -10,7 +10,8 @@ const releases = [
   ["0.1.14", "presentation-q1oCasyZ.js", "L"],
   ["0.1.15", "diffRendering-DymrpUg7.js", "BC"],
   ["0.1.16", "diffRendering-C4CKImKg.js", "Cw"],
-  ["0.1.17", "ownerWindow-C16ireSR.js", "wD"]
+  ["0.1.17", "ownerWindow-C16ireSR.js", "wD"],
+  ["0.1.18", "ownerWindow-yERPV0Qm.js", "Pj"]
 ];
 
 test("a t3code window skips DOM menu replay before a host environment has been published", async () => {
@@ -84,7 +85,7 @@ for (const [version, asset, getter] of releases) {
           shortcuts, applicable: () => true, labels: {}, disabled: {}, tips: {}
         }));
         layout(["pin", "copy", "snooze"], ["rename", "delete"]);
-      }, asset, getter, version === "0.1.17");
+      }, asset, getter, ["0.1.17", "0.1.18"].includes(version));
       await page.waitFor("released menu binding", () => bound());
       const click = (row, id) => page.evaluate((row, id) => actionButton(row, id).click(), row, id);
       const result = () => page.evaluate(() => results.at(-1));

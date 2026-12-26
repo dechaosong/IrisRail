@@ -93,7 +93,7 @@ try {
     const equals = cookie.indexOf("=");
     const cookieForOrigin = { name: cookie.slice(0, equals), value: cookie.slice(equals + 1), url: origin, httpOnly: true };
     const options = { browser, origin, cookieForOrigin, environmentId: descriptor.environmentId, threads, dir };
-    await checkReleaseBridges({ ...options, htmlFile, tag });
+    await checkReleaseBridges({ ...options, htmlFile, tag, projectId });
     await checkInterface(options);
   } finally { await browser.close(); }
 } finally {

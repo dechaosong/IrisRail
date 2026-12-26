@@ -33,12 +33,19 @@ export function showNotification(page, { key, title, body }, onError, reveal) {
   });
 }
 
-export function deliverNotification(page, value, onError) {
-  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
-  if (page.document.dispatchEvent(event)) showNotification(page, value, onError);
+export function hostHandlesAlert(mode, quietCompletion = false) {
+  return mode === "notifications" || mode === "notifications-and-sound" || (mode === "sound" && quietCompletion);
 }
 
-export function bindNotifications(page, signal, reveal) {
+export function deliverNotification(page, value, onError) {
+  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
+  if (!page.document.dispatchEvent(event)) return;
+  // The isolated desktop runtime cannot read T3 preferences without its bridge.
+  if (page.location.protocol === "t3code:" && value.hostAlert) return;
+  showNotification(page, value, onError);
+}
+
+export function bindNotifications(page, signal, reveal, readSettings) {
   const doc = page.document;
   doc.addEventListener(permissionEvent, event => {
     event.preventDefault();
@@ -47,12 +54,21 @@ export function bindNotifications(page, signal, reveal) {
     };
     void notificationPermission(page).then(reply, () => reply("unavailable"));
   }, { signal });
-  doc.addEventListener(deliveryEvent, event => {
+  doc.addEventListener(deliveryEvent, async event => {
     event.preventDefault();
     const unavailable = () => doc.dispatchEvent(new page.Event("irisrail:notification-error:v1"));
     try {
       const value = JSON.parse(event.detail);
       if (typeof value?.title !== "string" || typeof value.body !== "string") return;
+      // Electron stores settings outside localStorage. Read them only for new
+      // background events that T3 can deliver. Keep the settings in this world.
+      if (value.hostAlert && readSettings) {
+        let settings;
+        try { settings = await readSettings(); }
+        catch { return; }
+        const quiet = value.hostAlert === "completion" && settings?.notificationsOnlyWhenNeeded === true;
+        if (signal.aborted || (!doc.hidden && doc.hasFocus()) || hostHandlesAlert(settings?.notificationMode, quiet)) return;
+      }
       showNotification(page, value, unavailable, reveal);
     } catch { unavailable(); }
   }, { signal });

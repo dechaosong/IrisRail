@@ -11,7 +11,7 @@ import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, native
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindAutoHistory, turnViewEvent } from "../adapters/turn-history.mjs";
 import { bindHostRowMenu, confirmHostDialog, confirmRowUnpin, hostComposerStore, shortcutIds, showWrongFolderNotice } from "../adapters/host-menu.mjs";
-import { deliverNotification, requestNotificationPermission } from "../adapters/notifications.mjs";
+import { deliverNotification, hostHandlesAlert, requestNotificationPermission } from "../adapters/notifications.mjs";
 import { accountOverview, sessionOutput, timeMs } from "../adapters/metrics.mjs";
 import { createTpsMeter, tpsHistoryMs, tpsWindowMs } from "../adapters/throughput.mjs";
 import { replyUsage } from "../adapters/reply-usage.mjs";
@@ -525,17 +525,20 @@ export function install(page = window, desktop) {
     if (timeMs(thread?.snoozedUntil) > Date.now()) labels.snooze = "唤醒会话";
     if (running) tips.unread = "会话运行中，完成后可标为未读";
     else if (!unread) tips.unread = state === "completed-unread" ? "当前已是未读状态" : "当前会话暂无可标未读的完成回合";
+    const source = flags.subagents && relationSource(key, threads);
     if (flags.subagents) {
       const group = related.get(key);
       if (group?.jobs.length) extras.push("tasks");
       if (group?.chats.length) extras.push("chats");
-      if (relationSource(key, threads)) extras.push("origin");
+      // T3 links back to the parent. Extend its menu only for a specific fork point.
+      if (source?.runId) extras.push("origin");
     }
     if (flags.context && flags.hud && sameRef(ref, current()) && visibleFrame(ref)?.detail?.context) extras.push("context");
     extras.push("export");
     const busyRow = busy.has(key), canConnect = desktopWindow && !paired;
     const group = sortableGroup(row), index = group?.rows.indexOf(row);
     function applicable(id) {
+      if (id === "origin") return !!source;
       if (extensionChoices.includes(id)) return extras.includes(id);
       if (id === "up") return !!group && index > 0;
       if (id === "down") return !!group && index < group.rows.length - 1;
@@ -1394,9 +1397,15 @@ export function install(page = window, desktop) {
         threads.get(key)?.pinnedAt !== job.pinnedAt) unpins.pending.delete(key);
     }
     const background = () => document.hidden || !document.hasFocus();
-    notifications.accept(frame, { enabled: flags.notify, background: background(), nativeMode: preferences().notificationMode,
-      canDeliver: () => !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
-        !["notifications", "notifications-and-sound"].includes(preferences().notificationMode),
+    const webAlerts = () => page.location.protocol === "t3code:" ? null : preferences();
+    const alerts = webAlerts();
+    notifications.accept(frame, { enabled: flags.notify, background: background(),
+      nativeMode: alerts?.notificationMode, onlyWhenNeeded: alerts?.notificationsOnlyWhenNeeded,
+      canDeliver: () => {
+        const current = webAlerts();
+        return !disposed && flags.notify && background() && frame.connectionGeneration === connectionGeneration(environmentId) &&
+          !hostHandlesAlert(current?.notificationMode, current?.notificationsOnlyWhenNeeded);
+      },
       readDetail: async ref => {
         const signal = AbortSignal.any([subscriptions.signal, AbortSignal.timeout(8000)]);
         const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, signal);

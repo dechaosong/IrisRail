@@ -241,7 +241,7 @@ const hints = {
   scheduledArchiveGuard: "归档绑定了定时任务的会话前弹窗确认，提醒归档会阻断定时投递，建议改用暂缓。",
   multiEnvSupport: "为跨环境子任务与关联聊天显示所属环境标签，并在切换到远端环境时回退显示该环境的官方限额。",
   batchRecovery: "侧栏显示已配对的本机环境且有至少 2 个可恢复的顶层失败会话时，在顶部显示入口，可检查详情后批量恢复。",
-  notify: "窗口在后台时，提醒审批、提问、需你处理的后台任务、失败和普通会话完成。定时任务成功完成时保持静默。"
+  notify: "T3 已开启系统通知时，只补充鉴权刷新等遗漏提醒。否则可提醒审批、提问、失败和普通会话完成。遵循 T3 的「仅在需要时通知」，定时任务成功时保持静默。"
 };
 const stateText = { ready: "已就绪", connected: "已连接", connecting: "连接中", reconnect: "需重新连接", offline: "未启动",
   disconnected: "待连接", waiting: "等待窗口", "waiting-window": "等待主窗口", dock: "等待启用", disabled: "已停用",

@@ -34,6 +34,7 @@ export function nativeSettings(storage, observed = {}) {
     return {
       confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
       notificationMode: settings.notificationMode ?? "off",
+      notificationsOnlyWhenNeeded: settings.notificationsOnlyWhenNeeded === true,
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };
