@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[Stable release v3.2.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.1) · Tested with stable T3 Code <!-- t3-stable -->`0.1.17`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.2.2](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.2) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 **New in v3.2 · [Collaboration and the menu bar](#collaboration-and-the-menu-bar)**. Both features are off by default. The add-on is now called **Iris**. The repository, CLI, data directory and Scriptable filenames are unchanged. Existing T3 pairings may still say IrisRail.
 
@@ -141,11 +141,12 @@ Open **T3 Settings → Appearance → Iris** or click the gear icon in Usage det
 | **Focus** | Keeps quota, thread status and related chats; hides cache, speed and row shortcuts, and turns off drag reordering and extra context-menu items. |
 | **Power saver** | Hides enhancements and pauses live sampling while keeping Settings accessible. |
 
-- **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). The default shortcuts are Archive, Mark unread and Create chat branch. Up to three icons fit on a row. Extras move into `⋯`.
+- **Appearance & row shortcuts**: adjust status tint and left-stripe strength independently from 25% to 175% (default 100%) for conversations and subtasks, optionally apply subtask colors to side chats and branches, and optionally enable **Highlight project headers** (off by default, preset or custom colors). The default shortcuts are Archive, Mark unread and Create chat branch. Up to three icons fit on a row. Extras move into `⋯`. New installations show subtasks, related chats and the source conversation when applicable. You can add Rename, Pin and Delete. Saved choices keep their order. The context menu adds a source entry only when a fork point is available.
 - **Copy and export** can each be assigned to a row icon or the `⋯` menu. **Copy link** copies the thread link directly. **Copy other** opens T3’s menu for the thread ID, path and branch name when available. Existing **Copy** shortcuts become **Copy other**. **Export Markdown** uses the full history when available and indicates when it could only export visible messages.
 - **Batch recovery** is off by default. On a paired Mac, enable **Sidebar → Failure recovery → Sidebar failure banner and batch recovery**. When at least two top-level failed threads qualify, open the banner to inspect them, **Try 1 first**, or resume the selection. Hiding the local environment closes the panel and clears the selection. Iris rechecks each thread before sending and skips threads waiting for approval, input or an action such as signing in.
 - Drag the left stripe or press `Alt + ↑ / ↓` to reorder conversations within a group. On a paired desktop, drag a conversation from its folder into the pinned section to pin it. Drag it back to a specific spot in its project to unpin it. Drop on a collapsed project heading to restore its usual order, or hover to open the folder and choose a spot. Expanded subtasks and side chats move with their parent. If you release over a different folder, the conversation stays pinned and a notification names its folder.
-- Desktop archiving gives you 8 seconds to undo. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. **Background alerts** are off by default. Once enabled, they cover approvals, questions, tasks that need your action, failures and ordinary completions. Silent scheduled checks skip completion alerts and unread badges.
+- Desktop archiving gives you 8 seconds to undo. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. Silent scheduled checks skip completion alerts and unread badges.
+- **Background alerts** are off by default. When enabled, Iris supplements T3 system notifications with alerts such as sign-in refreshes and questions from subtasks. If T3 system notifications are off, Iris can alert you to approvals, questions, tasks that need your action, failures and ordinary completions. Iris respects T3’s “Only when needed” setting and skips successful scheduled runs.
 - **Turn details** (**Composer → Turn details**, off by default and preserved across preset changes): **Automatically load earlier turns** fetches older turns page by page via T3 history pagination.
 - **HTML files and browser tabs** (**Composer → HTML files and browser tabs**, on by default): controls the extra macOS desktop **Open in system browser** entry on `.html` / `.htm` message files and right-pane web or HTML tabs. HTTP(S) links in messages always use T3’s native menu.
 
@@ -158,7 +159,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.2.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.2.2 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -167,13 +168,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.2.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.1/irisrail-edge-v3.2.1.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.2.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail-edge-v3.2.2.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.1/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

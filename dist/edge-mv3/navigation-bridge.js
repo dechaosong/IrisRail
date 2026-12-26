@@ -161,6 +161,10 @@ function targetOf(node) {
 // Stable desktop builds assign different public chunk names and export aliases.
 // The released-host regression exercises each binding against the actual client.
 const assetBindings = {
+  "ownerWindow-yERPV0Qm.js": {
+    runtime: "ownerWindow-yERPV0Qm.js", execute: "sN", registry: "pj", environment: "Er", connection: "Ti", absoluteGrant: true,
+    media: "PierreEntryIcon-DWjsIoyw.js", fileReference: "Wy"
+  },
   "ownerWindow-C16ireSR.js": {
     runtime: "ownerWindow-C16ireSR.js", execute: "qO", registry: "sD", environment: "Xr", connection: "Ji", absoluteGrant: true,
     media: "PierreEntryIcon-CBgEP0BP.js", fileReference: "Xv"
@@ -314,6 +318,7 @@ function nativeSettings(storage, observed = {}) {
     return {
       confirmArchive: observed.confirmArchive ?? settings.confirmThreadArchive ?? false,
       notificationMode: settings.notificationMode ?? "off",
+      notificationsOnlyWhenNeeded: settings.notificationsOnlyWhenNeeded === true,
       working: observed.working ?? settings.sidebarWorkingShelfEnabled ?? true,
       boring: observed.boring ?? settings.boringSidebarEnabled ?? false
     };
@@ -473,8 +478,8 @@ const shortcutIds = { rename: ["rename"], pin: ["pin", "unpin"], "copy-thread": 
   snooze: ["snooze", "unsnooze"], settle: ["settle", "unsettle"], "regenerate-title": ["regenerate-title"], delete: ["delete"] };
 // Stable releases rename the shared host API chunk and its minified getter alias.
 // Keep each alias tied to its audited release asset instead of invoking arbitrary exports.
-const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-C16ireSR)\.js$/;
-const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD" };
+const hostApiAsset = /\/assets\/(?:(?:toast|presentation)-[\w-]+|diffRendering-(?:DymrpUg7|C4CKImKg)|ownerWindow-(?:C16ireSR|yERPV0Qm))\.js$/;
+const localApiExport = { toast: "S", presentation: "L", "diffRendering-DymrpUg7.js": "BC", "diffRendering-C4CKImKg.js": "Cw", "ownerWindow-C16ireSR.js": "wD", "ownerWindow-yERPV0Qm.js": "Pj" };
 const hostShortcutIds = { ...shortcutIds, archive: ["archive"], unread: ["mark-unread"] };
 
 function shortcutItem(items, id) {
@@ -1025,12 +1030,19 @@ function showNotification(page, { key, title, body }, onError, reveal) {
   });
 }
 
-function deliverNotification(page, value, onError) {
-  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
-  if (page.document.dispatchEvent(event)) showNotification(page, value, onError);
+function hostHandlesAlert(mode, quietCompletion = false) {
+  return mode === "notifications" || mode === "notifications-and-sound" || (mode === "sound" && quietCompletion);
 }
 
-function bindNotifications(page, signal, reveal) {
+function deliverNotification(page, value, onError) {
+  const event = new page.CustomEvent(deliveryEvent, { detail: JSON.stringify(value), cancelable: true });
+  if (!page.document.dispatchEvent(event)) return;
+  // The isolated desktop runtime cannot read T3 preferences without its bridge.
+  if (page.location.protocol === "t3code:" && value.hostAlert) return;
+  showNotification(page, value, onError);
+}
+
+function bindNotifications(page, signal, reveal, readSettings) {
   const doc = page.document;
   doc.addEventListener(permissionEvent, event => {
     event.preventDefault();
@@ -1039,18 +1051,27 @@ function bindNotifications(page, signal, reveal) {
     };
     void notificationPermission(page).then(reply, () => reply("unavailable"));
   }, { signal });
-  doc.addEventListener(deliveryEvent, event => {
+  doc.addEventListener(deliveryEvent, async event => {
     event.preventDefault();
     const unavailable = () => doc.dispatchEvent(new page.Event("irisrail:notification-error:v1"));
     try {
       const value = JSON.parse(event.detail);
       if (typeof value?.title !== "string" || typeof value.body !== "string") return;
+      // Electron stores settings outside localStorage. Read them only for new
+      // background events that T3 can deliver. Keep the settings in this world.
+      if (value.hostAlert && readSettings) {
+        let settings;
+        try { settings = await readSettings(); }
+        catch { return; }
+        const quiet = value.hostAlert === "completion" && settings?.notificationsOnlyWhenNeeded === true;
+        if (signal.aborted || (!doc.hidden && doc.hasFocus()) || hostHandlesAlert(settings?.notificationMode, quiet)) return;
+      }
       showNotification(page, value, unavailable, reveal);
     } catch { unavailable(); }
   }, { signal });
 }
 
-return { notificationPermission, requestNotificationPermission, showNotification, deliverNotification, bindNotifications };
+return { notificationPermission, requestNotificationPermission, showNotification, hostHandlesAlert, deliverNotification, bindNotifications };
 })();
 modules["src/adapters/turn-history.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
@@ -1417,7 +1438,8 @@ function bindBridge() {
   publish();
   void observeStore();
   if (document.readyState !== "complete") on(self, "load", () => { publish(); void observeStore(); }, { once: true });
-  bindNotifications(self, signal, () => self.desktopBridge?.revealWindow?.());
+  bindNotifications(self, signal, () => self.desktopBridge?.revealWindow?.(),
+    location.protocol === "t3code:" ? () => self.desktopBridge.getClientSettings() : undefined);
   on(document, "irisrail:open-draft:v1", event => {
     if (event.defaultPrevented || !document.querySelector("body > #irisrail-root") || !self.__TSR_ROUTER__?.navigate) return;
     let request;

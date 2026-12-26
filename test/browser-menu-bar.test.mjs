@@ -160,6 +160,9 @@ test("menu sources select two Codex accounts and separate AGY pools without chan
   assert.equal(await page.evaluate(() => ui("modal", ".ir-menu-editor input").value), "主力");
   for (const width of [320, 540, 1030]) {
     await page.resize(width);
+    // The picker repositions on resize and again in ResizeObserver. Wait for
+    // both before measuring or sending the next pointer event to the Save button.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
     assert.equal(await page.evaluate(() => {
       const node = ui("modal", ".ir-menu-display");
       return node.scrollWidth - node.clientWidth;

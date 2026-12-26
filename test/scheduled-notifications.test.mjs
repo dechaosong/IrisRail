@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readLiveDetail, shellData, threadData } from "../src/adapters/snapshots.mjs";
+import { bindNotifications, deliverNotification } from "../src/adapters/notifications.mjs";
 import { notificationTracker } from "../src/runtime/notifications.js";
 
 const environmentId = "env", threadId = "shared", scheduledTaskId = "scheduled-task:nightly";
@@ -186,4 +187,64 @@ test("a linked environment's child outcome stays with the parent while input sti
   await send([{ ...child, status: "waiting", pendingRuntimeRequest: { kind: "user_input", id: "question" } }]);
   await send([{ ...completed("own-run", 400), delegatedFrom: null }]);
   assert.deepEqual(events.map(event => event.title), ["等待输入", "会话已完成"]);
+});
+
+test("desktop notifications follow current host settings and supplement uncovered requests", async () => {
+  const notices = [], lifetime = new AbortController();
+  const document = Object.assign(new EventTarget(), { hidden: true, hasFocus: () => !document.hidden });
+  let settings = { notificationMode: "notifications" }, reads = 0;
+  const page = {
+    document, Event, CustomEvent, location: new URL("t3code://app/"),
+    desktopBridge: { async getClientSettings() { reads++; return settings; } },
+    Notification: class extends EventTarget {
+      static permission = "granted";
+      constructor(title) { super(); notices.push(title); }
+    }
+  };
+  bindNotifications(page, lifetime.signal, undefined, () => page.desktopBridge.getClientSettings());
+  const tracker = notificationTracker(value => deliverNotification(page, value, assert.fail));
+  let sequence = 0;
+  const send = (...threads) => tracker.accept({ ref, connectionGeneration: "one", shellSource: "live",
+    shell: { sequence: ++sequence, threads } }, { enabled: true, background: true });
+  const parent = { id: threadId, status: "running" };
+  const request = (id, kind) => ({ ...parent, pendingRuntimeRequest: { id, kind } });
+  send(parent);
+  send(request("approve", "command"));
+  send(request("question", "user_input"));
+  send({ ...parent, status: "failed", latestRunId: "failed" });
+  await send(completed("done", 100));
+  assert.equal(reads, 4);
+  assert.deepEqual(notices, []);
+  send(request("refresh", "auth_refresh"));
+  const child = { ...request("child", "user_input"), id: "child", parentThreadId: threadId };
+  send(parent, { ...child, relationshipToParent: "subagent" });
+  assert.equal(reads, 4);
+  settings = { notificationMode: "notifications-and-sound" };
+  await send(parent, { ...child, id: "side", relationshipToParent: "side_chat" });
+  assert.equal(reads, 5);
+  assert.deepEqual(notices, ["需刷新鉴权", "等待输入"]);
+  settings = { notificationMode: "sound", notificationsOnlyWhenNeeded: true };
+  await send(completed("quiet", 200));
+  await send(request("sound", "command"));
+  settings = { notificationMode: "off" };
+  await send(completed("manual", 300));
+  assert.deepEqual(notices, ["需刷新鉴权", "等待输入", "等待审批", "会话已完成"]);
+  send(request("foreground", "command"));
+  document.hidden = false;
+  await Promise.resolve();
+  document.hidden = true;
+  page.desktopBridge.getClientSettings = async () => { throw Error("unavailable"); };
+  await send(request("unavailable", "command"));
+  page.desktopBridge.getClientSettings = async () => settings;
+  send(request("switch", "command"));
+  lifetime.abort();
+  await send(request("no bridge", "command"));
+  assert.equal(notices.length, 4);
+});
+
+test("only-when-needed also quiets web completions in sound-only mode", async () => {
+  const { send, events } = harness({ nativeMode: "sound", onlyWhenNeeded: true });
+  await send([completed("quiet", 100)]);
+  await send([completed("normal", 200)], {}, { onlyWhenNeeded: false });
+  assert.deepEqual(events.map(item => item.title), ["会话已完成"]);
 });

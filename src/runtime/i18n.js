@@ -182,7 +182,7 @@ const english = {
   "返回清单": "Back to list", "去原对话处理": "Respond in conversation", "打开原对话": "Open conversation",
   "来源会话": "Source conversation", "分支起点": "Branch point", "定位到分支起点": "Go to branch point", "关闭": "Close",
   "T3 未能打开来源会话": "Could not open the source conversation", "已打开来源会话，该回合尚未载入时间线": "Source conversation opened. That turn is not loaded in the timeline.",
-  "后台待处理与完成提醒": "Background alerts", "窗口在后台时，提醒审批、提问、需你处理的后台任务、失败和普通会话完成。定时任务成功完成时保持静默。": "Get background alerts for approvals, questions, tasks that need your action, failures and ordinary completions. Successful scheduled runs stay quiet.",
+  "后台待处理与完成提醒": "Background alerts", "T3 已开启系统通知时，只补充鉴权刷新等遗漏提醒。否则可提醒审批、提问、失败和普通会话完成。遵循 T3 的「仅在需要时通知」，定时任务成功时保持静默。": "When T3 sends system notifications, Iris only adds missing alerts such as sign-in refreshes. Otherwise Iris can alert you to approvals, questions, failures and completions. It respects T3’s “Only when needed” setting and skips successful scheduled runs.",
   "会话状态底色": "Tint rows by status", "用淡色背景区分运行、等待和完成的会话。": "Tint the background of running, waiting and completed conversations.",
   "显示左侧亮条": "Show left status bar", "沿会话行左侧显示状态色条。": "Show a colored status bar along the left edge of each conversation.",
   "桌面插件": "Desktop plugin", "停用 Iris": "Turn off Iris", "启用 Iris": "Enable Iris", "Iris 已停用": "Iris is off",

@@ -149,7 +149,8 @@ function bindBridge() {
   publish();
   void observeStore();
   if (document.readyState !== "complete") on(self, "load", () => { publish(); void observeStore(); }, { once: true });
-  bindNotifications(self, signal, () => self.desktopBridge?.revealWindow?.());
+  bindNotifications(self, signal, () => self.desktopBridge?.revealWindow?.(),
+    location.protocol === "t3code:" ? () => self.desktopBridge.getClientSettings() : undefined);
   on(document, "irisrail:open-draft:v1", event => {
     if (event.defaultPrevented || !document.querySelector("body > #irisrail-root") || !self.__TSR_ROUTER__?.navigate) return;
     let request;

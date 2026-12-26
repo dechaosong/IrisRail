@@ -119,7 +119,7 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants, tag) 
   }
 }
 
-export async function checkReleaseBridges({ browser, origin, cookieForOrigin, environmentId, threads, htmlFile, tag }) {
+export async function checkReleaseBridges({ browser, origin, cookieForOrigin, environmentId, threads, htmlFile, tag, projectId: expectedProjectId }) {
   const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
   try {
     await context.addCookies([cookieForOrigin]);
@@ -231,7 +231,7 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
         persisted: localStorage.getItem("t3code:composer-drafts:v1")?.includes(model) === true, id, model, provider };
     });
     assert.equal(selection.persisted, false, "draft change precedes persistence");
-    assert.deepEqual(selection.published, { draftId: selection.id, environmentId, instanceId: selection.provider, model: selection.model,
+    assert.deepEqual(selection.published, { draftId: selection.id, environmentId, projectId: expectedProjectId, instanceId: selection.provider, model: selection.model,
       ...(selection.draftThreadKey && { draftThreadKey: selection.draftThreadKey }) });
     console.log("Release bridge: in-memory unread timestamp and unpersisted draft model passed");
 
