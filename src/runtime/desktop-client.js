@@ -97,7 +97,7 @@ export function desktopClient(page, changed) {
       if (!key || renewal || state.connection !== "connected" || state.environmentId !== environmentId) return null;
       return { environmentId, generation: state.connectionGeneration, view: (ref, signal) => request("view", ref, signal),
         history: (threadId, signal) => request("thread-history", { environmentId, threadId }, signal),
-        summary: (ref, summary, signal) => request("thread-history", { environmentId, threadId: ref.threadId, summary }, signal),
+        summary: (ref, summary, signal) => request("thread-history", { environmentId, threadId: ref.threadId, summary, collaboration: ref.collaboration }, signal),
         replyUsage: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "reply-usage" }, signal),
         sessionOutput: (threadId, signal) => request("thread-history", { environmentId, threadId, summary: "throughput" }, signal),
         recoverBatch: (items, text, signal) => request("recover-batch", { environmentId, items, text }, signal),

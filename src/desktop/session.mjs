@@ -459,13 +459,13 @@ export function createSession({ store = keychainStore(), runPair = officialPair,
       return { ...(shellVersion && { shellVersion }), ...(!shellVersion || ref.shellVersion !== shellVersion ? { shell } : {}),
         ...(shellError && !shell && { shellError }), config: publicConfig, custom: sources(custom), quotas: accounts };
     },
-    async history({ environmentId, threadId, summary }) {
+    async history({ environmentId, threadId, summary, collaboration }) {
       ensure(environmentId);
       if (typeof threadId !== "string" || !threadId) throw new Error("invalid_thread");
       const epoch = connectionGeneration;
       const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(12000)]);
-      const snapshot = await authorized(["reply-usage", "throughput", "collaboration"].includes(summary)
-        ? reader.summary({ environmentId, threadId }, summary, signal) : reader.history(threadId, signal));
+      const snapshot = await authorized(["reply-usage", "throughput", "collaboration", "collaboration-record", "collaboration-inbox"].includes(summary)
+        ? reader.summary({ environmentId, threadId, collaboration }, summary, signal) : reader.history(threadId, signal));
       if (connectionGeneration !== epoch) throw new Error("环境连接已更换");
       if (summary === "reply-usage") return replyUsage(snapshot, { environmentId, threadId });
       if (summary === "throughput") {

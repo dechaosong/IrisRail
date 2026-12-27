@@ -9,11 +9,13 @@ export function hasCollaborationMarker(text) {
 
 export function projectPlan(plan) {
   return { roles: plan.roles.map(({ role, model }) => ({ role: role.trim(), model })),
+    ...(plan.discussion !== undefined && { discussion: plan.discussion }),
     verify: plan.verify, reviewer: plan.reviewer };
 }
 
 export function validPlan(value) {
   return typeof value?.verify === "boolean" && typeof value.reviewer === "string" && Array.isArray(value.roles) &&
+    [undefined, 0, 1, 2].includes(value.discussion) &&
     value.roles.every(row => typeof row?.role === "string" && typeof row.model === "string");
 }
 
@@ -93,11 +95,18 @@ export function collaborationDraft(plan, environmentId, models) {
   const assignments = plan.roles.map(({ role, model, resume }) =>
     `${role.trim()}交给${resume ? "原会话继续 " + thread(resume) : model ? target(model) + " 新开子会话" : "你选的新成员"}`);
   const check = plan.verify ? `另开${plan.reviewer ? target(plan.reviewer) + " 的" : ""}独立会话只读验证` : "由你自行核验";
+  // A discussion is an instruction in the editable draft, never a dispatch.
+  const team = plan.automatic || !plan.roles.length || plan.roles.filter(row => !row.resume).length >= 2;
+  const discuss = team && [1, 2].includes(plan.discussion);
   return [collaborationMarker + "请你分工、协调并最终验收。按需委派子 Agent 并行工作，多人写代码时分开工作目录",
     ...assignments, plan.reference && "仅供参考，不向该会话派工 " + thread(plan.reference),
     plan.roles.some(row => row.resume) && "续用前核对会话空闲、权限和工作目录，不能确认就暂停该项",
     (plan.reviewer && plan.verify || plan.roles.some(row => row.model)) && "指定模型不可用时请勿替换",
-    check + "，未通过就交回原作者修改并复验。核对交付版本和证据后统一答复，列出缺口，不扩大授权"]
+    discuss ? `有分歧时，负责人核对本轮两名新成员的会话和权限，指定先提问者，告知双方彼此的会话、讨论范围和剩余轮数。双方用 T3 的 t3_thread_send 直接讨论，不另派人，不联系引用、续用会话或独立验证者。全组最多 ${plan.discussion} 轮，每轮一问一答，未解决可继续，达成一致即停。直发不可用才请负责人转交，达到上限仍有分歧交负责人裁决` :
+      "成员意见由负责人转交，不互发消息",
+    "负责人转交意见时以【负责人转交】开头并标明原作者",
+    check + "，未通过就交回原作者修改并复验。核对交付版本和证据后统一答复，列出缺口，不扩大授权",
+    "按职责给子会话命名。派工时请成员在讨论消息和最终回执逐项各写一行「【协作｜事项｜版本｜动作】结论或改动及依据」。动作选提交、质疑、回应、退回、修订、撤回或复验通过。质疑和回应沿用原事项及被评版本，写明采纳与否及理由。修订用新版本，说明从什么改成什么。负责人在最终答复用同一格式标明验收通过或待确认"]
     .filter(Boolean).join("。") + "。";
 }
 
@@ -143,7 +152,8 @@ export function collaborationRounds(projection) {
     seen.add(task.id);
     const result = typeof task.result === "string" ? task.result : "";
     const item = { id: task.id, runId: task.runId, childId: task.childThreadId, origin: task.origin, title: task.title,
-      provider: task.providerInstanceId, model: task.modelSelection?.model ?? task.model, status: task.status,
+      provider: task.providerInstanceId, model: task.executedModel || task.modelSelection?.model || task.model,
+      status: task.status, startedAt: task.startedAt, completedAt: task.completedAt,
       hasResult: !!result.trim(), omitted: !!task.resultOmitted };
     get(task.runId)?.tasks.push(item);
   }
@@ -155,7 +165,7 @@ export function collaborationRounds(projection) {
   const runs = new Map((projection.runs ?? []).filter(r => ownItem(r, id) && r.id).map(r => [r.id, r]));
   const phases = new Map();
   for (const row of projection.visibleTurnItems ?? []) {
-    if (row.sourceThreadId && row.sourceThreadId !== id) continue;
+    if (row.visibility === "inherited" || row.sourceThreadId && row.sourceThreadId !== id) continue;
     const item = row.item;
     if (item?.type === "assistant_message" && item.phase) phases.set(item.messageId, item.phase);
   }

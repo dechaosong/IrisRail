@@ -7,6 +7,26 @@ const thread = { id: "parent", projectId: "p", runtimeMode: "auto", worktreePath
 const models = { providers: [{ instanceId: "provider", models: [{ slug: "model-a", name: "A" }, { slug: "model-b", name: "B" }] }] };
 const choice = JSON.stringify(["provider", "model-a"]);
 
+test("discussion budgets apply to fresh workers only and old saved plans stay mediated", () => {
+  const role = { role: "调研", model: "" };
+  const base = { roles: [role, role], verify: true, reviewer: "" };
+  const draft = plan => collaborationDraft(plan, "local", new Map());
+  for (const discussion of [0, 1, 2]) {
+    const plan = projectPlan({ ...base, discussion });
+    assert.ok(validPlan(plan));
+    assert.equal(plan.discussion, discussion);
+    if (!discussion) assert.doesNotMatch(draft(plan), /t3_thread_send/);
+    else {
+      assert.ok(draft(plan).includes("全组最多 " + discussion + " 轮"));
+      assert.match(draft(plan), /t3_thread_send.*不联系引用、续用会话或独立验证者.*达成一致即停/);
+    }
+  }
+  assert.equal(validPlan({ ...base, discussion: 3 }), false);
+  assert.match(draft(projectPlan(base)), /负责人转交/);
+  assert.doesNotMatch(draft({ ...base, roles: [role, { ...role, resume: "old" }], discussion: 1 }), /t3_thread_send/);
+  assert.match(draft({ ...base, roles: [], discussion: 2 }), /t3_thread_send/);
+});
+
 test("a project plan never retains references, destinations, prompts or history", () => {
   const plan = { roles: [{ role: " Implementation ", model: choice, resume: "other" }], verify: true,
     reviewer: "", reference: "reference", messages: ["sensitive"] };

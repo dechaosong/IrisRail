@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { collaborationFixture } from "../../test/collaboration-history-fixture.mjs";
 
 export async function checkInterface({ browser, origin, cookieForOrigin, environmentId, threads, dir }) {
   const [parent, second, child] = threads;
@@ -21,12 +22,16 @@ export async function checkInterface({ browser, origin, cookieForOrigin, environ
     }
   }
   const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
+  let collaboration;
   try {
     await context.addCookies([cookieForOrigin]);
     await context.route("**/*", async route => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
       if (!url.pathname.startsWith("/api/orchestration/")) return route.continue();
+      const selected = /^\/api\/orchestration\/(?:v2\/)?threads\/([^/]+)$/.exec(url.pathname);
+      const history = selected && collaboration?.get(decodeURIComponent(selected[1]));
+      if (history) return route.fulfill({ json: history });
       const reply = await route.fetch({ maxRedirects: 0 });
       if (!reply.ok() || !reply.headers()["content-type"]?.includes("json")) return route.fulfill({ response: reply });
       const json = await reply.json();
@@ -57,6 +62,7 @@ export async function checkInterface({ browser, origin, cookieForOrigin, environ
     });
     await context.addInitScript(() => {
       window.showSaveFilePicker = undefined;
+      localStorage.setItem("irisrail.settings.v1", JSON.stringify({ collaboration: true }));
     });
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
@@ -80,6 +86,50 @@ export async function checkInterface({ browser, origin, cookieForOrigin, environ
     await row(parent.id).click();
     await quota(81);
     console.log("Release UI: composer details and quota isolation across two sample instances passed");
+
+    // Use the release's composer, navigation and history reader. Only the
+    // collaboration payloads are synthetic. No provider work is dispatched.
+    collaboration = collaborationFixture(parent.id).histories;
+    await page.locator(".ir-team-trigger:visible").click();
+    assert.equal(await page.locator(".ir-team-discussion select").inputValue(), "2");
+    await page.locator(".ir-team-history:visible").click();
+    const log = page.locator(".ir-team-record:visible");
+    await log.locator('.ir-log-outcome[data-confirmed="true"]').waitFor();
+    assert.equal(await log.locator(".ir-log-story .ir-log-statement").count(), 8);
+    await log.locator(".ir-log-step").nth(2).click();
+    await log.locator('[data-part="current"]').click();
+    await log.locator('.ir-log-dialogue [data-kind="supplement"]').waitFor();
+    assert.equal(await log.locator(".ir-log-dialogue .ir-log-line").count(), 3);
+    await log.locator(".ir-log-back").click();
+    assert.equal(await log.locator('.ir-log-step[aria-pressed="true"] b').innerText(), "v3");
+    await log.locator("#ir-log-tab-1").click();
+    assert.equal(await log.locator(".ir-log-block").count(), 11);
+    await log.locator(".ir-log-block").nth(8).click();
+    await log.locator(".ir-log-inspect").click();
+    assert.equal(await log.locator('.ir-log-dialogue [data-kind="supplement"]').count(), 2);
+    await log.locator(".ir-log-back").click();
+    assert.equal(await log.locator(".ir-log-group").count(), 3);
+    await log.locator("#ir-log-tab-2").click();
+    await log.locator('[data-kind="supplement"]').first().waitFor();
+    assert.equal(await log.locator('[data-kind="supplement"]').count(), 4);
+    assert.equal(await log.locator(".ir-log-line").count(), 26);
+    const author = collaboration.get("member-1").projection;
+    const reviewer = collaboration.get("member-2").projection;
+    Object.assign(author.messages.find(m => m.id === "extra-13"),
+      { senderThreadId: reviewer.thread.id, text: "【协作｜时段差异｜v2｜质疑】分母一致吗？" });
+    Object.assign(reviewer.messages.find(m => m.id === reviewer.runs[1].userMessageId),
+      { senderThreadId: author.thread.id, text: "【协作｜时段差异｜v2｜回应】采纳，已撤回。" });
+    await log.locator("#ir-log-tab-0").click();
+    await log.locator(".ir-detail-head .ir-icon").first().click();
+    await log.locator(".ir-log-peers").click();
+    await log.locator(".ir-log-direct .ir-log-row").nth(1).waitFor();
+    assert.equal(await log.locator('.ir-log-direct [data-kind="peer"]').count(), 2);
+    await log.locator(".ir-log-related summary").click();
+    await log.locator(".ir-log-related [data-state=复验通过]").waitFor();
+    await page.keyboard.press("Escape");
+    await log.waitFor({ state: "hidden" });
+    collaboration = null;
+    console.log("Release UI: discussion settings, revision history, cross-run direct messages and source navigation passed with synthetic messages");
 
     const draftText = "Check the tide tables, trail markers and opening times along the coastal route.";
     await page.getByRole("button", { name: /^(New thread|新建会话)$/i }).click({ modifiers: ["Shift"] });

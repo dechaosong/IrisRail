@@ -439,6 +439,7 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       }
       if (path === "/fixture/history") {
         historyReads.push(body);
+        if (control.readHistory) return response.end(JSON.stringify(await control.readHistory(body)));
         return response.end(JSON.stringify(control.history ?? {}));
       }
       views.push(body);

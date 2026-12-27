@@ -6,6 +6,27 @@ import { replyRow } from "./reply-usage-fixture.mjs";
 const scope = "collaboration";
 const update = () => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state"));
 
+test("the direct discussion control only appends an editable, bounded instruction", t => withChat(t, async (page, f) => {
+  await page.evaluate(() => {
+    window.sent = 0;
+    document.querySelector("#send").onclick = () => sent++;
+  });
+  await page.click(".ir-team-trigger", scope);
+  const setting = '.ir-team-discussion select';
+  assert.equal(await page.evaluate(() => ui("collaboration", ".ir-team-discussion select").value), "2");
+  await page.evaluate(selector => {
+    const control = ui("collaboration", selector);
+    control.value = "1";
+    control.dispatchEvent(new Event("change"));
+  }, setting);
+  await page.click(".ir-team-primary", scope);
+  const prompt = await page.evaluate(() => document.querySelector("main textarea").value);
+  assert.match(prompt, /t3_thread_send.*全组最多 1 轮.*独立会话只读验证/);
+  assert.match(prompt, /质疑和回应沿用原事项及被评版本/);
+  assert.equal(await page.evaluate(() => sent), 0);
+  assert.deepEqual(f.commands, []);
+}, { paired: true, preferences: { lang: "zh", collaboration: true } }));
+
 test("collaboration starts off, mounts on demand and relinquishes its controls when disabled", t => withChat(t, async (page, f) => {
   const mounted = () => page.evaluate(() => !!ui("collaboration", ".ir-team-trigger"));
   const change = async expected => {

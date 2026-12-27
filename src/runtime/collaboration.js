@@ -7,7 +7,7 @@ import { choiceGroup } from "./settings.js";
 import { t } from "./i18n.js";
 
 const presets = ["资料调研", "方案设计", "代码实现", "代码评审", "编写测试", "数据分析"];
-function blank() { return { roles: [], reviewer: "", verify: true }; }
+function blank() { return { roles: [], reviewer: "", verify: true, discussion: 2 }; }
 
 function editor(host) {
   return [...host.querySelectorAll('textarea,[contenteditable="true"]')].find(node =>
@@ -40,7 +40,7 @@ export function appendCollaboration(input, text) {
   return read().includes(text);
 }
 
-export function collaborationPicker(page) {
+export function collaborationPicker(page, openHistory) {
   const document = page.document, storage = page.localStorage, events = new AbortController();
   const { host, shadow } = shadowHost(document, "collaboration");
   const el = (tag, cls, text) => element(document, tag, cls, text);
@@ -234,7 +234,7 @@ export function collaborationPicker(page) {
     if (error) { paint(); note.textContent = error; return; }
     const roles = manual ? [...plan.roles] : [];
     if (session.resume) roles.push({ role: session.role, resume: session.id });
-    const text = collaborationDraft({ ...plan, roles, reference: !session.resume && session.id }, state.ref.environmentId, available);
+    const text = collaborationDraft({ ...plan, roles, reference: !session.resume && session.id, automatic: !manual }, state.ref.environmentId, available);
     const input = editor(composer);
     if (hasCollaborationMarker(input?.value ?? input?.textContent ?? "")) {
       note.textContent = "草稿已有协作要求，请直接编辑或移除后再添加。";
@@ -304,7 +304,9 @@ export function collaborationPicker(page) {
     const head = el("div", "ir-team-line");
     const dismiss = button("", close, "ir-icon");
     dismiss.setAttribute("aria-label", "关闭"); dismiss.append(icon(document, "close"));
-    head.append(el("strong", "", "协作"), el("span", "ir-team-grow", "仅本次"), dismiss);
+    head.append(el("strong", "", "协作"), el("span", "ir-team-grow", "仅本次"));
+    if (state.ref.threadId && openHistory) head.append(button("协作记录", () => { close(); openHistory(entry); }, "ir-team-history"));
+    head.append(dismiss);
     tabs.sync(manual);
     const body = el("div");
     body.id = "ir-team-members";
@@ -361,6 +363,21 @@ export function collaborationPicker(page) {
       position();
     };
     panel.append(review);
+    if (!manual || plan.roles.length >= 2) {
+      const discussion = el("div", "ir-team-line ir-team-discussion");
+      const options = [["0", "负责人转交"], ["1", "成员直聊 · 最多 1 轮"], ["2", "成员直聊 · 最多 2 轮"]];
+      const hint = el("p", "ir-team-hint");
+      const describe = () => {
+        hint.textContent = plan.discussion ? "新成员有分歧时直接讨论。每轮一问一答，会消耗额度。" :
+          "成员各自回复，负责人转交意见。";
+      };
+      discussion.append(el("span", "", "交流方式"), select("交流方式", String(plan.discussion ?? 0),
+        options.map(([key, label]) => [key, t(document, label)]), value => {
+          plan.discussion = Number(value); describe(); position();
+        }));
+      describe();
+      panel.append(discussion, hint);
+    }
     note = el("div", "ir-team-hint", "只追加到草稿，发送前可编辑。");
     note.setAttribute("role", "status");
     const foot = el("div", "ir-team-line ir-team-actions");
