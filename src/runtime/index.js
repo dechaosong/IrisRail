@@ -27,6 +27,7 @@ import { notificationTracker } from "./notifications.js";
 import { usageInspector } from "./usage-analysis.js";
 import { usageIndex } from "./usage-index.js";
 import { collaborationPicker } from "./collaboration.js";
+import { collaborationInbox, collaborationRecord } from "../adapters/collaboration-history.mjs";
 import { collaborationProgress } from "./collaboration-progress.js";
 import { menuBarPublisher, upgradeMenuSources } from "./menu-bar.js";
 import { createComposer } from "./composer.js";
@@ -478,10 +479,10 @@ export function install(page = window, desktop) {
     picker = progress = null;
   }
   function syncCollaboration(data) {
-    picker ??= collaborationPicker(page);
     progress ??= collaborationProgress(page, { readHistory, openRun,
       rightOpen: (environmentId, parentId, threadId) => rightEnabled() ?
         right.open(environmentId, parentId, threadId, false) : openSource({ environmentId, threadId }) });
+    picker ??= collaborationPicker(page, progress.openHistory);
     picker.sync(data);
     return progress.sync(data);
   }
@@ -560,6 +561,13 @@ export function install(page = window, desktop) {
     }
     if (summary === "throughput" && link.sessionOutput) return link.sessionOutput(ref.threadId, signal);
     const snapshot = summary && link.summary ? await link.summary(ref, summary, signal) : await link.history(ref.threadId, signal);
+    if (summary === "collaboration-inbox" || summary === "collaboration-record") {
+      // Older desktop bridges return the T3 snapshot instead of a filtered summary.
+      const project = summary === "collaboration-inbox" ? collaborationInbox : collaborationRecord;
+      const result = snapshot?.projection ? project(snapshot, ref) : snapshot;
+      if (result?.threadId !== ref.threadId || result.environmentId !== ref.environmentId) throw Error("invalid_collaboration_source");
+      return result;
+    }
     if (summary === "reply-usage") return replyUsage(snapshot, ref);
     if (!summary || summary === "collaboration") return snapshot;
     return snapshot?.projection?.thread?.id === ref.threadId && (!snapshot.environmentId || snapshot.environmentId === ref.environmentId) &&

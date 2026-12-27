@@ -152,6 +152,25 @@ test("desktop reply history returns only the selected environment’s compact re
   assert.equal(reads, 1);
 });
 
+test("desktop collaboration scopes parent receipts and child messages before returning them", async t => {
+  const { collaborationFixture } = await import("./collaboration-history-fixture.mjs");
+  const env = environment(t), { histories } = collaborationFixture();
+  const session = createSession({ ...env.options, fetcher(url, options) {
+    const id = url.pathname.split("/").at(-1);
+    return histories.has(id) ? Response.json(histories.get(id)) : env.options.fetcher(url, options);
+  } });
+  t.after(session.close);
+  await session.pair("a");
+  const parent = await session.history({ environmentId: "a", threadId: "main", summary: "collaboration-record" });
+  assert.equal(parent.rounds[0].tasks.length, 11);
+  const request = { environmentId: "a", threadId: "member-1", summary: "collaboration-inbox",
+    collaboration: { parentId: "main", senders: ["main"], taskIds: ["member-1-2"] } };
+  await assert.rejects(session.history({ ...request, environmentId: "other" }), /所属/);
+  const inbox = await session.history(request);
+  assert.deepEqual(inbox.events.map(e => e.kind), ["request", "supplement"]);
+  assert.doesNotMatch(JSON.stringify(inbox), /写明例外|复核数据范围/);
+});
+
 test("turning off the plugin cancels a pairing queued behind restoration or the pairing helper", async t => {
   for (const waitingFor of ["restoration", "helper"]) {
     const env = environment(t), gate = Promise.withResolvers();

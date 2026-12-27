@@ -1,15 +1,11 @@
 import { collaborationRequests } from "../adapters/collaboration.mjs";
+import { collaborationMembers } from "../adapters/collaboration-history.mjs";
+import { collaborationLog, taskStatus } from "./collaboration-record.js";
 import { isRunning } from "../adapters/native-actions.mjs";
 import { subagentBadge } from "../adapters/subagents.mjs";
 import { boxOf, control, element, icon, shadowHost } from "./controls.js";
 import { t } from "./i18n.js";
 import { timeSelector } from "./reply-usage.js";
-
-function taskStatus(task) {
-  if (task.status === "completed") return task.hasResult ? "已返回" : "已结束，结果未确认";
-  return ({ running: "运行中", waiting: "等待中", queued: "排队中", preparing: "准备中", starting: "启动中",
-    cancelled: "已取消", failed: "失败", interrupted: "已中断" })[task.status] ?? "状态待确认";
-}
 
 export function collaborationProgress(page, { readHistory, rightOpen, openRun }) {
   const document = page.document, progress = shadowHost(document, "collaboration-progress");
@@ -33,16 +29,18 @@ export function collaborationProgress(page, { readHistory, rightOpen, openRun })
       else document.querySelector('[data-slot="composer-shell"]:not([data-side-chat-pane] *)')?.scrollIntoView({ block: "nearest" });
     } else void rightOpen(ref.environmentId, ref.threadId, id);
   }
-  function taskLine(round, task, action) {
+  function taskLine(member) {
+    const task = member.tasks.at(-1);
     const providers = state.frame?.config?.providers ?? [];
     const badge = subagentBadge(task.provider, providers);
     const mark = el("span", "ir-rel-mark");
     if (badge?.mark) mark.dataset.brand = badge.mark;
     else mark.append(icon(document, "tasks"));
-    const name = task.title || t(document, "子任务");
+    const name = [member.title || t(document, "子任务"), task.title !== member.title && task.title,
+      member.tasks.length > 1 && member.tasks.length + " " + t(document, "次执行")].filter(Boolean).join(" · ");
     const label = providers.find(p => p.instanceId === task.provider)?.models?.find(m => m.slug === task.model)?.name ??
       task.model ?? badge?.name ?? "";
-    const line = button("", name + " · " + label, action ?? (() => showThread(task.childId, round.id)), "ir-team-task");
+    const line = button("", name + " · " + label, () => showThread(task.childId, task.runId), "ir-team-task");
     const status = el("span", "ir-team-status", taskStatus(task)); status.dataset.state = task.status;
     line.append(mark, literal("span", "ir-team-grow", name), literal("span", "ir-team-model", label), status, icon(document, "chevron"));
     return line;
@@ -68,69 +66,50 @@ export function collaborationProgress(page, { readHistory, rightOpen, openRun })
       row.append(icon(document, "info"), literal("span", "ir-team-grow", title), el("span", "ir-team-action", action), icon(document, "panel"));
       list.append(row);
     }
+    const members = collaborationMembers(round.tasks);
     const toggle = button("", "本轮协作", () => { expanded = !expanded; syncProgress(round); }, "ir-team-toggle");
     toggle.setAttribute("aria-expanded", String(expanded));
     toggle.append(icon(document, "chevron"), el("strong", "", "本轮协作"),
-      el("span", "", round.tasks.length ? String(round.tasks.length) : "等待委派回执"));
+      el("span", "", members.length ? members.length + " " + t(document, "名成员") + " · " +
+        round.tasks.length + " " + t(document, "次执行") : "等待委派回执"));
     if (requests.length) toggle.append(el("span", "ir-team-action", t(document, "待我处理") + " " + requests.length));
+    const header = el("div", "ir-team-line");
+    header.append(toggle);
+    if (members.length) header.append(button("协作记录", "协作记录", () => openHistory(progress.host, round.id), "ir-team-link"));
     const jobs = el("div", "ir-team-list");
-    if (expanded) for (const task of round.tasks) jobs.append(taskLine(round, task));
-    progress.shadow.replaceChildren(list, toggle, jobs);
+    if (expanded) for (const member of members) jobs.append(taskLine(member));
+    progress.shadow.replaceChildren(list, header, jobs);
     return true;
   }
-  function abort() { reading?.controller.abort(); reading = null; }
-  function record(entry) {
-    const { round, panel } = entry;
-    if (!panel.matches(":popover-open")) return;
-    panel.replaceChildren(el("strong", "", "协作记录"), el("p", "ir-team-hint", "下方是成员回执，验收结论以负责人答复为准。"));
-    if (!round.tasks.length) panel.append(el("p", "", "未找到本轮委派回执"));
-    for (const task of round.tasks) {
-      const line = taskLine(round, task, () => {
-        entry.detail = entry.detail === task.id ? null : task.id;
-        if (entry.detail) load(entry);
-        record(entry);
-      });
-      line.setAttribute("aria-expanded", String(entry.detail === task.id));
-      panel.append(line);
-      if (entry.detail !== task.id) continue;
-      const result = reading?.results?.get(task.id);
-      const body = el("div", "ir-team-answer");
-      if (result?.result) {
-        body.append(literal("p", "", result.result));
-        if (result.resultOmitted) body.append(el("span", "ir-team-hint", "仅有节选，请打开原会话核对。"));
-      } else body.append(el("span", "", reading?.loading ? "加载中…" : "暂无完整回执，请打开来源核对。"));
-      body.append(button(task.childId ? "打开原会话" : "查看来源轮次", "查看来源",
-        () => { panel.hidePopover(); showThread(task.childId, round.id); }, "ir-team-source"));
-      panel.append(body);
-    }
-    const rect = boxOf(entry.button);
-    if (!rect) { panel.hidePopover(); return; }
-    panel.style.left = Math.max(8, Math.min(rect.left, page.innerWidth - panel.offsetWidth - 8)) + "px";
-    const above = rect.top - panel.offsetHeight - 7;
-    panel.style.top = Math.max(8, above >= 8 ? above : Math.min(rect.bottom + 7, page.innerHeight - panel.offsetHeight - 8)) + "px";
+  function abort() {
+    const current = reading;
+    reading = null;
+    current?.dispose();
+    if (current?.entry.panel.matches(":popover-open")) current.entry.panel.hidePopover();
+    if (current?.entry.temporary) current.entry.host.remove();
   }
-  // Load the exact parent-side result only when the reader expands a receipt.
-  function load(entry) {
-    if (reading?.entry === entry && (reading.results || reading.loading)) return;
+  function record(entry) {
     abort();
-    const { ref } = state;
-    const request = { entry, controller: new AbortController(), loading: true };
-    reading = request;
-    readHistory(ref, request.controller.signal, "collaboration").then(snapshot => {
-      const p = snapshot?.projection;
-      if (reading !== request || p?.thread?.id !== ref.threadId ||
-          snapshot.environmentId && snapshot.environmentId !== ref.environmentId) return;
-      const tasks = new Map(entry.round.tasks.map(task => [task.id, task.runId]));
-      request.results = new Map();
-      for (const job of p.subagents ?? []) {
-        if (job.runId && tasks.get(job.id) === job.runId && job.threadId === ref.threadId) {
-          request.results.set(job.id, { result: job.result, resultOmitted: job.resultOmitted });
-        }
-      }
-    }).catch(() => {}).finally(() => {
-      request.loading = false;
-      if (reading === request) record(entry);
+    reading = { entry, dispose: collaborationLog(page, {
+      panel: entry.panel, anchor: entry.button, roundId: entry.round?.id, ref: state.ref, showThread, openRun, readHistory
+    }) };
+  }
+  function recordPanel() {
+    const panel = el("section", "ir-detail ir-team-record");
+    panel.popover = "auto"; panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "协作记录");
+    return panel;
+  }
+  function openHistory(anchor, id) {
+    if (!state.ref?.threadId) return;
+    const { host, shadow } = shadowHost(document, "collaboration-history");
+    const panel = recordPanel();
+    const entry = { host, button: anchor, panel, round: id && { id }, temporary: true };
+    panel.addEventListener("toggle", () => {
+      if (!panel.matches(":popover-open") && reading?.entry === entry) abort();
     });
+    shadow.append(panel); document.body.append(host);
+    panel.showPopover({ source: anchor });
+    record(entry);
   }
   function remove(time, entry) {
     if (reading?.entry === entry) abort();
@@ -138,8 +117,7 @@ export function collaborationProgress(page, { readHistory, rightOpen, openRun })
   }
   function mount(time, round) {
     const { host, shadow } = shadowHost(document, "collaboration-record");
-    const panel = el("section", "ir-detail ir-team-record");
-    panel.popover = "auto"; panel.setAttribute("role", "dialog"); panel.setAttribute("aria-label", "协作记录");
+    const panel = recordPanel();
     const button = el("button", "ir-team-link", "协作记录");
     button.type = "button"; button.prepend(icon(document, "tasks"));
     button.setAttribute("aria-expanded", "false");
@@ -148,8 +126,8 @@ export function collaborationProgress(page, { readHistory, rightOpen, openRun })
     panel.addEventListener("toggle", () => {
       const visible = panel.matches(":popover-open");
       button.setAttribute("aria-expanded", String(visible));
-      if (!visible) { if (reading?.entry === entry) abort(); entry.detail = null; }
-      else record(entry);
+      if (visible) record(entry);
+      else if (reading?.entry === entry) abort();
     });
     shadow.append(button, panel);
     const usage = time.previousElementSibling;
@@ -157,6 +135,7 @@ export function collaborationProgress(page, { readHistory, rightOpen, openRun })
     footers.set(time, entry);
   }
   function clear() {
+    abort();
     for (const [time, entry] of footers) remove(time, entry);
     progress.host.remove(); activeId = signature = null;
   }
@@ -187,5 +166,5 @@ export function collaborationProgress(page, { readHistory, rightOpen, openRun })
     for (const [time, entry] of footers) if (!kept.has(time)) remove(time, entry);
     return active;
   }
-  return { sync, dispose: clear };
+  return { sync, openHistory, dispose: clear };
 }

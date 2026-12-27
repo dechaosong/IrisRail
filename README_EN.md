@@ -4,9 +4,11 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[Stable release v3.2.2](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.2) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.3.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.0) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
 
-**New in v3.2 · [Collaboration and the menu bar](#collaboration-and-the-menu-bar)**. Both features are off by default. The add-on is now called **Iris**. The repository, CLI, data directory and Scriptable filenames are unchanged. Existing T3 pairings may still say IrisRail.
+**New in v3.3 · [Collaboration history and direct discussions](#collaboration-and-the-menu-bar)**. Follow each question, revision and recheck by topic. Select **Read direct messages** to see the original exchange. Collaboration and the menu bar remain off by default.
+
+The add-on has been called **Iris** since v3.2. The repository, CLI, data directory and Scriptable filenames are unchanged. Existing T3 pairings may still say IrisRail.
 
 ## Account quotas and iPhone widgets
 
@@ -77,9 +79,19 @@ On a paired Mac, open a single account overview from any local thread to compare
 
 Enable **Iris settings → Composer → Collaboration and receipts**. While disabled, Iris skips the collaboration UI and delegation summaries.
 
-Open **Collaborate** in the main composer. Let the current conversation assign work or pick roles and edit responsibilities. For a worker or independent verifier, browse T3 favorites, filter by account or search across models. Choose a reasoning level and service tier where supported. The main conversation keeps its model and permissions. Project plans save only roles, model choices, their options and verification preferences.
+Open **Collaborate** in the main composer. Let the current conversation assign work or pick roles and edit responsibilities. For a worker or independent verifier, browse T3 favorites, filter by account or search across models. Choose a reasoning level and service tier where supported. The main conversation keeps its model and permissions. Project plans save only roles, model choices, their options, discussion and verification preferences.
+
+**Discussion** is available for automatic assignment or at least two new members. New plans let two workers discuss disagreements directly for up to two rounds in total. Each round is one question and one reply. Choose one round or relay via the lead instead. Saved plans without this preference still use the lead. Direct messages can start new runs and use quota. References, resumed conversations and independent reviewers are excluded. The editable prompt requests these limits. Execution depends on T3 and the members.
 
 An existing thread is a reference by default. Continuing it reuses its context and consumes quota. Append the instructions to your draft and review them before sending. The current conversation coordinates work and checks the result through T3. Delegation receipts appear beside replies.
+
+Choose **Collaborate → Collaboration log** in the composer to revisit an earlier round, or open the log alongside an active collaboration or completed reply.
+
+- **Findings & revisions** opens with a discussion timeline per topic. Expand long notes in place or select a version to compare adjacent submissions and see each reviewer's comments on the specific version. Select a member's note to read its assignment, follow-ups and reply. Back restores your place. Expand the revision history for the original reports. Lead acceptance requires an explicit final statement for the latest submission and a complete history. Duplicate submissions of the same version and truncated reports leave acceptance unconfirmed. Untagged reports retain individual excerpts. Text matches only highlight possible corrections or quotations.
+- **Members** shows each member's runs on the same timeline. If timestamps are incomplete or runs overlap within one row, it shows their order only. Select a bar or use the arrow keys, then choose **See this exchange**. The timeline also appears on the first tab for older rounds without version notes. Separate threads using the same model stay separate. Tasks without a child thread keep their own entries.
+- **Exchanges** supports member and keyword search. Start from **Read direct messages** for the full round, or choose **See both sides** for a pair across runs. Exact topic and version tags link to the revision history. Sender identities come from received messages. Explicit relays stay attributed to the lead. Chronological order alone does not establish a reply. Click a count to isolate assignments, follow-ups, replies or direct exchanges between members. Click again to clear. Expand a message for its source. When history is incomplete, “—” means unknown and “+” marks a lower bound. Iris reads child histories on demand in this tab, only in the current environment. It excludes messages it cannot link to the selected round and releases the log on close.
+
+New drafts ask members to report each change on a separate line using `【协作｜topic｜version｜action】finding and evidence`. Member actions are 提交, 质疑, 回应, 退回, 修订, 撤回 and 复验通过. The lead uses 验收通过 or 待确认 in the final reply. Earlier reports remain readable. Iris never infers acceptance from prose, stores a separate chat history or makes an extra model call.
 
 Enable **Iris settings → Local connection → macOS menu bar** to show provider icons and readings without names. It is off by default. Click the menu for quota bars, reset times and token details.
 
@@ -159,7 +171,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.2.2 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -168,13 +180,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.2.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail-edge-v3.2.2.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.3.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.0/irisrail-edge-v3.3.0.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.0/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 
@@ -208,6 +220,7 @@ Model calls and sign-in are handled by T3 and your chosen provider. Iris collect
 | --- | --- |
 | **Optional reports & widgets** | Quota history and names are stored on the Mac. Enabling sync writes the script and a plain-text summary of selected readings to personal iCloud Drive. Only names marked **Show in widget** are included. Chats and sign-in credentials stay out. Script v8 keeps a local copy on the phone for fallback during read failures, valid for one hour after the Mac writes it. Use a Mac where this export is permitted. |
 | **Threads & pairing** | Browser installs reuse the open T3 site’s session. Desktop uses the official `t3 pair` flow over loopback and stores its pairing credential in macOS Keychain. UI preferences, ordering and read markers stay on the client. |
+| **Collaboration log** | Opening the log reads delegation reports and lead replies. Member messages are read on demand when you view exchanges. Closing the panel releases the log. Iris keeps no separate chat history. |
 | **Desktop window attachment** | The daemon verifies that the target is a T3 main window before injecting the runtime. |
 | **Quotas & updates** | macOS desktop can query provider services through the local Codex and Antigravity CLIs. Update checks read public GitHub Releases; downloaded updates are stored in `~/Library/Application Support/IrisRail/releases/`. |
 | **Browser extension permissions** | The Edge extension requests `scripting`, `storage` and the default hosts above. Self-hosted origins use `optional_host_permissions` and are only granted when you add them. |

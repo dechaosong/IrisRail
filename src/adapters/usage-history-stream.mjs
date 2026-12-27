@@ -1,3 +1,5 @@
+import { collaborationInbox, collaborationRecord } from "./collaboration-history.mjs";
+
 // Stream-project a T3 v2 full thread snapshot JSON into the minimal usage and
 // compaction fields needed for statistics, skipping message, command, diff and
 // reasoning bodies without allocating strings for them.
@@ -113,6 +115,34 @@ const collaborationSchemas = {
   projection: { thread: usageSchemas.projection.thread, subagents: { kind: "array", item: { kind: "object", schema: "job" } } },
   job: { id: "scalar", runId: "scalar", threadId: "scalar", result: "scalar", resultOmitted: "scalar" }
 };
+// Read messages only for an explicitly opened log. The regular receipts and
+// metrics paths still skip message bodies, as do all paths for tool output.
+const recordSchemas = {
+  ...collaborationSchemas,
+  projection: { ...collaborationSchemas.projection, runs: usageSchemas.projection.runs,
+    messages: { kind: "array", item: { kind: "object", schema: "message" } },
+    visibleTurnItems: usageSchemas.projection.visibleTurnItems },
+  run: { id: "scalar", threadId: "scalar", ordinal: "scalar", startedAt: "scalar", completedAt: "scalar", status: "scalar" },
+  job: { ...collaborationSchemas.job, childThreadId: "scalar", title: "scalar", status: "scalar", origin: "scalar",
+    model: "scalar", modelSelection: usageSchemas.run.modelSelection, providerInstanceId: "scalar", executedModel: "scalar",
+    startedAt: "scalar", completedAt: "scalar" },
+  modelSelection: usageSchemas.modelSelection,
+  visibleTurnItem: usageSchemas.visibleTurnItem,
+  turnItem: { messageId: "scalar", type: "scalar", phase: "scalar", streaming: "scalar" },
+  message: { threadId: "scalar", id: "scalar", runId: "scalar", role: "scalar", streaming: "scalar", text: "scalar",
+    delegatedCompletion: { kind: "object", schema: "completion" } },
+  completion: { parentRunId: "scalar", taskIds: { kind: "array", item: "scalar" } }
+};
+const inboxSchemas = {
+  root: usageSchemas.root,
+  projection: { thread: usageSchemas.projection.thread, runs: usageSchemas.projection.runs, messages: recordSchemas.projection.messages },
+  thread: { id: "scalar", forkedFrom: { kind: "object", schema: "fork" } },
+  fork: { type: "scalar", nodeId: "scalar" },
+  run: { id: "scalar", threadId: "scalar", delegatedTaskId: "scalar", userMessageId: "scalar", ordinal: "scalar", status: "scalar" },
+  message: { threadId: "scalar", id: "scalar", runId: "scalar", role: "scalar", streaming: "scalar", text: "scalar",
+    senderThreadId: "scalar", linkedSender: { kind: "object", schema: "linked" }, createdAt: "scalar" },
+  linked: {}
+};
 
 const isSpace = c => c === 32 || c === 9 || c === 10 || c === 13;
 const isDelim = c => isSpace(c) || c === 44 || c === 125 || c === 93;
@@ -126,7 +156,8 @@ export function clampHistoryLimit(value, fallback) {
 }
 
 function createUsageSnapshotParser(ref, maxRecords, summary) {
-  const schemas = summary === "collaboration" ? collaborationSchemas : summary ? receiptSchemas : usageSchemas;
+  const schemas = summary === "collaboration-inbox" ? inboxSchemas : summary === "collaboration-record" ? recordSchemas :
+    summary === "collaboration" ? collaborationSchemas : summary ? receiptSchemas : usageSchemas;
   const root = {}, stack = [], skipOpen = [];
   let done = false, strMode = null, strEscaped = false, strBuf = "", strOverflow = false;
   let primMode = null, primBuf = "", retainedRecords = 0, limitReason = null;
@@ -153,7 +184,11 @@ function createUsageSnapshotParser(ref, maxRecords, summary) {
   function keepElement(name, item) {
     if (summary) {
       if (name === "turnItems") return !!item.providerTurnId && !!item.runId;
-      if (name === "visibleTurnItems") return summary === "reply-usage" && item.visibility === "local" && item.item?.type === "assistant_message";
+      if (name === "visibleTurnItems") return (summary === "reply-usage" || summary === "collaboration-record") &&
+        item.visibility === "local" && item.item?.type === "assistant_message";
+      if (name === "messages") return item.threadId === ref.threadId && !!item.runId &&
+        (summary === "collaboration-inbox" ? item.role === "user" && !!item.senderThreadId && !item.linkedSender :
+          item.role === "assistant" || !!item.delegatedCompletion);
       if (name === "subagents") return item.threadId === ref.threadId && !!item.id && !!item.runId;
       return name !== "providerThreads";
     }
@@ -401,6 +436,10 @@ export function streamUsageHistorySnapshot(response, ref, options = {}, signal) 
 }
 
 export function streamHistorySummary(response, ref, summary, signal) {
+  if (summary === "collaboration-inbox" || summary === "collaboration-record") {
+    const project = summary === "collaboration-inbox" ? collaborationInbox : collaborationRecord;
+    return streamProjection(response, ref, signal, Infinity, Infinity, summary).then(snapshot => project(snapshot, ref));
+  }
   // Replaces an unbounded response.json() read. A partial receipt cannot certify totals.
   if (!["reply-usage", "throughput", "collaboration"].includes(summary)) throw Error("invalid_history_summary");
   return streamProjection(response, ref, signal, Infinity, Infinity, summary);

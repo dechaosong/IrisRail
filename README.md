@@ -4,9 +4,11 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-iris-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[正式版 v3.2.2](https://github.com/dechaosong/IrisRail/releases/tag/v3.2.2) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v3.3.0](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.0) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
-**v3.2 新增 [协作和菜单栏](#协作和菜单栏)**，两项默认关闭。插件更名为 **Iris**，仓库名、命令、数据目录和 Scriptable 文件名保持不变。已有的 T3 配对仍可能显示 IrisRail。
+**v3.3 新增 [协作记录与成员直聊](#协作和菜单栏)**。按事项查看谁提出了质疑、作者改了什么、谁复验了新版本。点「查看成员对话」可核对双方原话。协作和菜单栏仍默认关闭。
+
+插件自 v3.2 起更名为 **Iris**，仓库名、命令、数据目录和 Scriptable 文件名保持不变。已有的 T3 配对仍可能显示 IrisRail。
 
 ## 账号用量与 iPhone 小组件
 
@@ -77,9 +79,19 @@
 
 在 **Iris 设置 → 输入框 → 协作入口与记录** 开启协作。关闭时不会加载协作面板或整理委派记录。
 
-主输入框的 **协作** 提供「自动分工」和「指定成员」。点选职责即可添加成员。点击成员或独立验证旁的模型按钮，按 T3 收藏、账号或关键词找模型。选中模型后可调整它支持的推理强度和服务速度，不会改变主会话的模型或权限。项目方案只保存职责、模型及其选项和验证偏好。
+主输入框的 **协作** 提供「自动分工」和「指定成员」。点选职责即可添加成员。点击成员或独立验证旁的模型按钮，按 T3 收藏、账号或关键词找模型。选中模型后可调整它支持的推理强度和服务速度，不会改变主会话的模型或权限。项目方案只保存职责、模型及其选项、交流方式和验证偏好。
+
+**交流方式** 在自动分工或指定至少两名新成员时可选。新方案默认允许有分歧的两名成员直接讨论，全组最多两轮，每轮一问一答。可以改成一轮或「负责人转交」。旧方案没有这项设置时仍由负责人转交。直聊可能启动新任务并消耗额度，引用、续用会话及独立验证者不参与。轮数由草稿约定，实际执行取决于 T3 和成员的响应。
 
 已有会话默认仅供参考，选择「续用」会保留原上下文并消耗相应额度。点击「追加到草稿」后可以继续编辑，手动发送才会交给当前会话分工、沟通和验收。委派结果可在答复旁核对，行动仍由 T3 执行。
+
+在输入框的 **协作 → 协作记录** 选择历史轮次，或从「本轮协作」和答复旁直接打开。本轮记录按三个视图组织。
+
+- **结论与修订** 默认按事项展示讨论经过。长句可以原地展开。点选版本，对照前后两次提交，查看针对各版本的质疑、退回和复验意见。点选成员的记录可以读这一次的派工、补充和回执，返回时保留原来的位置。展开「修订过程」可核对每条原文。只有负责人在最终答复明确确认了最新提交的同一版本，且记录完整时才标记「负责人已验收」。同一版本有多份提交或回执截断时显示「待确认」。未标记的回执逐份保留，关键词仅用于定位纠正或引述线索。
+- **成员分工** 每行代表一个成员，色块对应一次执行。各行共用同一时间轴，时间不完整或同一成员的记录重叠时，只显示各自的执行顺序。点选色块或用左右方向键切换，再点「只看这次往来」。旧协作没有版本记录时，首页也显示执行情况。同一模型的不同子会话分开显示，缺少子会话标识的任务单独保留。
+- **往来记录** 从首页「查看成员对话」进入可跨多次执行查看直发消息。带有相同事项和版本标记的消息可以展开相关修订。点击「查看双方对话」只看本轮这两人之间的往来。发送方由收件记录确认，负责人明确标记的转交会单独注明，时间相邻不一定代表一问一答。按成员或关键词查找，点选派工、补充、回执或成员互发的数量可单独筛选，再点一次取消。展开可查看原文与来源。只统计本轮可关联的消息，记录不全时「—」表示无法确认，「+」表示至少有这么多。打开此页才按需读取当前环境的成员会话，关闭面板即释放记录，不另存聊天内容。
+
+新草稿会请成员用 `【协作｜事项｜版本｜动作】结论或改动及依据` 标明提交、质疑、回应、退回、修订、撤回或复验通过。负责人在最终答复用同样格式标明验收通过或待确认。旧记录仍可核对原文。Iris 不从自然语言推断验收结果，也不额外调用模型。
 
 在 **Iris 设置 → 本机连接 → macOS 菜单栏** 开启，默认关闭。订阅只显示平台图标和所选读数，点击可查看额度条、重置时间和今日用量明细。
 
@@ -159,7 +171,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.2.2 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.0 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -168,13 +180,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.2.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail-edge-v3.2.2.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.3.0.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.0/irisrail-edge-v3.3.0.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.2.2/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.0/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 
@@ -207,6 +219,7 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
 | 范围 | 访问内容与存储位置 |
 | --- | --- |
 | **会话与配对** | 浏览器版复用当前 T3 站点登录态。桌面版使用官方 `t3 pair` 流程经本机回环地址通信，配对凭据存入 macOS 钥匙串；界面偏好、排序与已读标记保存在客户端。 |
+| **协作记录** | 打开记录时读取本轮及历史协作的回执和负责人答复。查看往来时才按需读取相关成员的消息。关闭面板后释放记录，不另存聊天内容。 |
 | **本机窗口接入** | 守护进程接入前会校验目标为 T3 主窗口，仅对 T3 桌面主窗口注入运行时。 |
 | **可选用量与小组件** | 额度走势和别名保存在 Mac。仅在启用同步后，Iris 才会将脚本和所选数据的明文摘要写入个人 iCloud 云盘。仅分享勾选了「在小组件显示」的别名。摘要不含对话内容和登录凭据。脚本 v8 在手机本地缓存一份摘要，读取失败时最多回看 1 小时。仅在允许导出的 Mac 上启用。 |
 | **额度与更新** | macOS 桌面版可通过本机 Codex 和 Antigravity CLI 查询提供方额度；更新检查读取 GitHub 公开 Releases，执行更新后下载至 `~/Library/Application Support/IrisRail/releases/`。 |
