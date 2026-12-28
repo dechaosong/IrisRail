@@ -958,6 +958,13 @@ export function install(page = window, desktop) {
         else if (allowNativeUnread(threads.get(key) ?? thread)) await nativeAction(row, unreadLabel, "标为未读");
       }
       if (action === "archive") {
+        // The desktop connection only serves the local machine. T3 can archive a
+        // linked machine's row even when IrisRail has no snapshot for it.
+        const host = desktopWindow && localEnvironment();
+        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
+          if (!isRunning(thread)) await nativeAction(row, archiveLabel, "归档会话");
+          return;
+        }
         if (desktopWindow && !(await waitConnection(ref.environmentId))) { notify(desktopUnavailable(ref.environmentId)); return; }
         const latest = threads.get(key) ?? thread;
         if (!latest || isRunning(latest)) return;
