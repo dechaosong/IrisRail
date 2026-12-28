@@ -912,6 +912,30 @@ test("same-window persisted composer writes project only identifiers when the li
   assert.match(observed[2], /周89%/);
 }, { paired: true, liveStore: false }));
 
+test("desktop archive shortcut uses the remote row's native action even with the same local thread ID", { timeout }, t => withChat(t, async (page, fixture) => {
+  await installHostMenu(page, true);
+  await page.evaluate(() => {
+    window.archiveTargets = [];
+    document.addEventListener("contextmenu", event => archiveTargets.push(event.target.closest("li").dataset.threadItem), true);
+  });
+  const archive = '[role="toolbar"] [data-action="archive"]';
+  await clickRowAction(page, archive, "remote");
+  assert.deepEqual(await page.evaluate(() => [archiveTargets, window.hostResult, !!window.lastMenu, location.pathname]),
+    [["remote:thread:1"], "archive", false, "/a/thread%3A1"]);
+  await page.evaluate(async archive => {
+    await window.__TSR_ROUTER__.navigate({ params: { environmentId: "remote", threadId: "thread:1" } });
+    window.hostResult = undefined;
+    document.querySelector("#remote [data-irisrail-host=row]").shadowRoot.querySelector(archive).focus();
+  }, archive);
+  await page.press("Enter");
+  assert.deepEqual(await page.evaluate(() => [archiveTargets, window.hostResult, !!window.lastMenu]),
+    [["remote:thread:1", "remote:thread:1"], "archive", false]);
+  await page.evaluate(() => { hostItems.find(item => item.id === "archive").disabled = true; });
+  await clickRowAction(page, archive, "remote");
+  assert.equal(await page.evaluate(() => hostResult), null);
+  assert.deepEqual(fixture.commands, []);
+}, { paired: true }));
+
 test("disconnected desktop archive points to pairing without opening a menu or dispatching a command", { timeout }, t => withChat(t, async (page, fixture) => {
   await page.evaluate(() => {
     window.fixtureConnected = false; window.menuEvents = [];

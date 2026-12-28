@@ -47,11 +47,12 @@ for (const [version, asset, getter] of releases) {
     await withEdge(t, origin + "/", async page => {
       await page.evaluate(async (asset, getter, splitCopy) => {
         const { bindHostRowMenu } = await import("/src/adapters/host-menu.mjs");
-        const { nativeRowShortcut } = await import("/src/adapters/native-menu.mjs");
+        const { nativeRowAction, archiveLabel, nativeRowShortcut } = await import("/src/adapters/native-menu.mjs");
         const { rowTools } = await import("/src/runtime/rows.js");
         const api = (await import("/assets/" + asset))[getter]();
         window.presentations = [];
-        window.desktopBridge = Object.freeze({ showContextMenu(items, position, source) {
+        // T3 0.1.18 uses an in-page menu on macOS. Exercise the desktop popup API here.
+        window.desktopBridge = Object.freeze({ getClientPlatform: () => "win32", showContextMenu(items, position, source) {
           presentations.push({ ids: items.map(i => i.id), source, items });
           return new Promise(resolve => { window.choose = resolve; });
         } });
@@ -79,6 +80,7 @@ for (const [version, asset, getter] of releases) {
           const result = await api.contextMenu.show(items, { x: event.clientX, y: event.clientY }, "mouse");
           results.push([row.id, result]);
         });
+        window.archiveChild = () => nativeRowAction(window, document.querySelector("#child [data-sidebar-row]"), archiveLabel, () => true);
         window.actionButton = (row, id) => document.querySelector(`#${row} [data-irisrail-host]`).shadowRoot.querySelector(`[data-action=${id}]`);
         const tools = rowTools(document, (id, row, key, anchor) => nativeRowShortcut(window, row.firstElementChild, id, anchor, () => row.dataset.threadItem === key));
         window.layout = (rowIcons, shortcuts) => tools.render(list.children, { actions: true, rowIcons }, () => ({
@@ -90,11 +92,15 @@ for (const [version, asset, getter] of releases) {
       const click = (row, id) => page.evaluate((row, id) => actionButton(row, id).click(), row, id);
       const result = () => page.evaluate(() => results.at(-1));
       const shown = () => page.evaluate(() => presentations.map(menu => menu.ids));
+      assert.ok(await page.evaluate(() => archiveChild()));
+      assert.deepEqual(await result(), ["child", "archive"]);
       await click("child", "pin");
       assert.deepEqual(await shown(), []);
       assert.deepEqual(await result(), ["child", "pin"]);
       for (const [parent, leaf] of [["copy", "copy-thread-id"], ["snooze", "snooze:custom"]]) {
+        const count = (await shown()).length;
         await click("child", parent);
+        await page.waitFor("native submenu presentation", count => presentations.length > count, count);
         assert.deepEqual((await shown()).at(-1), [leaf]);
         await page.evaluate(leaf => choose(leaf), leaf);
         assert.deepEqual(await result(), ["child", leaf]);
