@@ -927,8 +927,10 @@ test("linked desktop rows use T3 v4 status colors independently of a same-ID loc
       }), environmentId);
       await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
       db.close();
-      if (environmentId === "remote") window.dispatchEvent(new Event("focus"));
+      if (environmentId === "remote" && snapshotSequence > 1) window.dispatchEvent(new Event("focus"));
     };
+    // T3 paints the sidebar before its first persisted snapshot. No navigation,
+    // focus event or desktop revision should be needed for this first read.
     await saveRemote(1, { status: "running", activeRunId: "active" });
   });
   await page.waitFor("linked row has a running wash and stripe", () => {
@@ -979,6 +981,11 @@ test("linked desktop mark unread uses the native action on the remote row only",
   await clickRowAction(page, unread, "remote");
   assert.deepEqual(await page.evaluate(() => [unreadTargets, window.hostResult, !!window.lastMenu, location.pathname]),
     [["remote:thread:1"], "mark-unread", false, "/a/thread%3A1"]);
+  await page.evaluate(() => window.__TSR_ROUTER__.navigate({ params: { environmentId: "remote", threadId: "thread:1" } }));
+  await page.waitFor("remote thread open", () => location.pathname === "/remote/thread%3A1");
+  await clickRowAction(page, unread, "remote");
+  assert.deepEqual(await page.evaluate(() => [unreadTargets, hostResult, ui("notices", ".ir-notice").hidden]),
+    [["remote:thread:1", "remote:thread:1"], "mark-unread", true]);
   await page.evaluate(() => { hostItems.find(item => item.id === "mark-unread").disabled = true; });
   await clickRowAction(page, unread, "remote");
   assert.equal(await page.evaluate(() => hostResult), null);

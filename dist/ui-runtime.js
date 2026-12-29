@@ -21890,9 +21890,21 @@ function install(page = window, desktop) {
     const pending = watch.tracker.select(ref, generation);
     watch.pending = pending;
     pending.finally(() => {
-      if (disposed || watches.get(ref.environmentId) !== watch || watch.pending !== pending) return;
+      const id = ref.environmentId;
+      if (disposed || watches.get(id) !== watch || watch.pending !== pending) return;
       watch.pending = null;
-      if (watch.dirty) readWatch(watch, ref, generation);
+      if (watch.dirty) return readWatch(watch, ref, generation);
+      // T3 waits 500 ms before persisting its first shell. A linked desktop
+      // has no live feed, so give an empty cache one more read after that write.
+      const host = desktopWindow && localEnvironment();
+      if (!host || id === host || generation || watch.retried || frames.get(id)?.shell || flags.powerSave) return;
+      watch.retried = true;
+      page.setTimeout(() => {
+        const frame = frames.get(id);
+        if (disposed || document.hidden || flags.powerSave || watches.get(id) !== watch || watch.pending ||
+            !frame || frame.shell || connection(id)) return;
+        readWatch(watch, frame.ref, null);
+      }, 1000);
     });
   }
   function hostChanged(mutations) {
