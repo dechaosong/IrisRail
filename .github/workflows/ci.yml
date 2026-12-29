@@ -37,7 +37,8 @@ jobs:
 
   test:
     name: macOS and Edge tests
-    runs-on: macos-15
+    # Keep the full suite independent of the arm64 pool used by t3-release.yml.
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -87,6 +87,18 @@ export async function checkInterface({ browser, origin, cookieForOrigin, environ
     await quota(81);
     console.log("Release UI: composer details and quota isolation across two sample instances passed");
 
+    // A linked desktop row relies on the host's persisted shell. The live HTTP
+    // checks above still pass when a new T3 cache schema breaks that path.
+    const runtime = await readFile(new URL("../../dist/ui-runtime.js", import.meta.url), "utf8");
+    const readCache = await page.evaluateHandle(runtime.replace('modules["src/runtime/index.js"].boot();',
+      'return modules["src/adapters/snapshots.mjs"].readCache;'));
+    await page.waitForFunction(async ({ readCache, environmentId, threadId, provider }) => {
+      const { shell, detail } = await readCache({ environmentId, threadId }, indexedDB);
+      return shell?.threads.some(thread => thread.id === threadId) && detail?.providerInstanceId === provider;
+    }, { readCache, environmentId, threadId: parent.id, provider: parent.provider }, { polling: 250 });
+    await readCache.dispose();
+    console.log("Release UI: Iris read the sidebar row and thread details from T3's own IndexedDB snapshots");
+
     // Use the release's composer, navigation and history reader. Only the
     // collaboration payloads are synthetic. No provider work is dispatched.
     collaboration = collaborationFixture(parent.id).histories;

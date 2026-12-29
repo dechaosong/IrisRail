@@ -43,9 +43,18 @@ test("archiveThread guards scheduled threads only when opt-in guard is enabled",
 
 test("multiEnvSupport and scheduledArchiveGuard stay off by default and enable remote quota fallback and env badges", { timeout: 30000 }, t => withChat(t, async page => {
   await page.evaluate(async () => {
+    const detail = JSON.stringify({ schemaVersion: 7, environmentId: "remote-dev", threadId: "remote-t1",
+      snapshot: { snapshotSequence: 5, projection: {
+        thread: { id: "remote-t1", providerInstanceId: "remote-codex", activeProviderThreadId: "session" },
+        providerThreads: [{ id: "session", contextUsage: { usedTokens: 4200, maxTokens: 10000 } }]
+      } }
+    });
+    const packed = new Blob([detail]).stream().pipeThrough(new CompressionStream("gzip"));
+    const gzip = new Uint8Array(await new Response(packed).arrayBuffer());
     const req = indexedDB.open("t3code:connection-runtime", 5);
     const db = await new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
-    const tx = db.transaction(["shell", "server-config"], "readwrite");
+    const tx = db.transaction(["shell", "thread", "server-config"], "readwrite");
+    tx.objectStore("thread").put({ head: detail.slice(0, detail.indexOf('"projection":')), gzip }, "remote-dev:remote-t1");
     tx.objectStore("shell").put(JSON.stringify({
       schemaVersion: 3, environmentId: "remote-dev", origin: "http://127.0.0.1:13773",
       snapshot: {
@@ -83,6 +92,7 @@ test("multiEnvSupport and scheduledArchiveGuard stay off by default and enable r
 
   await page.waitFor("默认关闭多环境适配时不显示远端限额", () =>
     location.pathname === "/remote-dev/remote-t1" && !ui("hud", ".ir-hud")?.innerText.includes("75%"));
+  await page.waitFor("远程会话从压缩缓存恢复自己的上下文占比", () => ui("hud", '[data-part="context"]')?.textContent === "42%");
 
   await page.click("#go-settings");
   await page.waitFor("外观设置已挂载", () => !!ui("settings", '[aria-label="会话栏"]'));
@@ -107,8 +117,9 @@ test("multiEnvSupport and scheduledArchiveGuard stay off by default and enable r
     ui("hud", ".ir-hud")?.checkVisibility() && ui("hud", ".ir-hud")?.innerText.includes("75%"));
 
   await page.evaluate(() => window.__TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "thread:1" } }));
+  await page.waitFor("切回本机不沿用远程读数", () => ui("hud", '[data-part="context"]')?.textContent === "35%");
   await page.waitFor("切回本机后父会话展示跨环境子任务入口", () => !!ui("relation-links", '[data-related="jobs"]'));
   await page.click('[data-related="jobs"]', "relation-links");
   await page.waitFor("开启多环境适配后，跨环境子任务行显示 Devbox 环境标签", () =>
     ui("relation-links", ".ir-rel-env")?.textContent === "Devbox");
-}, { paired: true }));
+}, { paired: true, preferences: { context: true } }));

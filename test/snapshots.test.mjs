@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { gzipSync } from "node:zlib";
 import { createSnapshotTracker, databaseName, readCache, httpReader, shellData, applyShellEvent, threadData, configData } from "../src/adapters/snapshots.mjs";
 import { sameOriginConnection } from "../src/adapters/connections.mjs";
 import { bounded, shell, sample, next } from "./fixtures.mjs";
@@ -44,7 +45,7 @@ function factory(values = records, options = {}) {
       assert.ok(stores.every(name => Object.hasOwn(records, name)));
       return { objectStore: store => ({ get(key) {
         reads.push([store, key]);
-        return resultRequest(JSON.stringify(values[store]));
+        return resultRequest(options.structured ? structuredClone(values[store]) : JSON.stringify(values[store]));
       } }) };
     },
     close() { closed = true; }
@@ -92,6 +93,27 @@ test("IDB v5 reads precisely scoped keys, enforces record versions and discards 
   assert.deepEqual(await readCache(ref, factory({ shell: { ...records.shell, environmentId: "other" } })), {});
 });
 
+test("T3 0.1.18 v4 shell rows retain their environment and omission flags without a live connection", async () => {
+  const target = { environmentId: "linked" };
+  const origin = { omitIdleSubagents: true, omitOlderSettled: true };
+  const row = { ...sample(), status: "running", activeRunId: "active" };
+  const record = { ...target, schemaVersion: 4, snapshot: shell(row), origin };
+  const db = factory({ shell: record });
+  const frames = [];
+  const tracker = createSnapshotTracker({ cache: request => readCache(request, db), connectionFor: () => null,
+    publish: frame => frames.push(frame) });
+  await tracker.select(target, null);
+  tracker.stop();
+  const frame = frames.at(-1);
+  assert.equal(frame.shellSource, "cached");
+  assert.equal(frame.shell.threads[0].status, "running");
+  assert.equal(frame.shellOmitsIdleSubagents, true);
+  assert.equal(frame.shellCropped, true);
+  assert.deepEqual(db.reads, [["shell", "linked"]]);
+  assert.deepEqual(await readCache(ref, factory({ shell: record })), {});
+  assert.deepEqual(await readCache(target, factory({ shell: { ...record, schemaVersion: 5 } })), {});
+});
+
 test("T3 0.1.15 full thread caches restore recent output before the live detail arrives", async () => {
   const snapshot = bounded(), end = Date.now() - 1000, start = end - 5000;
   const providerThreadId = snapshot.projection.thread.activeProviderThreadId;
@@ -100,6 +122,25 @@ test("T3 0.1.15 full thread caches restore recent output before the live detail 
     turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens: 100 } }];
   const frame = await readCache(ref, factory({ thread: { ...records.thread, schemaVersion: 7, snapshot } }));
   assert.deepEqual(frame.detail?.recentOutput, [{ id: "recent", start, end, tokens: 100 }]);
+});
+
+test("T3 gzip thread records keep scope checks and bad details leave the sidebar intact", async () => {
+  const record = { ...records.thread, schemaVersion: 7 };
+  const json = JSON.stringify(record), head = json.slice(0, json.indexOf('"projection":'));
+  const read = value => readCache(ref, factory({ ...records, thread: { head, gzip: gzipSync(value) } }, { structured: true }));
+  const frame = await read(json);
+  assert.equal(frame.detail?.providerInstanceId, "demo-primary");
+  for (const invalid of [
+    JSON.stringify({ ...record, environmentId: "other" }), JSON.stringify({ ...record, threadId: "other" }),
+    JSON.stringify({ ...record, schemaVersion: 8 }), " ".repeat(4 * 1024 * 1024) + json, "{"
+  ]) {
+    const result = await read(invalid);
+    assert.equal(result.detail, undefined);
+    assert.equal(result.shell.threads[0].id, ref.threadId);
+  }
+  const broken = await readCache(ref, factory({ ...records, thread: { head, gzip: new Uint8Array([1, 2]) } }, { structured: true }));
+  assert.equal(broken.detail, undefined);
+  assert.deepEqual(broken.shell, frame.shell);
 });
 
 test("hot attachment publishes a cached baseline before independent live shell and bounded responses", async () => {
