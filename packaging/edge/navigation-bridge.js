@@ -4,6 +4,7 @@ import { bindNotifications } from "../../src/adapters/notifications.mjs";
 import { bindHostRowMenu, hostComposerStore, hostConfirmsSideChatDelete, hostStore } from "../../src/adapters/host-menu.mjs";
 import { hostAccessRoute, navigateRightThread, routeRef } from "../../src/adapters/navigation.js";
 import { rightPanelAccess, rightThreadEvents, rightThreadRequests } from "../../src/adapters/right-panel.mjs";
+import { bindLinkedThreads } from "../../src/adapters/host-threads.mjs";
 import { bindAutoHistory } from "../../src/adapters/turn-history.mjs";
 
 export function startBridge() {
@@ -29,6 +30,7 @@ function bindBridge() {
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal, externalBrowserMenus);
   bindAutoHistory(self, signal);
+  bindLinkedThreads(self, signal);
   let store, uiStore, unsubscribe, unsubscribeUi, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({

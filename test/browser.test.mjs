@@ -971,6 +971,39 @@ test("linked desktop working indicator covers a missing snapshot without overrid
   await page.waitFor("native completion clears running", () => document.querySelector("#remote").dataset.irisrailState === "completed-unread");
 }, { paired: true }));
 
+test("linked desktop forks on the selected machine and a late response never takes over a new route", { timeout }, t => withChat(t, async (page, fixture) => {
+  const branch = '[role="toolbar"] [data-action="branch"]';
+  await clickRowAction(page, branch, "remote");
+  await page.waitFor("unsupported hosts do not ask to pair or fall back to a local fork", () =>
+    ui("notices", ".ir-notice").textContent.includes("暂不支持远程聊天分支"));
+  await page.evaluate(() => {
+    const root = document.getElementById("irisrail-root");
+    window.forks = [];
+    root.addEventListener("irisrail:fork-linked:v1", event => {
+      event.preventDefault();
+      forks.push(JSON.parse(event.detail));
+    });
+    window.finishFork = targetThreadId => root.dispatchEvent(new CustomEvent("irisrail:fork-linked-result:v1", {
+      detail: JSON.stringify({ targetThreadId, ok: true })
+    }));
+  });
+  await clickRowAction(page, branch, "remote");
+  assert.deepEqual(await page.evaluate(() => forks.map(f => f.key)), ["remote:thread:1"]);
+  await page.evaluate(() => {
+    finishFork(crypto.randomUUID());
+    __TSR_ROUTER__.navigate({ params: { environmentId: "a", threadId: "another" } });
+  });
+  await page.waitFor("new route is active", () => location.pathname === "/a/another");
+  await page.evaluate(() => finishFork(forks[0].targetThreadId));
+  await page.waitFor("branch control is available again", () =>
+    !document.querySelector("#remote [data-irisrail-host=row]").shadowRoot.querySelector("[data-action=branch]").disabled);
+  assert.deepEqual(await page.evaluate(() => [location.pathname, fixtureRoutes.calls]), ["/a/another", ["another"]]);
+  await clickRowAction(page, branch, "remote");
+  await page.evaluate(() => finishFork(forks[1].targetThreadId));
+  await page.waitFor("only the second branch opens on the original environment", () => location.pathname === "/remote/" + forks[1].targetThreadId);
+  assert.deepEqual(fixture.commands, []);
+}, { paired: true, preferences: { rowIcons: ["branch"] } }));
+
 test("linked desktop mark unread uses the native action on the remote row only", { timeout }, t => withChat(t, async (page, fixture) => {
   await installHostMenu(page, true);
   await page.evaluate(() => {
