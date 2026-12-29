@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { windowCredentials } from "../src/desktop/control.mjs";
 import { menuBarService, menuText } from "../src/desktop/menu-bar.mjs";
 import { menuBarPublisher, todayTokens, upgradeMenuSources } from "../src/runtime/menu-bar.js";
 import { settingsStore } from "../src/runtime/settings.js";
+import { next } from "./fixtures.mjs";
 
 const basic = { enabled: true, focused: true, english: false, used: false };
 const five = { remaining: 64.4, stale: false, reset: 0 };
@@ -75,16 +77,26 @@ test("no request or timer by default, optional local reports invalidate on revoc
   bar.close();
 });
 
-test("a single native helper follows the focused window and closes with the last owner", async () => {
+function nativeMenu() {
   const capture = [], children = [];
   const start = async () => {
     const child = new EventEmitter(); children.push(child);
     child.stdout = new EventEmitter(); child.stdout.resume = () => {};
-    child.stdin = { write(text) { capture.push(JSON.parse(text)); queueMicrotask(() => child.stdout.emit("data", "ready")); },
-      end() { child.ended = true; child.emit("exit"); } };
+    child.stdin = {
+      write(text) {
+        capture.push(JSON.parse(text));
+        if (!child.stalled) queueMicrotask(() => child.stdout.emit("data", "ready"));
+      },
+      end() { child.ended = true; child.emit("exit"); }
+    };
     child.kill = child.stdin.end;
     return child;
   };
+  return { start, children, capture };
+}
+
+test("a single native helper follows the focused window and closes with the last owner", async () => {
+  const { start, children, capture } = nativeMenu();
   const bar = menuBarService({ start });
   const owner = new AbortController(), other = new AbortController();
   const admit = ({ signal }) => ({ signal, valid: () => !signal.aborted });
@@ -99,6 +111,76 @@ test("a single native helper follows the focused window and closes with the last
   assert.ok(children[0].ended);
   await assert.rejects(bar.update(basic, admit(other)), /window/);
   await bar.close();
+});
+
+test("after sleep the same menu is republished by an authorized window without waiting for a quota refresh", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { start, children, capture } = nativeMenu();
+  const keys = windowCredentials({ now: () => Date.now() });
+  let key = keys.issue("main");
+  const service = menuBarService({ start, changed: () => sync() });
+  const status = { daemon: "ready", menuBar: true, get menuBarRevision() { return service.revision(); } };
+  const page = { document: { hasFocus: () => true }, setInterval: () => 1, clearInterval() {} };
+  const desktop = { status: () => status, request: (_, body) => service.update(body, keys.admit(key)) };
+  const publisher = menuBarPublisher(page, desktop, { lang: () => "zh" }, assert.fail);
+  const sync = () => publisher.sync({ menuBar: true, menuInterval: 10, menuFive: true }, { five: { remainingPercent: 64 } });
+  t.after(async () => { publisher.close(); await service.close(); keys.clear(); });
+  sync(); await next();
+  assert.equal(children.length, 1);
+  status.daemon = "offline";
+  t.mock.timers.tick(90000);
+  t.mock.timers.tick(5000);
+  assert.ok(children[0].ended);
+  assert.equal(children.length, 1);
+  key = keys.issue("main");
+  status.daemon = "ready";
+  sync(); await next();
+  assert.equal(children.length, 2);
+  assert.deepEqual(capture[1], capture[0]);
+  children[1].emit("exit");
+  t.mock.timers.tick(5000); await next();
+  assert.equal(children.length, 3);
+  assert.deepEqual(capture[2], capture[0]);
+  for (let i = 0; i < 20; i++) sync();
+  assert.equal(capture.length, 3);
+  publisher.sync({ menuBar: false });
+  t.mock.timers.tick(60000); await next();
+  assert.ok(children[2].ended);
+  assert.equal(children.length, 3);
+});
+
+test("a helper that exits before ready can recover without a render loop or another quota read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { start, children, capture } = nativeMenu();
+  const errors = [], reads = [];
+  const owner = { valid: () => true, signal: new AbortController().signal };
+  const service = menuBarService({ start, changed: () => sync() });
+  const status = { daemon: "ready", menuBar: true, get menuBarRevision() { return service.revision(); } };
+  const desktop = { status: () => status, request: (_, body) => service.update(body, owner) };
+  const page = { document: { hasFocus: () => true }, setInterval: () => 1, clearInterval() {} };
+  const publisher = menuBarPublisher(page, desktop, { lang: () => "zh", usageOptions: () => ({ localUsage: true }),
+    localRevision: () => "usage", readReport: async (kind, revision, options) => { reads.push(options); return {}; } }, e => errors.push(e));
+  const sync = () => publisher.sync({ menuBar: true, menuTokens: true, menuInterval: 10 });
+  t.after(async () => { publisher.close(); await service.close(); });
+  sync();
+  children[0].stalled = true;
+  await next();
+  assert.equal(children.length, 1, "the initial render and the cached usage report share one launch");
+  assert.equal(capture.at(-1).today.value, "暂无数据");
+  t.mock.timers.tick(6000); await next();
+  assert.ok(children[0].ended);
+  assert.equal(errors.length, 1, "the latest update waits for native readiness too");
+  for (let i = 0; i < 20; i++) sync();
+  assert.equal(children.length, 1);
+  t.mock.timers.tick(5000); await next();
+  assert.equal(children.length, 2);
+  assert.equal(capture.at(-1).today.value, "暂无数据");
+  assert.deepEqual(reads, [{ days: 1 }]);
+  assert.equal(errors.length, 1);
+  children[1].emit("exit");
+  publisher.sync({ menuBar: false });
+  t.mock.timers.tick(60000); await next();
+  assert.equal(children.length, 2);
 });
 
 test("disabling during compilation cannot leave a status item running", async () => {

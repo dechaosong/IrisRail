@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[Stable release v3.3.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.1) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.3.2](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.2) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 **New in v3.3 · [Collaboration history and direct discussions](#collaboration-and-the-menu-bar)**. Follow each question, revision and recheck by topic. Select **Read direct messages** to see the original exchange. Collaboration and the menu bar remain off by default.
 
@@ -96,7 +96,7 @@ New drafts ask members to report each change on a separate line using `【协作
 Enable **Iris settings → Local connection → macOS menu bar** to show provider icons and readings without names. It is off by default. Click the menu for quota bars, reset times and token details.
 
 - **Iris flower** defaults to Static and stays beside pinned subscriptions. Animated gently opens the petals while the current conversation works. It pauses when the conversation finishes or waits for input, in power-saving mode and when macOS Reduce Motion is on. Hidden keeps only the selected readings and provider icons. A static flower remains when there is nothing else to click.
-- **Refresh interval** offers 1, 2, 5 or 10 minutes. The default is 5 minutes. New readings from T3 appear immediately.
+- **Refresh interval** offers 1, 2, 5 or 10 minutes. The default is 5 minutes. New readings from T3 appear immediately. If the icon disappears after sleep or the menu bar helper exits unexpectedly, Iris restores it as soon as an authorized T3 window is available. You can leave the setting on without waiting for the next quota refresh.
 
 - **Quota source** follows the current model by default. Pick **Choose sources** to pin multiple accounts or pools, including Codex, Antigravity Gemini and Antigravity Claude / GPT. The first three appear in selection order. Click the icon for all sources and reset times. Pinned sources keep the last reading for the same account and pool during refresh, reconnection or after a reset. Click the icon to see **Previous** beside the period. A dash means no matching reading is available.
 - **Subscription names** can be edited with the pencil under **Selected**. Enter up to 16 characters or save a blank name to restore the default. A single Codex subscription appears as Codex. Numbers distinguish matching defaults when several are selected. Names apply only to this Mac’s menu bar and its settings. Login names stay in settings. Unchecking a subscription clears its custom name and period preferences.
@@ -171,7 +171,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.3.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.2 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -180,13 +180,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.3.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.1/irisrail-edge-v3.3.1.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.3.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.2/irisrail-edge-v3.3.2.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.1/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.2/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

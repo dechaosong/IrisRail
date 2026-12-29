@@ -73,10 +73,11 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
   let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
-  const menuBar = process.platform === "darwin" && menuBarService({ active: () => activation.enabled && !stopped });
+  const menuBar = process.platform === "darwin" && menuBarService({ active: () => activation.enabled && !stopped, changed: revision.change });
   const widgets = widgetSync({ dir, request: op => session.widgetRequest(op), changed:revision.change,
     active:() => activation.enabled && !stopped, ...widgetOptions });
-  const status = () => ({ ...(menuBar && { menuBar: true }), widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
+  const status = () => ({ ...(menuBar && { menuBar: true, menuBarRevision: menuBar.revision() }),
+    widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
     ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => activation.enabled ? sources.read() : { version: 1, accounts: [] },
     controller: (...args) => controller(...args) });

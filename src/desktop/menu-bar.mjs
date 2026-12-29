@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -115,14 +116,31 @@ async function launch() {
   }
 }
 
-export function menuBarService({ start = launch, active = () => true } = {}) {
-  let helper, owner, pending, last, generation = 0, closed = false;
+export function menuBarService({ start = launch, active = () => true, changed = () => {} } = {}) {
+  let helper, owner, pending, ready, last, generation = 0, closed = false;
+  let revision = randomUUID(), retry, retryDelay = 2000, readyAt;
   function stop() {
     generation++;
-    owner?.removeEventListener("abort", stop);
-    owner = last = null;
-    helper?.stdin.end();
+    clearTimeout(retry);
+    owner?.removeEventListener("abort", lost);
+    owner = last = ready = readyAt = null;
+    const child = helper;
     helper = null;
+    child?.stdin.end();
+  }
+  // Sleep can expire the owning window or interrupt AppKit before it says
+  // ready. Ask a currently authorized window for fresh display data. Never
+  // relaunch from the previous owner's cached values.
+  function lost() {
+    if (readyAt != null && Date.now() - readyAt >= 60000) retryDelay = 2000;
+    stop();
+    if (closed || !active()) return;
+    retry = setTimeout(() => {
+      revision = randomUUID();
+      changed();
+    }, retryDelay);
+    retry.unref?.();
+    retryDelay = Math.min(retryDelay * 2, 60000);
   }
   async function update(body, { valid, signal }) {
     if (!valid() || closed || !active()) throw Error("window");
@@ -131,34 +149,43 @@ export function menuBarService({ start = launch, active = () => true } = {}) {
     const text = JSON.stringify(menuText(body));
     if (owner && owner !== signal && !body.focused) return { enabled: true };
     if (owner !== signal) {
-      owner?.removeEventListener("abort", stop);
+      owner?.removeEventListener("abort", lost);
       owner = signal;
-      owner.addEventListener("abort", stop, { once: true });
+      owner.addEventListener("abort", lost, { once: true });
     }
     const epoch = ++generation;
     if (!helper) {
-      pending ??= start().finally(() => { pending = null; });
-      const child = await pending;
+      // Keep one launch until the latest update can claim its child. A
+      // cached usage report may arrive in the very same microtask queue.
+      pending ??= start();
+      let child;
+      try { child = await pending; }
+      finally { if (epoch === generation || !owner) pending = null; }
       if (epoch !== generation || !valid() || closed || !active()) {
         if (!owner || epoch === generation) child.kill();
         return { enabled: false };
       }
+      clearTimeout(retry);
       helper = child;
-      child.once("exit", () => { if (helper === child) stop(); });
-      const ready = new Promise((resolve, reject) => {
+      child.once("exit", () => { if (helper === child) lost(); });
+      ready = new Promise((resolve, reject) => {
         const timeout = setTimeout(() => { child.kill(); reject(Error("menu_timeout")); }, 6000);
-        child.stdout.once("data", () => { clearTimeout(timeout); resolve(); });
+        child.stdout.once("data", () => {
+          clearTimeout(timeout);
+          if (helper === child) readyAt = Date.now();
+          resolve();
+        });
         child.once("exit", () => { clearTimeout(timeout); reject(Error("menu_closed")); });
       });
       child.stdout.resume();
       child.stdin.write(text + "\n");
       last = text;
-      await ready;
     } else if (text !== last) {
       helper.stdin.write(text + "\n");
       last = text;
     }
+    await ready;
     return { enabled: true };
   }
-  return { update, stop, async close() { closed = true; stop(); await pending?.catch(() => {}); } };
+  return { update, stop, revision: () => revision, async close() { closed = true; stop(); await pending?.catch(() => {}); } };
 }
