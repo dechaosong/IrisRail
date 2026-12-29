@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-iris-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[正式版 v3.3.1](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.1) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v3.3.2](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.2) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 **v3.3 新增 [协作记录与成员直聊](#协作和菜单栏)**。按事项查看谁提出了质疑、作者改了什么、谁复验了新版本。点「查看成员对话」可核对双方原话。协作和菜单栏仍默认关闭。
 
@@ -96,7 +96,7 @@
 在 **Iris 设置 → 本机连接 → macOS 菜单栏** 开启，默认关闭。订阅只显示平台图标和所选读数，点击可查看额度条、重置时间和今日用量明细。
 
 - **鸢尾花图标**默认静态常驻。选「动态」后，当前会话工作时花瓣会轻轻开合，等待确认或输入、会话结束、静默省电或系统开启「减弱动态效果」时静止。选「隐藏」只保留订阅和用量。没有其他内容时保留一朵静态花，方便打开菜单。
-- **更新间隔**可选 1、2、5、10 分钟，默认 5 分钟。T3 主动提供的新读数会立即显示。
+- **更新间隔**可选 1、2、5、10 分钟，默认 5 分钟。T3 主动提供的新读数会立即显示。如果 Mac 唤醒后菜单栏图标消失，或菜单栏辅助进程意外退出，Iris 会在 T3 窗口恢复授权后自动重建图标，无需重新开关或等待下一次额度刷新。
 
 - **额度来源**默认跟随当前模型。选择「指定来源」可同时勾选多个账号和模型池，例如 Codex 账号、Antigravity 的 Gemini 和 Claude / GPT。菜单栏按勾选顺序显示前三项，点击图标查看全部订阅及重置时间。刷新、重连或等待重置后的新额度时，指定来源保留同一账号和模型池的上次读数，点击图标可见「上次读数」标记。没有匹配的读数时显示「—」。
 - **订阅名称**可在「已选订阅」里点铅笔修改，最多 16 个字符，留空保存可恢复默认。单个 Codex 默认显示为 Codex，同时选中多个同名订阅时才加编号。自定义名称仅用于本机菜单栏及其设置，登录名不会自动带入明细。取消勾选会清除该项的名称和周期偏好。
@@ -171,7 +171,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.3.1 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.2 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -180,13 +180,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.3.1.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.1/irisrail-edge-v3.3.1.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.3.2.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.2/irisrail-edge-v3.3.2.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.1/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.2/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 
@@ -228,6 +228,8 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
 
 ## 开发与兼容
 
-三个安装目标共用 [UI 运行时](src/runtime/) 和 [T3 数据适配器](src/adapters/)，[macOS 守护进程](src/desktop/) 与 [CLI](bin/irisrail.mjs) 负责窗口接入、配对与本机额度查询。在仓库根目录运行 `npm run check` 可构建全部分发产物并执行测试（浏览器测试使用 Microsoft Edge）。
+三个安装目标共用 [UI 运行时](src/runtime/) 和 [T3 数据适配器](src/adapters/)，[macOS 守护进程](src/desktop/) 与 [CLI](bin/irisrail.mjs) 负责窗口接入、配对与本机额度查询。
+
+在仓库根目录运行 `npm run check` 可构建全部分发产物并执行基础检查，默认不启动浏览器。用 `npm run check -- test/menu-bar.test.mjs` 这样的命令追加与改动相关的测试文件。本地按文件串行执行，GitHub Actions 通过 `npm run check:ci` 跑完整回归，包括 Microsoft Edge 测试。
 
 项目持续跟踪 T3 正式版与编排协议 `v2`。发现新版本后，每日兼容检查会校验官方 macOS arm64 包的校验和，并在隔离宿主中用虚构数据验证会话历史、原生菜单、右栏、草稿模型、未读标记、用量、Markdown 导出及右键后台 HTML 标签读取原文件内容；真实订阅、钥匙串、桌面窗口接入与系统保存面板另做人工验收。[兼容记录](docs/t3-compatibility.json) · [检查结果](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [报告问题](https://github.com/dechaosong/IrisRail/issues)

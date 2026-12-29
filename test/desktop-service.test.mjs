@@ -1185,7 +1185,10 @@ test("menu updates require an authorized desktop window, and the disabled path s
   assert.equal((await post("invalid", { enabled: false })).status, 401);
   if (process.platform === "darwin") {
     assert.equal(daemon.status().menuBar, true);
+    const revision = daemon.status().menuBarRevision;
+    assert.equal(typeof revision, "string");
     assert.equal((await post(credential, { enabled: true, title: "private" })).status, 400);
     assert.deepEqual(await (await post(credential, { enabled: false })).json(), { enabled: false });
+    assert.equal(daemon.status().menuBarRevision, revision);
   } else assert.equal((await post(credential, { enabled: false })).status, 503);
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Iris
 // @namespace    io.github.dechaosong.irisrail
-// @version      3.3.1
+// @version      3.3.2
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -11381,7 +11381,7 @@ function todayTokens(report, day) {
 
 // Only an explicit menu alias may accompany the figures. Keep account labels and IDs in settings.
 function menuBarPublisher(page, desktop, usage, failed, providers) {
-  let timer, interval, working, enabled = false, last, flags, subscription, scan, reading, stopped = false, unavailable = false;
+  let timer, interval, working, enabled = false, last, flags, subscription, scan, reading, stopped = false, unavailable;
   function forget() {
     scan?.abort();
     scan = reading = null;
@@ -11467,10 +11467,12 @@ function menuBarPublisher(page, desktop, usage, failed, providers) {
     return selected;
   }
   function publish(periodic = false) {
-    if (stopped || desktop.status().daemon !== "ready" || !desktop.status().menuBar) return;
-    // A failed launch must neither write the user's preference nor cause a
-    // retry on each streaming render. The existing heartbeat can recover it.
-    if (unavailable && !periodic && enabled) return;
+    if (stopped) return;
+    const { daemon, menuBar, menuBarRevision } = desktop.status();
+    if (daemon !== "ready" || !menuBar) return;
+    // Losing the native item invalidates the last delivery, even when the
+    // figures are identical. Recovery must not force quota or usage reads.
+    if (unavailable && !periodic && enabled && unavailable.revision === menuBarRevision) return;
     if (periodic) attempts.clear();
     const state = { enabled };
     if (enabled) {
@@ -11500,17 +11502,17 @@ function menuBarPublisher(page, desktop, usage, failed, providers) {
       }
       if (flags.menuTokens) state.tokens = tokens(periodic);
     }
-    const key = JSON.stringify(state);
+    const key = JSON.stringify([menuBarRevision, state]);
     if (last === key && !periodic) return;
     last = key;
     desktop.request("menu-bar", state).then(() => {
-      if (last === key) unavailable = false;
+      if (last === key) unavailable = null;
     }, error => {
       if (stopped || last !== key) return;
       last = null;
       if (!enabled || error.status === 401 || desktop.status().daemon !== "ready") return;
       if (!unavailable) failed(error);
-      unavailable = true;
+      unavailable = { revision: menuBarRevision };
     });
   }
   return {
@@ -11529,7 +11531,7 @@ function menuBarPublisher(page, desktop, usage, failed, providers) {
         interval = next;
         timer = enabled ? page.setInterval(() => publish(true), interval) : null;
       }
-      if (!enabled) { unavailable = false; attempts.clear(); }
+      if (!enabled) { unavailable = null; attempts.clear(); }
       publish();
     },
     close() { stopped = true; page.clearInterval(timer); forget(); subscription = null; }
@@ -11630,7 +11632,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.3.1";
+const version = "3.3.2";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {

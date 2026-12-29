@@ -48,4 +48,4 @@ jobs:
           node-version: '22.13.0'
           package-manager-cache: false
       - name: Build and run the full test suite
-        run: npm run check
+        run: npm run check:ci
