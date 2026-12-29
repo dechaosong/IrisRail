@@ -228,6 +228,8 @@ Model calls and sign-in are handled by T3 and your chosen provider. Iris collect
 
 ## Development and compatibility
 
-All three installs share a [UI runtime](src/runtime/) and [T3 adapters](src/adapters/), while the [macOS service](src/desktop/) and [CLI](bin/irisrail.mjs) handle window attachment, pairing and local quota queries. Run `npm run check` from the repository root to build all distributions and run tests (browser tests use Microsoft Edge).
+All three installs share a [UI runtime](src/runtime/) and [T3 adapters](src/adapters/), while the [macOS service](src/desktop/) and [CLI](bin/irisrail.mjs) handle window attachment, pairing and local quota queries.
+
+Run `npm run check` from the repository root to build all distributions and run basic checks without opening a browser. Add test files relevant to your change with a command such as `npm run check -- test/menu-bar.test.mjs`. Local tests run one file at a time. GitHub Actions runs the full suite, including Microsoft Edge tests, with `npm run check:ci`.
 
 Iris tracks stable T3 releases and orchestration protocol `v2`. When the daily check finds a new release, it verifies the official macOS arm64 archive checksum and exercises thread history, native menus, the right pane, draft model selection, unread markers, usage, Markdown export and background HTML tab file serving in an isolated host with fictional data. Live subscriptions, Keychain, desktop attachment and the system save panel are verified manually. [Verified releases](docs/t3-compatibility.json) · [Compatibility runs](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [Report an issue](https://github.com/dechaosong/IrisRail/issues)

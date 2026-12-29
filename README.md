@@ -228,6 +228,8 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
 
 ## 开发与兼容
 
-三个安装目标共用 [UI 运行时](src/runtime/) 和 [T3 数据适配器](src/adapters/)，[macOS 守护进程](src/desktop/) 与 [CLI](bin/irisrail.mjs) 负责窗口接入、配对与本机额度查询。在仓库根目录运行 `npm run check` 可构建全部分发产物并执行测试（浏览器测试使用 Microsoft Edge）。
+三个安装目标共用 [UI 运行时](src/runtime/) 和 [T3 数据适配器](src/adapters/)，[macOS 守护进程](src/desktop/) 与 [CLI](bin/irisrail.mjs) 负责窗口接入、配对与本机额度查询。
+
+在仓库根目录运行 `npm run check` 可构建全部分发产物并执行基础检查，默认不启动浏览器。用 `npm run check -- test/menu-bar.test.mjs` 这样的命令追加与改动相关的测试文件。本地按文件串行执行，GitHub Actions 通过 `npm run check:ci` 跑完整回归，包括 Microsoft Edge 测试。
 
 项目持续跟踪 T3 正式版与编排协议 `v2`。发现新版本后，每日兼容检查会校验官方 macOS arm64 包的校验和，并在隔离宿主中用虚构数据验证会话历史、原生菜单、右栏、草稿模型、未读标记、用量、Markdown 导出及右键后台 HTML 标签读取原文件内容；真实订阅、钥匙串、桌面窗口接入与系统保存面板另做人工验收。[兼容记录](docs/t3-compatibility.json) · [检查结果](https://github.com/dechaosong/IrisRail/actions/workflows/t3-stable.yml) · [报告问题](https://github.com/dechaosong/IrisRail/issues)

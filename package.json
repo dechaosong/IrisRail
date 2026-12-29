@@ -7,8 +7,9 @@
   "engines": { "node": ">=22.13" },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test test/*.test.mjs",
-    "check": "npm run build && npm test"
+    "test": "node scripts/test-local.mjs",
+    "check": "npm run build && npm test --",
+    "check:ci": "npm run build && node --test test/*.test.mjs"
   },
   "files": ["bin/", "src/", "dist/", "packaging/", "scripts/", "test/", "docs/images/", "docs/ios-widgets/SCRIPTABLE.md", "docs/ios-widgets/SCRIPTABLE_EN.md", "docs/t3-compatibility.json", "README.md", "README_EN.md", "LICENSE"],
   "license": "MIT"

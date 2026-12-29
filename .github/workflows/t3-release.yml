@@ -51,7 +51,7 @@ jobs:
           printf '%s  %s\n' "${DIGEST#sha256:}" "$archive" | shasum -a 256 --check
           tar -xzf "$archive"
       - name: Build IrisRail and run the full suite
-        run: npm run check
+        run: npm run check:ci
       - name: Exercise the released T3 server and UI in isolated Edge
         run: node .github/compat/host-smoke.mjs "$RUNNER_TEMP/t3-${T3_TAG#v}-darwin-arm64" "$T3_TAG"
 
