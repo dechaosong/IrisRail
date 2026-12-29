@@ -10,8 +10,8 @@ import { paletteBinding } from "./native-menu.mjs";
 
 export const databaseName = "t3code:connection-runtime";
 export const protocolHeader = { "x-t3-orchestration-protocol": "2" };
-// T3 0.1.15 writes full thread records as v7 in the same v5 IndexedDB.
-const versions = { shell: [3], thread: [5, 7], "server-config": [1] };
+// T3 0.1.18 writes v4 sidebar snapshots in the same v5 IndexedDB.
+const versions = { shell: [3, 4], thread: [5, 7], "server-config": [1] };
 const threadFields = ["id", "projectId", "title", "runtimeMode", "worktreePath", "readOnly", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
   "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
   "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",

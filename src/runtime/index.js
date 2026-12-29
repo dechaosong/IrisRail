@@ -938,6 +938,17 @@ export function install(page = window, desktop) {
         }
         return;
       }
+      if (action === "archive" || action === "unread") {
+        // The desktop connection serves only this machine. Let T3 check the
+        // linked row's native action even when its snapshot is unavailable.
+        const host = desktopWindow && localEnvironment();
+        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
+          if (isRunning(thread)) return;
+          if (action === "archive") await nativeAction(row, archiveLabel, "归档会话");
+          else if (allowNativeUnread(thread)) await nativeAction(row, unreadLabel, "标为未读");
+          return;
+        }
+      }
       if (action === "unread") {
         if (await waitConnection(ref.environmentId, true)) {
           const latest = threads.get(key) ?? thread;
@@ -958,13 +969,6 @@ export function install(page = window, desktop) {
         else if (allowNativeUnread(threads.get(key) ?? thread)) await nativeAction(row, unreadLabel, "标为未读");
       }
       if (action === "archive") {
-        // The desktop connection only serves the local machine. T3 can archive a
-        // linked machine's row even when IrisRail has no snapshot for it.
-        const host = desktopWindow && localEnvironment();
-        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
-          if (!isRunning(thread)) await nativeAction(row, archiveLabel, "归档会话");
-          return;
-        }
         if (desktopWindow && !(await waitConnection(ref.environmentId))) { notify(desktopUnavailable(ref.environmentId)); return; }
         const latest = threads.get(key) ?? thread;
         if (!latest || isRunning(latest)) return;
@@ -1369,6 +1373,7 @@ export function install(page = window, desktop) {
       now
     });
     syncClock();
+    return rows;
   }
   function collectThreads() {
     const complete = new Map();
@@ -1506,8 +1511,13 @@ export function install(page = window, desktop) {
     pendingFrame = page.requestAnimationFrame(() => {
       pendingFrame = 0;
       if (disposed) return;
-      visibleSettings(document, observedPreferences); mount(); render();
-      if (page.location.href !== lastHref) refresh(true);
+      visibleSettings(document, observedPreferences); mount();
+      const rows = render();
+      // Expanding a linked project can reveal a new environment without changing routes.
+      if (page.location.href !== lastHref || rows?.some(row => {
+        const id = splitKey(row.dataset.threadItem)?.environmentId;
+        return id && !watches.has(id);
+      })) refresh(true);
       else if (!desktop && !flags.powerSave && lastRefresh + 15000 <= Date.now()) refresh(false);
     });
   }

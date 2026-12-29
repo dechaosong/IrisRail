@@ -92,6 +92,27 @@ test("IDB v5 reads precisely scoped keys, enforces record versions and discards 
   assert.deepEqual(await readCache(ref, factory({ shell: { ...records.shell, environmentId: "other" } })), {});
 });
 
+test("T3 0.1.18 v4 shell rows retain their environment and omission flags without a live connection", async () => {
+  const target = { environmentId: "linked" };
+  const origin = { omitIdleSubagents: true, omitOlderSettled: true };
+  const row = { ...sample(), status: "running", activeRunId: "active" };
+  const record = { ...target, schemaVersion: 4, snapshot: shell(row), origin };
+  const db = factory({ shell: record });
+  const frames = [];
+  const tracker = createSnapshotTracker({ cache: request => readCache(request, db), connectionFor: () => null,
+    publish: frame => frames.push(frame) });
+  await tracker.select(target, null);
+  tracker.stop();
+  const frame = frames.at(-1);
+  assert.equal(frame.shellSource, "cached");
+  assert.equal(frame.shell.threads[0].status, "running");
+  assert.equal(frame.shellOmitsIdleSubagents, true);
+  assert.equal(frame.shellCropped, true);
+  assert.deepEqual(db.reads, [["shell", "linked"]]);
+  assert.deepEqual(await readCache(ref, factory({ shell: record })), {});
+  assert.deepEqual(await readCache(target, factory({ shell: { ...record, schemaVersion: 5 } })), {});
+});
+
 test("T3 0.1.15 full thread caches restore recent output before the live detail arrives", async () => {
   const snapshot = bounded(), end = Date.now() - 1000, start = end - 5000;
   const providerThreadId = snapshot.projection.thread.activeProviderThreadId;

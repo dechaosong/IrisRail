@@ -83,6 +83,9 @@ function domStatus(row, surface, time, status, feedback, authority) {
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
   if (waiting && !["waiting-approval", "waiting-input", "waiting-action", "failed", "blocked"].includes(status)) return "thread-wait";
+  // T3 can paint the linked row before its cached shell is written.
+  if (!authority && !badge && (status === "idle" || status === "completed-unread") &&
+      surface?.querySelector(".text-info-foreground > svg.lucide-circle-dashed")) return "running";
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 

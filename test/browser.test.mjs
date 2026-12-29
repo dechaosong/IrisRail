@@ -912,6 +912,79 @@ test("same-window persisted composer writes project only identifiers when the li
   assert.match(observed[2], /周89%/);
 }, { paired: true, liveStore: false }));
 
+test("linked desktop rows use T3 v4 status colors independently of a same-ID local row", { timeout }, t => withChat(t, async page => {
+  await page.evaluate(async () => {
+    window.saveRemote = async (snapshotSequence, fields, environmentId = "remote") => {
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("t3code:connection-runtime", 5);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const tx = db.transaction("shell", "readwrite");
+      tx.objectStore("shell").put(JSON.stringify({
+        schemaVersion: 4, environmentId, origin: { omitIdleSubagents: true, omitOlderSettled: true },
+        snapshot: { snapshotSequence, threads: [{ id: "thread:1", projectId: "other", ...fields }] }
+      }), environmentId);
+      await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
+      db.close();
+      if (environmentId === "remote") window.dispatchEvent(new Event("focus"));
+    };
+    await saveRemote(1, { status: "running", activeRunId: "active" });
+  });
+  await page.waitFor("linked row has a running wash and stripe", () => {
+    const row = document.querySelector("#remote"), button = row.querySelector("[data-sidebar-row]");
+    return row.dataset.irisrailState === "running" && getComputedStyle(button).backgroundImage.includes("linear-gradient") &&
+      getComputedStyle(button, "::before").content !== "none";
+  });
+  await page.evaluate(() => saveRemote(2, { status: "failed" }));
+  await page.waitFor("linked failure replaces running", () => document.querySelector("#remote").dataset.irisrailState === "failed");
+  await page.evaluate(() => {
+    document.querySelector('#remote [class~="group/sidebar-status-slot"]').innerHTML = '<span class="native-stamp">2h</span>';
+    return saveRemote(3, { status: "completed", latestRunStartedAt: 1000, latestRunCompletedAt: 5000, lastVisitedAt: 6000 });
+  });
+  await page.waitFor("read remote result keeps its native timestamp when children are omitted", () =>
+    document.querySelector("#remote").dataset.irisrailState === "idle" && document.querySelector("#remote .native-stamp").checkVisibility() &&
+    !document.querySelector("#remote").hasAttribute("data-irisrail-duration"));
+  await page.evaluate(async () => {
+    await saveRemote(1, { status: "waiting" }, "second-machine");
+    document.querySelector("#remote").dataset.threadItem = "second-machine:thread:1";
+  });
+  await page.waitFor("newly visible machine loads without navigating or refocusing", () =>
+    document.querySelector("#remote").dataset.irisrailState === "blocked");
+  assert.equal(await page.evaluate(() => document.querySelector("#live").dataset.irisrailState), "completed-unread");
+}, { paired: true }));
+
+test("linked desktop working indicator covers a missing snapshot without overriding a live row", { timeout }, t => withChat(t, async page => {
+  await page.evaluate(() => {
+    for (const slot of document.querySelectorAll('#remote [class~="group/sidebar-status-slot"], #live [class~="group/sidebar-status-slot"]')) {
+      slot.innerHTML = '<span class="text-info-foreground"><svg class="lucide-circle-dashed"></svg>Working</span>';
+    }
+  });
+  await page.waitFor("linked row follows native working indicator", () => document.querySelector("#remote").dataset.irisrailState === "running");
+  assert.equal(await page.evaluate(() => document.querySelector("#live").dataset.irisrailState), "completed-unread");
+  await page.evaluate(() => {
+    document.querySelector('#remote [class~="group/sidebar-status-slot"]').innerHTML =
+      '<span class="text-success-foreground"><svg></svg>Done</span>';
+  });
+  await page.waitFor("native completion clears running", () => document.querySelector("#remote").dataset.irisrailState === "completed-unread");
+}, { paired: true }));
+
+test("linked desktop mark unread uses the native action on the remote row only", { timeout }, t => withChat(t, async (page, fixture) => {
+  await installHostMenu(page, true);
+  await page.evaluate(() => {
+    window.unreadTargets = [];
+    document.addEventListener("contextmenu", event => unreadTargets.push(event.target.closest("li").dataset.threadItem), true);
+  });
+  const unread = '[role="toolbar"] [data-action="unread"]';
+  await clickRowAction(page, unread, "remote");
+  assert.deepEqual(await page.evaluate(() => [unreadTargets, window.hostResult, !!window.lastMenu, location.pathname]),
+    [["remote:thread:1"], "mark-unread", false, "/a/thread%3A1"]);
+  await page.evaluate(() => { hostItems.find(item => item.id === "mark-unread").disabled = true; });
+  await clickRowAction(page, unread, "remote");
+  assert.equal(await page.evaluate(() => hostResult), null);
+  assert.deepEqual(fixture.commands, []);
+}, { paired: true }));
+
 test("desktop archive shortcut uses the remote row's native action even with the same local thread ID", { timeout }, t => withChat(t, async (page, fixture) => {
   await installHostMenu(page, true);
   await page.evaluate(() => {

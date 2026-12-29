@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Iris
 // @namespace    io.github.dechaosong.irisrail
-// @version      3.3.2
+// @version      3.3.3
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -4689,8 +4689,8 @@ const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
 
 const databaseName = "t3code:connection-runtime";
 const protocolHeader = { "x-t3-orchestration-protocol": "2" };
-// T3 0.1.15 writes full thread records as v7 in the same v5 IndexedDB.
-const versions = { shell: [3], thread: [5, 7], "server-config": [1] };
+// T3 0.1.18 writes v4 sidebar snapshots in the same v5 IndexedDB.
+const versions = { shell: [3, 4], thread: [5, 7], "server-config": [1] };
 const threadFields = ["id", "projectId", "title", "runtimeMode", "worktreePath", "readOnly", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
   "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
   "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
@@ -7160,6 +7160,9 @@ function domStatus(row, surface, time, status, feedback, authority) {
       (status === "running" && !["waiting-approval", "waiting-input"].includes(next.override))) next.override = undefined;
   feedback.set(key, next);
   if (waiting && !["waiting-approval", "waiting-input", "waiting-action", "failed", "blocked"].includes(status)) return "thread-wait";
+  // T3 can paint the linked row before its cached shell is written.
+  if (!authority && !badge && (status === "idle" || status === "completed-unread") &&
+      surface?.querySelector(".text-info-foreground > svg.lucide-circle-dashed")) return "running";
   return next.override ?? (status !== "idle" || authority ? status : null);
 }
 
@@ -11632,7 +11635,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.3.2";
+const version = "3.3.3";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -21325,6 +21328,17 @@ function install(page = window, desktop) {
         }
         return;
       }
+      if (action === "archive" || action === "unread") {
+        // The desktop connection serves only this machine. Let T3 check the
+        // linked row's native action even when its snapshot is unavailable.
+        const host = desktopWindow && localEnvironment();
+        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
+          if (isRunning(thread)) return;
+          if (action === "archive") await nativeAction(row, archiveLabel, "归档会话");
+          else if (allowNativeUnread(thread)) await nativeAction(row, unreadLabel, "标为未读");
+          return;
+        }
+      }
       if (action === "unread") {
         if (await waitConnection(ref.environmentId, true)) {
           const latest = threads.get(key) ?? thread;
@@ -21345,13 +21359,6 @@ function install(page = window, desktop) {
         else if (allowNativeUnread(threads.get(key) ?? thread)) await nativeAction(row, unreadLabel, "标为未读");
       }
       if (action === "archive") {
-        // The desktop connection only serves the local machine. T3 can archive a
-        // linked machine's row even when IrisRail has no snapshot for it.
-        const host = desktopWindow && localEnvironment();
-        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
-          if (!isRunning(thread)) await nativeAction(row, archiveLabel, "归档会话");
-          return;
-        }
         if (desktopWindow && !(await waitConnection(ref.environmentId))) { notify(desktopUnavailable(ref.environmentId)); return; }
         const latest = threads.get(key) ?? thread;
         if (!latest || isRunning(latest)) return;
@@ -21756,6 +21763,7 @@ function install(page = window, desktop) {
       now
     });
     syncClock();
+    return rows;
   }
   function collectThreads() {
     const complete = new Map();
@@ -21893,8 +21901,13 @@ function install(page = window, desktop) {
     pendingFrame = page.requestAnimationFrame(() => {
       pendingFrame = 0;
       if (disposed) return;
-      visibleSettings(document, observedPreferences); mount(); render();
-      if (page.location.href !== lastHref) refresh(true);
+      visibleSettings(document, observedPreferences); mount();
+      const rows = render();
+      // Expanding a linked project can reveal a new environment without changing routes.
+      if (page.location.href !== lastHref || rows?.some(row => {
+        const id = splitKey(row.dataset.threadItem)?.environmentId;
+        return id && !watches.has(id);
+      })) refresh(true);
       else if (!desktop && !flags.powerSave && lastRefresh + 15000 <= Date.now()) refresh(false);
     });
   }
