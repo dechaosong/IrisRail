@@ -92,12 +92,12 @@ export async function checkInterface({ browser, origin, cookieForOrigin, environ
     const runtime = await readFile(new URL("../../dist/ui-runtime.js", import.meta.url), "utf8");
     const readCache = await page.evaluateHandle(runtime.replace('modules["src/runtime/index.js"].boot();',
       'return modules["src/adapters/snapshots.mjs"].readCache;'));
-    await page.waitForFunction(async ({ readCache, environmentId, threadId }) => {
-      const { shell } = await readCache({ environmentId }, indexedDB, "shell");
-      return shell?.threads.some(thread => thread.id === threadId);
-    }, { readCache, environmentId, threadId: parent.id }, { polling: 250 });
+    await page.waitForFunction(async ({ readCache, environmentId, threadId, provider }) => {
+      const { shell, detail } = await readCache({ environmentId, threadId }, indexedDB);
+      return shell?.threads.some(thread => thread.id === threadId) && detail?.providerInstanceId === provider;
+    }, { readCache, environmentId, threadId: parent.id, provider: parent.provider }, { polling: 250 });
     await readCache.dispose();
-    console.log("Release UI: Iris read a sidebar row from T3's own IndexedDB snapshot");
+    console.log("Release UI: Iris read the sidebar row and thread details from T3's own IndexedDB snapshots");
 
     // Use the release's composer, navigation and history reader. Only the
     // collaboration payloads are synthetic. No provider work is dispatched.

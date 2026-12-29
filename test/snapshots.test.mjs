@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { gzipSync } from "node:zlib";
 import { createSnapshotTracker, databaseName, readCache, httpReader, shellData, applyShellEvent, threadData, configData } from "../src/adapters/snapshots.mjs";
 import { sameOriginConnection } from "../src/adapters/connections.mjs";
 import { bounded, shell, sample, next } from "./fixtures.mjs";
@@ -44,7 +45,7 @@ function factory(values = records, options = {}) {
       assert.ok(stores.every(name => Object.hasOwn(records, name)));
       return { objectStore: store => ({ get(key) {
         reads.push([store, key]);
-        return resultRequest(JSON.stringify(values[store]));
+        return resultRequest(options.structured ? structuredClone(values[store]) : JSON.stringify(values[store]));
       } }) };
     },
     close() { closed = true; }
@@ -121,6 +122,25 @@ test("T3 0.1.15 full thread caches restore recent output before the live detail 
     turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", outputTokens: 100 } }];
   const frame = await readCache(ref, factory({ thread: { ...records.thread, schemaVersion: 7, snapshot } }));
   assert.deepEqual(frame.detail?.recentOutput, [{ id: "recent", start, end, tokens: 100 }]);
+});
+
+test("T3 gzip thread records keep scope checks and bad details leave the sidebar intact", async () => {
+  const record = { ...records.thread, schemaVersion: 7 };
+  const json = JSON.stringify(record), head = json.slice(0, json.indexOf('"projection":'));
+  const read = value => readCache(ref, factory({ ...records, thread: { head, gzip: gzipSync(value) } }, { structured: true }));
+  const frame = await read(json);
+  assert.equal(frame.detail?.providerInstanceId, "demo-primary");
+  for (const invalid of [
+    JSON.stringify({ ...record, environmentId: "other" }), JSON.stringify({ ...record, threadId: "other" }),
+    JSON.stringify({ ...record, schemaVersion: 8 }), " ".repeat(4 * 1024 * 1024) + json, "{"
+  ]) {
+    const result = await read(invalid);
+    assert.equal(result.detail, undefined);
+    assert.equal(result.shell.threads[0].id, ref.threadId);
+  }
+  const broken = await readCache(ref, factory({ ...records, thread: { head, gzip: new Uint8Array([1, 2]) } }, { structured: true }));
+  assert.equal(broken.detail, undefined);
+  assert.deepEqual(broken.shell, frame.shell);
 });
 
 test("hot attachment publishes a cached baseline before independent live shell and bounded responses", async () => {

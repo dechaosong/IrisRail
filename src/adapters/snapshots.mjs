@@ -226,6 +226,18 @@ function requestValue(request) {
   });
 }
 
+async function unpackThread(gzip) {
+  const stream = new Blob([gzip]).stream().pipeThrough(new DecompressionStream("gzip"))
+    .pipeThrough(new TextDecoderStream("utf-8", { fatal: true }));
+  let json = "";
+  for await (const chunk of stream) {
+    // Match T3 0.1.18's limit of 4,194,304 UTF-16 code units before compression.
+    if (json.length + chunk.length > 4 * 1024 * 1024) return null;
+    json += chunk;
+  }
+  return JSON.parse(json);
+}
+
 export async function readCache(ref, factory = globalThis.indexedDB, only) {
   if (!factory?.databases || !(await factory.databases()).some(db => db.name === databaseName && db.version === 5)) return {};
   const request = factory.open(databaseName);
@@ -240,7 +252,10 @@ export async function readCache(ref, factory = globalThis.indexedDB, only) {
       const key = store === "thread" ? `${ref.environmentId}:${ref.threadId}` : ref.environmentId;
       const raw = await requestValue(transaction.objectStore(store).get(key));
       let record;
-      try { record = typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return []; }
+      try {
+        if (store === "thread" && typeof raw?.head === "string" && raw.gzip instanceof Uint8Array) record = await unpackThread(raw.gzip);
+        else record = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch { return []; }
       if (!versions[store].includes(record?.schemaVersion) || record.environmentId !== ref.environmentId) return [];
       if (store === "shell") return [["shell", shellData(record.snapshot)], ["origin", record.origin]];
       if (store === "server-config") return [["config", configData(record.config)]];
