@@ -119,6 +119,43 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants, tag) 
   }
 }
 
+// Exercise the released client's own family reader and command dispatcher.
+// Only the desktop host identity is simulated. The disposable thread has no
+// checkpoint, so the real server must reject the ordinary branch request.
+async function checkLinkedThreads(page, environmentId, threadId) {
+  const result = await page.evaluate(async ({ environmentId, threadId }) => {
+    const root = document.body.appendChild(document.createElement("div"));
+    root.id = "irisrail-root";
+    root.dataset.channel = "daemon";
+    document.documentElement.dataset.irisrailHostEnv = "fixture-desktop";
+    const key = environmentId + ":" + threadId, targetThreadId = crypto.randomUUID();
+    const emit = (type, detail) => !root.dispatchEvent(new CustomEvent(type, {
+      bubbles: true, cancelable: true, detail: JSON.stringify(detail)
+    }));
+    const read = (type, accepts) => new Promise(resolve => {
+      const timeout = setTimeout(() => resolve(null), 5000);
+      root.addEventListener(type, event => {
+        const data = JSON.parse(event.detail);
+        if (accepts(data)) { clearTimeout(timeout); resolve(data); }
+      });
+    });
+    try {
+      const rows = read("irisrail:family-rows:v1", reply => reply.families.some(family =>
+        family.environmentId === environmentId && family.rows.some(row => row.id === threadId)));
+      if (!emit("irisrail:watch-families:v1", { revision: 1, keys: [key] }) || !await rows) return "missing family";
+      const fork = read("irisrail:fork-linked-result:v1", reply => reply.targetThreadId === targetThreadId);
+      if (!emit("irisrail:fork-linked:v1", { key, targetThreadId })) return "unsupported branch";
+      return (await fork)?.code;
+    } finally {
+      emit("irisrail:watch-families:v1", { revision: 2, keys: [] });
+      root.remove();
+      delete document.documentElement.dataset.irisrailHostEnv;
+    }
+  }, { environmentId, threadId });
+  assert.equal(result, "fork_no_checkpoint");
+  console.log("Release bridge: linked family and checkpoint rejection passed");
+}
+
 export async function checkReleaseBridges({ browser, origin, cookieForOrigin, environmentId, threads, htmlFile, tag, projectId: expectedProjectId }) {
   const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1440, height: 900 } });
   try {
@@ -135,9 +172,9 @@ export async function checkReleaseBridges({ browser, origin, cookieForOrigin, en
     await page.evaluate(() => {
       localStorage.setItem("irisrail.settings.v1", JSON.stringify({ rowIcons: ["copy-thread", "copy", "branch"] }));
     });
-    for (const file of ["edge-mv3/navigation-bridge.js", "irisrail.user.js"]) {
-      await page.addScriptTag({ path: fileURLToPath(new URL(`../../dist/${file}`, import.meta.url)) });
-    }
+    await page.addScriptTag({ path: fileURLToPath(new URL("../../dist/edge-mv3/navigation-bridge.js", import.meta.url)) });
+    if (compareVersions(tag, "v0.1.18") >= 0) await checkLinkedThreads(page, environmentId, parent.id);
+    await page.addScriptTag({ path: fileURLToPath(new URL("../../dist/irisrail.user.js", import.meta.url)) });
     const row = page.locator(`li[data-thread-item="${environmentId}:${parent.id}"]:visible [data-sidebar-row]`).first();
     await row.locator('[data-irisrail-host="row"]').waitFor({ state: "attached" });
     const menuReply = await nextReply(page, "irisrail:row-menu-result:v1");

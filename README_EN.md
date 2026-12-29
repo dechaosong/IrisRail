@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[Stable release v3.3.3](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.3) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.3.4](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.4) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 **New in v3.3 · [Collaboration history and direct discussions](#collaboration-and-the-menu-bar)**. Follow each question, revision and recheck by topic. Select **Read direct messages** to see the original exchange. Collaboration and the menu bar remain off by default.
 
@@ -157,7 +157,7 @@ Open **T3 Settings → Appearance → Iris** or click the gear icon in Usage det
 - **Copy and export** can each be assigned to a row icon or the `⋯` menu. **Copy link** copies the thread link directly. **Copy other** opens T3’s menu for the thread ID, path and branch name when available. Existing **Copy** shortcuts become **Copy other**. **Export Markdown** uses the full history when available and indicates when it could only export visible messages.
 - **Batch recovery** is off by default. On a paired Mac, enable **Sidebar → Failure recovery → Sidebar failure banner and batch recovery**. When at least two top-level failed threads qualify, open the banner to inspect them, **Try 1 first**, or resume the selection. Hiding the local environment closes the panel and clears the selection. Iris rechecks each thread before sending and skips threads waiting for approval, input or an action such as signing in.
 - Drag the left stripe or press `Alt + ↑ / ↓` to reorder conversations within a group. On a paired desktop, drag a conversation from its folder into the pinned section to pin it. Drag it back to a specific spot in its project to unpin it. Drop on a collapsed project heading to restore its usual order, or hover to open the folder and choose a spot. Expanded subtasks and side chats move with their parent. If you release over a different folder, the conversation stays pinned and a notification names its folder.
-- **Threads on linked machines** use the same status colors and stripes as local threads. Iris reads T3's cached sidebar and recognizes its working indicator. When T3 omits some subtasks, Iris keeps the native timestamp and leaves out the subtask summary and total duration.
+- **Threads on linked machines** use the same status colors and stripes as local threads. On T3 0.1.18 desktop, Iris uses T3’s existing connection to retrieve omitted subtasks for the open thread and visible sidebar rows. It shows counts, the list and total duration once the data is complete. Otherwise it keeps the native timestamp and hides incomplete totals. With permission to operate on conversations, you can create a branch on the same machine from the latest completed checkpoint without pairing again.
 - On desktop, Iris gives you 8 seconds to undo a local archive. For threads on another machine, Archive and Mark unread use the T3 context menu for that row. T3 handles confirmation and any undo option. Two opt-in switches under **Sidebar** (both off by default) add a confirmation before archiving local threads tied to scheduled tasks, and show cross-environment badges in the sidebar with remote official quota fallback when viewing linked environments. Silent scheduled checks skip completion alerts and unread badges.
 - **Background alerts** are off by default. When enabled, Iris supplements T3 system notifications with alerts such as sign-in refreshes and questions from subtasks. If T3 system notifications are off, Iris can alert you to approvals, questions, tasks that need your action, failures and ordinary completions. Iris respects T3’s “Only when needed” setting and skips successful scheduled runs.
 - **Turn details** (**Composer → Turn details**, off by default and preserved across preset changes): **Automatically load earlier turns** fetches older turns page by page via T3 history pagination.
@@ -172,7 +172,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.3.3 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.4 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -181,13 +181,13 @@ Open any T3 thread and click the usage reading beside the model picker to confir
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.3.3.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.3/irisrail-edge-v3.3.3.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.3.4.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.4/irisrail-edge-v3.3.4.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.3/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.4/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 

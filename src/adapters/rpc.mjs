@@ -1,3 +1,4 @@
+import { noForkCheckpoint } from "./fork.mjs";
 import { configData, modelPreferences, protocolHeader } from "./snapshots.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
@@ -6,7 +7,7 @@ function requestFailure(exit) {
   if (Array.isArray(exit?.cause) && exit.cause.some(reason => {
     const failure = reason.error;
     return reason._tag === "Fail" && failure?._tag === "OrchestrationV2DispatchCommandError" &&
-      failure.commandType === "thread.fork" && failure.message === "No stable source run was found for fork source latest_stable.";
+      failure.commandType === "thread.fork" && failure.message === noForkCheckpoint;
   })) error.code = "fork_no_checkpoint";
   return error;
 }

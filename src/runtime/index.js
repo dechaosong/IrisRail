@@ -1,5 +1,6 @@
 import { slots, realRows, splitKey, nativeSettings, visibleSettings } from "../adapters/selectors.js";
 import { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, resolveUnpinFolder, subagentNavigation } from "../adapters/navigation.js";
+import { forkLinked, linkedFamilies } from "../adapters/linked-threads.mjs";
 import { rightThreadEvents } from "../adapters/right-panel.mjs";
 import { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } from "../adapters/selection.mjs";
 import { groupExecutionChildren, groupRelations, groupUsageChildren, relationSource } from "../adapters/subagents.mjs";
@@ -211,6 +212,17 @@ export function install(page = window, desktop) {
     return composerSelection(route, state, detail, thread);
   }
   const localEnvironment = () => document.documentElement.dataset.irisrailHostEnv || desktop?.status().environmentId || sameOrigin.localEnvironment();
+  const linked = id => {
+    const host = desktopWindow && localEnvironment();
+    return !!host && host !== id && !connection(id);
+  };
+  let supplemental = [];
+  const syncFamilies = desktop ? linkedFamilies(page, root, subscriptions.signal, families => {
+    supplemental = families;
+    collectThreads();
+    render();
+  }) : null;
+  const needsFamily = id => frames.get(id)?.shellOmitsIdleSubagents && linked(id);
   const isLocalQuotaEnv = env => {
     if (!desktop) return false;
     if (!flags.multiEnvSupport || !env) return true;
@@ -929,8 +941,12 @@ export function install(page = window, desktop) {
     try {
       if (action === "branch") {
         const revision = routeRevision, target = page.crypto.randomUUID();
-        if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
-        if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
+        if (linked(ref.environmentId)) {
+          if (!await forkLinked(page, root, key, target, subscriptions.signal)) return;
+        } else {
+          if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
+          if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
+        }
         clearNotice();
         if (!disposed && revision === routeRevision) {
           try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
@@ -941,8 +957,7 @@ export function install(page = window, desktop) {
       if (action === "archive" || action === "unread") {
         // The desktop connection serves only this machine. Let T3 check the
         // linked row's native action even when its snapshot is unavailable.
-        const host = desktopWindow && localEnvironment();
-        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
+        if (linked(ref.environmentId)) {
           if (isRunning(thread)) return;
           if (action === "archive") await nativeAction(row, archiveLabel, "归档会话");
           else if (allowNativeUnread(thread)) await nativeAction(row, unreadLabel, "标为未读");
@@ -1358,6 +1373,12 @@ export function install(page = window, desktop) {
     center.sync();
     syncMenu();
     const rows = realRows(side);
+    if (syncFamilies) {
+      const sidebarFamilies = flags.duration || flags.subagents;
+      const activeFamily = sidebarFamilies || flags.composerSubtasks || flags.sideUsage || hud.isOpen();
+      syncFamilies(sidebarFamilies ? rows : [], activeFamily && ref?.threadId && key,
+        rowKey => needsFamily(splitKey(rowKey)?.environmentId));
+    }
     const activeRound = flags.collaboration && syncCollaboration({ key, ref, thread, threads, selected, frame: visible, lang: flags.lang });
     relations.render(rows, { threads, groups: related, routeKey: key, flags: activeRound ? { ...flags, composerSubtasks: false } : flags,
       activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers, environmentLabel });
@@ -1383,6 +1404,14 @@ export function install(page = window, desktop) {
         const key = `${item.ref.environmentId}:${thread.id}`;
         threads.set(key, thread);
         if (!item.shellOmitsIdleSubagents) complete.set(key, thread);
+      }
+    }
+    for (const { environmentId, rows } of supplemental) {
+      if (!needsFamily(environmentId)) continue;
+      for (const thread of rows) {
+        const key = environmentId + ":" + thread.id;
+        threads.set(key, thread);
+        complete.set(key, thread);
       }
     }
     related = groupRelations(complete);

@@ -791,6 +791,86 @@ function openProjectDraft(ref, projectId, page = window, project, threads = []) 
 
 return { routeRef, sameRef, hostAccessRoute, openHostAccess, navigateThread, navigateChecked, navigateRightThread, subagentNavigation, projectDraftButton, resolveUnpinFolder, openProjectDraft };
 })();
+modules["src/adapters/linked-threads.mjs"] = (() => {
+const linkedEvents = {
+  watch: "irisrail:watch-families:v1", rows: "irisrail:family-rows:v1",
+  fork: "irisrail:fork-linked:v1", result: "irisrail:fork-linked-result:v1"
+};
+
+function request(page, root, type, detail) {
+  return !root.dispatchEvent(new page.CustomEvent(type, { bubbles: true, cancelable: true, detail: JSON.stringify(detail) }));
+}
+
+// Only request families in the viewport or open in the main pane. A sidebar
+// may contain hundreds of mounted rows, even when the project is collapsed.
+function linkedFamilies(page, root, signal, publish) {
+  let current, selection = "[]", revision = 0;
+  const observed = new Map(), visible = new Set();
+  function sync() {
+    const keys = new Set(current ? [current] : []);
+    for (const row of visible) if (observed.has(row)) keys.add(observed.get(row));
+    const next = JSON.stringify([...keys].sort());
+    if (next === selection) return;
+    if (request(page, root, linkedEvents.watch, { revision: ++revision, keys: [...keys] })) selection = next;
+  }
+  const observer = new page.IntersectionObserver(entries => {
+    if (signal.aborted) return;
+    for (const { target, isIntersecting } of entries) {
+      if (isIntersecting && observed.has(target)) visible.add(target);
+      else visible.delete(target);
+    }
+    sync();
+  });
+  root.addEventListener(linkedEvents.rows, event => {
+    let reply;
+    try { reply = JSON.parse(event.detail); } catch { return; }
+    if (reply?.revision === revision && Array.isArray(reply.families)) publish(reply.families);
+  }, { signal });
+  signal.addEventListener("abort", () => {
+    observer.disconnect();
+    if (selection !== "[]") request(page, root, linkedEvents.watch, { revision: ++revision, keys: [] });
+  }, { once: true });
+  return (rows, active, eligible) => {
+    current = active && eligible(active) ? active : null;
+    const wanted = new Set(rows.filter(row => eligible(row.dataset.threadItem)));
+    for (const row of observed.keys()) if (!wanted.has(row)) {
+      observer.unobserve(row); observed.delete(row); visible.delete(row);
+    }
+    for (const row of wanted) {
+      if (!observed.has(row)) observer.observe(row);
+      observed.set(row, row.dataset.threadItem);
+    }
+    sync();
+  };
+}
+
+function forkLinked(page, root, key, targetThreadId, signal) {
+  return new Promise((resolve, reject) => {
+    function finish(error) {
+      page.clearTimeout(timer);
+      root.removeEventListener(linkedEvents.result, receive);
+      signal.removeEventListener("abort", cancel);
+      if (error) reject(error);
+      else resolve(!signal.aborted);
+    }
+    function receive(event) {
+      let reply;
+      try { reply = JSON.parse(event.detail); } catch { return; }
+      if (reply?.targetThreadId !== targetThreadId) return;
+      if (reply.ok === true) finish();
+      else finish(Object.assign(new Error(reply.error), { code: reply.code }));
+    }
+    const cancel = () => finish();
+    const timer = page.setTimeout(() => finish(new Error("未确认聊天分支是否创建，请先查看侧栏")), 15000);
+    signal.addEventListener("abort", cancel, { once: true });
+    root.addEventListener(linkedEvents.result, receive);
+    if (signal.aborted) return cancel();
+    if (!request(page, root, linkedEvents.fork, { key, targetThreadId })) finish(new Error("此版本的 T3 暂不支持远程聊天分支"));
+  });
+}
+
+return { linkedEvents, linkedFamilies, forkLinked };
+})();
 modules["src/adapters/throughput.mjs"] = (() => {
 const tpsWindowMs = 5000;
 const tpsHistoryMs = 180000;
@@ -1640,6 +1720,20 @@ function subagentBadge(instanceId, providers = []) {
 
 return { groupSubagents, groupExecutionChildren, isDelegatedJob, groupUsageChildren, relationSource, groupRelations, subagentBadge };
 })();
+modules["src/adapters/fork.mjs"] = (() => {
+const noForkCheckpoint = "No stable source run was found for fork source latest_stable.";
+
+function forkCommand(threadId, options, commandId = crypto.randomUUID()) {
+  const { targetThreadId, title, sideChat } = options ?? {};
+  if (sideChat !== undefined || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
+      (title !== undefined && typeof title !== "string")) throw new Error("无效的聊天分支参数");
+  const name = title?.trim();
+  return { type: "thread.fork", commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
+    targetThreadId, sourcePoint: { type: "latest_stable" }, ...(name && { title: name }) };
+}
+
+return { noForkCheckpoint, forkCommand };
+})();
 modules["src/adapters/order.mjs"] = (() => {
 const { timeMs } = modules["src/adapters/metrics.mjs"];
 const { realRows, slots } = modules["src/adapters/selectors.js"];
@@ -1866,6 +1960,7 @@ function folderUnpinView(sidebar, threads, saved, pending) {
 return { validOrderKey, orderKeyBetween, activeOrderKey, manualSection, reorderItems, planReorder, planPin, planMove, folderVisualOrder, saveFolderOrder, insertFolderThread, folderUnpinOrders, folderUnpinView };
 })();
 modules["src/adapters/native-actions.mjs"] = (() => {
+const { forkCommand } = modules["src/adapters/fork.mjs"];
 const { validOrderKey } = modules["src/adapters/order.mjs"];
 const { sameRef } = modules["src/adapters/navigation.js"];
 
@@ -1879,14 +1974,7 @@ function isRunning(thread) {
 
 function buildCommand(type, threadId, orderKey, commandId = crypto.randomUUID()) {
   if (!actions.has(type) || typeof threadId !== "string" || !threadId.trim() || typeof commandId !== "string" || !commandId.trim()) throw new Error("不支持的会话操作");
-  if (type === "thread.fork") {
-    const { targetThreadId, title, sideChat } = orderKey ?? {};
-    if (sideChat !== undefined || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
-        (title !== undefined && typeof title !== "string")) throw new Error("无效的聊天分支参数");
-    const name = title?.trim();
-    return { type, commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
-      targetThreadId, sourcePoint: { type: "latest_stable" }, ...(name && { title: name }) };
-  }
+  if (type === "thread.fork") return forkCommand(threadId, orderKey, commandId);
   if ((reorderTypes.has(type) || orderKey !== undefined) && !validOrderKey(orderKey)) throw new Error("无效的 orderKey");
   if (orderKey !== undefined && !reorderTypes.has(type) && type !== "thread.pin") throw new Error("此操作不接受 orderKey");
   return { type, commandId, threadId, ...(orderKey === undefined ? {} : { orderKey }) };
@@ -2879,6 +2967,61 @@ async function streamProjection(response, ref, signal, maxBytes, maxRecords, sum
 }
 
 return { defaultHistoryByteLimit, defaultHistoryRecordLimit, clampHistoryLimit, streamUsageHistorySnapshot, streamHistorySummary };
+})();
+modules["src/adapters/shell-rows.mjs"] = (() => {
+const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
+
+const threadFields = ["id", "projectId", "title", "runtimeMode", "worktreePath", "readOnly", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
+  "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
+  "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
+  "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
+
+function modelData(thread) {
+  const effort = reasoningEffort(thread.modelSelection?.options);
+  return { model: modelSlug(thread.modelSelection?.model), ...(effort && { effort }) };
+}
+
+function rowData(thread) {
+  const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
+  // Keep the newest mark for ordering and notification identity, without task descriptions.
+  let action;
+  for (const task of thread.pendingBackgroundTasks ?? []) {
+    if (task.needsUserAction !== true) continue;
+    if (!action || !action.needsUserActionAt || task.needsUserActionAt > action.needsUserActionAt) action = task;
+  }
+  const relationship = lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
+    lineage?.relationshipToParent ?? thread.relationshipToParent;
+  return {
+    ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
+    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
+    ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
+      { executorInstanceId: thread.providerInstanceId }),
+    ...(Number.isSafeInteger(thread.itemCount) && thread.itemCount >= 0 && { itemCount: thread.itemCount }),
+    ...(thread.activeProviderThreadId !== undefined && { activeProviderThreadId: thread.activeProviderThreadId }),
+    creationSource: thread.creationSource,
+    rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
+    parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
+    relationshipToParent: relationship,
+    ...(action && { needsUserAction: true, needsUserActionAt: action.needsUserActionAt }),
+    ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
+      forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
+    }),
+    ...(thread.blockedOnThreadWait === true && {
+      blockedOnThreadWait: true,
+      waitingChildIds: [...new Set((thread.pendingBackgroundTasks ?? []).filter(task =>
+        task.kind === "subagent" && task.childThreadId && (!task.runId || task.runId === thread.activeRunId)
+      ).map(task => task.childThreadId))]
+    }),
+    ...((thread.pendingBackgroundTasks ?? []).some(task => task.awaited === true ||
+      task.kind === "subagent" || task.kind === "background_task" ||
+      (thread.latestRunBackgroundWake === true && task.kind === "monitor" && !task.taskId?.startsWith("pull-request-watch:"))) &&
+      { completionHeld: true }),
+    delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+    pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
+  };
+}
+
+return { modelData, rowData };
 })();
 modules["src/adapters/usage-command-output.mjs"] = (() => {
 // The v2 command item records the command and its output, but has no file revision.
@@ -4668,7 +4811,8 @@ modules["src/adapters/snapshots.mjs"] = (() => {
 const { streamHistorySummary } = modules["src/adapters/usage-history-stream.mjs"];
 const { collaborationRounds } = modules["src/adapters/collaboration.mjs"];
 const { hostResetCards, retainQuotas, staleQuotas } = modules["src/adapters/quota-cache.mjs"];
-const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
+const { modelSlug } = modules["src/adapters/selection.mjs"];
+const { modelData, rowData } = modules["src/adapters/shell-rows.mjs"];
 const { snapshotReceiptTotals } = modules["src/adapters/usage-analysis.mjs"];
 const { replyUsageRevision } = modules["src/adapters/reply-usage.mjs"];
 const { projectionMetrics, sessionOutput, timeMs } = modules["src/adapters/metrics.mjs"];
@@ -4679,55 +4823,6 @@ const databaseName = "t3code:connection-runtime";
 const protocolHeader = { "x-t3-orchestration-protocol": "2" };
 // T3 0.1.18 writes v4 sidebar snapshots in the same v5 IndexedDB.
 const versions = { shell: [3, 4], thread: [5, 7], "server-config": [1] };
-const threadFields = ["id", "projectId", "title", "runtimeMode", "worktreePath", "readOnly", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
-  "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
-  "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
-  "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
-
-function modelData(thread) {
-  const effort = reasoningEffort(thread.modelSelection?.options);
-  return { model: modelSlug(thread.modelSelection?.model), ...(effort && { effort }) };
-}
-
-function rowData(thread) {
-  const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
-  // Keep the newest mark for ordering and notification identity, without task descriptions.
-  let action;
-  for (const task of thread.pendingBackgroundTasks ?? []) {
-    if (task.needsUserAction !== true) continue;
-    if (!action || !action.needsUserActionAt || task.needsUserActionAt > action.needsUserActionAt) action = task;
-  }
-  const relationship = lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
-    lineage?.relationshipToParent ?? thread.relationshipToParent;
-  return {
-    ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
-    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
-    ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
-      { executorInstanceId: thread.providerInstanceId }),
-    ...(Number.isSafeInteger(thread.itemCount) && thread.itemCount >= 0 && { itemCount: thread.itemCount }),
-    ...(thread.activeProviderThreadId !== undefined && { activeProviderThreadId: thread.activeProviderThreadId }),
-    creationSource: thread.creationSource,
-    rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
-    parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
-    relationshipToParent: relationship,
-    ...(action && { needsUserAction: true, needsUserActionAt: action.needsUserActionAt }),
-    ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
-      forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
-    }),
-    ...(thread.blockedOnThreadWait === true && {
-      blockedOnThreadWait: true,
-      waitingChildIds: [...new Set((thread.pendingBackgroundTasks ?? []).filter(task =>
-        task.kind === "subagent" && task.childThreadId && (!task.runId || task.runId === thread.activeRunId)
-      ).map(task => task.childThreadId))]
-    }),
-    ...((thread.pendingBackgroundTasks ?? []).some(task => task.awaited === true ||
-      task.kind === "subagent" || task.kind === "background_task" ||
-      (thread.latestRunBackgroundWake === true && task.kind === "monitor" && !task.taskId?.startsWith("pull-request-watch:"))) &&
-      { completionHeld: true }),
-    delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
-    pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
-  };
-}
 
 function shellData(snapshot) {
   if (!Array.isArray(snapshot?.threads) || !Number.isSafeInteger(snapshot.snapshotSequence)) return null;
@@ -5244,6 +5339,7 @@ function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor,
 return { databaseName, protocolHeader, shellData, applyShellEvent, threadData, modelPreferences, configData, readCache, httpReader, readLiveDetail, createSnapshotTracker };
 })();
 modules["src/adapters/rpc.mjs"] = (() => {
+const { noForkCheckpoint } = modules["src/adapters/fork.mjs"];
 const { configData, modelPreferences, protocolHeader } = modules["src/adapters/snapshots.mjs"];
 const { paletteBinding } = modules["src/adapters/native-menu.mjs"];
 
@@ -5252,7 +5348,7 @@ function requestFailure(exit) {
   if (Array.isArray(exit?.cause) && exit.cause.some(reason => {
     const failure = reason.error;
     return reason._tag === "Fail" && failure?._tag === "OrchestrationV2DispatchCommandError" &&
-      failure.commandType === "thread.fork" && failure.message === "No stable source run was found for fork source latest_stable.";
+      failure.commandType === "thread.fork" && failure.message === noForkCheckpoint;
   })) error.code = "fork_no_checkpoint";
   return error;
 }
@@ -6087,6 +6183,10 @@ const english = {
   "查看连接": "View connection", "本次额度读取失败": "Quota refresh failed", "正在同步最新额度": "Refreshing quota",
   "会话操作": "Conversation actions", "更多会话操作": "More conversation actions", "归档会话": "Archive conversation",
   "创建聊天分支": "Create chat branch", "请先连接此会话所在的 T3 环境": "Connect to this conversation’s T3 environment first.",
+  "此会话已不在活动列表中": "This conversation is no longer active.",
+  "创建聊天分支需要此环境的会话操作权限（orchestration:operate）": "Creating a branch requires permission to operate on conversations in this environment (orchestration:operate).",
+  "此版本的 T3 暂不支持远程聊天分支": "This version of T3 doesn’t support remote chat branches.",
+  "未确认聊天分支是否创建，请先查看侧栏": "Branch creation hasn’t been confirmed. Check the sidebar first.",
   "聊天分支已创建，可从侧栏打开": "Chat branch created. Open it from the sidebar.",
   "此会话还没有可分支的检查点，请等一轮完成后再试": "This conversation has no checkpoint yet. Try again after a turn completes.",
   "标为未读": "Mark unread", "拖动调整顺序": "Drag to reorder", "当前已是未读状态": "Already unread",
@@ -11638,7 +11738,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.3.3";
+const version = "3.3.4";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -20393,6 +20493,7 @@ return { createRecovery };
 modules["src/runtime/index.js"] = (() => {
 const { slots, realRows, splitKey, nativeSettings, visibleSettings } = modules["src/adapters/selectors.js"];
 const { sameRef, navigateChecked, navigateThread, openHostAccess, openProjectDraft, resolveUnpinFolder, subagentNavigation } = modules["src/adapters/navigation.js"];
+const { forkLinked, linkedFamilies } = modules["src/adapters/linked-threads.mjs"];
 const { rightThreadEvents } = modules["src/adapters/right-panel.mjs"];
 const { composerKey, composerRoute, composerSelection, composerState, modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
 const { groupExecutionChildren, groupRelations, groupUsageChildren, relationSource } = modules["src/adapters/subagents.mjs"];
@@ -20604,6 +20705,17 @@ function install(page = window, desktop) {
     return composerSelection(route, state, detail, thread);
   }
   const localEnvironment = () => document.documentElement.dataset.irisrailHostEnv || desktop?.status().environmentId || sameOrigin.localEnvironment();
+  const linked = id => {
+    const host = desktopWindow && localEnvironment();
+    return !!host && host !== id && !connection(id);
+  };
+  let supplemental = [];
+  const syncFamilies = desktop ? linkedFamilies(page, root, subscriptions.signal, families => {
+    supplemental = families;
+    collectThreads();
+    render();
+  }) : null;
+  const needsFamily = id => frames.get(id)?.shellOmitsIdleSubagents && linked(id);
   const isLocalQuotaEnv = env => {
     if (!desktop) return false;
     if (!flags.multiEnvSupport || !env) return true;
@@ -21322,8 +21434,12 @@ function install(page = window, desktop) {
     try {
       if (action === "branch") {
         const revision = routeRevision, target = page.crypto.randomUUID();
-        if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
-        if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
+        if (linked(ref.environmentId)) {
+          if (!await forkLinked(page, root, key, target, subscriptions.signal)) return;
+        } else {
+          if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
+          if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
+        }
         clearNotice();
         if (!disposed && revision === routeRevision) {
           try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
@@ -21334,8 +21450,7 @@ function install(page = window, desktop) {
       if (action === "archive" || action === "unread") {
         // The desktop connection serves only this machine. Let T3 check the
         // linked row's native action even when its snapshot is unavailable.
-        const host = desktopWindow && localEnvironment();
-        if (host && host !== ref.environmentId && !connection(ref.environmentId)) {
+        if (linked(ref.environmentId)) {
           if (isRunning(thread)) return;
           if (action === "archive") await nativeAction(row, archiveLabel, "归档会话");
           else if (allowNativeUnread(thread)) await nativeAction(row, unreadLabel, "标为未读");
@@ -21751,6 +21866,12 @@ function install(page = window, desktop) {
     center.sync();
     syncMenu();
     const rows = realRows(side);
+    if (syncFamilies) {
+      const sidebarFamilies = flags.duration || flags.subagents;
+      const activeFamily = sidebarFamilies || flags.composerSubtasks || flags.sideUsage || hud.isOpen();
+      syncFamilies(sidebarFamilies ? rows : [], activeFamily && ref?.threadId && key,
+        rowKey => needsFamily(splitKey(rowKey)?.environmentId));
+    }
     const activeRound = flags.collaboration && syncCollaboration({ key, ref, thread, threads, selected, frame: visible, lang: flags.lang });
     relations.render(rows, { threads, groups: related, routeKey: key, flags: activeRound ? { ...flags, composerSubtasks: false } : flags,
       activeChild: right.active(ref), providers: id => frames.get(id)?.config?.providers, environmentLabel });
@@ -21776,6 +21897,14 @@ function install(page = window, desktop) {
         const key = `${item.ref.environmentId}:${thread.id}`;
         threads.set(key, thread);
         if (!item.shellOmitsIdleSubagents) complete.set(key, thread);
+      }
+    }
+    for (const { environmentId, rows } of supplemental) {
+      if (!needsFamily(environmentId)) continue;
+      for (const thread of rows) {
+        const key = environmentId + ":" + thread.id;
+        threads.set(key, thread);
+        complete.set(key, thread);
       }
     }
     related = groupRelations(complete);

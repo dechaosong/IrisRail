@@ -1073,6 +1073,311 @@ function bindNotifications(page, signal, reveal, readSettings) {
 
 return { notificationPermission, requestNotificationPermission, showNotification, hostHandlesAlert, deliverNotification, bindNotifications };
 })();
+modules["src/adapters/linked-threads.mjs"] = (() => {
+const linkedEvents = {
+  watch: "irisrail:watch-families:v1", rows: "irisrail:family-rows:v1",
+  fork: "irisrail:fork-linked:v1", result: "irisrail:fork-linked-result:v1"
+};
+
+function request(page, root, type, detail) {
+  return !root.dispatchEvent(new page.CustomEvent(type, { bubbles: true, cancelable: true, detail: JSON.stringify(detail) }));
+}
+
+// Only request families in the viewport or open in the main pane. A sidebar
+// may contain hundreds of mounted rows, even when the project is collapsed.
+function linkedFamilies(page, root, signal, publish) {
+  let current, selection = "[]", revision = 0;
+  const observed = new Map(), visible = new Set();
+  function sync() {
+    const keys = new Set(current ? [current] : []);
+    for (const row of visible) if (observed.has(row)) keys.add(observed.get(row));
+    const next = JSON.stringify([...keys].sort());
+    if (next === selection) return;
+    if (request(page, root, linkedEvents.watch, { revision: ++revision, keys: [...keys] })) selection = next;
+  }
+  const observer = new page.IntersectionObserver(entries => {
+    if (signal.aborted) return;
+    for (const { target, isIntersecting } of entries) {
+      if (isIntersecting && observed.has(target)) visible.add(target);
+      else visible.delete(target);
+    }
+    sync();
+  });
+  root.addEventListener(linkedEvents.rows, event => {
+    let reply;
+    try { reply = JSON.parse(event.detail); } catch { return; }
+    if (reply?.revision === revision && Array.isArray(reply.families)) publish(reply.families);
+  }, { signal });
+  signal.addEventListener("abort", () => {
+    observer.disconnect();
+    if (selection !== "[]") request(page, root, linkedEvents.watch, { revision: ++revision, keys: [] });
+  }, { once: true });
+  return (rows, active, eligible) => {
+    current = active && eligible(active) ? active : null;
+    const wanted = new Set(rows.filter(row => eligible(row.dataset.threadItem)));
+    for (const row of observed.keys()) if (!wanted.has(row)) {
+      observer.unobserve(row); observed.delete(row); visible.delete(row);
+    }
+    for (const row of wanted) {
+      if (!observed.has(row)) observer.observe(row);
+      observed.set(row, row.dataset.threadItem);
+    }
+    sync();
+  };
+}
+
+function forkLinked(page, root, key, targetThreadId, signal) {
+  return new Promise((resolve, reject) => {
+    function finish(error) {
+      page.clearTimeout(timer);
+      root.removeEventListener(linkedEvents.result, receive);
+      signal.removeEventListener("abort", cancel);
+      if (error) reject(error);
+      else resolve(!signal.aborted);
+    }
+    function receive(event) {
+      let reply;
+      try { reply = JSON.parse(event.detail); } catch { return; }
+      if (reply?.targetThreadId !== targetThreadId) return;
+      if (reply.ok === true) finish();
+      else finish(Object.assign(new Error(reply.error), { code: reply.code }));
+    }
+    const cancel = () => finish();
+    const timer = page.setTimeout(() => finish(new Error("未确认聊天分支是否创建，请先查看侧栏")), 15000);
+    signal.addEventListener("abort", cancel, { once: true });
+    root.addEventListener(linkedEvents.result, receive);
+    if (signal.aborted) return cancel();
+    if (!request(page, root, linkedEvents.fork, { key, targetThreadId })) finish(new Error("此版本的 T3 暂不支持远程聊天分支"));
+  });
+}
+
+return { linkedEvents, linkedFamilies, forkLinked };
+})();
+modules["src/adapters/fork.mjs"] = (() => {
+const noForkCheckpoint = "No stable source run was found for fork source latest_stable.";
+
+function forkCommand(threadId, options, commandId = crypto.randomUUID()) {
+  const { targetThreadId, title, sideChat } = options ?? {};
+  if (sideChat !== undefined || typeof targetThreadId !== "string" || !targetThreadId.trim() ||
+      (title !== undefined && typeof title !== "string")) throw new Error("无效的聊天分支参数");
+  const name = title?.trim();
+  return { type: "thread.fork", commandId, createdBy: "user", creationSource: "web", sourceThreadId: threadId,
+    targetThreadId, sourcePoint: { type: "latest_stable" }, ...(name && { title: name }) };
+}
+
+return { noForkCheckpoint, forkCommand };
+})();
+modules["src/adapters/shell-rows.mjs"] = (() => {
+const { modelSlug, reasoningEffort } = modules["src/adapters/selection.mjs"];
+
+const threadFields = ["id", "projectId", "title", "runtimeMode", "worktreePath", "readOnly", "providerInstanceId", "status", "activeRunId", "activityRunStatus", "activityRunStartedAt",
+  "latestUserAuthoredMessageAt", "latestUserMessageAt", "latestRunId", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt", "latestRunStopRequested",
+  "latestRunQuiet", "lastVisitedAt", "createdAt", "updatedAt", "archivedAt",
+  "deletedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "settledAt", "unsettledAt", "snoozedUntil", "interactionMode", "hasActionableProposedPlan"];
+
+function modelData(thread) {
+  const effort = reasoningEffort(thread.modelSelection?.options);
+  return { model: modelSlug(thread.modelSelection?.model), ...(effort && { effort }) };
+}
+
+function rowData(thread) {
+  const { lineage, delegatedFrom, pendingRuntimeRequest: request } = thread;
+  // Keep the newest mark for ordering and notification identity, without task descriptions.
+  let action;
+  for (const task of thread.pendingBackgroundTasks ?? []) {
+    if (task.needsUserAction !== true) continue;
+    if (!action || !action.needsUserActionAt || task.needsUserActionAt > action.needsUserActionAt) action = task;
+  }
+  const relationship = lineage?.sideChat ? "side_chat" : lineage?.workflowStep ? "workflow_step" :
+    lineage?.relationshipToParent ?? thread.relationshipToParent;
+  return {
+    ...Object.fromEntries(threadFields.map(field => [field, thread[field]])),
+    providerInstanceId: thread.modelSelection?.instanceId ?? thread.providerInstanceId, ...modelData(thread),
+    ...(thread.providerInstanceId && thread.modelSelection?.instanceId && thread.providerInstanceId !== thread.modelSelection.instanceId &&
+      { executorInstanceId: thread.providerInstanceId }),
+    ...(Number.isSafeInteger(thread.itemCount) && thread.itemCount >= 0 && { itemCount: thread.itemCount }),
+    ...(thread.activeProviderThreadId !== undefined && { activeProviderThreadId: thread.activeProviderThreadId }),
+    creationSource: thread.creationSource,
+    rootThreadId: lineage?.rootThreadId ?? thread.rootThreadId ?? null,
+    parentThreadId: lineage?.parentThreadId ?? thread.parentThreadId,
+    relationshipToParent: relationship,
+    ...(action && { needsUserAction: true, needsUserActionAt: action.needsUserActionAt }),
+    ...(thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId && thread.forkedFrom.runId && {
+      forkedFrom: { type: "run", threadId: thread.forkedFrom.threadId, runId: thread.forkedFrom.runId }
+    }),
+    ...(thread.blockedOnThreadWait === true && {
+      blockedOnThreadWait: true,
+      waitingChildIds: [...new Set((thread.pendingBackgroundTasks ?? []).filter(task =>
+        task.kind === "subagent" && task.childThreadId && (!task.runId || task.runId === thread.activeRunId)
+      ).map(task => task.childThreadId))]
+    }),
+    ...((thread.pendingBackgroundTasks ?? []).some(task => task.awaited === true ||
+      task.kind === "subagent" || task.kind === "background_task" ||
+      (thread.latestRunBackgroundWake === true && task.kind === "monitor" && !task.taskId?.startsWith("pull-request-watch:"))) &&
+      { completionHeld: true }),
+    delegatedFrom: delegatedFrom && { environmentId: delegatedFrom.environmentId, threadId: delegatedFrom.threadId },
+    pendingRuntimeRequest: request && { kind: request.kind, blocking: request.blocking, id: request.id, createdAt: request.createdAt, userOnly: request.userOnly }
+  };
+}
+
+return { modelData, rowData };
+})();
+modules["src/adapters/host-threads.mjs"] = (() => {
+const { findHostAssets } = modules["src/adapters/host-menu.mjs"];
+const { linkedEvents } = modules["src/adapters/linked-threads.mjs"];
+const { forkCommand, noForkCheckpoint } = modules["src/adapters/fork.mjs"];
+const { rowData } = modules["src/adapters/shell-rows.mjs"];
+const { realRows, slots, splitKey } = modules["src/adapters/selectors.js"];
+const { composerRoute } = modules["src/adapters/selection.mjs"];
+
+// T3 0.1.18. These aliases are private to this pair of release assets. Never
+// guess a command export or open a second connection to the linked machine.
+async function linkedHost(page) {
+  const [core] = findHostAssets(page, /\/assets\/ownerWindow-yERPV0Qm\.js$/);
+  const [threads] = findHostAssets(page, /\/assets\/PierreEntryIcon-DWjsIoyw\.js$/);
+  if (!core || !threads) return;
+  const [{ pj: registry, Lt: shell, mN: run, QM: failure }, { Vx: families, Wx: commands }] =
+    await Promise.all([import(core), import(threads)]);
+  const dispatch = commands?.v2?.dispatchCommand;
+  if (dispatch?.label !== "environment-data:orchestration-v2:dispatch-command") return;
+  return { registry, shell, families, run, dispatch, failure };
+}
+
+async function forkHostThread(api, ref, targetThreadId, signal) {
+  const { environmentId, threadId } = ref;
+  const { registry, families, shell, run, dispatch, failure } = api;
+  if (registry.get(shell.stateValueAtom(environmentId))?.status !== "live") throw new Error("请先连接此会话所在的 T3 环境");
+  const source = registry.get(families.snapshotAtom(environmentId))?.threads.find(row => row.id === threadId);
+  if (!source || source.archivedAt || source.deletedAt) throw new Error("此会话已不在活动列表中");
+  if (source.readOnly) throw new Error("创建聊天分支需要此环境的会话操作权限（orchestration:operate）");
+  const input = forkCommand(threadId, { targetThreadId });
+  const result = await run(registry, dispatch, { environmentId, input }, { reportFailure: false, signal });
+  if (result._tag === "Success") return;
+  const error = new Error(failure(result));
+  if (error.message === "The authenticated token is missing required scope: orchestration:operate.") {
+    throw new Error("创建聊天分支需要此环境的会话操作权限（orchestration:operate）");
+  }
+  if (error.message === noForkCheckpoint) error.code = "fork_no_checkpoint";
+  throw error;
+}
+
+// The host owns generation changes, removals and the merge of family reads
+// with live updates. A successful family read only proves its own root complete.
+function watchHostFamilies({ registry, shell, families }, publish) {
+  const mounted = new Map(), environments = new Map();
+  let pending = false, previous;
+  function changed() {
+    if (pending) return;
+    pending = true;
+    queueMicrotask(() => {
+      pending = false;
+      const complete = [];
+      for (const [environmentId, { state, snapshot }] of environments) {
+        if (registry.get(state)?.status !== "live") continue;
+        const roots = new Set();
+        for (const item of mounted.values()) {
+          if (item.environmentId !== environmentId) continue;
+          const result = registry.get(item.atom);
+          if (result?._tag !== "Success" || result.waiting) continue;
+          const source = result.value.threads.find(row => row.id === item.threadId);
+          if (source) roots.add(source.lineage?.rootThreadId ?? source.id);
+        }
+        if (!roots.size) continue;
+        const rows = registry.get(snapshot).threads.filter(row => roots.has(row.lineage?.rootThreadId ?? row.id));
+        if (rows.length) complete.push({ environmentId, rows });
+      }
+      // Unrelated shell changes preserve row identities. Avoid serializing
+      // every completed child again for activity elsewhere on that machine.
+      if (previous?.size === complete.length && complete.every(({ environmentId, rows }) => {
+        const before = previous.get(environmentId);
+        return before?.length === rows.length && rows.every((row, i) => row === before[i]);
+      })) return;
+      previous = new Map(complete.map(({ environmentId, rows }) => [environmentId, rows]));
+      publish(complete.map(({ environmentId, rows }) => ({ environmentId, rows: rows.map(rowData) })));
+    });
+  }
+  return keys => {
+    previous = null;
+    const wanted = new Set(keys), ids = new Set();
+    for (const [key, item] of mounted) if (!wanted.has(key)) {
+      item.unsubscribe(); item.release(); mounted.delete(key);
+    }
+    for (const key of wanted) {
+      const { environmentId, threadId } = splitKey(key);
+      ids.add(environmentId);
+      if (mounted.has(key)) continue;
+      if (!environments.has(environmentId)) {
+        const state = shell.stateValueAtom(environmentId), snapshot = families.snapshotAtom(environmentId);
+        environments.set(environmentId, { state, snapshot,
+          stopState: registry.subscribe(state, changed), stopSnapshot: registry.subscribe(snapshot, changed) });
+      }
+      const release = families.mount(registry, environmentId, threadId);
+      const atom = families.familyAtom(environmentId, threadId);
+      mounted.set(key, { environmentId, threadId, atom, release, unsubscribe: registry.subscribe(atom, changed) });
+    }
+    for (const [id, item] of environments) if (!ids.has(id)) {
+      item.stopState(); item.stopSnapshot(); environments.delete(id);
+    }
+    changed();
+  };
+}
+
+function bindLinkedThreads(page, signal) {
+  const { document } = page;
+  let host, watch, sendRows, latest;
+  const api = () => host ??= linkedHost(page).catch(() => null);
+  const mounted = () => document.querySelector('body > #irisrail-root[data-channel="daemon"]:not([data-paused])');
+  function listen(type, handle) {
+    document.addEventListener(type, event => {
+      const root = mounted(), local = document.documentElement.dataset.irisrailHostEnv;
+      if (!local || !root || event.target !== root || event.defaultPrevented) return;
+      let data;
+      try { data = JSON.parse(event.detail); } catch { return; }
+      const keys = new Set(realRows(document.querySelector(slots.sidebar)).map(row => row.dataset.threadItem));
+      const route = composerRoute(page.location.href);
+      if (route?.threadId) keys.add(route.environmentId + ":" + route.threadId);
+      const linked = key => {
+        const ref = splitKey(key);
+        return ref && ref.environmentId !== local && keys.has(key);
+      };
+      const send = (name, detail) => {
+        if (!signal.aborted && root === mounted()) root.dispatchEvent(new page.CustomEvent(name, { detail: JSON.stringify(detail) }));
+      };
+      handle(event, data, linked, send, root);
+    }, { signal });
+  }
+  listen(linkedEvents.watch, async (event, data, linked, send) => {
+    if (!Number.isSafeInteger(data?.revision) || !Array.isArray(data.keys)) return;
+    event.preventDefault();
+    const keys = data.keys.filter(linked);
+    latest = data;
+    const client = await api();
+    if (signal.aborted || latest !== data) return;
+    sendRows = families => send(linkedEvents.rows, { revision: data.revision, families });
+    if (!client) return sendRows([]);
+    watch ??= watchHostFamilies(client, families => sendRows(families));
+    watch(keys);
+  });
+  listen(linkedEvents.fork, async (event, data, linked, send, root) => {
+    if (!linked(data?.key) || typeof data.targetThreadId !== "string" ||
+        !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(data.targetThreadId)) return;
+    event.preventDefault();
+    const { targetThreadId } = data;
+    try {
+      const client = await api();
+      if (signal.aborted || root !== mounted()) return;
+      if (!client) throw new Error("此版本的 T3 暂不支持远程聊天分支");
+      await forkHostThread(client, splitKey(data.key), targetThreadId, signal);
+      send(linkedEvents.result, { targetThreadId, ok: true });
+    } catch (error) {
+      send(linkedEvents.result, { targetThreadId, error: error.message, code: error.code });
+    }
+  });
+  signal.addEventListener("abort", () => watch?.([]), { once: true });
+}
+
+return { forkHostThread, watchHostFamilies, bindLinkedThreads };
+})();
 modules["src/adapters/turn-history.mjs"] = (() => {
 const { hostComponents } = modules["src/adapters/host-components.mjs"];
 
@@ -1293,6 +1598,7 @@ const { bindNotifications } = modules["src/adapters/notifications.mjs"];
 const { bindHostRowMenu, hostComposerStore, hostConfirmsSideChatDelete, hostStore } = modules["src/adapters/host-menu.mjs"];
 const { hostAccessRoute, navigateRightThread, routeRef } = modules["src/adapters/navigation.js"];
 const { rightPanelAccess, rightThreadEvents, rightThreadRequests } = modules["src/adapters/right-panel.mjs"];
+const { bindLinkedThreads } = modules["src/adapters/host-threads.mjs"];
 const { bindAutoHistory } = modules["src/adapters/turn-history.mjs"];
 
 function startBridge() {
@@ -1318,6 +1624,7 @@ function bindBridge() {
   const on = (target, type, listener, options) => target.addEventListener(type, listener, { ...options, signal });
   bindHostRowMenu(self, signal, externalBrowserMenus);
   bindAutoHistory(self, signal);
+  bindLinkedThreads(self, signal);
   let store, uiStore, unsubscribe, unsubscribeUi, scheduled, animation, readingHost;
   const restore = [], rightPanel = rightPanelAccess(self);
   const rightRequests = rightThreadRequests({
