@@ -124,6 +124,10 @@ test("menu sources select two Codex accounts and separate AGY pools without chan
   assert.equal((await last()).sources[1].five.remaining, 63);
   await page.click(first + ".ir-menu-values button:last-child", "modal");
   assert.deepEqual((await last()).sources[0], { brand: "codex", number: 2, pool: "default" });
+  // Closing the editor or resizing the window moves the picker in ResizeObserver.
+  // Let it reposition before measuring the next pointer target.
+  const settlePicker = () => page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
   const rename = () => page.click(first + ".ir-menu-rename", "modal");
   const type = text => page.send("Input.insertText", { text });
   await rename();
@@ -133,12 +137,14 @@ test("menu sources select two Codex accounts and separate AGY pools without chan
   await page.press("Escape");
   assert.ok(await page.evaluate(() => ui("modal", ".ir-menu-picker").matches(":popover-open") && !ui("modal", ".ir-menu-editor")));
   assert.equal((await last()).sources[0].alias, undefined);
+  await settlePicker();
   await rename();
   await type(" 主力 ");
   await page.press("Enter");
   assert.deepEqual((await last()).sources[0], { brand: "codex", number: 2, pool: "default", alias: "主力" });
   assert.doesNotMatch(JSON.stringify(await last()), /Personal|Work|fixture-|demo-primary|demo_secondary/);
   assert.deepEqual((await names()).slice(0, 2), [["Codex", "Personal"], ["主力", "Work"]]);
+  await settlePicker();
   await page.click(first + ".ir-menu-values button:first-child", "modal");
   assert.equal((await last()).sources[0].alias, "主力");
   await page.click(first + ".ir-menu-values button:first-child", "modal");
@@ -160,9 +166,7 @@ test("menu sources select two Codex accounts and separate AGY pools without chan
   assert.equal(await page.evaluate(() => ui("modal", ".ir-menu-editor input").value), "主力");
   for (const width of [320, 540, 1030]) {
     await page.resize(width);
-    // The picker repositions on resize and again in ResizeObserver. Wait for
-    // both before measuring or sending the next pointer event to the Save button.
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
+    await settlePicker();
     assert.equal(await page.evaluate(() => {
       const node = ui("modal", ".ir-menu-display");
       return node.scrollWidth - node.clientWidth;

@@ -385,6 +385,8 @@ export async function withChat(t, run, { paired = false, large = false, liveStor
       if (path === "/fixture/command") {
         commands.push(body);
         const accepted = control.command ? await control.command(body) : true;
+        // Closing a reused socket before the headers makes Edge retry the POST itself.
+        if (accepted === "drop-reply") return response.end('{"ok":');
         if (accepted === 401) { response.statusCode = 401; return response.end('{"error":"window"}'); }
         if (accepted === "fork_no_checkpoint") { response.statusCode = 409; return response.end(JSON.stringify({ error: accepted })); }
         if (!accepted) response.statusCode = 409;
