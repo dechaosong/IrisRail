@@ -7,7 +7,9 @@ import { groupExecutionChildren, groupRelations, groupUsageChildren, relationSou
 import { createSnapshotTracker, readLiveDetail } from "../adapters/snapshots.mjs";
 import { sameOriginConnection } from "../adapters/connections.mjs";
 import { activeOrderKey, folderUnpinOrders, folderUnpinView, insertFolderThread, planPin, planReorder, reorderItems, saveFolderOrder } from "../adapters/order.mjs";
-import { isRunning, actionClient, archiveThread, buildCommand } from "../adapters/native-actions.mjs";
+import { isRunning, actionClient, archiveThread } from "../adapters/native-actions.mjs";
+import { forkCommand } from "../adapters/fork.mjs";
+import { forkAttempts } from "./fork-attempts.js";
 import { archiveInPalette, archiveLabel, extendRowMenus, nativeRowAction, nativeRowShortcut, unreadLabel } from "../adapters/native-menu.mjs";
 import { bindLocalHtmlClient } from "../adapters/local-html-client.mjs";
 import { bindAutoHistory, turnViewEvent } from "../adapters/turn-history.mjs";
@@ -112,6 +114,7 @@ export function install(page = window, desktop) {
   }
   syncRootSettings();
   let threads = new Map(), related = new Map(), usageChildren = new Map(), promptDurations = new Map();
+  const createBranch = forkAttempts(page, key => threads.get(key));
   let lastHref, previousRoute, lastRefresh = -Infinity, detailRefreshAt = -Infinity;
   let meter, sampledSecond, measuredDetail, textTurn, textStart, firstTurnSince, tps, chart;
   let pendingFrame = 0, disposed = false, routeRevision = 0;
@@ -167,7 +170,7 @@ export function install(page = window, desktop) {
     page.clearTimeout(noticeTimer); noticeTimer = undefined;
     undoAction = undo ?? null;
     noticeRemaining = duration;
-    notice.replaceChildren(document.createTextNode(message));
+    notice.replaceChildren(message);
     if (undo) notice.append(control(document, "撤销", "撤销归档", async event => {
       event.currentTarget.disabled = true;
       try { await undo(); if (undoAction === undo) notify("已恢复会话"); refresh(true); }
@@ -888,8 +891,7 @@ export function install(page = window, desktop) {
       Promise.resolve(desktop.wake?.()).then(check);
     });
   }
-  async function dispatchReliable(ref, type, options, isCurrent) {
-    const commandId = page.crypto.randomUUID();
+  async function dispatchReliable(ref, type, options, isCurrent, commandId = page.crypto.randomUUID()) {
     try { return await dispatch(ref, type, options, commandId); }
     catch (error) {
       if (!desktop || (error?.status !== 401 && (error?.status || connection(ref.environmentId)))) throw error;
@@ -908,9 +910,25 @@ export function install(page = window, desktop) {
     const link = connection(ref.environmentId) ?? await sameOrigin(ref.environmentId, subscriptions.signal);
     if (!stillWanted()) return false;
     if (!link) throw new Error("请先连接此会话所在的 T3 环境");
-    if (link.dispatch) await dispatchReliable(ref, "thread.fork", options);
-    else await link.fork(buildCommand("thread.fork", ref.threadId, options));
+    const command = forkCommand(ref.threadId, options);
+    if (link.dispatch) await dispatchReliable(ref, command.type, options, stillWanted, command.commandId);
+    else await link.fork(command);
     return true;
+  }
+  function branchReady(target, title) {
+    const name = title?.trim().replace(/\s+/g, " ");
+    const message = name ? t(document, "已从「{title}」创建聊天分支").replace("{title}", () => name) : t(document, "聊天分支已创建");
+    const label = element(document, "span", "ir-branch-title", message);
+    label.translate = false;
+    label.title = message;
+    const result = element(document, "span", "ir-branch-result");
+    result.append(label, control(document, "打开分支", "打开分支", async () => {
+      if (undoAction) result.remove(); else hideNotice();
+      try { await navigateChecked(target, page, subscriptions.signal); }
+      catch { if (!disposed) notify("聊天分支已创建，可从侧栏打开"); }
+    }));
+    if (undoAction) notice.append(result);
+    else notify(result, undefined, undefined, 8000);
   }
   async function act(action, row, key = row?.dataset.threadItem, anchor) {
     const move = action === "up" || action === "down";
@@ -940,18 +958,17 @@ export function install(page = window, desktop) {
     render();
     try {
       if (action === "branch") {
-        const revision = routeRevision, target = page.crypto.randomUUID();
-        if (linked(ref.environmentId)) {
-          if (!await forkLinked(page, root, key, target, subscriptions.signal)) return;
-        } else {
-          if (desktopWindow && !await waitConnection(ref.environmentId)) { notify(desktopUnavailable(ref.environmentId)); return; }
-          if (!await forkChat(ref, { targetThreadId: target }, () => (flags.actions || flags.extendMenu) && !disposed)) return;
-        }
+        const revision = routeRevision, href = page.location.href, title = thread?.title;
+        const target = await createBranch(key, async targetThreadId => {
+          if (linked(ref.environmentId)) return forkLinked(page, root, key, targetThreadId, subscriptions.signal);
+          if (desktopWindow && !await waitConnection(ref.environmentId)) throw new Error(desktopUnavailable(ref.environmentId));
+          return forkChat(ref, { targetThreadId }, () => (flags.actions || flags.extendMenu) && !disposed);
+        });
+        if (!target || disposed) return;
+        if (revision !== routeRevision || page.location.href !== href) return branchReady(target, title);
         clearNotice();
-        if (!disposed && revision === routeRevision) {
-          try { await navigateChecked(`${ref.environmentId}:${target}`, page, subscriptions.signal); }
-          catch { if (!disposed) notify("聊天分支已创建，可从侧栏打开"); }
-        }
+        try { await navigateChecked(target, page, subscriptions.signal); }
+        catch { if (!disposed) notify("聊天分支已创建，可从侧栏打开"); }
         return;
       }
       if (action === "archive" || action === "unread") {
@@ -1019,7 +1036,14 @@ export function install(page = window, desktop) {
           draft: (target, projectId) => depart(target, projectId, frame), back: () => navigateThread(key, page)
         });
       }
-    } catch (error) { notify(error.code === "fork_no_checkpoint" ? "此会话还没有可分支的检查点，请等一轮完成后再试" : error.message); }
+    } catch (error) {
+      if (error.code === "fork_no_checkpoint") notify("此会话还没有可分支的检查点，请等一轮完成后再试");
+      else if (action === "branch" && (error.status >= 500 || error instanceof TypeError || error instanceof SyntaxError)) {
+        const hint = element(document, "span", "", "未能确认分支是否创建。再次点击「创建聊天分支」可重试同一请求。");
+        hint.title = error.message;
+        notify(hint);
+      } else notify(error.message);
+    }
     finally { busy.delete(key); refresh(true); render(); }
   }
 

@@ -109,8 +109,10 @@ test("a linked fork uses the selected environment once and keeps T3 checkpoint a
   reply.message = "The authenticated token is missing required scope: orchestration:operate.";
   await assert.rejects(forkHostThread(api, ref, target, signal), /操作权限.*orchestration:operate/);
   reply.message = "T3 rejected the command";
-  await assert.rejects(forkHostThread(api, ref, target, signal), /T3 rejected the command/);
+  reply.cause = { reasons: [{ _tag: "Fail", error: { _tag: "OrchestrationV2DispatchCommandError", commandType: "thread.fork" } }] };
+  await assert.rejects(forkHostThread(api, ref, target, signal), { message: reply.message, code: "fork_rejected" });
   assert.equal(calls.length, 4);
+  assert.equal(new Set(calls.map(call => call[2].input.commandId)).size, 1);
 });
 
 test("only visible or open linked rows request data, ignoring late replies after a row changes", () => {

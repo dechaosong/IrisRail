@@ -1,14 +1,11 @@
-import { noForkCheckpoint } from "./fork.mjs";
+import { forkRejection } from "./fork.mjs";
 import { configData, modelPreferences, protocolHeader } from "./snapshots.mjs";
 import { paletteBinding } from "./native-menu.mjs";
 
 function requestFailure(exit) {
   const error = new Error("T3 请求被拒绝");
-  if (Array.isArray(exit?.cause) && exit.cause.some(reason => {
-    const failure = reason.error;
-    return reason._tag === "Fail" && failure?._tag === "OrchestrationV2DispatchCommandError" &&
-      failure.commandType === "thread.fork" && failure.message === noForkCheckpoint;
-  })) error.code = "fork_no_checkpoint";
+  const code = forkRejection(exit?.cause);
+  if (code) error.code = code;
   return error;
 }
 

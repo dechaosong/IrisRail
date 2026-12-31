@@ -222,6 +222,8 @@ test("paired forks preserve optional titles, use the latest stable checkpoint an
     message: "No stable source run was found for fork source latest_stable." });
   const nextBranch = { ...branch, commandId: "fixture-no-checkpoint", targetThreadId: "next-branch" };
   await assert.rejects(session.command({ environmentId: "a", command: nextBranch }), { code: "fork_no_checkpoint" });
+  env.rejectDispatch({ _tag: "OrchestrationV2DispatchCommandError", commandType: "thread.fork", message: "refused" });
+  await assert.rejects(session.command({ environmentId: "a", command: nextBranch }), { code: "fork_rejected" });
 });
 
 test("pair accepts loopback bootstrap URLs and checks identity, protocol, scopes and expiry before saving", async t => {

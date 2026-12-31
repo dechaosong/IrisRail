@@ -708,10 +708,63 @@ test("desktop branches the right-clicked running thread in the main area and rep
   await page.waitFor("普通分支在主区打开", () => fixtureRoutes.calls.length === 1 && location.pathname === `/a/${fixtureRoutes.calls[0]}`);
   const branch = fixture.commands.at(-1);
   assert.deepEqual(fixture.commands.map(command => command.type), ["thread.fork", "thread.fork"]);
+  assert.notEqual(branch.targetThreadId, fixture.commands[0].targetThreadId);
+  assert.notEqual(branch.commandId, fixture.commands[0].commandId);
   assert.deepEqual(branch, { type: "thread.fork", sourceThreadId: "branch-source", targetThreadId: branch.targetThreadId,
     commandId: branch.commandId, createdBy: "user", creationSource: "web", sourcePoint: { type: "latest_stable" } });
   assert.deepEqual(await page.evaluate(() => [fixtureRoutes.calls[0], fixturePanel.calls.length, hostResult]), [branch.targetThreadId, 0, null]);
 }, { paired: true, rightPanel: true, threads: base => [{ ...base, id: "branch-source", status: "running", activeRunId: "ongoing" }] }));
+
+test("late fork success offers the original branch without taking over a draft", { timeout }, t => withChat(t, async (page, fixture) => {
+  const sent = Promise.withResolvers(), reply = Promise.withResolvers();
+  fixture.control.command = command => { sent.resolve(command); return reply.promise; };
+  await clickRowAction(page, '[data-action="branch"]');
+  const branch = await sent.promise;
+  try { await page.click("#new-thread"); } finally { reply.resolve(true); }
+  await page.waitFor("分支成功提示", () => ui("notices", ".ir-branch-result button")?.checkVisibility());
+  assert.deepEqual(await page.evaluate(() => [location.pathname, fixtureRoutes.calls, ui("notices", ".ir-branch-title").textContent]),
+    ["/draft/new", ["new"], "已从「会话 thread:1」创建聊天分支"]);
+  await page.click(".ir-branch-result button", "notices");
+  await page.waitFor("仅在点击后打开分支", id => location.pathname === "/a/" + id, branch.targetThreadId);
+  assert.deepEqual(fixture.commands, [branch]);
+}, { paired: true }));
+
+test("retrying a lost fork response from the menu replays the same command, then permits a new fork", { timeout }, t => withChat(t, async (page, fixture) => {
+  await installHostMenu(page, true);
+  const targets = new Map();
+  fixture.control.command = command => {
+    targets.set(command.commandId, command.targetThreadId);
+    return fixture.commands.length === 1 ? "drop-reply" : true;
+  };
+  await clickRowAction(page, '[data-action="branch"]');
+  await page.waitFor("回执丢失提示", () => ui("notices", ".ir-notice")?.textContent.includes("重试同一请求"));
+  assert.deepEqual(await page.evaluate(() => fixtureRoutes.calls), []);
+  const first = fixture.commands[0];
+  await page.contextmenu("#live [data-sidebar-row]");
+  await page.evaluate(() => chooseItem("irisrail-branch"));
+  await page.waitFor("确认原分支", id => location.pathname === "/a/" + id, first.targetThreadId);
+  assert.deepEqual(fixture.commands, [first, first]);
+  assert.equal(targets.size, 1);
+  await clickRowAction(page, '[data-action="branch"]');
+  await page.waitFor("确认后可再次创建", () => fixtureRoutes.calls.length === 2);
+  assert.notEqual(fixture.commands[2].targetThreadId, first.targetThreadId);
+  assert.equal(targets.size, 2);
+}, { paired: true }));
+
+test("a matching sidebar update resolves an unacknowledged fork without sending again", { timeout }, t => withChat(t, async (page, fixture) => {
+  fixture.control.command = () => "drop-reply";
+  await clickRowAction(page, '[data-action="branch"]');
+  await page.waitFor("等待缺失回执", () => ui("notices", ".ir-notice")?.checkVisibility());
+  const branch = fixture.commands[0];
+  fixture.data.threads.push({ ...fixture.data.threads[0], id: branch.targetThreadId,
+    lineage: { parentThreadId: branch.sourceThreadId, relationshipToParent: "fork", rootThreadId: branch.sourceThreadId } });
+  fixture.data.snapshotSequence++;
+  await page.evaluate(() => document.querySelector("#irisrail-root").dispatchEvent(new Event("irisrail:state")));
+  await page.waitFor("侧栏确认分支", () => ui("relation-links", '[data-related="chats"]')?.textContent === "关联聊天 1");
+  await clickRowAction(page, '[data-action="branch"]');
+  await page.waitFor("打开已创建的分支", id => location.pathname === "/a/" + id, branch.targetThreadId);
+  assert.deepEqual(fixture.commands, [branch]);
+}, { paired: true }));
 
 test("the MV3 bridge preserves native menu choices and excludes multi-select, cancelled and disabled actions", { timeout }, t => withChat(t, async page => {
   await installHostMenu(page, false);
@@ -998,6 +1051,7 @@ test("linked desktop forks on the selected machine and a late response never tak
   await page.waitFor("branch control is available again", () =>
     !document.querySelector("#remote [data-irisrail-host=row]").shadowRoot.querySelector("[data-action=branch]").disabled);
   assert.deepEqual(await page.evaluate(() => [location.pathname, fixtureRoutes.calls]), ["/a/another", ["another"]]);
+  assert.ok(await page.evaluate(() => ui("notices", ".ir-branch-result button")?.checkVisibility()));
   await clickRowAction(page, branch, "remote");
   await page.evaluate(() => finishFork(forks[1].targetThreadId));
   await page.waitFor("only the second branch opens on the original environment", () => location.pathname === "/remote/" + forks[1].targetThreadId);

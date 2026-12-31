@@ -1,6 +1,6 @@
 import { findHostAssets } from "./host-menu.mjs";
 import { linkedEvents } from "./linked-threads.mjs";
-import { forkCommand, noForkCheckpoint } from "./fork.mjs";
+import { forkCommand, forkRejection, noForkCheckpoint } from "./fork.mjs";
 import { rowData } from "./shell-rows.mjs";
 import { realRows, slots, splitKey } from "./selectors.js";
 import { composerRoute } from "./selection.mjs";
@@ -32,7 +32,7 @@ export async function forkHostThread(api, ref, targetThreadId, signal) {
   if (error.message === "The authenticated token is missing required scope: orchestration:operate.") {
     throw new Error("创建聊天分支需要此环境的会话操作权限（orchestration:operate）");
   }
-  if (error.message === noForkCheckpoint) error.code = "fork_no_checkpoint";
+  error.code = error.message === noForkCheckpoint ? "fork_no_checkpoint" : forkRejection(result.cause);
   throw error;
 }
 

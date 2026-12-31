@@ -173,7 +173,7 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
       case "/v1/command":
         try { result = await session.command(body); }
         catch (error) {
-          if (error.code === "fork_no_checkpoint") return send(409, JSON.stringify({ error: error.code }));
+          if (error.code === "fork_no_checkpoint" || error.code === "fork_rejected") return send(409, JSON.stringify({ error: error.code }));
           throw error;
         }
         break;
