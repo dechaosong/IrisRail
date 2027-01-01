@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[Stable release v3.3.6](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.6) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.3.7](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.7) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 **New in v3.3 · [Collaboration history and direct discussions](#collaboration-and-the-menu-bar)**. Follow each question, revision and recheck by topic. Select **Read direct messages** to see the original exchange. Collaboration and the menu bar remain off by default.
 
@@ -71,7 +71,7 @@ On a paired Mac, open a single account overview from any local thread to compare
 | **Subscription quotas** | View provider limits and connect your own quota service under **Settings → Agent providers → Add HTTP source**. | Compare accounts and model pools on a paired Mac, see individual Codex reset-card expiry dates and available credits, and forecast usage per window. Antigravity supports opt-in activation after reset for each pool. |
 | **Turn details** | Turn messages, tool calls, native collapsing for failed and earlier interrupted turns, and history pagination. | Opt-in toggle (off by default): automatically load earlier turns page by page in long threads. |
 | **Open in system browser** (macOS desktop) | **Open in system browser** for HTTP(S) links inside messages. | Adds the same action to `.html` / `.htm` files in messages and to web and HTML file tabs in the right pane; opens local HTML from its original path on a paired Mac (preserving relative styles, scripts and images), and keeps the current tab selected when right-clicking a background tab. |
-| **Desktop maintenance & privacy** (macOS desktop) | Manage authorized clients and telemetry. Control background checks for model tools in **Settings → Maintenance → Provider update checks**. | Update Iris in the current window with automatic rollback, inspect local connections and network listeners, and block telemetry domains. |
+| **Desktop maintenance & privacy** (macOS desktop) | Manage authorized clients and choose a level under **Settings → General → Privacy & telemetry**. Control background checks for model tools in **Settings → Maintenance → Provider update checks**. | Update Iris in the current window with automatic rollback, review local connections, network listeners and external access grants. |
 
 ## Key features
 
@@ -173,7 +173,7 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.3.6 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.7 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -186,13 +186,13 @@ In **Iris Settings → Local connection**, turn on **Activate Iris automatically
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.3.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail-edge-v3.3.6.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.3.7.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.7/irisrail-edge-v3.3.7.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.7/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 
@@ -213,12 +213,14 @@ Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http
   - After a Mac restart or choosing **Later**, open **Iris** via Spotlight (`⌘ Space`) or `~/Applications/IrisRail.app`, or run `node bin/irisrail.mjs resume` in the install directory. Turning Iris off in Settings pauses automatic activation and startup prompts while preserving your preferences.
   - Upgrading older installs: `v1.0.0` can also resume via `~/Library/Application Support/IrisRail/Enable IrisRail.command`. For a first upgrade from `0.8.x`, update the files in the original install directory and reload the login item with `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`.
 - **Uninstall**
-  - **macOS desktop**: if you set up widgets, stop sync under **Usage statistics → Phone widget** and check the iCloud summary first. If you turned on **Block T3 telemetry**, disable it first in **Privacy & maintenance** so original settings are restored. Then run `node bin/irisrail.mjs disable` in the install directory and revoke Iris (formerly IrisRail) in T3’s authorized clients.
+  - **macOS desktop**: if you set up widgets, stop sync under **Usage statistics → Phone widget** and check the iCloud summary first. Then run `node bin/irisrail.mjs disable` in the install directory and revoke Iris (formerly IrisRail) in T3’s authorized clients.
   - **Edge extension / Userscript**: remove it from your browser extension or userscript manager and refresh T3.
 
 ## Data, permissions and security
 
 Model calls and sign-in are handled by T3 and your chosen provider. Iris collects no telemetry.
+
+**T3 telemetry** is managed in T3 Code. Choose **Off** in **Settings → General → Privacy & telemetry**. If you enabled the old Iris blocker, upgrade T3 Code to 0.1.18 or later first. Iris will set telemetry to Off for the local client and server and restore launch variables that still match its overrides. Other users’ settings stay unchanged. T3 manages custom OpenTelemetry exports separately under Diagnostics.
 
 > **macOS desktop security note**: desktop attachment opens a local debugging port on your Mac. **Other processes running as the same macOS user may also access that port if they can read its port file.** If you prefer not to open a local debugging port, use the Edge extension or userscript instead.
 
@@ -230,7 +232,7 @@ Model calls and sign-in are handled by T3 and your chosen provider. Iris collect
 | **Desktop window attachment** | The daemon verifies that the target is a T3 main window before injecting the runtime. |
 | **Quotas & updates** | macOS desktop can query provider services through the local Codex and Antigravity CLIs. Update checks read public GitHub Releases; downloaded updates are stored in `~/Library/Application Support/IrisRail/releases/`. |
 | **Browser extension permissions** | The Edge extension requests `scripting`, `storage` and the default hosts above. Self-hosted origins use `optional_host_permissions` and are only granted when you add them. |
-| **Privacy & maintenance** | On desktop, inspect external access grants and optionally block T3 telemetry domains in attached windows. |
+| **Privacy & maintenance** | On desktop, inspect external access grants and update Iris. |
 
 ## Development and compatibility
 

@@ -89,7 +89,7 @@ export function revisions() {
 
 export function controlApi({ keys, revision, status, session, sources, privacy, updates, setActivation, launchHtml, setUsage, widgets, menuBar }) {
   const routes = new Map([["/v1/status", "GET"], ["/v1/changes", "GET"], ["/v1/pair", "POST"],
-    ["/v1/menu-bar","POST"], ["/v1/usage-options","POST"], ["/v1/widget-sync","POST"], ["/v1/account-alias", "POST"], ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET, POST"], ["/v1/activation", "POST"]]);
+    ["/v1/menu-bar","POST"], ["/v1/usage-options","POST"], ["/v1/widget-sync","POST"], ["/v1/account-alias", "POST"], ["/v1/view", "POST"], ["/v1/refresh-quota", "POST"], ["/v1/quota-wakeup", "POST"], ["/v1/command", "POST"], ["/v1/recover-batch", "POST"], ["/v1/source", "POST"], ["/v1/plugin-updates", "POST"], ["/v1/open-local-html", "POST"], ["/v1/thread-history", "POST"], ["/v1/host-privacy", "GET"], ["/v1/activation", "POST"]]);
   return async (request, response, send) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const method = routes.get(url.pathname), headers = request.headers;
@@ -247,15 +247,8 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
       case "/v1/host-privacy":
         if (!privacy) return send(503, '{"error":"host_unavailable"}');
         try {
-          if (request.method === "POST") result = await privacy.update(body, valid);
-          else result = url.searchParams.get("scope") === "network" ? await privacy.network() : await privacy.status();
-        }
-        catch (error) {
-          if (error.message === "window") return unauthorized();
-          if (error.message === "invalid_privacy_action") return send(400, JSON.stringify({ error: error.message }));
-          if (error.message === "host_settings_changed") return send(409, JSON.stringify({ error: error.message }));
-          return send(503, '{"error":"host_unavailable"}');
-        }
+          result = url.searchParams.get("scope") === "network" ? await privacy.network() : await privacy.status();
+        } catch { return send(503, '{"error":"host_unavailable"}'); }
         break;
       case "/v1/plugin-updates":
         if (!updates) return send(503, '{"error":"updates_unavailable"}');

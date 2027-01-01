@@ -450,7 +450,7 @@ export function install(page = window, desktop) {
     setAutoActivate: autoActivate => desktop.request("activation", { autoActivate, ...activationAppearance(page, flags.lang) }),
     setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
-    hostPrivacy: body => desktop.request("host-privacy", body),
+    hostPrivacy: () => desktop.request("host-privacy"),
     hostNetwork: () => desktop.request("host-privacy?scope=network"),
     openAccess: () => openHostAccess(page, localEnvironment()),
     pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),

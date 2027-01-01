@@ -7,7 +7,6 @@ import { promisify } from "node:util";
 import { selectLanguage, withChat } from "./browser-fixture.mjs";
 import { temporary } from "./fixtures.mjs";
 import { createHostPrivacy } from "../src/desktop/host-privacy.mjs";
-import { setPageTelemetryBlocked } from "../src/adapters/telemetry.mjs";
 import { hostAccessRoute, openHostAccess } from "../src/adapters/navigation.js";
 
 const run = promisify(execFile);
@@ -55,10 +54,10 @@ test("language and connection details fit narrow and wide modal and inline setti
 
 test("privacy failures stay beside the affected controls and can be retried in place", t => withChat(t, async (page, fixture) => {
   let failing = true, writes = 0;
-  const state = { blockTelemetry: false, externalPairs: 0 };
+  const state = { externalPairs: 0 };
   fixture.control.hostPrivacy = body => {
     if (body) writes++;
-    if (failing) return { error: body ? "host_settings_changed" : "host_unavailable" };
+    if (failing) return { error: "host_unavailable" };
     return Object.assign(state, body);
   };
   await page.click(".ir-hud", "hud"); await page.click('[aria-label="打开设置"]', "hud");
@@ -67,18 +66,10 @@ test("privacy failures stay beside the affected controls and can be retried in p
   await page.waitFor("读取失败时在授权行就能重试", () => ui("modal", ".ir-setting-row:has(.ir-grant-count) .ir-host-callout")?.checkVisibility());
   failing = false;
   await page.click(reload, "modal");
-  await page.waitFor("重试成功后开关恢复，警告清除", selector => !ui("modal", selector).disabled &&
-    !ui("modal", ".ir-host-callout").checkVisibility(), toggle);
+  await page.waitFor("重试成功后授权状态恢复，警告清除", () =>
+    ui("modal", ".ir-grant-count").textContent === "未发现有效记录" && !ui("modal", ".ir-host-callout").checkVisibility());
+  assert.equal(await page.evaluate(selector => !!ui("modal", selector), toggle), false);
   assert.equal(writes, 0);
-  failing = true;
-  await page.click(toggle, "modal");
-  await page.waitFor("冲突只提示在操作的开关旁", selector => ui("modal", selector).closest(".ir-setting-row").innerText.includes("宿主设置刚刚发生变化") &&
-    !ui("modal", ".ir-setting-row:has(.ir-grant-count) .ir-host-callout"), toggle);
-  failing = false;
-  await page.click(toggle, "modal");
-  await page.waitFor("成功时移除之前的冲突提示", selector => ui("modal", selector).getAttribute("aria-checked") === "true" &&
-    !ui("modal", ".ir-host-callout").checkVisibility(), toggle);
-  assert.equal(writes, 2);
 }, { paired: true }));
 
 test("the access link crosses a real isolated world and reports router failures", t => withChat(t, async page => {
@@ -104,7 +95,7 @@ test("the access link crosses a real isolated world and reports router failures"
     location.hash === "#authorized-clients" && document.getElementById("authorized-clients")?.checkVisibility());
 }, { paired: true }));
 
-test("Edge host controls intercept telemetry, read external grants and omit local storage cleanup", { timeout: 30000 }, async t => {
+test("Edge host controls read external grants without telemetry or local storage controls", { timeout: 30000 }, async t => {
   const dir = await temporary(t), stateDir = await temporary(t), db = join(stateDir, "statev2.sqlite");
   const sqlite = async sql => (await run("/usr/bin/sqlite3", ["-init", "/dev/null", db, sql])).stdout.trim();
   const settings = '{"enableProviderUpdateChecks":false,"fixture":1}';
@@ -113,35 +104,15 @@ test("Edge host controls intercept telemetry, read external grants and omit loca
     CREATE TABLE auth_sessions (client_ip_address TEXT, expires_at TEXT, revoked_at TEXT);
   `);
   await withChat(t, async (page, fixture) => {
-    const environment = new Map(), telemetry = [];
-    await page.evaluate(() => {
-      const nativeFetch = window.fetch;
-      window.telemetryAttempts = [];
-      window.fetch = (input, ...args) => {
-        if (String(input).startsWith("https://ingest.t3.codes/")) { telemetryAttempts.push("fetch"); return Promise.resolve(true); }
-        return nativeFetch(input, ...args);
-      };
-      navigator.sendBeacon = () => { telemetryAttempts.push("beacon"); return true; };
-    });
-    const host = await createHostPrivacy({ dir, stateDir, origin: () => null, bind: async () => true, changed: () => {},
-      async telemetry(blocked) {
-        telemetry.push(blocked);
-        await page.evaluate((source, blocked) => (0, eval)(`(${source})(${blocked})`), setPageTelemetryBlocked.toString(), blocked);
-      },
+    const host = await createHostPrivacy({ dir, stateDir, origin: () => null, bind: async () => true,
       async exec(program, args, options) {
-        if (program === "/usr/bin/sqlite3") { assert.equal(args.at(-2), db); return run(program, args, options); }
-        assert.equal(program, "/bin/launchctl");
-        const [op, key, value] = args;
-        if (op === "getenv") return { stdout: environment.get(key) ?? "" };
-        if (op === "setenv") environment.set(key, value);
-        else environment.delete(key);
+        assert.equal(program, "/usr/bin/sqlite3");
+        assert.equal(args.at(-2), db);
+        return run(program, args, options);
       }
     });
     fixture.control.network = host.network;
-    fixture.control.hostPrivacy = async body => {
-      try { return await (body ? host.update(body, () => true) : host.status()); }
-      catch (error) { return { error: error.message }; }
-    };
+    fixture.control.hostPrivacy = host.status;
     await page.click(".ir-hud", "hud");
     await page.click('[aria-label="打开设置"]', "hud");
     await page.click('[aria-label="本机连接"]', "modal");
@@ -154,27 +125,15 @@ test("Edge host controls intercept telemetry, read external grants and omit loca
       return ui("modal", ".ir-grant-count").textContent === "未发现有效记录" &&
         !panel.innerText.includes("本机存储") && !panel.innerText.includes("清理已删会话残留");
     });
-    const block = '[aria-label="拦截 T3 遥测上报"]';
+    assert.equal(await page.evaluate(() => !!ui("modal", '[aria-label="拦截 T3 遥测上报"]')), false);
     const update = '[aria-label="后台检查模型工具更新"]';
-    assert.equal(await page.evaluate(block => ui("modal", block).getAttribute("aria-checked"), block), "false");
-    await page.click(block, "modal");
-    await page.waitFor("遥测已拦截", block => ui("modal", block).getAttribute("aria-checked") === "true", block);
-    assert.deepEqual(await page.evaluate(async () => {
-      const fetchBlocked = await fetch("https://ingest.t3.codes/test").then(() => false, () => true);
-      const beacon = navigator.sendBeacon("https://ingest.t3.codes/test");
-      return [fetchBlocked, beacon, telemetryAttempts.length];
-    }), [true, false, 0]);
     assert.equal(await page.evaluate(update => !!ui("modal", update), update), false);
     await selectLanguage(page, "modal", "en");
     await page.waitFor("英文隐私面板无本地存储清理项", () => {
       const panel = ui("modal", '[role=tabpanel]:not([hidden])');
-      return panel.innerText.includes("Block T3 telemetry") && !panel.innerText.includes("Clean up deleted conversations");
+      return panel.innerText.includes("External access") && !panel.innerText.includes("Block T3 telemetry") && !panel.innerText.includes("Clean up deleted conversations");
     });
     await selectLanguage(page, "modal", "zh");
-    await page.click(block, "modal");
-    await page.waitFor("已恢复桌面遥测开关", block => ui("modal", block).getAttribute("aria-checked") === "false", block);
-    assert.deepEqual(telemetry, [true, false]);
-    assert.equal(environment.size, 0);
     assert.equal(await readFile(join(stateDir, "settings.json"), "utf8"), settings);
     await page.click('[aria-label="在 T3 查看授权"]', "modal");
     await page.waitFor("进入 T3 所选机器的授权列表", () => location.pathname === "/settings/access" &&

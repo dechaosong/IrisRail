@@ -516,7 +516,7 @@ test("automatic activation handles background launches once and stops a failed r
   target = "8|" + new Date().toString();
   await Promise.all([daemon.tick(), daemon.tick()]);
   await daemon.tick();
-  assert.deepEqual(reopen.mock.calls.map(call => call.arguments), [[target, { blockTelemetry: false }]]);
+  assert.deepEqual(reopen.mock.calls.map(call => call.arguments), [[target]]);
   await daemon.close();
   target = "9|" + new Date().toString();
   daemon = await startDaemon(options);
@@ -570,7 +570,7 @@ test("manual resume remains available outside startup, including after a cancell
   assert.equal(prompt.mock.callCount(), 1);
   await localRequest(dir, "resume");
   assert.equal(prompt.mock.callCount(), 2);
-  assert.deepEqual(reopen.mock.calls[0].arguments, [processId, { blockTelemetry: false }]);
+  assert.deepEqual(reopen.mock.calls[0].arguments, [processId]);
   assert.equal(env.runPair.mock.callCount(), 0);
 });
 
@@ -616,7 +616,7 @@ test("one optional foreground prompt per T3 launch survives Later, daemon restar
   reopen.mock.mockImplementation(async () => { reopened.resolve(); return true; });
   await daemon.tick(); await shown.promise; choice.resolve(true); await reopened.promise;
   assert.equal(prompt.mock.callCount(), 3);
-  assert.deepEqual(reopen.mock.calls.map(call => call.arguments), [[target, { blockTelemetry: false }]]);
+  assert.deepEqual(reopen.mock.calls.map(call => call.arguments), [[target]]);
   assert.equal(openApp.mock.callCount(), 0);
 });
 
@@ -666,7 +666,7 @@ test("closed T3 stays closed until the user opens the recovery launcher", async 
   assert.equal(daemon.status().desktop, "waiting");
   assert.equal(openApp.mock.callCount(), 0);
   await localRequest(dir, "resume");
-  assert.deepEqual(openApp.mock.calls.map(call => call.arguments), [[{ blockTelemetry: false }]]);
+  assert.deepEqual(openApp.mock.calls.map(call => call.arguments), [[]]);
 });
 
 test("a paused daemon stays quiet across restarts and withdraws an unanswered enable prompt on exit", async t => {

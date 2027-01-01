@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-iris-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[正式版 v3.3.6](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.6) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v3.3.7](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.7) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 **v3.3 新增 [协作记录与成员直聊](#协作和菜单栏)**。按事项查看谁提出了质疑、作者改了什么、谁复验了新版本。点「查看成员对话」可核对双方原话。协作和菜单栏仍默认关闭。
 
@@ -71,7 +71,7 @@
 | **套餐配额** | 查看提供方限额，在 **设置 → 智能体提供方 → 添加 HTTP 来源** 接入自己的额度服务。 | 在已配对的 Mac 上同屏比较账号和模型池，查看 Codex 每张重置卡的到期时间、可用点数和窗口消耗预测。Antigravity 可按模型池设置重置后激活。 |
 | **会话过程** | 展示回合消息、工具调用、失败与历史中断回合折叠及历史分页。 | 默认关闭的可选开关：打开长会话后自动逐页加载更早轮次。 |
 | **系统浏览器打开**（macOS 桌面版） | 消息内 HTTP(S) 网页链接提供 **在系统浏览器中打开**。 | 为消息里的 `.html` / `.htm` 文件和右栏的网页、HTML 标签补上同名操作；配对本机时从原位置打开本地 HTML（保留相对路径样式、脚本和图片），右键后台标签时保持当前标签选中。 |
-| **本机维护与隐私**（macOS 桌面版） | 管理授权客户端和遥测，在 **设置 → 维护 → 提供方更新检查** 控制模型工具的后台检查。 | 在窗口内更新 Iris，失败时自动回滚。查看本机连接与监听范围，拦截遥测域名。 |
+| **本机维护与隐私**（macOS 桌面版） | 在 **设置 → 通用 → 隐私与遥测** 选择遥测级别。管理授权客户端，在 **设置 → 维护 → 提供方更新检查** 控制模型工具的后台检查。 | 在窗口内更新 Iris，失败时自动回滚。查看本机连接、监听范围和外部访问授权。 |
 
 ## 核心功能细览
 
@@ -173,7 +173,7 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.3.6 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.7 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
@@ -186,13 +186,13 @@ node bin/irisrail.mjs enable
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.3.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail-edge-v3.3.6.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.3.7.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.7/irisrail-edge-v3.3.7.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.7/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 
@@ -213,12 +213,14 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
   - 重启 Mac 或先前选择了「稍后」时，通过聚焦搜索打开 **Iris**（或 `~/Applications/IrisRail.app`），或在安装目录运行 `node bin/irisrail.mjs resume`。在设置中停用插件会暂停自动接入和启动提示，并保留已有配置。
   - 从旧版升级：`v1.0.0` 也可打开 `~/Library/Application Support/IrisRail/Enable IrisRail.command` 恢复；从 `0.8.x` 首次升级时，先更新原安装目录文件，再执行 `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"` 重载登录项。
 - **卸载**
-  - **macOS 桌面版**：如配置过手机小组件，先在「用量统计 → 手机小组件」停止同步并检查 iCloud 里的摘要。如曾开启 **拦截 T3 遥测上报**，请先在 **隐私与维护** 中关闭以恢复原值；随后在安装目录运行 `node bin/irisrail.mjs disable`，并在 T3 的已授权客户端列表中撤销 Iris（旧版为 IrisRail）。
+  - **macOS 桌面版**：如配置过手机小组件，先在「用量统计 → 手机小组件」停止同步并检查 iCloud 里的摘要。随后在安装目录运行 `node bin/irisrail.mjs disable`，并在 T3 的已授权客户端列表中撤销 Iris（旧版为 IrisRail）。
   - **Edge 扩展 / 用户脚本**：在对应扩展或脚本管理器中移除后刷新 T3。
 
 ## 数据、权限与安全
 
 模型调用和账号登录均由 T3 与所选提供方处理，Iris 自身不采集遥测。
+
+**T3 遥测** 由 T3 Code 管理，可在 **设置 → 通用 → 隐私与遥测** 选择 **关闭**。旧版 Iris 已开启拦截的用户请先升级到 T3 Code 0.1.18 或更高版本。Iris 更新时会把本机客户端和服务端的遥测设为关闭，并恢复仍由 Iris 设置的启动环境变量。未开启拦截的用户不会被修改。自行配置的 OpenTelemetry 导出由 T3 的诊断设置单独管理。
 
 > **macOS 桌面版安全提示**：桌面接入会为本机 T3 开启一个本地调试端口，**同一 macOS 用户下能够读取端口文件的其他本机进程也可能访问该端口**。如不希望开启本地调试端口，可改用 Edge 扩展或用户脚本。
 
@@ -230,7 +232,7 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
 | **可选用量与小组件** | 额度走势和别名保存在 Mac。仅在启用同步后，Iris 才会将脚本和所选数据的明文摘要写入个人 iCloud 云盘。仅分享勾选了「在小组件显示」的别名。摘要不含对话内容和登录凭据。脚本 v8 在手机本地缓存一份摘要，读取失败时最多回看 1 小时。仅在允许导出的 Mac 上启用。 |
 | **额度与更新** | macOS 桌面版可通过本机 Codex 和 Antigravity CLI 查询提供方额度；更新检查读取 GitHub 公开 Releases，执行更新后下载至 `~/Library/Application Support/IrisRail/releases/`。 |
 | **浏览器扩展权限** | Edge 扩展仅申请 `scripting`、`storage` 及上述默认站点权限；额外自托管域名使用 `optional_host_permissions`，仅在你手动添加后生效。 |
-| **隐私与维护** | 桌面版可查看外部授权，并在已接入窗口拦截 T3 遥测域名。 |
+| **隐私与维护** | 桌面版可查看外部授权和更新 Iris。 |
 
 ## 开发与兼容
 

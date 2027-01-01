@@ -150,19 +150,22 @@ test("daemon grants only the isolated main document a window credential and revo
     close() { this.dispatchEvent(new Event("close")); }
   }
   documentAt(target.url);
+  const refreshes = [];
+  main.StorageEvent = class { constructor(type, { key }) { this.type = type; this.key = key; } };
+  main.window.dispatchEvent = event => refreshes.push([event.type, event.key]);
+  const legacy = Symbol.for("irisrail.telemetry.v1");
+  const originalFetch = main.fetch;
+  main.fetch = () => { throw Error("legacy guard"); };
+  main[legacy] = () => { main.fetch = originalFetch; delete main[legacy]; };
   const runtime = 'globalThis[Symbol.for("irisrail.desktop.v2")] = record;';
   const follower = await followWindow({ target, port: 9222, keys, endpoint, status, runtime, navigationBridge: "void 0;", Socket });
   try {
     assert.deepEqual([...scripts.values()].map(script => script.worldName), ["IrisRail.v3", undefined]);
     assert.equal(main[Symbol.for("irisrail.desktop.v2")], undefined);
-    await follower.setTelemetry(true);
-    assert.deepEqual(network, ["enabled", ["*://ingest.t3.codes/*", "*://*.ingest.t3.codes/*"]]);
-    assert.equal(scripts.size, 3);
-    await assert.rejects(vm.runInContext('fetch("https://ingest.t3.codes/test")', main), /blocked/);
-    await follower.setTelemetry(false);
-    assert.deepEqual(network.at(-1), []);
-    assert.equal(scripts.size, 2);
-    assert.equal(await vm.runInContext('fetch("https://ingest.t3.codes/test")', main), true);
+    assert.deepEqual(network, []);
+    assert.equal(main[legacy], undefined);
+    assert.equal(main.fetch, originalFetch);
+    assert.deepEqual(refreshes, [["storage", "t3code:client-settings:v1"]]);
     assert.equal(delivered.length, 1);
     assert.ok(keys.valid(delivered[0]));
     peer.message({ method: "Runtime.executionContextCreated", params: { context: { name: "IrisRail.v3", id: 77,

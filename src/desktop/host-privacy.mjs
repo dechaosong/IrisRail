@@ -3,10 +3,12 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { appPath } from "./cdp.mjs";
+import { newerVersion, releaseVersion } from "../adapters/plugin-releases.mjs";
 import { hostDatabase } from "./host-database.mjs";
 
 const execute = promisify(execFile);
-export const telemetryEnvironment = Object.freeze({
+const legacyEnvironment = Object.freeze({
   DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_OTEL_SDK_DISABLED: "true"
 });
 
@@ -52,60 +54,61 @@ async function listeningOnLoopback(origin, exec) {
   }
 }
 
-export async function createHostPrivacy({ dir, stateDir, origin, telemetry, changed, exec = execute, bind = listeningOnLoopback }) {
-  const path = join(dir, "host-privacy.json"), settingsPath = join(stateDir, "settings.json");
-  const db = hostDatabase({ stateDir, exec });
-  let { value } = await fileState(path), tail = Promise.resolve(), desired = value.blockTelemetry === true;
+// Only the old desktop switch wrote host-privacy.json. Save both local choices
+// before releasing any launch overrides. A failed upgrade can safely retry.
+async function migrateTelemetry(dir, stateDir, exec) {
+  const path = join(dir, "host-privacy.json");
+  const { value, info } = await fileState(path);
+  if (value.blockTelemetry !== true) return false;
+  const { stdout } = await exec("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw",
+    join(appPath, "Contents/Info.plist")], { timeout: 5000 });
+  const version = releaseVersion(stdout.trim());
+  if (!version || newerVersion("0.1.18", version)) throw new Error("Update T3 Code to 0.1.18 or later before migrating telemetry");
+
+  async function readSettings(name) {
+    const file = join(stateDir, name);
+    const { value, info } = await fileState(file);
+    // T3 also accepts older desktop documents wrapped in a settings object.
+    const settings = name === "client-settings.json" && Object.hasOwn(value, "settings") ? value.settings : value;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error("host_file_unavailable");
+    return { name, file, value, info, settings };
+  }
+  const files = await Promise.all(["settings.json", "client-settings.json"].map(readSettings));
+  for (const { file, value, settings, info: original } of files) {
+    if (settings.telemetryTier === "off") continue;
+    // T3 propagates timestamped choices to other machines. This opt-out is local.
+    settings.telemetryTier = "off";
+    delete settings.telemetryTierUpdatedAt;
+    await atomicJson(file, value, original ? Number(original.mode & 0o777n) : 0o600, original);
+  }
+  for (const { name } of files) {
+    if ((await readSettings(name)).settings.telemetryTier !== "off") throw new Error("host_settings_changed");
+  }
   const launchctl = args => exec("/bin/launchctl", args, { timeout: 5000 });
-  async function getEnv(key) {
+  for (const [key, target] of Object.entries(legacyEnvironment)) {
+    const previous = value.previous?.[key];
+    if (previous === undefined || previous === target) continue;
     const { stdout } = await launchctl(["getenv", key]);
-    return stdout ? stdout.replace(/\r?\n$/, "") : null;
+    if (stdout.replace(/\n$/, "") !== target) continue;
+    await launchctl(previous === null ? ["unsetenv", key] : ["setenv", key, previous]);
   }
-  const setEnv = (key, setting) => launchctl(setting === null ? ["unsetenv", key] : ["setenv", key, setting]);
-  async function apply(enabled) {
-    if (enabled === (value.blockTelemetry === true)) return;
-    const current = Object.fromEntries(await Promise.all(Object.keys(telemetryEnvironment).map(async key => [key, await getEnv(key)])));
-    const next = enabled ? { blockTelemetry: true, previous: current } : { blockTelemetry: false };
-    const modified = [];
-    desired = enabled;
-    try {
-      for (const [key, target] of Object.entries(telemetryEnvironment)) {
-        const original = enabled ? target : value.previous?.[key];
-        if (original === undefined || (!enabled && current[key] !== target) || original === current[key]) continue;
-        await setEnv(key, original);
-        modified.push(key);
-      }
-      await telemetry(enabled);
-      await atomicJson(path, next, 0o600);
-      value = next;
-    } catch (error) {
-      desired = !enabled;
-      const rolledBack = await Promise.allSettled([telemetry(!enabled), ...modified.map(key => setEnv(key, current[key]))]);
-      if (rolledBack.some(result => result.status === "rejected")) throw new Error("telemetry_rollback_failed", { cause: error });
-      throw error;
-    }
-  }
+  await atomicJson(path, { blockTelemetry: false }, 0o600, info);
+  return true;
+}
+
+export async function createHostPrivacy({ dir, stateDir, origin, exec = execute, bind = listeningOnLoopback }) {
+  const migrated = await migrateTelemetry(dir, stateDir, exec);
+  const settingsPath = join(stateDir, "settings.json");
+  const db = hostDatabase({ stateDir, exec });
   async function status() {
     const { value: settings } = await fileState(settingsPath);
     const [database, loopbackOnly] = await Promise.all([db.inspect().catch(() => ({ externalPairs: null })),
       bind(origin(), exec).catch(() => null)]);
-    return { blockTelemetry: value.blockTelemetry === true,
-      loopbackOnly, linkedEnvironmentsEnabled: settings.linkedEnvironmentsEnabled === true, ...database };
+    return { loopbackOnly, linkedEnvironmentsEnabled: settings.linkedEnvironmentsEnabled === true, ...database };
   }
   return {
-    telemetry: () => desired,
+    migrated,
     network: async () => ({ loopbackOnly: await bind(origin(), exec) }),
-    status,
-    update(body, valid) {
-      if (Object.keys(body).length !== 1 || typeof body.blockTelemetry !== "boolean") throw new Error("invalid_privacy_action");
-      const work = tail.then(async () => {
-        if (!valid()) throw new Error("window");
-        await apply(body.blockTelemetry);
-        changed();
-        return status();
-      });
-      tail = work.then(() => {}, () => {});
-      return work;
-    }
+    status
   };
 }

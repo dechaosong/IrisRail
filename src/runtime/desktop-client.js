@@ -20,7 +20,7 @@ export function desktopClient(page, changed) {
           longPoll?.abort(); wakePoll?.();
           changed();
         }
-        const code = ["widget-sync", "usage-options", "host-privacy", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
+        const code = ["widget-sync", "usage-options", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }

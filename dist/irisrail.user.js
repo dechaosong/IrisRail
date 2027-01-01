@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Iris
 // @namespace    io.github.dechaosong.irisrail
-// @version      3.3.6
+// @version      3.3.7
 // @description  T3 Code 会话导轨与输入框仪表条
 // @match        https://app.t3.codes/*
 // @match        http://localhost/*
@@ -6202,10 +6202,9 @@ const english = {
   "仅统计 T3 记为网络地址的有效授权。完整列表可在 T3 查看。": "Counts active grants recorded with a network address. See the complete list in T3.",
   "按有效授权记录计数。同一设备可有多条记录，也可能离线。": "Counts active grants. One device can have multiple records and may be offline.",
   "在 T3 查看授权": "View grants in T3", "未能打开 T3 的授权列表": "Could not open T3 access settings",
-  "拦截 T3 遥测上报": "Block T3 telemetry", "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。": "Block T3 telemetry in attached windows and opt out for future launches. Model requests still reach your provider.",
   "本机维护由桌面版提供": "Local maintenance is available on desktop", "正在连接本机服务…": "Connecting to the local service…",
-  "请在 macOS 桌面版查看访问授权和遥测设置。": "Open the macOS desktop app to review access and telemetry.",
-  "启动本机服务后可查看访问授权并管理遥测设置。": "Start the local service to review grants and manage telemetry.", "查看本机连接": "View local connection",
+  "请在 macOS 桌面版查看访问授权。": "Open the macOS desktop app to review access.",
+  "启动本机服务后可查看访问授权。": "Start the local service to review grants.", "查看本机连接": "View local connection",
   "底栏限额周期": "HUD Quota Period", "5h + 周": "5h + Weekly", "仅周限额": "Weekly Only", "自动预警": "Auto Alert",
   "仅周限额无周窗口时显示 5h。自动预警显示剩余更少的窗口。": "Weekly Only falls back to 5h. Auto Alert shows the period with the least remaining quota.",
   "当前环境账号状态": "Current environment accounts", "按账号查看订阅状态与最近一次额度。": "See subscription status and the latest reading per account.",
@@ -6287,13 +6286,11 @@ const english = {
   "守护请求未完成，请检查本机连接或配额源": "The daemon request failed. Check the local connection or quota source.",
   "请先启用 Iris 本机守护": "Enable the Iris local daemon first.", "请先在 Iris 中配对此环境": "Pair this environment in Iris first.",
   "隐私与宿主": "Privacy & Host", "本机隐私与会话维护": "Local privacy and conversation maintenance",
-  "拦截 T3 遥测": "Block T3 telemetry", "拦截当前桌面窗口的遥测请求，并为后续启动设置退出遥测环境变量。": "Block telemetry requests from current desktop windows and opt out on future launches.",
   "连接与配对": "Connections and pairing", "监听范围": "Listening interfaces", "仅本机回环": "Local loopback only", "含网络接口": "Includes a network interface",
   "其他设备能否直连，还取决于网络和防火墙。": "Direct access from another device depends on the network and firewall.",
   "外部中继": "External relay", "已开启": "On", "已关闭": "Off", "T3 可通过中继连接关联环境，也可直接连接。": "T3 can connect linked environments through a relay or directly.",
   "外部配对授权": "External pairing grants", "统计来自非本机回环地址、仍在有效期内的授权。设备在线状态未知。": "Counts valid grants from non-loopback addresses. Device online status is unknown.",
   "需要连接 Iris 本机守护": "Connect the Iris local daemon to use host controls.",
-  "宿主设置刚刚发生变化，请重试": "Host settings changed. Try again.",
   "宿主状态暂不可用": "Host status is temporarily unavailable.",
   "重新读取本机设置": "Reload local settings",
   "导出 Markdown": "Export Markdown", "正在读取会话…": "Reading conversation…", "选择保存位置…": "Choose save location…",
@@ -11810,7 +11807,7 @@ function createReleaseTracker({ saved, save, lookup = findPluginRelease, now = D
 return { releasePage, releaseApi, dayMs, releaseVersion, newerVersion, findPluginRelease, createReleaseTracker };
 })();
 modules["src/version.mjs"] = (() => {
-const version = "3.3.6";
+const version = "3.3.7";
 return { version };
 })();
 modules["src/runtime/update-settings.js"] = (() => {
@@ -17038,40 +17035,24 @@ function settingsCard(document, store, actions, prefix, foreground) {
   hostMessage.append(hostText, retryHost);
   hostMessage.hidden = true;
   let host, hostBusy = false, connected, inspected, networkOnly, epoch = 0, networkRequest;
-  function showHostMessage(row, message, tone, retry = false) {
-    row.append(hostMessage);
-    hostMessage.hidden = false;
-    hostMessage.dataset.tone = tone;
-    hostText.textContent = message;
-    retryHost.hidden = !retry;
-  }
-  async function inspectHost(body, feedbackRow = grantRow) {
+  grantRow.append(hostMessage);
+  hostMessage.dataset.tone = "warning";
+  async function inspectHost() {
     if (hostBusy || !actions.hostConnected()) return;
     hostBusy = true;
     const revision = epoch;
     hostMessage.hidden = true;
     sync();
     try {
-      const result = await actions.hostPrivacy(body);
+      const result = await actions.hostPrivacy();
+      if (revision === epoch) host = result;
+    } catch {
       if (revision !== epoch) return;
-      host = result;
-    } catch (error) {
-      if (revision !== epoch) return;
-      if (!body) host = null;
-      const message = error.code === "host_settings_changed"
-        ? "宿主设置刚刚发生变化，请重试" : "宿主状态暂不可用";
-      showHostMessage(feedbackRow, message, "warning", true);
+      host = null;
+      hostMessage.hidden = false;
+      hostText.textContent = "宿主状态暂不可用";
     } finally { if (revision === epoch) { hostBusy = false; sync(); } }
   }
-  const telemetryLabel = "拦截 T3 遥测上报";
-  const telemetry = control(document, "", telemetryLabel, () => inspectHost({ blockTelemetry: !host.blockTelemetry }, telemetryRow));
-  telemetry.className = "ir-switch"; telemetry.setAttribute("role", "switch");
-  telemetry.append(element(document, "span"));
-  const telemetryRow = settingRow(privacyControls, telemetryLabel, "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。", telemetry);
-  syncers.push(() => {
-    telemetry.disabled = hostBusy || !actions.hostConnected() || !host;
-    telemetry.setAttribute("aria-checked", String(host?.blockTelemetry === true));
-  });
   function syncHostControls() {
     const next = actions.hostConnected();
     if (connected !== next) {
@@ -17126,7 +17107,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
       "同一网络上的设备可以尝试连接。能否连通取决于网络和防火墙，读取会话仍需相应权限。";
     privacyState.hidden = online; privacyControls.hidden = !online;
     privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
-    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权和遥测设置。" : "启动本机服务后可查看访问授权并管理遥测设置。";
+    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权。" : "启动本机服务后可查看访问授权。";
     privacyAction.hidden = web;
     const inspect = visible && online && (!panels[privacyTab].hidden ? "privacy" : !panels[connectionTab].hidden && paired ?
       `network:${status.environmentId}:${status.connectionGeneration}` : null);
@@ -19505,7 +19486,7 @@ function desktopClient(page, changed) {
           longPoll?.abort(); wakePoll?.();
           changed();
         }
-        const code = ["widget-sync", "usage-options", "host-privacy", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
+        const code = ["widget-sync", "usage-options", "command", "source", "recover-batch"].includes(path) && (await reply.json().catch(() => null))?.error;
         throw Object.assign(new Error(reply.status === 401 ? "窗口授权已过期，正在等待守护续期" :
           "守护请求未完成，请检查本机连接或配额源"), { status: reply.status, code });
       }
@@ -21042,7 +21023,7 @@ function install(page = window, desktop) {
     setAutoActivate: autoActivate => desktop.request("activation", { autoActivate, ...activationAppearance(page, flags.lang) }),
     setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
-    hostPrivacy: body => desktop.request("host-privacy", body),
+    hostPrivacy: () => desktop.request("host-privacy"),
     hostNetwork: () => desktop.request("host-privacy?scope=network"),
     openAccess: () => openHostAccess(page, localEnvironment()),
     pair: () => desktop.request("pair", { environmentId: current()?.environmentId }),
