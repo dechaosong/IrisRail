@@ -132,7 +132,8 @@ export function controlApi({ keys, revision, status, session, sources, privacy, 
         catch { return send(409, '{"error":"local_html_unavailable"}'); }
         break;
       case "/v1/activation":
-        if (!setActivation || (Object.hasOwn(body, "enabled") && typeof body.enabled !== "boolean") || !["en", "zh", "auto"].includes(body.language) ||
+        if (!setActivation || ["enabled", "autoActivate"].some(key => Object.hasOwn(body, key) && typeof body[key] !== "boolean") ||
+            !["en", "zh", "auto"].includes(body.language) ||
             !["light", "dark", "system"].includes(body.appearance)) return send(400, '{"error":"invalid_activation"}');
         result = await setActivation(body);
         break;

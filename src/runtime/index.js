@@ -447,6 +447,7 @@ export function install(page = window, desktop) {
       }
     },
     pluginUpdates,
+    setAutoActivate: autoActivate => desktop.request("activation", { autoActivate, ...activationAppearance(page, flags.lang) }),
     setActivation: enabled => changeActivation(page, desktop, enabled, flags.lang),
     hostConnected: () => desktop?.status().daemon === "ready",
     hostPrivacy: body => desktop.request("host-privacy", body),

@@ -328,6 +328,37 @@ test("a new connection keeps stale quotas through preload until an authoritative
   tracker.stop();
 });
 
+test("an overlapping shell refresh cannot undo a newer quota read in settings", async t => {
+  for (const newerFirst of [false, true]) {
+    const requests = [], frames = [];
+    const tracker = createSnapshotTracker({
+      cache: () => ({}), publish: frame => frames.push(frame),
+      connectionFor: environmentId => ({ environmentId, view() {
+        const request = Promise.withResolvers();
+        requests.push(request);
+        return request.promise;
+      } })
+    });
+    t.after(tracker.stop);
+    const settings = { environmentId: "a", threadId: null };
+    const initial = tracker.select(settings, "first");
+    await next();
+    const overview = resetCredits => ({ quotas: { codex: { status: "ready", creditsBalance: 12, resetCredits } } });
+    requests[0].resolve(overview(4));
+    await initial;
+    const older = tracker.refreshShell("a", "first");
+    await next();
+    const newer = tracker.select(settings, "first");
+    await next();
+    assert.equal(requests.length, 3);
+    if (newerFirst) { requests[2].resolve(overview(0)); await newer; }
+    requests[1].resolve(overview(4));
+    await older;
+    if (!newerFirst) { requests[2].resolve(overview(0)); await newer; }
+    assert.equal(frames.at(-1).quotas.codex.resetCredits, 0, newerFirst ? "old reply arrived last" : "old reply arrived first");
+  }
+});
+
 test("paired overview recovers quotas and cached detail independently of a stalled detail request", async () => {
   const frames = [], detail = Promise.withResolvers(), started = Promise.withResolvers();
   const ready = { "demo-primary": { status: "ready" } };

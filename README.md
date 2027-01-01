@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-桌面版">安装桌面版</a> · <a href="docs/ios-widgets/SCRIPTABLE.md">iPhone 小组件</a> · <a href="#edge-扩展">Edge 扩展</a> · <a href="#用户脚本">用户脚本</a><br><sub><a href="#原生-t3-与-iris-对比">功能对比</a> · <a href="#更新恢复与卸载">更新与卸载</a> · <a href="#数据权限与安全">权限与隐私</a> · <a href="README_EN.md" lang="en">English</a></sub></p>
 
-[正式版 v3.3.5](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.5) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
+[正式版 v3.3.6](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.6) · 已验证的 T3 Code 正式版 <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT 许可](LICENSE)
 
 **v3.3 新增 [协作记录与成员直聊](#协作和菜单栏)**。按事项查看谁提出了质疑、作者改了什么、谁复验了新版本。点「查看成员对话」可核对双方原话。协作和菜单栏仍默认关闭。
 
@@ -173,22 +173,26 @@
 先准备 Git、**Node.js 22.13 或更高版本**，并确认已将 T3 安装到 `/Applications/T3 Code (Beta).app`（[下载 T3 Code](https://github.com/pingdotgg/t3code/releases)）。在准备长期保留插件的目录执行：
 
 ```sh
-git clone --depth 1 --branch v3.3.5 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.6 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
 
-打开任意 T3 会话，点模型旁的用量读数即可确认已接入。之后照常启动 T3 即可；若重启 Mac 后窗口需要重新打开才能接入，Iris 每次启动 T3 最多自动提示一次，选「稍后」可继续工作，准备好时按 `⌘ 空格` 搜索 **Iris** 即可恢复。
+打开任意 T3 会话，点模型旁的用量读数即可确认已接入。
+
+在 **Iris 设置 → 本机连接 → 随 T3 启动自动激活 Iris** 中开启自动接入（默认关闭）。若 T3 刚启动时缺少本地调试端口，Iris 会自动退出并重新打开 T3 一次，后台启动也适用。关闭此选项时，Iris 仅在 T3 启动后短时间内位于前台时提示一次，可选「稍后」。
+
+**没有自动启动？** 按 `⌘ 空格` 搜索并打开 **Iris**，保存工作后按提示选择「重新打开 T3」。
 
 ### Edge 扩展
 
-1. 下载并解压 [irisrail-edge-v3.3.5.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.5/irisrail-edge-v3.3.5.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
+1. 下载并解压 [irisrail-edge-v3.3.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail-edge-v3.3.6.zip)（如已克隆仓库，也可直接选用 [dist/edge-mv3/](dist/edge-mv3/)）。
 2. 打开 `edge://extensions`，开启「开发人员模式」，点击「加载解压缩的扩展」并选择包含 `manifest.json` 的目录。
 3. 刷新 T3 页面。
 
 ### 用户脚本
 
-将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.5/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
+将 [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail.user.js)（或本地仓库中的 [dist/irisrail.user.js](dist/irisrail.user.js)）导入 Tampermonkey 或 Violentmonkey，然后刷新 T3 页面。
 
 ### 自托管站点
 
@@ -206,7 +210,7 @@ Edge 扩展与用户脚本默认匹配 `https://app.t3.codes` 以及本机 HTTP 
   - **用户脚本**：在 Tampermonkey 或 Violentmonkey 中直接更新脚本。
 - **检查状态与恢复**
   - 在 **Iris 设置 → 本机连接** 查看服务、窗口、配对与监听状态，或在安装目录运行 `node bin/irisrail.mjs status`（正常为 `daemon: ready`、`desktop: connected`、`connection: connected`）。
-  - 重启 Mac 或先前选择了「稍后」时，通过聚焦搜索打开 **Iris**（或 `~/Applications/IrisRail.app`），或在安装目录运行 `node bin/irisrail.mjs resume`。在设置中停用插件会暂停启动提示并保留已有配置。
+  - 重启 Mac 或先前选择了「稍后」时，通过聚焦搜索打开 **Iris**（或 `~/Applications/IrisRail.app`），或在安装目录运行 `node bin/irisrail.mjs resume`。在设置中停用插件会暂停自动接入和启动提示，并保留已有配置。
   - 从旧版升级：`v1.0.0` 也可打开 `~/Library/Application Support/IrisRail/Enable IrisRail.command` 恢复；从 `0.8.x` 首次升级时，先更新原安装目录文件，再执行 `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"` 重载登录项。
 - **卸载**
   - **macOS 桌面版**：如配置过手机小组件，先在「用量统计 → 手机小组件」停止同步并检查 iCloud 里的摘要。如曾开启 **拦截 T3 遥测上报**，请先在 **隐私与维护** 中关闭以恢复原值；随后在安装目录运行 `node bin/irisrail.mjs disable`，并在 T3 的已授权客户端列表中撤销 Iris（旧版为 IrisRail）。

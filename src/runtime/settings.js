@@ -495,8 +495,8 @@ function settingsCard(document, store, actions, prefix, foreground) {
     });
   }
   panels[connectionTab].append(diagnostics);
-  const activation = activationControl(document, true, actions.setActivation);
-  panels[connectionTab].append(activation);
+  const activation = activationControl(document, true, actions.setActivation, actions.setAutoActivate);
+  panels[connectionTab].append(activation.box);
   const privacyState = el("div", "ir-setting-section"), privacyControls = el("div", "ir-setting-section");
   const privacyReason = el("span", "ir-setting-label"), privacyHint = el("span", "ir-setting-hint"), privacyCopy = el("div", "ir-setting-copy");
   const privacyAction = control(document, "查看本机连接", "查看本机连接", () => select(connectionTab));
@@ -585,7 +585,8 @@ function settingsCard(document, store, actions, prefix, foreground) {
     if (!panels[privacyTab].hidden) updates.sync();
     syncHostControls();
     const web = !status.desktopWindow, online = status.daemon === "ready", paired = online && status.connection === "connected";
-    activation.hidden = web || !online || typeof status.enabled !== "boolean";
+    activation.sync(status);
+    activation.box.hidden = web || !online || typeof status.enabled !== "boolean";
     const connecting = pairing || status.daemon === "waiting" || (online && status.connection === "connecting");
     const title = web ? "正在使用浏览器版" : paired ? "已连接本机 T3" : connecting ? "正在连接本机 T3…" :
       online ? "本机 T3 环境待配对" : "本机服务未启动";

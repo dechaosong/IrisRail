@@ -3,7 +3,7 @@ import net from "node:net";
 import { chmod, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { discovery, followWindow, watchTargets } from "./cdp.mjs";
-import { stateDir, dockIdentity, foregroundLaunch, promptDock, relaunch, launch, writeResumeLauncher } from "./macos.mjs";
+import { stateDir, dockIdentity, freshLaunch, foregroundLaunch, promptDock, relaunch, launch, writeResumeLauncher } from "./macos.mjs";
 import { createHostPrivacy, fileState, atomicJson } from "./host-privacy.mjs";
 import { t3StateDir } from "./quota-probes.mjs";
 import { createSession } from "./session.mjs";
@@ -72,12 +72,13 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     historyFile: join(dir, "quota-history.sqlite"),
     ...sessionOptions, changed: revision.change });
   let sources, controller, ipc, interval, browser, browserAddress, stopped = false, scanning, resuming, desktop = "waiting";
-  let activation = { enabled: true, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
+  let activation = { enabled: true, autoActivate: false, language: "auto", appearance: "system" }, writing = Promise.resolve(), dialog;
   const menuBar = process.platform === "darwin" && menuBarService({ active: () => activation.enabled && !stopped, changed: revision.change });
   const widgets = widgetSync({ dir, request: op => session.widgetRequest(op), changed:revision.change,
     active:() => activation.enabled && !stopped, ...widgetOptions });
   const status = () => ({ ...(menuBar && { menuBar: true, menuBarRevision: menuBar.revision() }),
-    widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled, desktop, windows: windows.size,
+    widgetRevision:widgets.revision(), service: "irisrail", version, daemon: "ready", enabled: activation.enabled,
+    autoActivate: activation.autoActivate === true, desktop, windows: windows.size,
     ...session.status(), ...(updates && { pluginUpdates: updates.status() }), source: sources.status(), revision: revision.value() });
   const http = await listenQuota({ port, managementKey, source: () => activation.enabled ? sources.read() : { version: 1, accounts: [] },
     controller: (...args) => controller(...args) });
@@ -115,26 +116,35 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     const activationFile = join(dir, "activation.json");
     Object.assign(activation, (await fileState(activationFile)).value);
     const promptFile = join(dir, "startup-prompt.json");
-    let prompted = (await fileState(promptFile)).value.identity;
+    const startup = (await fileState(promptFile)).value;
+    async function rememberLaunch(target, automatic = false) {
+      // Record before showing the dialog or quitting. A daemon restart must
+      // respect Later and must not retry an unsuccessful automatic relaunch.
+      startup.identity = target;
+      if (automatic) startup.autoAttempt = Date.now();
+      await atomicJson(promptFile, startup, 0o600);
+    }
     sources = await quotaSource(dir, http.address().port, revision.change, fetchSource);
     const privacy = await createHostPrivacy({ dir, stateDir: sessionOptions?.stateDir ?? t3StateDir, ...privacyOptions,
       origin: session.origin, telemetry: async blocked => {
         await scanning;
         await Promise.all([...windows.values()].map(window => window.setTelemetry(blocked)));
       }, changed: revision.change });
-    function setActivation({ enabled: requested, language, appearance }) {
+    function setActivation({ enabled: requested, autoActivate: automatic, language, appearance }) {
       const change = writing.then(async () => {
         const previous = activation.enabled;
         const enabled = requested ?? previous;
-        if (enabled === previous && language === activation.language && appearance === activation.appearance) return status();
-        const next = { enabled, language, appearance };
+        const autoActivate = automatic ?? (activation.autoActivate === true);
+        const startupChanged = autoActivate !== activation.autoActivate;
+        if (!startupChanged && enabled === previous && language === activation.language && appearance === activation.appearance) return status();
+        const next = { enabled, autoActivate, language, appearance };
         await atomicJson(activationFile, next, 0o600);
         activation = next;
+        if (startupChanged || enabled !== previous) revision.change();
         if (enabled !== previous) {
           if (!enabled) dialog?.controller.abort();
           if (!enabled && menuBar) menuBar.stop();
           widgets.schedule();
-          revision.change();
           if (enabled) await session.resume();
           else await session.close();
           if (privacy.telemetry()) {
@@ -183,12 +193,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
       current.result = (async () => {
         if (previous) await Promise.allSettled([previous.result]);
         if (signal.aborted) return false;
-        if (prompted !== target) {
-          // Record before displaying. An updater or a restarted login item must
-          // respect Later for the rest of this T3 process, including PID reuse.
-          prompted = target;
-          await atomicJson(promptFile, { identity: target }, 0o600);
-        }
+        if (startup.identity !== target) await rememberLaunch(target);
         const foregroundPid = atStartup ? target.split("|")[0] : undefined;
         if (signal.aborted) return false;
         const choice = await prompt({ ...activation, foregroundPid, signal });
@@ -237,7 +242,16 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const target = await identity();
         setDesktop(target ? "dock" : "waiting");
         if (dialog && dialog.target !== target) dialog.controller.abort();
-        if (target && target !== prompted && !resuming && !stopped) {
+        if (target && target !== startup.identity && !resuming && !stopped) {
+          // A replacement process that also lacks a port must not start a quit loop.
+          if (activation.autoActivate === true && freshLaunch(target) &&
+              (!startup.autoAttempt || Date.now() - startup.autoAttempt >= 60000)) {
+            await rememberLaunch(target, true);
+            if (await identity() !== target || stopped || !activation.enabled || !activation.autoActivate || !freshLaunch(target)) return;
+            // Keep this scan in flight until relaunch finishes, including the gap with no T3 process.
+            if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
+            return;
+          }
           try {
             if (await foreground(target) && activation.enabled && !resuming && !stopped) {
               void confirmReopen(target, true).catch(error => console.error("Iris startup prompt:", error.message));
@@ -262,6 +276,10 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
             closed: () => { if (windows.delete(key)) revision.change(); } });
           windows.set(key, window); revision.change();
         } catch { keys.revoke(target.id); }
+      }
+      if (windows.size && startup.autoAttempt) {
+        delete startup.autoAttempt;
+        await atomicJson(promptFile, startup, 0o600);
       }
       setDesktop(windows.size ? "connected" : "waiting-window");
     }

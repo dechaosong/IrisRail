@@ -4,10 +4,17 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, readlink, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { foregroundLaunch, promptDock, writeResumeLauncher } from "../src/desktop/macos.mjs";
+import { freshLaunch, foregroundLaunch, promptDock, writeResumeLauncher } from "../src/desktop/macos.mjs";
 import { temporary } from "./fixtures.mjs";
 
 const run = promisify(execFile);
+
+test("silent relaunch only applies to a fresh T3 process with a valid start time", () => {
+  const start = "Fri Dec  4 14:00:00 2026", id = "701|" + start;
+  for (const age of [0, 5999]) assert.equal(freshLaunch(id, Date.parse(start) + age), true);
+  for (const age of [-1, 6000, 3600000]) assert.equal(freshLaunch(id, Date.parse(start) + age), false);
+  assert.equal(freshLaunch("701|invalid"), false);
+});
 
 test("only a recently started, frontmost T3 process can trigger the startup prompt", async t => {
   const started = "Fri Dec  4 14:00:00 2026", identity = "701|" + started, start = Date.parse(started);
