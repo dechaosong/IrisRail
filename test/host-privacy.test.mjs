@@ -85,7 +85,9 @@ async function legacyProfile(t) {
   async function exec(file, [op, key, value]) {
     if (file === "/usr/bin/plutil") return { stdout: "0.1.18\n" };
     assert.equal(file, "/bin/launchctl");
-    for (const path of [client, server]) assert.equal((await read(path)).telemetryTier, "off");
+    const document = await read(client);
+    assert.equal((document.settings ?? document).telemetryTier, "off");
+    assert.equal((await read(server)).telemetryTier, "off");
     if (op === "getenv") return { stdout: environment.has(key) ? environment.get(key) + "\n" : "" };
     if (op === "setenv") environment.set(key, value);
     else { assert.equal(op, "unsetenv"); environment.delete(key); }
@@ -140,4 +142,14 @@ test("retry after partial launchctl cleanup without overriding an external edit"
     assert.deepEqual(await read(file), { telemetryTier: "off" });
     assert.equal((await stat(file)).mode & 0o777, 0o600);
   }
+});
+
+test("older desktop settings keep their wrapper and migrate the tier T3 actually reads", async t => {
+  const { server, client, read, start } = await legacyProfile(t);
+  await writeFile(client, '{"settings":null}');
+  await assert.rejects(start(), /host_file_unavailable/);
+  await assert.rejects(stat(server), { code: "ENOENT" });
+  await writeFile(client, '{"settings":{"timestampFormat":"12-hour"},"other":1}');
+  await start();
+  assert.deepEqual(await read(client), { settings: { timestampFormat: "12-hour", telemetryTier: "off" }, other: 1 });
 });

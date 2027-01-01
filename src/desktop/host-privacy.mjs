@@ -65,19 +65,24 @@ async function migrateTelemetry(dir, stateDir, exec) {
   const version = releaseVersion(stdout.trim());
   if (!version || newerVersion("0.1.18", version)) throw new Error("Update T3 Code to 0.1.18 or later before migrating telemetry");
 
-  const files = await Promise.all(["settings.json", "client-settings.json"].map(async name => {
+  async function readSettings(name) {
     const file = join(stateDir, name);
-    return { file, ...await fileState(file) };
-  }));
-  for (const { file, value: settings, info: original } of files) {
+    const { value, info } = await fileState(file);
+    // T3 also accepts older desktop documents wrapped in a settings object.
+    const settings = name === "client-settings.json" && Object.hasOwn(value, "settings") ? value.settings : value;
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error("host_file_unavailable");
+    return { name, file, value, info, settings };
+  }
+  const files = await Promise.all(["settings.json", "client-settings.json"].map(readSettings));
+  for (const { file, value, settings, info: original } of files) {
     if (settings.telemetryTier === "off") continue;
     // T3 propagates timestamped choices to other machines. This opt-out is local.
     settings.telemetryTier = "off";
     delete settings.telemetryTierUpdatedAt;
-    await atomicJson(file, settings, original ? Number(original.mode & 0o777n) : 0o600, original);
+    await atomicJson(file, value, original ? Number(original.mode & 0o777n) : 0o600, original);
   }
-  for (const { file } of files) {
-    if ((await fileState(file)).value.telemetryTier !== "off") throw new Error("host_settings_changed");
+  for (const { name } of files) {
+    if ((await readSettings(name)).settings.telemetryTier !== "off") throw new Error("host_settings_changed");
   }
   const launchctl = args => exec("/bin/launchctl", args, { timeout: 5000 });
   for (const [key, target] of Object.entries(legacyEnvironment)) {
