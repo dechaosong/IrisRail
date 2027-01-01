@@ -5119,7 +5119,10 @@ async function readLiveDetail(connection, ref, signal, collaboration = false) {
 }
 
 function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor, publish, collaboration }) {
-  let active, controller, stopStream, shellRequest, detailRequest, shellVersion = 0;
+  let active, controller, stopStream, shellRequest, detailRequest;
+  // A shell-only refresh can overlap a new selection of the same settings page.
+  // Order both paths by when the read started, regardless of which reply wins the race.
+  let nextOverview = 0, appliedOverview = 0;
   function stopSelection() {
     controller?.abort();
     detailRequest = null;
@@ -5203,13 +5206,14 @@ function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor,
       if (signal.aborted) return;
       if (!connection || connection.environmentId !== ref.environmentId) { await preload; return; }
       if (connection.view) {
-        const issuedAt = shellVersion;
+        const issuedAt = ++nextOverview;
         const overview = Promise.resolve().then(() => connection.view(overviewRequest(state), signal)).then(frame => {
-          if (signal.aborted || issuedAt !== shellVersion) return;
+          if (signal.aborted || issuedAt < appliedOverview) return;
+          appliedOverview = issuedAt;
           applyOverview(state, frame);
           emit();
         }).catch(() => {
-          if (!signal.aborted && issuedAt === shellVersion) { state.viewStatus = "failed"; if (state.quotas) state.quotas = staleQuotas(state.quotas, true); fail("shell"); }
+          if (!signal.aborted && issuedAt >= appliedOverview) { state.viewStatus = "failed"; if (state.quotas) state.quotas = staleQuotas(state.quotas, true); fail("shell"); }
         });
         const detail = ref.threadId && requestDetail(connection, state, signal, fail);
         await Promise.all([overview, detail, preload]);
@@ -5326,9 +5330,11 @@ function createSnapshotTracker({ cache = readCache, cachedQuotas, connectionFor,
         try {
           const connection = await connectionFor(environmentId, signal);
           if (signal.aborted || !connection?.view) return;
+          const issuedAt = ++nextOverview;
           const frame = await connection.view(overviewRequest(active), signal);
           if (signal.aborted || active.ref.environmentId !== environmentId || active.connectionGeneration !== connectionGeneration) return;
-          shellVersion++;
+          if (issuedAt < appliedOverview) continue;
+          appliedOverview = issuedAt;
           applyOverview(active, frame);
           publish({ ...active });
         } catch { /* The full view reports read errors. */ }
