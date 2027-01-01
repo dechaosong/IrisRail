@@ -68,12 +68,13 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants, tag) 
   }, { ref, path: file.path, childId });
   const tab = page.locator('[data-right-panel-tab-list] [data-active-tab="false"]').filter({ hasText: file.name });
   await tab.waitFor();
-  // Replace only the OS menu selection and launch. The tab, target resolution, T3
-  // client modules, signing RPC and asset HTTP response all come from the release.
+  // Simulate the desktop bridge. The tab, target resolution, T3 client modules,
+  // signing RPC and asset HTTP response all come from the release.
   const capture = await page.evaluateHandle(() => {
     const capture = {};
     window.desktopBridge = {
       getClientPlatform: () => "darwin",
+      getWindowZoomFactor: () => 1,
       showContextMenu: async items => {
         const external = items.find(item => item.id === "irisrail-open-external" && !item.disabled);
         capture.offered = !!external && items.some(item => item.id === "copy-path");
@@ -81,6 +82,8 @@ async function checkExternalHtml(page, origin, ref, childId, file, grants, tag) 
       },
       openExternal: async url => { capture.url = url; return true; }
     };
+    // Exercise T3's zoom lookup while the bridge is installed, before the context click.
+    window.dispatchEvent(new Event("resize"));
     document.addEventListener("irisrail:external-browser-failed:v1", () => { capture.failed = true; }, { once: true });
     return capture;
   });
