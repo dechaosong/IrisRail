@@ -4,7 +4,7 @@
 
 <p align="center"><a href="#macos-desktop">Install on macOS</a> · <a href="docs/ios-widgets/SCRIPTABLE_EN.md">iPhone widgets</a> · <a href="#edge-extension">Edge extension</a> · <a href="#userscript">Userscript</a><br><sub><a href="#native-t3-vs-iris">Feature comparison</a> · <a href="#updates-recovery-and-uninstall">Updates &amp; uninstall</a> · <a href="#data-permissions-and-security">Privacy &amp; permissions</a> · <a href="README.md" lang="zh-CN">简体中文</a></sub></p>
 
-[Stable release v3.3.5](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.5) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
+[Stable release v3.3.6](https://github.com/dechaosong/IrisRail/releases/tag/v3.3.6) · Tested with stable T3 Code <!-- t3-stable -->`0.1.18`<!-- /t3-stable --> · [MIT license](LICENSE)
 
 **New in v3.3 · [Collaboration history and direct discussions](#collaboration-and-the-menu-bar)**. Follow each question, revision and recheck by topic. Select **Read direct messages** to see the original exchange. Collaboration and the menu bar remain off by default.
 
@@ -173,22 +173,26 @@ All three installs share the sidebar, composer HUD, session analysis and T3 sess
 You’ll need Git, **Node.js 22.13 or later**, and T3 installed at `/Applications/T3 Code (Beta).app` ([Download T3 Code](https://github.com/pingdotgg/t3code/releases)). From a directory where you plan to keep the checkout, run:
 
 ```sh
-git clone --depth 1 --branch v3.3.5 https://github.com/dechaosong/IrisRail.git
+git clone --depth 1 --branch v3.3.6 https://github.com/dechaosong/IrisRail.git
 cd IrisRail
 node bin/irisrail.mjs enable
 ```
 
-Open any T3 thread and click the usage reading beside the model picker to confirm it is active. Afterward, launch T3 as usual. If a window needs to reopen to attach after restarting your Mac, Iris prompts at most once per T3 launch—choose **Later** to keep working, and press `⌘ Space` for **Iris** when ready.
+Open any T3 thread and click the usage reading beside the model picker to confirm it is active.
+
+In **Iris Settings → Local connection**, turn on **Activate Iris automatically when T3 starts** (off by default). If T3 starts without a local debugging port, Iris will quit and reopen it once just after launch, even in the background. With this option off, Iris prompts at most once if T3 is in front shortly after launch. You can choose **Later**.
+
+**Iris didn’t start?** Press `⌘ Space`, search for **Iris** and open it. Save your work, then choose **Reopen T3** if prompted.
 
 ### Edge extension
 
-1. Download and unzip [irisrail-edge-v3.3.5.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.5/irisrail-edge-v3.3.5.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
+1. Download and unzip [irisrail-edge-v3.3.6.zip](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail-edge-v3.3.6.zip) (or use [dist/edge-mv3/](dist/edge-mv3/) directly from a local clone).
 2. Open `edge://extensions`, turn on **Developer mode**, click **Load unpacked** and select the folder containing `manifest.json`.
 3. Refresh T3.
 
 ### Userscript
 
-Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.5/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
+Import [irisrail.user.js](https://github.com/dechaosong/IrisRail/releases/download/v3.3.6/irisrail.user.js) (or [dist/irisrail.user.js](dist/irisrail.user.js) from a local clone) into Tampermonkey or Violentmonkey, then refresh T3.
 
 ### Self-hosted sites
 
@@ -206,7 +210,7 @@ Both browser installs cover `https://app.t3.codes` and local HTTP pages on `http
   - **Userscript**: update through Tampermonkey or Violentmonkey.
 - **Status checks & recovery**
   - Check service, window, pairing and listener status in **Iris Settings → Local connection**, or run `node bin/irisrail.mjs status` in the install directory (healthy output reports `daemon: ready`, `desktop: connected` and `connection: connected`).
-  - After a Mac restart or choosing **Later**, open **Iris** via Spotlight (`⌘ Space`) or `~/Applications/IrisRail.app`, or run `node bin/irisrail.mjs resume` in the install directory. Turning Iris off in Settings pauses startup prompts while preserving your preferences.
+  - After a Mac restart or choosing **Later**, open **Iris** via Spotlight (`⌘ Space`) or `~/Applications/IrisRail.app`, or run `node bin/irisrail.mjs resume` in the install directory. Turning Iris off in Settings pauses automatic activation and startup prompts while preserving your preferences.
   - Upgrading older installs: `v1.0.0` can also resume via `~/Library/Application Support/IrisRail/Enable IrisRail.command`. For a first upgrade from `0.8.x`, update the files in the original install directory and reload the login item with `launchctl kickstart -k "gui/$(id -u)/io.github.dechaosong.irisrail"`.
 - **Uninstall**
   - **macOS desktop**: if you set up widgets, stop sync under **Usage statistics → Phone widget** and check the iCloud summary first. If you turned on **Block T3 telemetry**, disable it first in **Privacy & maintenance** so original settings are restored. Then run `node bin/irisrail.mjs disable` in the install directory and revoke Iris (formerly IrisRail) in T3’s authorized clients.

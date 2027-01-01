@@ -6,7 +6,7 @@ export function appearanceColumn(page) {
   return /^\/settings\/appearance\/?$/.test(path) && page.document.querySelector("[data-settings-page-scroll] #appearance-interface")?.parentElement;
 }
 
-export function activationControl(document, enabled, change) {
+export function activationControl(document, enabled, change, setAutoActivate) {
   const box = element(document, "div", "ir-setting-section ir-activation");
   const row = element(document, "div", "ir-setting-row"), copy = element(document, "div", "ir-setting-copy");
   const label = enabled ? "停用 Iris" : "启用 Iris";
@@ -21,11 +21,37 @@ export function activationControl(document, enabled, change) {
     catch { feedback.textContent = "无法更改插件状态，请重试。"; }
     finally { button.disabled = false; }
   });
-  const recovery = element(document, "details", "ir-recovery");
-  recovery.append(element(document, "summary", "", "普通启动后如何启用？"),
-    element(document, "p", "ir-setting-hint", "在聚焦搜索中打开 Iris。如果 T3 提示重新打开，请先保存工作，也可以选「稍后」。"));
-  row.append(copy, button); box.append(row, recovery, feedback);
-  return box;
+  row.append(copy, button);
+  box.append(row);
+  let sync = () => {};
+  if (setAutoActivate) {
+    const startup = element(document, "div", "ir-setting-row");
+    const description = element(document, "span", "ir-setting-copy");
+    const title = "随 T3 启动自动激活 Iris";
+    description.append(element(document, "span", "ir-setting-label", title),
+      element(document, "span", "ir-setting-hint", "默认关闭。开启后，若无法直接接入，Iris 会在 T3 刚启动时自动退出并重新打开 T3 一次。"));
+    const toggle = control(document, "", title, async event => {
+      if (!event.isTrusted) return;
+      toggle.disabled = true;
+      feedback.textContent = "";
+      try {
+        const result = await setAutoActivate(toggle.getAttribute("aria-checked") !== "true");
+        sync(result);
+      } catch { feedback.textContent = "无法更改插件状态，请重试。"; }
+      finally { toggle.disabled = false; }
+    });
+    toggle.className = "ir-switch";
+    toggle.setAttribute("role", "switch");
+    toggle.append(element(document, "span"));
+    startup.append(description, toggle);
+    box.append(startup);
+    sync = status => {
+      startup.hidden = typeof status.autoActivate !== "boolean";
+      toggle.setAttribute("aria-checked", String(status.autoActivate === true));
+    };
+  }
+  box.append(element(document, "p", "ir-recovery", "Iris 没有自动启动？按 ⌘ 空格，搜索并打开 Iris。保存工作后，按提示选择「重新打开 T3」。"), feedback);
+  return { box, sync };
 }
 
 export function activationAppearance(page, language) {
@@ -49,7 +75,7 @@ export function mountPausedSettings(page, root, desktop, language, showModal) {
   head.append(icon(document, "iris"), element(document, "strong", "", "Iris"));
   const body = element(document, "div", "ir-settings-body ir-settings-page");
   body.append(element(document, "h3", "ir-section-title", "本机连接"),
-    activationControl(document, false, enabled => changeActivation(page, desktop, enabled, language)));
+    activationControl(document, false, enabled => changeActivation(page, desktop, enabled, language)).box);
   card.append(head, body);
   const close = iconButton(document, "close", "关闭设置", () => dialog.close());
   dialog.append(close); overlay.shadow.append(dialog); root.append(overlay.host);

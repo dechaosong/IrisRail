@@ -208,8 +208,6 @@ svg { display: block; flex: none; }
 .ir-settings-page .ir-setting-copy { min-width: 0; overflow-wrap: anywhere; }
 .ir-activation .ir-feedback:empty { display: none; }
 .ir-recovery { font-size: 11px; color: var(--ir-dim); margin: 0 16px 12px; }
-.ir-recovery summary { width: fit-content; cursor: pointer; }
-.ir-recovery code { color: var(--foreground); overflow-wrap: anywhere; user-select: all; }
 .ir-settings-page .ir-setting-row > button:not(.ir-switch), .ir-page-head button,
 .ir-source-actions button { padding: 5px 9px; background: var(--ir-soft); font-size: 12px; }
 .ir-page-head, .ir-quota-tools, .ir-account-identity, .ir-account-name, .ir-page-head button { display: flex; align-items: center; gap: 7px; }

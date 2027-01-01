@@ -469,6 +469,85 @@ test("two desktop windows and the CLI share pairing, then a restarted daemon res
   await assert.rejects(stat(sourceFile), { code: "ENOENT" });
 });
 
+test("automatic activation is opt-in, survives theme updates and can be switched off again", async t => {
+  const dir = await temporary(t), env = environment(t);
+  let credential;
+  const options = { ...daemonOptions(dir, env.options),
+    discover: async () => ({ port: 1234, targets: [{ id: "one" }] }),
+    follow: async ({ target, keys }) => {
+      credential = keys.issue(target.id);
+      return { close() { keys.revoke(target.id); } };
+    } };
+  let daemon = await startDaemon(options);
+  t.after(() => daemon.close());
+  const save = patch => fetch(`http://127.0.0.1:${daemon.port}/v1/activation`, { method: "POST",
+    headers: { origin: "t3code://app", [windowHeader]: credential, "content-type": "application/json" },
+    body: JSON.stringify({ language: "zh", appearance: "system", ...patch }) });
+  assert.equal(daemon.status().autoActivate, false);
+  assert.equal((await save({ autoActivate: "true" })).status, 400);
+  const before = daemon.status().revision;
+  const enabled = await (await save({ autoActivate: true })).json();
+  assert.equal(enabled.autoActivate, true);
+  assert.ok(enabled.revision > before);
+  assert.equal((await (await save({ appearance: "dark" })).json()).autoActivate, true);
+  await daemon.close();
+  daemon = await startDaemon(options);
+  assert.equal(daemon.status().autoActivate, true);
+  assert.equal((await (await save({ autoActivate: false })).json()).autoActivate, false);
+  assert.equal(daemon.status().enabled, true);
+});
+
+test("automatic activation handles background launches once and stops a failed restart loop across daemon restarts", async t => {
+  const dir = await temporary(t), env = environment(t);
+  await writeFile(join(dir, "activation.json"), JSON.stringify({ enabled: true, autoActivate: true }));
+  let target = null, connected = false;
+  const openApp = t.mock.fn(), prompt = t.mock.fn(async () => false), reopen = t.mock.fn(async () => false);
+  const options = { ...daemonOptions(dir, env.options), identity: () => target, openApp, prompt, reopen,
+    discover: async () => {
+      if (connected) return { port: 1234, targets: [{ id: "one" }] };
+      throw Object.assign(Error("fixture"), { code: "ENOENT" });
+    }, follow: async () => ({ close() {} }) };
+  let daemon = await startDaemon(options);
+  t.after(() => daemon.close());
+  assert.equal(openApp.mock.callCount(), 0);
+  target = "7|" + new Date(Date.now() - 3600000).toString();
+  await daemon.tick();
+  assert.equal(reopen.mock.callCount(), 0);
+  target = "8|" + new Date().toString();
+  await Promise.all([daemon.tick(), daemon.tick()]);
+  await daemon.tick();
+  assert.deepEqual(reopen.mock.calls.map(call => call.arguments), [[target, { blockTelemetry: false }]]);
+  await daemon.close();
+  target = "9|" + new Date().toString();
+  daemon = await startDaemon(options);
+  assert.equal(prompt.mock.callCount(), 0);
+  assert.equal(reopen.mock.callCount(), 1);
+  assert.equal((await localRequest(dir, "resume")).cancelled, true);
+  assert.equal(prompt.mock.callCount(), 1);
+  connected = true;
+  await daemon.tick();
+  assert.equal(daemon.status().desktop, "connected");
+  connected = false;
+  target = "10|" + new Date().toString();
+  reopen.mock.mockImplementation(async () => { connected = true; return true; });
+  await daemon.tick();
+  await daemon.tick();
+  assert.equal(reopen.mock.callCount(), 2);
+  assert.equal(daemon.status().desktop, "connected");
+});
+
+test("automatic activation leaves a replacement process alone if the launch changed before quit", async t => {
+  const dir = await temporary(t), env = environment(t);
+  await writeFile(join(dir, "activation.json"), JSON.stringify({ enabled: true, autoActivate: true }));
+  let pid = 7;
+  const reopen = t.mock.fn();
+  const daemon = await startDaemon({ ...daemonOptions(dir, env.options), reopen, identity: () => pid++ + "|" + new Date().toString(),
+    discover: async () => { throw Object.assign(Error("fixture"), { code: "ENOENT" }); } });
+  t.after(daemon.close);
+  assert.equal(pid, 9);
+  assert.equal(reopen.mock.callCount(), 0);
+});
+
 test("manual resume remains available outside startup, including after a cancellation or a restart", async t => {
   const dir = await temporary(t), env = environment(t);
   let processId = "7|first";
@@ -592,7 +671,7 @@ test("closed T3 stays closed until the user opens the recovery launcher", async 
 
 test("a paused daemon stays quiet across restarts and withdraws an unanswered enable prompt on exit", async t => {
   const dir = await temporary(t), env = environment(t), shown = Promise.withResolvers();
-  await writeFile(join(dir, "activation.json"), JSON.stringify({ enabled: false, language: "en", appearance: "dark" }));
+  await writeFile(join(dir, "activation.json"), JSON.stringify({ enabled: false, autoActivate: true, language: "en", appearance: "dark" }));
   const identify = t.mock.fn(() => "fixture-process"), get = t.mock.fn(() => null), reopen = t.mock.fn();
   const prompt = t.mock.fn(({ language, appearance, signal }) => {
     assert.deepEqual([language, appearance], ["en", "dark"]);

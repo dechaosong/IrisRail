@@ -64,6 +64,13 @@ export async function dockIdentity(options) {
   return main && !main.debugging ? main.identity : null;
 }
 
+// Allow two daemon scans (2.5 s each) plus the one-second precision of ps.
+// Never silently quit a long-running T3 when the daemon starts or wakes up.
+export function freshLaunch(identity, now = Date.now()) {
+  const age = now - Date.parse(identity.split("|")[1]);
+  return age >= 0 && age < 6000;
+}
+
 // A restored background app can reach the foreground hours later. Only consider
 // the launch itself, including when the login item starts just after T3.
 export async function foregroundLaunch(identity, { now = Date.now(), exec = execute } = {}) {
