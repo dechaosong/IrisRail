@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { telemetryEnvironment } from "./host-privacy.mjs";
 import { appPath, discovery } from "./cdp.mjs";
 
 const execute = promisify(execFile);
@@ -113,7 +112,7 @@ export async function writeResumeLauncher(dir, applications = dir === stateDir &
   } catch (error) { console.error("Iris could not install its Spotlight launcher:", error.message); }
 }
 
-export async function relaunch(identity, { exec = execute, wait = delay, discover = discovery, env = process.env, platform = process.platform, blockTelemetry = false } = {}) {
+export async function relaunch(identity, { exec = execute, wait = delay, discover = discovery, env = process.env, platform = process.platform } = {}) {
   const cleanEnv = guiEnv(env);
   const inspect = () => inspectAppProcesses({ exec, platform, env: cleanEnv });
   if ((await inspect()).main?.identity !== identity) return false;
@@ -136,7 +135,7 @@ export async function relaunch(identity, { exec = execute, wait = delay, discove
   await wait(250);
   if ((await inspect()).main) return false;
   for (let attempt = 0; attempt < 2; attempt++) {
-    await launch({ exec, env: cleanEnv, blockTelemetry });
+    await launch({ exec, env: cleanEnv });
     for (let check = 0; check < 20; check++) {
       await wait(250);
       try { await discover(); return true; } catch {}
@@ -148,10 +147,8 @@ export async function relaunch(identity, { exec = execute, wait = delay, discove
   return false;
 }
 
-export const launch = ({ exec = execute, env = process.env, blockTelemetry = false } = {}) =>
-  exec("/usr/bin/open", ["-a", appPath,
-    ...Object.entries(blockTelemetry ? telemetryEnvironment : {}).flatMap(([key, value]) => ["--env", key + "=" + value]),
-    "--args", "--remote-debugging-port=0"], { env: guiEnv(env) });
+export const launch = ({ exec = execute, env = process.env } = {}) =>
+  exec("/usr/bin/open", ["-a", appPath, "--args", "--remote-debugging-port=0"], { env: guiEnv(env) });
 
 export async function renderPlist() {
   const xml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");

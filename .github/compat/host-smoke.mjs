@@ -11,7 +11,6 @@ import { promisify } from "node:util";
 import { createRpc } from "../../src/adapters/rpc.mjs";
 import { httpReader, shellData, threadData } from "../../src/adapters/snapshots.mjs";
 import { hostDatabase } from "../../src/desktop/host-database.mjs";
-import { telemetryEnvironment } from "../../src/desktop/host-privacy.mjs";
 import { testEdgeExecutable } from "../../test/edge.mjs";
 import { checkReleaseBridges } from "./release-bridges.mjs";
 import { checkInterface } from "./ui-smoke.mjs";
@@ -21,7 +20,8 @@ assert.match(tag, /^v\d+\.\d+\.\d+$/);
 const bundle = resolve(directory), executable = join(bundle, "t3");
 const dir = await mkdtemp(join(tmpdir(), "irisrail-release-"));
 const data = join(dir, "t3"), state = join(data, "userdata"), project = join(dir, "sample-project");
-const env = { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, ...telemetryEnvironment };
+const env = { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir,
+  DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_OTEL_SDK_DISABLED: "true" };
 const execute = promisify(execFile);
 let server, stopped, rpc;
 try {

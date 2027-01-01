@@ -519,40 +519,24 @@ function settingsCard(document, store, actions, prefix, foreground) {
   hostMessage.append(hostText, retryHost);
   hostMessage.hidden = true;
   let host, hostBusy = false, connected, inspected, networkOnly, epoch = 0, networkRequest;
-  function showHostMessage(row, message, tone, retry = false) {
-    row.append(hostMessage);
-    hostMessage.hidden = false;
-    hostMessage.dataset.tone = tone;
-    hostText.textContent = message;
-    retryHost.hidden = !retry;
-  }
-  async function inspectHost(body, feedbackRow = grantRow) {
+  grantRow.append(hostMessage);
+  hostMessage.dataset.tone = "warning";
+  async function inspectHost() {
     if (hostBusy || !actions.hostConnected()) return;
     hostBusy = true;
     const revision = epoch;
     hostMessage.hidden = true;
     sync();
     try {
-      const result = await actions.hostPrivacy(body);
+      const result = await actions.hostPrivacy();
+      if (revision === epoch) host = result;
+    } catch {
       if (revision !== epoch) return;
-      host = result;
-    } catch (error) {
-      if (revision !== epoch) return;
-      if (!body) host = null;
-      const message = error.code === "host_settings_changed"
-        ? "宿主设置刚刚发生变化，请重试" : "宿主状态暂不可用";
-      showHostMessage(feedbackRow, message, "warning", true);
+      host = null;
+      hostMessage.hidden = false;
+      hostText.textContent = "宿主状态暂不可用";
     } finally { if (revision === epoch) { hostBusy = false; sync(); } }
   }
-  const telemetryLabel = "拦截 T3 遥测上报";
-  const telemetry = control(document, "", telemetryLabel, () => inspectHost({ blockTelemetry: !host.blockTelemetry }, telemetryRow));
-  telemetry.className = "ir-switch"; telemetry.setAttribute("role", "switch");
-  telemetry.append(element(document, "span"));
-  const telemetryRow = settingRow(privacyControls, telemetryLabel, "拦截已接入窗口的 T3 遥测，并为后续启动关闭遥测。模型请求仍发往所选提供方。", telemetry);
-  syncers.push(() => {
-    telemetry.disabled = hostBusy || !actions.hostConnected() || !host;
-    telemetry.setAttribute("aria-checked", String(host?.blockTelemetry === true));
-  });
   function syncHostControls() {
     const next = actions.hostConnected();
     if (connected !== next) {
@@ -607,7 +591,7 @@ function settingsCard(document, store, actions, prefix, foreground) {
       "同一网络上的设备可以尝试连接。能否连通取决于网络和防火墙，读取会话仍需相应权限。";
     privacyState.hidden = online; privacyControls.hidden = !online;
     privacyReason.textContent = web ? "本机维护由桌面版提供" : connecting ? "正在连接本机服务…" : "本机服务未启动";
-    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权和遥测设置。" : "启动本机服务后可查看访问授权并管理遥测设置。";
+    privacyHint.textContent = web ? "请在 macOS 桌面版查看访问授权。" : "启动本机服务后可查看访问授权。";
     privacyAction.hidden = web;
     const inspect = visible && online && (!panels[privacyTab].hidden ? "privacy" : !panels[connectionTab].hidden && paired ?
       `network:${status.environmentId}:${status.connectionGeneration}` : null);

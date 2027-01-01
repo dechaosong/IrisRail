@@ -126,10 +126,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
     }
     sources = await quotaSource(dir, http.address().port, revision.change, fetchSource);
     const privacy = await createHostPrivacy({ dir, stateDir: sessionOptions?.stateDir ?? t3StateDir, ...privacyOptions,
-      origin: session.origin, telemetry: async blocked => {
-        await scanning;
-        await Promise.all([...windows.values()].map(window => window.setTelemetry(blocked)));
-      }, changed: revision.change });
+      origin: session.origin });
     function setActivation({ enabled: requested, autoActivate: automatic, language, appearance }) {
       const change = writing.then(async () => {
         const previous = activation.enabled;
@@ -147,10 +144,6 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
           widgets.schedule();
           if (enabled) await session.resume();
           else await session.close();
-          if (privacy.telemetry()) {
-            await scanning;
-            await Promise.all([...windows.values()].map(window => window.setTelemetry(enabled)));
-          }
         }
         return status();
       });
@@ -199,7 +192,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const choice = await prompt({ ...activation, foregroundPid, signal });
         if (choice !== true) return choice;
         if (await identity() !== target || signal.aborted) return false;
-        if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
+        if (!await reopen(target)) throw new Error("T3 未能重新打开");
         return true;
       })().catch(error => { if (signal.aborted && error.name === "AbortError") return false; throw error; })
         .finally(() => { if (dialog === current) dialog = null; });
@@ -211,7 +204,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const target = await identity();
         if (target) {
           if (!await confirmReopen(target)) return { ...status(), cancelled: true };
-        } else await openApp({ blockTelemetry: privacy.telemetry() });
+        } else await openApp();
       }
       if (!activation.enabled) await setActivation({ ...activation, enabled: true });
       await tick();
@@ -249,7 +242,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
             await rememberLaunch(target, true);
             if (await identity() !== target || stopped || !activation.enabled || !activation.autoActivate || !freshLaunch(target)) return;
             // Keep this scan in flight until relaunch finishes, including the gap with no T3 process.
-            if (!await reopen(target, { blockTelemetry: privacy.telemetry() })) throw new Error("T3 未能重新打开");
+            if (!await reopen(target)) throw new Error("T3 未能重新打开");
             return;
           }
           try {
@@ -272,7 +265,7 @@ export async function startDaemon({ dir = stateDir, port = 47331, discover = dis
         const key = `${found.port}/${target.id}`;
         if (windows.has(key) || stopped) continue;
         try {
-          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status, telemetry: activation.enabled && privacy.telemetry(),
+          const window = await follow({ target, port: found.port, runtime, navigationBridge, keys, endpoint, status, refreshSettings: privacy.migrated,
             closed: () => { if (windows.delete(key)) revision.change(); } });
           windows.set(key, window); revision.change();
         } catch { keys.revoke(target.id); }

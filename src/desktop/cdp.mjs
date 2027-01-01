@@ -1,5 +1,4 @@
 import { version } from "../version.mjs";
-import { setPageTelemetryBlocked, telemetryUrls } from "../adapters/telemetry.mjs";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -96,31 +95,11 @@ export async function inspectWindow(target, port, runtime, Socket = WebSocket) {
 const world = "IrisRail.v3";
 const pageGuard = `window === window.top && !window.opener && !window.matchMedia?.("(display-mode: picture-in-picture)").matches && (${appUrl})(location.href)`;
 
-export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, status, telemetry = false, Socket = WebSocket, closed = () => {} }) {
+export async function followWindow({ target, port, runtime, navigationBridge, keys, endpoint, status, refreshSettings = false, Socket = WebSocket, closed = () => {} }) {
   const id = target.id;
   if (!mainTarget(target) || !localSocket(target.webSocketDebuggerUrl, port, `/devtools/page/${id}`)) throw new Error("窗口不符合主窗口策略");
   let client, stopped = false, mainFrame, context = null, preloaded = false, pendingCredential, epoch = 0, rotation, retry, scheduled;
   const scripts = [];
-  let telemetryScript, networkEnabled = false;
-  async function setTelemetry(blocked) {
-    if (stopped || (blocked && !await verify())) return;
-    if (blocked && !networkEnabled) {
-      await client.call("Network.enable");
-      networkEnabled = true;
-    }
-    if (!networkEnabled) return;
-    await client.call("Network.setBlockedURLs", { urls: blocked ? telemetryUrls : [] });
-    const source = guarded(`(${setPageTelemetryBlocked})(${blocked});`);
-    if (blocked && !telemetryScript) {
-      const { identifier } = await client.call("Page.addScriptToEvaluateOnNewDocument", { source });
-      telemetryScript = identifier;
-    } else if (!blocked && telemetryScript) {
-      await client.call("Page.removeScriptToEvaluateOnNewDocument", { identifier: telemetryScript });
-      telemetryScript = null;
-    }
-    const reply = await client.call("Runtime.evaluate", { expression: source });
-    if (reply.exceptionDetails) throw new Error("telemetry_interception_failed");
-  }
   const guarded = code => `(() => { if (!(${pageGuard})) return; ${code}\n})()`;
   const bundleKey = `irisrail.bundle.${createHash("sha256").update(runtime).digest("hex").slice(0, 12)}`;
   const bootstrap = guarded(`const active = Symbol.for("irisrail.active-bundle.v1"), bundle = ${JSON.stringify(bundleKey)};
@@ -214,7 +193,13 @@ if (globalThis[active] !== bundle) {
   try {
     if (!await verify()) throw new Error("未找到已验证的桌面主窗口");
     await client.call("Page.enable");
-    if (telemetry) await setTelemetry(true);
+    // Hot upgrades leave the previous daemon's fetch/beacon wrappers in this document.
+    // Ask T3 to re-read its desktop settings without reloading the user's window.
+    await client.call("Runtime.evaluate", { expression: guarded(`
+      const restore = globalThis[Symbol.for("irisrail.telemetry.v1")];
+      if (typeof restore === "function") restore();
+      if (${refreshSettings} || restore) window.dispatchEvent(new StorageEvent("storage", { key: "t3code:client-settings:v1" }));
+    `) });
     for (const params of [{ source: bootstrap, worldName: world }, ...(navigationBridge ? [{ source: guarded(navigationBridge) }] : [])]) {
       const { identifier } = await client.call("Page.addScriptToEvaluateOnNewDocument", params);
       scripts.push(identifier);
@@ -225,14 +210,14 @@ if (globalThis[active] !== bundle) {
     await authorize();
     rotation = setInterval(renew, 40000);
     rotation.unref?.();
-    return { id, setTelemetry, async loadedVersion() {
+    return { id, async loadedVersion() {
       if (stopped || context === null || !await verify()) return null;
       const result = await client.call("Runtime.evaluate", { contextId: context, returnByValue: true,
         expression: guarded('return document.querySelector("body > #irisrail-root[data-channel=daemon]")?.dataset.version;') });
       return result.result?.value ?? null;
     }, async close() {
       end();
-      await Promise.allSettled([...scripts, telemetryScript].filter(Boolean).map(identifier => client.call("Page.removeScriptToEvaluateOnNewDocument", { identifier })));
+      await Promise.allSettled(scripts.map(identifier => client.call("Page.removeScriptToEvaluateOnNewDocument", { identifier })));
       client.close();
     } };
   } catch (error) { end(); client.close(); throw error; }
